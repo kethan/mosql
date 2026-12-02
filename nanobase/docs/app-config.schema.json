@@ -609,7 +609,6 @@
                 {
                   "not": {
                     "enum": [
-                      "id",
                       "createdAt",
                       "updatedAt"
                     ]
@@ -619,6 +618,18 @@
             },
             "additionalProperties": {
               "$ref": "#/$defs/column"
+            },
+            "patternProperties": {
+              "^id$": {
+                "required": [
+                  "primary"
+                ],
+                "properties": {
+                  "primary": {
+                    "const": true
+                  }
+                }
+              }
             }
           }
         }

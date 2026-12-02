@@ -1144,6 +1144,26 @@ pub fn check_app_name(name: &str) -> Option<&'static str> {
 /// Both cases are allowed because apps write camelCase columns (`userId`) and
 /// snake_case ones (`user_id`); the engine does not care once the identifier
 /// is quoted, and refusing one style would break real documents.
+/// The names that belong to the platform.
+///
+/// A collection may not be called one of these: the app's own sign-in
+/// lives under `/api/v1/auth`, its files under `/api/v1/storage` and
+/// the health check under `/api/v1/health`, and a collection with one
+/// of those names is a route that cannot be reached.
+pub const RESERVED_COLLECTIONS: [&str; 3] = ["auth", "storage", "health"];
+
+/// The fields the platform writes on every row.
+///
+/// A column may not be called one of these: the platform gives every
+/// row an `id` and writes `createdAt` and `updatedAt` on it, and a
+/// column with one of those names is a promise the platform cannot
+/// keep.
+///
+/// `id` is the one exception: a column called `id` that is the
+/// collection's primary key *is* the platform's id, and saying so is
+/// how a document asks for a numbered key.
+pub const RESERVED_FIELDS: [&str; 3] = ["id", "createdAt", "updatedAt"];
+
 fn is_name(s: &str) -> bool {
     let b = s.as_bytes();
     if b.is_empty() || b.len() > 63 {
@@ -2374,6 +2394,12 @@ fn read_schema(v: Option<&Value>, issues: &mut Vec<Issue>) -> Schema {
                 ),
             ));
         }
+        if RESERVED_COLLECTIONS.contains(&name.as_str()) {
+            issues.push(Issue::new(
+                path.clone(),
+                format!("is a name the platform keeps: a collection may not be called {name:?}"),
+            ));
+        }
         let mut def = CollectionDef::default();
         if let Some(co) = collection.as_object() {
             unknown_keys(co, &path, &["columns"], issues);
@@ -2416,6 +2442,15 @@ fn read_column(
         issues.push(Issue::new(cpath, "must be an object with a \"type\""));
         return;
     };
+    // The fields the platform writes on every row may not be columns.
+    // `id` is the exception: as the primary key it *is* the platform's
+    // id.
+    if RESERVED_FIELDS.contains(&name) && !(name == "id" && opt_bool(o, "primary", false)) {
+        issues.push(Issue::new(
+            cpath.clone(),
+            format!("is a field the platform keeps: a column may not be called {name:?}"),
+        ));
+    }
     unknown_keys(
         o,
         &cpath,

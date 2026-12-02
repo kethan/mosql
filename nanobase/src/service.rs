@@ -782,6 +782,64 @@ impl Service {
         Ok(value)
     }
 
+    /// Refuse a row that would make two rows the same.
+    ///
+    /// A column the app declares `unique` is a promise that no two rows
+    /// hold the same value in it. The platform keeps the promise: the
+    /// row is looked up before it goes in, and a row that would make
+    /// two the same is refused with `409`.
+    ///
+    /// `exclude` is the row being changed, when this is an update: a
+    /// row that keeps its own value is not a duplicate of itself.
+    fn check_unique(
+        &self,
+        app: &str,
+        collection: &str,
+        row: &Value,
+        exclude: Option<&Value>,
+    ) -> Result<()> {
+        let record = self.app_record(app)?;
+        let Some(def) = record.doc.schema.get(collection) else {
+            return Ok(());
+        };
+        let unique: Vec<&String> = def
+            .columns
+            .iter()
+            .filter(|(_, column)| column.unique)
+            .map(|(name, _)| name)
+            .collect();
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let Some(object) = row.as_object() else {
+            return Ok(());
+        };
+        let db = self.db(app)?;
+        for name in unique {
+            let Some(value) = object.get(name) else {
+                continue;
+            };
+            if value.is_null() {
+                // A column with no value is not the same value twice:
+                // there is nothing to be unique about.
+                continue;
+            }
+            let mut filter = Object::new();
+            filter.set(name.clone(), value.clone());
+            let mut matching = db.find(collection, &Value::Object(filter), None, None)?;
+            if let Some(exclude) = exclude {
+                let id = exclude.get("id").cloned();
+                matching.retain(|row| row.get("id").cloned() != id);
+            }
+            if !matching.is_empty() {
+                return Err(Error::conflict(format!(
+                    "another row of {collection} already has that {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Leave out the fields the caller may not read.
     ///
     /// A field a rule closes is not in the answer: the caller does not
@@ -1303,6 +1361,7 @@ impl Service {
     pub fn insert_row(&self, app: &str, collection: &str, row: &Value) -> Result<Value> {
         refuse_internal(collection)?;
         self.check_row_against_the_schema(app, collection, row)?;
+        self.check_unique(app, collection, row, None)?;
         let ctx = self.row_context("db.insert", app, collection);
         self.run_before(&ctx);
         let db = self.db(app)?;
@@ -1339,6 +1398,7 @@ impl Service {
     ) -> Result<Value> {
         refuse_internal(collection)?;
         self.check_row_against_the_schema(app, collection, changes)?;
+        self.check_unique(app, collection, changes, Some(query))?;
         let ctx = self.row_context("db.update", app, collection);
         self.run_before(&ctx);
         let db = self.db(app)?;

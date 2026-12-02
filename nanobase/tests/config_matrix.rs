@@ -412,6 +412,52 @@ fn result_is_kept(doc: &AppDoc) -> Result<(), String> {
     Ok(())
 }
 
+/// A row that fits the columns the app declares.
+///
+/// The row is built from the schema rather than from the seed rows, so
+/// that it fits the columns — and a column that is `unique` gets a
+/// value no row already there has, because two rows with the same value
+/// in a unique column are a conflict and the round trip would be
+/// refused for the wrong reason.
+fn a_row_that_fits(doc: &AppDoc) -> Option<Value> {
+    let def = doc.schema.get("todos")?;
+    let existing: Vec<Value> = doc.data.get("todos").cloned().unwrap_or_default();
+    let mut row = mosql::Object::new();
+    for (name, column) in &def.columns {
+        // The platform gives the row its own id.
+        if column.primary && column.auto_increment {
+            continue;
+        }
+        let mut value = a_value_of(column, 0);
+        if column.unique {
+            let mut n = 0;
+            while existing.iter().any(|other| other.get(name) == Some(&value)) {
+                n += 1;
+                value = a_value_of(column, n);
+            }
+        }
+        row.set(name.clone(), value);
+    }
+    Some(Value::Object(row))
+}
+
+/// A value a column can hold.
+///
+/// The number tells which one it is: the first value is different from
+/// the second, so a column that is `unique` can be given a value no
+/// other row has.
+fn a_value_of(column: &nanobase::config::ColumnDef, n: i64) -> Value {
+    use nanobase::config::ColumnType;
+    match column.kind {
+        ColumnType::Integer => Value::Int(1 + n),
+        ColumnType::Real => Value::Float(1.5 + n as f64),
+        ColumnType::Boolean => Value::Bool(n % 2 == 0),
+        ColumnType::Datetime => Value::str(format!("2026-01-{:02}T03:04:05Z", 1 + n)),
+        ColumnType::Json => mosql::parse_json(&format!("{{\"n\":{n}}}")).unwrap(),
+        ColumnType::Text => Value::str(format!("written{n}")),
+    }
+}
+
 /// A row written through the API comes back as it went in.
 ///
 /// The app is made through the API, a row is written, and the row that
@@ -439,15 +485,10 @@ fn api_round_trip(text: &str) -> Result<(), String> {
         ));
     }
 
-    // A row to write, if the document has one. The owner is above the
-    // rules, so the write is allowed whatever the rules say.
-    let Some(row) = doc
-        .data
-        .values()
-        .next()
-        .and_then(|rows| rows.first())
-        .cloned()
-    else {
+    // A row to write: one that fits the columns the app declares and
+    // is not a duplicate of a row that is already there. The owner is
+    // above the rules, so the write is allowed whatever the rules say.
+    let Some(row) = a_row_that_fits(&doc) else {
         return Ok(());
     };
 

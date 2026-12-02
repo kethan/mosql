@@ -107,6 +107,73 @@ fn the_schema_is_well_formed() {
     }
 }
 
+/// The names the platform keeps are kept in the document too.
+///
+/// A collection called `auth`, `storage` or `health` is a route the
+/// app cannot answer on, and a column called `createdAt` or
+/// `updatedAt` is a field the platform writes itself. The one
+/// exception is a column called `id` that is the collection's primary
+/// key: that one *is* the platform's id.
+#[test]
+fn the_reserved_names_are_refused_in_the_document() {
+    let s = schema();
+    let cases: [(&str, &str, bool); 8] = [
+        (
+            "a plain column",
+            r#"{"app":{"name":"x"},"schema":{"todos":{"columns":{"title":{"type":"text"}}}}}"#,
+            true,
+        ),
+        (
+            "an id primary key",
+            r#"{"app":{"name":"x"},"schema":{"todos":{"columns":{"id":{"type":"integer","primary":true}}}}}"#,
+            true,
+        ),
+        (
+            "an id that is not primary",
+            r#"{"app":{"name":"x"},"schema":{"todos":{"columns":{"id":{"type":"integer"}}}}}"#,
+            false,
+        ),
+        (
+            "a createdAt column",
+            r#"{"app":{"name":"x"},"schema":{"todos":{"columns":{"createdAt":{"type":"datetime"}}}}}"#,
+            false,
+        ),
+        (
+            "an updatedAt column",
+            r#"{"app":{"name":"x"},"schema":{"todos":{"columns":{"updatedAt":{"type":"datetime"}}}}}"#,
+            false,
+        ),
+        (
+            "an auth collection",
+            r#"{"app":{"name":"x"},"schema":{"auth":{"columns":{"title":{"type":"text"}}}}}"#,
+            false,
+        ),
+        (
+            "a storage collection",
+            r#"{"app":{"name":"x"},"schema":{"storage":{"columns":{"title":{"type":"text"}}}}}"#,
+            false,
+        ),
+        (
+            "a health collection",
+            r#"{"app":{"name":"x"},"schema":{"health":{"columns":{"title":{"type":"text"}}}}}"#,
+            false,
+        ),
+    ];
+    for (where_, text, accepted) in cases {
+        let document = mosql::parse_json(text).expect("the case is JSON");
+        assert_eq!(
+            s.is_valid(&document),
+            accepted,
+            "the schema and the runtime disagree about {where_}"
+        );
+        let runtime = nanobase::config::AppDoc::parse(text).is_ok();
+        assert_eq!(
+            runtime, accepted,
+            "the runtime and the schema disagree about {where_}"
+        );
+    }
+}
+
 /// The runtime and the schema agree about the keys they know.
 ///
 /// The schema says a document with an unknown key is not valid. The

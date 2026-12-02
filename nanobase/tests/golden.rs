@@ -425,6 +425,48 @@ fn the_columns_are_kept_when_a_row_is_written() {
     assert_eq!(missing.status, 400);
 }
 
+/// A column that is `unique` is a promise: two rows may not have the
+/// same value in it.
+#[test]
+fn a_unique_column_holds() {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let doc = r#"{
+      "app": { "name": "unique" },
+      "config": { "database": { "type": "memory" } },
+      "schema": { "todos": { "columns": {
+        "title": { "type": "text", "unique": true }
+      } } }
+    }"#;
+    let doc = nanobase::config::AppDoc::parse(doc).expect("the document is valid");
+    let created = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("authorization", &format!("Bearer {token}"))
+            .with_json(doc.to_value()),
+    );
+    assert_eq!(created.status, 201);
+
+    let first = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "unique", &token)
+            .with_json(common::platform::obj(&[("title", Value::str("one"))])),
+    );
+    assert_eq!(first.status, 201);
+
+    // The same value again is a conflict.
+    let second = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "unique", &token)
+            .with_json(common::platform::obj(&[("title", Value::str("one"))])),
+    );
+    assert_eq!(second.status, 409);
+
+    // A different value is fine.
+    let third = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "unique", &token)
+            .with_json(common::platform::obj(&[("title", Value::str("two"))])),
+    );
+    assert_eq!(third.status, 201);
+}
+
 /// The rows a document carries are written when the app is made.
 ///
 /// A document is a recipe, not a copy: applying it creates the app, its

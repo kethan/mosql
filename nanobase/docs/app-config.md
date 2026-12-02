@@ -471,10 +471,14 @@ through the API, through the CLI, or through the `data` block of a
 document. A collection the app does not declare is not checked: the
 platform does not know what its rows may hold.
 
-> ◐ **`unique` is not checked at all.** A document may say
-> `{"type": "integer", "unique": true}` and the platform will happily
-> store two rows with the same value. The platform will hold it as a
-> constraint the database holds.
+> ✅ **`unique` is a promise the platform keeps too.** A column declared
+> `unique` may not have the same value in two rows: the row is looked up
+> before it goes in, and a row that would make two the same is refused
+> with `409`.
+>
+> ```
+> another row of todos already has that title
+> ```
 
 ---
 
@@ -818,7 +822,7 @@ An error is
 
 ---
 
-## 9. The reserved names ◐
+## 9. The reserved names ✅
 
 Some names belong to the platform and may not be a collection's or a
 column's:
@@ -834,15 +838,26 @@ column's:
 
 A document that uses one is refused, with the reason in the message.
 
-> ✅ **At the API they are already refused.** A request for
-> `/api/v1/auth` is a `404`, and a write that carries `id`, `createdAt`
-> or `updatedAt` is a `400` — the server owns those fields, and a
-> caller does not set them.
+> ✅ **They are refused in the document too.** A document may not declare
+> a collection called `auth`, `storage` or `health`, and it may not
+> declare a column called `createdAt` or `updatedAt`:
 >
-> ◐ **In the document they are not.** A document may declare a collection
-> called `auth`, and a column called `id`, and nothing says so until the
-> app misbehaves. The document is where the mistake is cheap to make and
-> expensive to find, so it is where the refusal belongs.
+> ```
+> schema.auth: is a name the platform keeps: a collection may not be called "auth"
+> schema.todos.columns.createdAt: is a field the platform keeps: a column may not be called "createdAt"
+> ```
+>
+> The one exception is a column called `id` that is the collection's
+> **primary key**: that one *is* the platform's id, and saying so is how
+> a document asks for a numbered key:
+>
+> ```json
+> "schema": { "todos": { "columns": { "id": { "type": "integer", "primary": true } } } }
+> ```
+>
+> They are refused at the API as well: a request for `/api/v1/auth` is a
+> `404`, and a write that carries `id`, `createdAt` or `updatedAt` is a
+> `400` — the server owns those fields, and a caller does not set them.
 
 ---
 
