@@ -1,0 +1,1077 @@
+# The app document
+
+An app in nanobase is **one JSON file**. It says what the app is, where its
+rows live, who may do what to them, what it stores, and what it looks like.
+It is the unit of deployment: the same document, applied to two targets,
+gives two apps.
+
+This is the specification of that file. It is written to be read by a
+person and by a model: everything that is allowed is written down, and
+everything that is not allowed is refused with a message that says why.
+
+**Two marks are used throughout.**
+
+- ✅ — the platform does this today.
+- ◐ — this specification says what it will be. The platform does not do it
+  yet, and a document that uses it is refused or ignored until it does.
+
+**The gaps, in one place.** ◐ A document written to this specification
+today is accepted, but six things in it are not yet true:
+
+| # | what | what happens today |
+|---|---|---|
+| 1 | an unknown key is an error | it is ignored — see §1 |
+| 2 | a rule's keys are checked | they are ignored — see §6 |
+| 3 | a `result` is judged on the row after the change | only the row before it is judged — see §6.3 |
+| 4 | `fields` limits what may be read and written | there are no field rules — see §6.4 |
+| 5 | the columns are enforced | they are checked only against the `data` block — see §5.3 |
+| 6 | the `data` block is written | it is counted and reported — see §7 |
+
+Everything else in this document is true of the platform as it stands.
+The gaps are in the order they will be closed.
+
+---
+
+## 1. The whole shape
+
+```json
+{
+  "meta": {
+    "nanobaseVersion": "0.1.0",
+    "configVersion": 1,
+    "includesData": false,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "todos",
+    "type": "local",
+    "description": "A list of things to do"
+  },
+  "config": {
+    "auth": {
+      "features": { "emailPassword": true },
+      "providers": {
+        "google": { "enabled": true, "clientId": "…", "clientSecret": "…" }
+      },
+      "secret": "…",
+      "database": { "type": "sqlite" },
+      "redis": { "enabled": false }
+    },
+    "database": {
+      "type": "postgres",
+      "provider": "neon",
+      "url": "postgresql://…"
+    },
+    "storage": {
+      "type": "local",
+      "local": { "basePath": "./data/files", "publicUrl": "http://localhost:3000/files" }
+    },
+    "email": {
+      "enabled": true,
+      "host": "smtp.example.com",
+      "port": 587,
+      "from": "hello@example.com"
+    },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "own",
+          "permissions": ["user:todos:*"],
+          "check": { "owner": "{{user}}" }
+        }
+      ]
+    },
+    "cors": {
+      "enabled": true,
+      "origins": ["https://app.example.com"],
+      "allowCredentials": true,
+      "maxAge": 600
+    },
+    "api": {
+      "pageSize": 20,
+      "maxLimit": 100,
+      "maxBodyBytes": 262144
+    }
+  },
+  "schema": {
+    "todos": {
+      "columns": {
+        "title":  { "type": "text",    "notNull": true },
+        "done":   { "type": "boolean", "default": false },
+        "due":    { "type": "datetime" },
+        "owner":  { "type": "text" },
+        "rank":   { "type": "integer", "unique": true }
+      }
+    }
+  },
+  "data": {
+    "todos": [
+      { "title": "write the spec", "done": false }
+    ]
+  }
+}
+```
+
+Five blocks, and every one of them is optional except `app`:
+
+| block | what it is |
+|---|---|
+| `meta` | what wrote this file, and what shape it is |
+| `app` | the app's name and kind |
+| `config` | how the app behaves: auth, database, storage, email, rules, CORS, the API's own limits |
+| `schema` | the collections and their columns |
+| `data` | the rows to create when the app is made |
+
+**Unknown keys are an error, everywhere.** ◐ — a key the platform does not
+know is reported with the path of the key it is in, and the document is
+refused. A document is executable policy: a key that is quietly ignored is
+a policy that is quietly wider than it looks like.
+
+> ◐ **Today the platform ignores them.** The document is read key by key,
+> and a key it does not recognise is simply not read — no error, no
+> warning. A document with `config.acl.rulez` instead of
+> `config.acl.rules` is an app with no rules, and an app with no rules is
+> open. This is the single most dangerous gap between this specification
+> and the platform, and it is closed first.
+
+---
+
+## 2. `meta` ✅ ◐
+
+```json
+"meta": {
+  "nanobaseVersion": "0.1.0",
+  "configVersion": 1,
+  "includesData": false,
+  "includesSecrets": false
+}
+```
+
+| key | type | what it is |
+|---|---|---|
+| `nanobaseVersion` | string | the platform that wrote this file. It says who wrote it, not what shape it is |
+| `configVersion` | integer | ◐ the shape of the document itself. `1` is the shape this specification describes |
+| `includesData` | boolean | whether the `data` block holds rows. A document without rows says `false` |
+| `includesSecrets` | boolean | whether the document holds a secret **value**. See §10 |
+
+**`configVersion` is how a document travels.** ◐ A document whose
+`configVersion` is higher than the platform knows is refused with a
+message that says so — not half-loaded. A document with a lower one is
+migrated forward and then checked.
+
+**`includesSecrets` is checked against the document, not trusted.** ◐ A
+document that says `false` and carries a secret is **refused**: the flag
+is a promise about the file, and a file that breaks its promise is not
+read. The default is `false`, so a document that does not mention it is
+treated as carrying no secrets — which is what a document written by a
+model should be.
+
+> ◐ **Today the flag is neither checked nor defaulted this way.** It
+> defaults to `true`, and it is set to `false` only by a redaction. The
+> platform knows exactly which paths hold a secret — it redacts them, and
+> it names them — so checking the flag against the document it has
+> already read is a small addition, and it is what stops a shared
+> document from leaking a credential by accident.
+
+---
+
+## 3. `app` ✅ ◐
+
+```json
+"app": { "name": "todos", "type": "local", "description": "…" }
+```
+
+| key | type | what it is |
+|---|---|---|
+| `name` | string | the app's name. It is also its address: the API takes it in the `x-nanobase-app` header, and the command line takes it in `app show todos` |
+| `type` | `local` \| `remote` | `local` — the app's own machine holds it. `remote` — the rows are in a hosted service |
+| `description` | string | ◐ what the app is for. Shown in a list of apps, and useful to whoever writes the front end |
+
+> ◐ **`description` is not stored today.** The platform keeps the name and
+> the kind, and drops the rest of the `app` block. It is here because a
+> document that describes itself is worth more to the person reading it
+> than one that does not, and the field costs nothing.
+
+**The name is the slug.** ✅ It is matched case-insensitively, and it is
+what the platform stores. ◐ A name that is not
+`[a-z][a-z0-9_-]{0,62}` is refused — a name is a path segment, a header
+value and a table name, and all three want the same characters.
+
+---
+
+## 4. `config` ✅
+
+### 4.1 `config.auth` ✅
+
+```json
+"config": {
+  "auth": {
+    "features": { "emailPassword": true },
+    "providers": {
+      "google": { "enabled": true, "clientId": "…", "clientSecret": "…" }
+    },
+    "secret": "…",
+    "database": { "type": "sqlite" },
+    "redis": { "enabled": false, "url": "…" }
+  }
+}
+```
+
+| key | type | what it is |
+|---|---|---|
+| `features.emailPassword` | boolean | may a person sign up with an email and a password |
+| `providers` | object | the outside identity providers, by name: `google`, `github`, `apple`, … Each is `{ enabled, clientId?, clientSecret? }` |
+| `secret` | string | **a secret.** The key the app's session tokens are signed with. If it is absent, the platform generates one |
+| `database` | database block | a separate database for identities, when the app's own tables should not hold them. Absent means the app's own database |
+| `redis` | object | `{ enabled, url? }` — a shared session cache, for more than one process. Absent means no cache |
+| `anonymous` | boolean | ◐ may a caller with no credential at all reach this app |
+
+**The provider names are the ones Better Auth knows** ✅ — `google`,
+`github`, `apple`, `facebook`, `discord`, `microsoft`, `twitter`, `linkedin`,
+`gitlab`, `spotify`, and the rest.
+
+> ◐ **Today no name is checked.** A provider is a name and three
+> settings, and the platform stores whatever name it is given. A typo —
+> `gogle` — becomes a provider that is enabled and never signs anybody
+> in. The list of names the authentication engine knows is the check.
+
+**An app with no auth is legitimate.** ✅ A public read-only API has no
+auth, and must not be forced to configure a secret.
+
+### 4.2 `config.database` ✅
+
+```json
+"config": {
+  "database": {
+    "type": "postgres",
+    "provider": "neon",
+    "url": "postgresql://…",
+    "token": "…"
+  }
+}
+```
+
+| key | type | what it is |
+|---|---|---|
+| `type` | string | the engine: `sqlite`, `memory`, `libsql`, `d1`, `postgres`, `mysql` |
+| `provider` | string | which cloud, when the URL cannot say: `turso`, `d1`, `neon`, `tidb`, `planetscale` |
+| `url` | string | where it is. **May be a secret** when it carries a password |
+| `token` | string | the credential, when it is not in the URL. **A secret** |
+
+**`type` says the protocol; `provider` says the cloud.** ✅ A
+`postgres://` URL names a protocol, not a cloud: Neon, Vercel Postgres and
+Supabase all speak it, and their endpoints and their sessions differ. So
+the cloud may be named, and the name is what the platform uses. With no
+`provider`, the cloud is worked out from the URL as it always was.
+
+**When both name a cloud and disagree, the document is refused** ✅ with a
+message that says which two disagreed.
+
+**A socket is a transport, not an engine.** ✅ The scheme of the `url`
+picks how the platform talks to the database, not what it talks to:
+
+| url | what it means |
+|---|---|
+| `postgresql://…` | PostgreSQL over the network |
+| `tcp://host:5432` | PostgreSQL over a socket |
+| `https://…` | the engine over HTTP |
+| `file:./app.db` | SQLite, over the filesystem |
+
+So `type` says what is on the other end and the scheme says how to reach
+it. A `tcp://` URL with `type: "postgres"` is a PostgreSQL server on a
+socket.
+
+### 4.3 `config.storage` ✅
+
+```json
+"config": {
+  "storage": {
+    "type": "s3",
+    "s3": {
+      "endpoint": "https://…",
+      "bucket": "my-bucket",
+      "region": "auto",
+      "accessKey": "…",
+      "secretKey": "…",
+      "forcePathStyle": true
+    }
+  }
+}
+```
+
+| key | type | what it is |
+|---|---|---|
+| `type` | `local` \| `s3` | where the files go |
+| `local.basePath` | string | a directory on this machine |
+| `local.publicUrl` | string | the URL those files are served at |
+| `s3.endpoint` | string | the service: R2, MinIO, B2, or any S3-compatible one |
+| `s3.bucket` | string | the bucket |
+| `s3.region` | string | the region |
+| `s3.accessKey` | string | **a secret** |
+| `s3.secretKey` | string | **a secret** |
+| `s3.forcePathStyle` | boolean | `true` for MinIO and most self-hosted services |
+
+### 4.4 `config.email` ◐
+
+```json
+"config": {
+  "email": {
+    "enabled": true,
+    "host": "smtp.example.com",
+    "port": 587,
+    "from": "hello@example.com",
+    "user": "hello@example.com",
+    "password": "…",
+    "secure": false
+  }
+}
+```
+
+◐ **Today this block is free-form JSON** ✅ — the platform stores it and
+hands it back, and does not read it. This specification defines what it
+will be. `password` is a secret.
+
+### 4.5 `config.acl` ✅
+
+```json
+"config": {
+  "acl": {
+    "enabled": true,
+    "rules": [
+      {
+        "id": "own",
+        "name": "a user may change their own row",
+        "permissions": ["user:todos:update"],
+        "check": { "owner": "{{user}}" },
+        "result": { "owner": "{{user}}" },
+        "effect": "allow"
+      }
+    ]
+  }
+}
+```
+
+`enabled` and `rules` are the whole block. The rules are the whole of §6.
+
+**An app with no rules is open.** ✅ A configuration with no rules, or with
+the rules switched off, allows everything: the app has not said otherwise.
+⚠️ This is the one default worth being careful with — a document written by
+a model that forgets the rules has written an app that anyone may change.
+
+> ◐ **The platform does not warn about it.** `nanobase validate` reports
+> what is wrong with a document, and an app with no rules is not wrong —
+> a public read-only app is a legitimate app. But a document with an
+> `auth` block, and rows with an owner, and no rules at all, is almost
+> certainly a mistake, and it is the mistake a model makes. The warning
+> will be: an app with auth, with rules switched off, is one nobody
+> thought about.
+
+### 4.6 `config.cors` ✅
+
+```json
+"config": {
+  "cors": {
+    "enabled": true,
+    "origins": ["https://app.example.com"],
+    "allowCredentials": true,
+    "maxAge": 600
+  }
+}
+```
+
+| key | type | what it is |
+|---|---|---|
+| `enabled` | boolean | whether this app has a policy of its own. Off means the platform's policy applies |
+| `origins` | string[] | the origins allowed. `"*"` allows any origin |
+| `allowCredentials` | boolean | whether a browser may send credentials |
+| `maxAge` | integer | how long a browser may cache the preflight answer, in seconds. Ten minutes by default |
+
+An app with CORS switched off inherits the platform's policy. An app with
+it switched on and no origins listed allows nothing.
+
+### 4.7 `config.api` ◐
+
+```json
+"config": { "api": { "pageSize": 20, "maxLimit": 100, "maxBodyBytes": 262144 } }
+```
+
+| key | type | what it is |
+|---|---|---|
+| `pageSize` | integer | the rows a list returns when the caller does not ask for a number. 20 |
+| `maxLimit` | integer | the most rows a list may return. 100 |
+| `maxBodyBytes` | integer | the most a request body may be. 262144 (256 KiB) |
+
+---
+
+## 5. `schema` ✅ ◐
+
+```json
+"schema": {
+  "todos": {
+    "columns": {
+      "title": { "type": "text", "notNull": true },
+      "rank":  { "type": "integer", "primary": true, "autoIncrement": true },
+      "email": { "type": "text", "unique": true }
+    }
+  }
+}
+```
+
+### 5.1 Collections
+
+The name of a collection must match `[a-z][a-z0-9_]{0,62}` ◐ and must not
+be one of the reserved names in §9.
+
+### 5.2 Columns
+
+| key | type | what it is |
+|---|---|---|
+| `type` | string | one of the six types below. Required |
+| `primary` | boolean | the column the row is identified by |
+| `autoIncrement` | boolean | the platform gives the column a number |
+| `notNull` | boolean | the column may not be empty |
+| `unique` | boolean | no two rows may share a value in it |
+| `default` | any | the value a row gets when the caller leaves it out |
+
+### 5.3 The six types ✅
+
+| type | aliases accepted | holds |
+|---|---|---|
+| `integer` | `int`, `bigint` | a whole number |
+| `real` | `number`, `float`, `double`, `numeric`, `decimal` | a number with a fraction |
+| `text` | `string`, `varchar`, `char` | words |
+| `boolean` | `bool` | true or false |
+| `datetime` | `timestamp`, `date` | a moment, written as `2026-11-06T12:30:00Z` |
+| `json` | `jsonb` | anything |
+
+The alias is accepted on the way in; the canonical name is what the
+platform writes back.
+
+**The columns are a promise the platform keeps.** ◐ Today the platform
+stores a row as a document, and the columns are checked only against the
+`data` block of the document itself — the type of a value, and whether a
+`notNull` column without a default is missing. **Nothing is checked when
+a client writes a row through the API.** `unique` is not checked at all,
+not even in the `data` block.
+
+So today a document may say `{"type": "integer", "unique": true}` and the
+platform will happily store two rows with the same value. The platform
+will enforce them: the type on the way in, `notNull` on the way in, and
+`unique` as a constraint the database holds.
+
+---
+
+## 6. The rules language ✅ ◐
+
+The rules are the app's policy. They say who may do what to which rows,
+and what those rows may become.
+
+A rule has **exactly these keys**. A key that is not one of them is an
+error — a misspelled `check` that is quietly ignored is a rule that
+quietly allows more than it looks like it allows.
+
+| key | required | what it is |
+|---|---|---|
+| `id` | yes | the rule's own name. Unique in the app |
+| `name` | no | what the rule is for, in words. Shown to whoever reads the app |
+| `permissions` | yes | what the rule is about. At least one |
+| `check` | no | the row **as it is** — which rows this caller may touch |
+| `result` | no | ◐ the row **as it will be** — what the caller may make of it |
+| `fields` | no | ◐ which fields of the row the caller may read and write |
+| `effect` | no | `allow` (the default) or `deny` |
+
+> ◐ **Today the rule's keys are not checked.** `uflite`, the evaluator,
+> reads `id`, `name`, `permissions`, `check` and `effect`, and ignores
+> everything else. A rule with `chek` instead of `check` is a rule with no
+> condition — it matches every row. Closed together with the unknown-key
+> rule of §1.
+
+### 6.1 `permissions` ✅
+
+Each permission is three parts, separated by colons:
+
+```
+role:resource:method
+```
+
+| part | values |
+|---|---|
+| role | `owner` · `admin` · `user` · `*` |
+| resource | a collection name, or `*` for all of them |
+| method | `list` · `view` · `create` · `update` · `delete` · `*` |
+
+- **`list`** — the rows of a collection, as a list.
+- **`view`** — one row.
+- **`create`** — a row that does not exist yet.
+- **`update`** — a row that does.
+- **`delete`** — taking a row out.
+
+`*` matches any one part. `user:*:*` is every method on every collection
+for a user; `*:todos:*` is every method on one collection for everybody.
+
+**The roles are the caller's roles.** `owner` is the platform's owner — the
+person who wrote the rules, and who is above them. `admin` is a
+credential with the platform's `admin` scope. `user` is everybody else:
+a person signed in to the app, or a key limited to the app. ◐ `anonymous`
+is a caller with no credential at all.
+
+> ✅ **The owner and an admin are above the rules entirely.** They are
+> not "allowed by a rule" — they are not subject to the rules at all,
+> and no rule can refuse them. A rule that says `owner` in its
+> permissions is therefore a rule that never fires. `*` is the way to
+> mean "everybody, including the owner and an admin", and it does not
+> fire for them either.
+>
+> ◐ **A caller with no credential is `anonymous` today**, and the rules
+> see it as a fourth role. What is missing is the route: there is no
+> per-app sign-in, so there is no anonymous caller to speak of yet.
+
+### 6.2 `check` — the row as it is ✅
+
+A check is a filter over the row, so it is written in the same shape as a
+query filter:
+
+```json
+"check": { "owner": "{{user}}" }
+```
+
+`{{user}}` and `{{role}}` are replaced with the caller's own values before
+the check is read, so the check is a plain filter over the row by the time
+it is judged.
+
+> ✅ **Two placeholders, and only two.** `{{user}}` is the caller's
+> identifier — the id of the person signed in, or of the key. `{{role}}`
+> is the caller's role: `owner`, `admin`, `user` or `anonymous`. A
+> placeholder is the *whole* value: `"owner": "{{user}}"` becomes
+> `"owner": "u_42"`, and `"owner": "x{{user}}"` is left alone.
+>
+> ◐ **There is no `{{app}}`.** An app has one document, one set of
+> rules, and one database, so a rule cannot name the app it belongs to.
+> That is the point of the app being the unit of deployment — but it
+> means a rule cannot be written once and used twice, and it means
+> there is no way to write a rule that says "the row must belong to this
+> app".
+
+### 6.3 `result` — the row as it will be ◐
+
+`result` is the same shape as `check`, and is judged against the row
+**after** the change:
+
+```json
+"result": { "owner": "{{user}}" }
+```
+
+This is the half that makes a rule a validation and not only a
+permission. A rule with `check` but no `result` says "you may touch these
+rows". A rule with a `result` says "…and the row may only become this".
+
+> **Why it is a separate key.** One rule often wants only one of the two:
+> "you may change a task that is not done" is a `check`; "you may only set
+> it to done" is a `result`. Asking one check about both images would also
+> forbid repairing a row whose owner is wrong.
+
+**When each is judged.** ◐
+
+| operation | `check` is judged against | `result` is judged against |
+|---|---|---|
+| create | the row being created | the row being created |
+| update / patch | the row **before** the change | the row **after** the change |
+| delete | the row before it is removed | — |
+| list / view | each row, one decision per row | — |
+
+The post-image for an update is the row as it will be: the stored row
+merged with the changes. A `PATCH` that sets `owner` to somebody else is
+judged on the row with the new owner in it.
+
+> ◐ **Today an update is judged only on the row before it.** A rule's
+> `check` is read against the existing row, and the merged row is never
+> looked at. That is why a `result` is needed: without a post-image, a
+> caller may set any field to any value, including one the rule meant to
+> protect. The platform will judge the merged row.
+
+### 6.4 `fields` — which fields ◐
+
+```json
+"fields": {
+  "email":  { "read": "user", "write": "never" },
+  "role":   { "write": "never" },
+  "banned": "admin"
+}
+```
+
+A field's rule is either a single word, meaning *both* read and write, or
+an object with `read` and/or `write`.
+
+| word | who |
+|---|---|
+| `everyone` | any caller, including one with no credential |
+| `user` | any caller who is not the owner or an admin |
+| `admin` | a credential with the platform's `admin` scope |
+| `owner` | the platform's owner |
+| `never` | nobody |
+
+A field's rule may also be a **check**, in the same shape as `check`:
+
+```json
+"fields": { "email": { "read": { "id": "{{user}}" } } }
+```
+
+→ anybody who may see the row may see it, but only your own email is
+visible to you.
+
+**The fields the platform keeps for itself.** ◐ A field the caller may not
+read is left out of the answer. A field the caller may not write is
+refused with `400`. `$select` may only name fields the caller may read.
+
+**When several rules speak about one field, the strictest wins.** ◐ This
+is the same rule as `effect: "deny"`: a rule that says a field is
+`never` beats a rule that says everybody may read it. A field that no
+rule mentions is not restricted — the rules are about what they say, not
+about everything they do not say.
+
+So the rules compose like this, for one field and one direction:
+
+| | a rule says `never` | a rule says `admin` | a rule says `user` |
+|---|---|---|---|
+| the result | nobody | the owner and an admin | everybody but the owner and an admin |
+
+and a rule with `effect: "deny"` makes its field rule absolute: the field
+is not readable, or not writable, no matter what any other rule grants.
+
+> ◐ **The built-in defaults are the platform's, not the app's.** The
+> defaults in §6.7 are applied by the platform to the user record, and an
+> app's own rule about the same field is the *stricter* of the two — the
+> platform never opens a field an app has closed, and an app may close
+> one the platform has open.
+
+### 6.5 `effect` ✅
+
+`allow` or `deny`. A rule with `"effect": "deny"` refuses whatever the
+other rules say: **a deny beats every allow**, and nothing matching means
+denied.
+
+### 6.6 The operators a check may use ✅ ◐
+
+A check is a filter, so it is written with the operators the query
+filter understands:
+
+```
+$eq  $ne  $gt  $gte  $lt  $lte  $in  $nin  $exists
+$and  $or  $not
+```
+
+Nothing else. There is no `$where`, no function and no expression: a check
+is data, and data cannot run.
+
+> ◐ **Two corrections to what the platform does today.**
+>
+> **1. `$like` is not a check operator.** It is a *query* operator — the
+> runtime API understands it, and `?name[$like]=ali%` works. The ACL
+> evaluator is a different filter, and it has no `$like`: a check with
+> `$like` fails with `filterOps.$like is not a function`. The two
+> languages are close but not the same, and a check that works in the
+> query language is not automatically a check that works in a rule.
+>
+> **2. The evaluator understands more than this list.** It also accepts
+> `$regex`, `$expr`, `$type`, `$mod`, `$elemMatch`, `$all` and `$size`,
+> because it is a faithful port of the JavaScript matcher. `$expr` is an
+> expression evaluator and `$where` is refused outright with
+> `filterOps.$where requires a JavaScript function and cannot run in
+> Rust`.
+>
+> The list above is what this specification **permits**. The platform
+> will refuse the others, so that a rule means the same thing on every
+> engine and that "a check is data, and data cannot run" is true rather
+> than aspirational.
+
+### 6.7 The built-in field rules ◐
+
+The authentication engine's user record has a fixed shape:
+
+```
+id  name  email  emailVerified  image  username  displayUsername
+isAnonymous  twoFactorEnabled  role  banned  banReason  banExpires
+createdAt  updatedAt
+```
+
+Four of those are the platform's business, not the app's, and the platform
+has rules for them ready:
+
+| field | default |
+|---|---|
+| `banned`, `banReason`, `banExpires` | `admin` |
+| `twoFactorEnabled` | `admin` |
+| `role` | readable, **never writable** through the API |
+| `email` | your own row, or an admin |
+| everything else | whoever may see the row |
+
+So the common case needs no configuration at all. The rules in the
+document are for the exceptions.
+
+---
+
+## 7. `data` ✅
+
+```json
+"data": { "todos": [ { "title": "write the spec", "done": false } ] }
+```
+
+The rows to create when the app is made. A document that carries rows
+says so in `meta.includesData`.
+
+A document is **a recipe, not a copy**. Applying it to a target creates
+the app, its tables, its rules and its rows. Removing a row from the
+document does not remove it from the database — a document only ever
+adds.
+
+> ◐ **Today the rows are not written at all.** The `data` block is
+> checked against the `schema` — the types, the `notNull` columns — and
+> then counted, and reported: `nanobase app new` says how many rows the
+> document carries. Nothing is inserted. A document is imported, its
+> rules take effect, and its rows are still to come.
+
+---
+
+## 8. The API an app exposes ✅ ◐
+
+The document above describes the app; the app answers on
+`/api/v1`. The app is named by a header, and the collection by the path:
+
+```
+x-nanobase-app: todos
+```
+
+| route | what it does |
+|---|---|
+| `GET /api/v1/{collection}` | the rows — `?$limit=…&$skip=…&field=…&field[$op]=…` |
+| `POST /api/v1/{collection}` | put a row in. `201`, with a `Location` |
+| `GET /api/v1/{collection}/{id}` | one row |
+| `PATCH /api/v1/{collection}/{id}` | the fields given, changed |
+| `DELETE /api/v1/{collection}/{id}` | the row, removed |
+| `GET /api/v1/health` | open. `{ok, version, timestamp}` |
+
+A list is `{"total": 42, "limit": 20, "skip": 0, "data": []}`, where
+`total` counts the rows the caller may see — after the app's rules, before
+the page is cut.
+
+An error is
+`{"name": "NotFound", "message": "…", "code": 404, "className": "not-found", "errors": {}}`.
+
+> ◐ **`/api/v1/auth` is not there yet.** The app's own sign-in belongs
+> under the same prefix, beside the collections it protects, and the
+> platform's authentication engine is ready to answer it — but it is not
+> mounted, and there is no per-app signup or sign-in route today.
+>
+> ◐ **The list has no `$sort` and no `$select`.** A list is in the order
+> the database gave it, and it is every column. Both are wanted, and
+> both are small.
+>
+> ◐ **`PUT` is not there.** A `PATCH` changes the fields it is given; a
+> `PUT` replaces the row.
+
+---
+
+## 9. The reserved names ◐
+
+Some names belong to the platform and may not be a collection's or a
+column's:
+
+| name | why |
+|---|---|
+| `auth` | the app's own sign-in lives at `/api/v1/auth` |
+| `storage` | the app's files live at `/api/v1/storage` |
+| `health` | the health check lives at `/api/v1/health` |
+| `id` | the platform gives every row one |
+| `createdAt` | the platform writes it |
+| `updatedAt` | the platform writes it |
+
+A document that uses one is refused, with the reason in the message.
+
+> ✅ **At the API they are already refused.** A request for
+> `/api/v1/auth` is a `404`, and a write that carries `id`, `createdAt`
+> or `updatedAt` is a `400` — the server owns those fields, and a
+> caller does not set them.
+>
+> ◐ **In the document they are not.** A document may declare a collection
+> called `auth`, and a column called `id`, and nothing says so until the
+> app misbehaves. The document is where the mistake is cheap to make and
+> expensive to find, so it is where the refusal belongs.
+
+---
+
+## 10. Secrets ✅
+
+**A document may hold a secret, but it should not.** A secret is a
+password, a token, a client secret or a key. The fields that may hold one:
+
+| path | what it is |
+|---|---|
+| `config.database.url` | when it carries a password |
+| `config.database.token` | the credential, when it is not in the URL |
+| `config.auth.database.url` | when it carries a password |
+| `config.auth.database.token` | the credential, when it is not in the URL |
+| `config.auth.secret` | the key the app's sessions are signed with |
+| `config.auth.providers.<name>.clientSecret` | the provider's secret |
+| `config.storage.s3.accessKey` | the bucket's key |
+| `config.storage.s3.secretKey` | the bucket's secret |
+| `config.email.apiKey` ◐ | the mail key |
+| `config.email.password` ◐ | the mail password |
+
+**The way to write a document that holds no secret** is to leave the field
+empty and let the environment fill it. The names are fixed:
+
+| variable | fills |
+|---|---|
+| `SECRET_JWT_SECRET` | `config.auth.secret` |
+| `SECRET_DATA_DB_URL` | `config.database.url` |
+| `SECRET_DATA_DB_TOKEN` | `config.database.token` |
+| `SECRET_AUTH_DB_URL` | `config.auth.database.url` |
+| `SECRET_AUTH_DB_TOKEN` | `config.auth.database.token` |
+| `SECRET_S3_ENDPOINT` | `config.storage.s3.endpoint` |
+| `SECRET_S3_ACCESS_KEY` | `config.storage.s3.accessKey` |
+| `SECRET_S3_SECRET_KEY` | `config.storage.s3.secretKey` |
+| `SECRET_EMAIL_API_KEY` | `config.email.apiKey` |
+| `SECRET_<PROVIDER>_CLIENT_ID` | `config.auth.providers.<provider>.clientId` |
+| `SECRET_<PROVIDER>_CLIENT_SECRET` | `config.auth.providers.<provider>.clientSecret` |
+
+**What the platform does with a secret:**
+
+- **It redacts it.** An export and the API answer leave the value out and
+  say which paths hold one. The owner may ask for them with
+  `?includeSecrets=true`; a program holding a key may not.
+- **It says so in the file.** `meta.includesSecrets` is true when the
+  document holds one, and false when it does not.
+
+> ◐ **The file does not yet say so.** A document that carries a secret
+> and says `includesSecrets: false` is read as it stands. The platform
+> already knows every secret path in the document — it redacts them, and
+> it names them — so the check is: read the document, count its secret
+> paths, and refuse the file if the flag and the paths disagree.
+
+---
+
+## 11. Worked examples
+
+### 11.1 A todo app
+
+The smallest useful app: one collection, one rule, nothing hidden.
+
+```json
+{
+  "meta": { "configVersion": 1, "includesData": false, "includesSecrets": false },
+  "app": { "name": "todos", "type": "local" },
+  "config": {
+    "auth": { "features": { "emailPassword": true } },
+    "database": { "type": "sqlite" },
+    "storage": { "type": "local" },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "own",
+          "name": "a user may do everything to their own tasks",
+          "permissions": ["user:todos:*"],
+          "check": { "owner": "{{user}}" }
+        },
+        {
+          "id": "anybody-may-read",
+          "name": "anybody may read a task",
+          "permissions": ["*:todos:list", "*:todos:view"],
+          "effect": "allow"
+        }
+      ]
+    }
+  },
+  "schema": {
+    "todos": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "done": { "type": "boolean", "default": false },
+        "owner": { "type": "text" }
+      }
+    }
+  }
+}
+```
+
+### 11.2 A multi-tenant app
+
+Several organisations, each with its own rows, and a field that only the
+owner of a row may see.
+
+```json
+{
+  "meta": { "configVersion": 1, "includesData": false, "includesSecrets": false },
+  "app": { "name": "crm", "type": "remote" },
+  "config": {
+    "auth": {
+      "features": { "emailPassword": true },
+      "database": { "type": "postgres", "provider": "neon", "url": "" }
+    },
+    "database": { "type": "postgres", "provider": "neon", "url": "" },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "member",
+          "name": "a member may work on the rows of their own organisation",
+          "permissions": ["user:invoices:*"],
+          "check": { "org": "{{user}}" },
+          "result": { "org": "{{user}}" }
+        },
+        {
+          "id": "no-moving-between-orgs",
+          "name": "a member may not move a row to another organisation",
+          "permissions": ["user:invoices:update"],
+          "check": { "org": "{{user}}" },
+          "result": { "org": "{{user}}" },
+          "effect": "deny"
+        },
+        {
+          "id": "owner-only",
+          "name": "the cost of a row is for the organisation's owner",
+          "permissions": ["user:invoices:list", "user:invoices:view"],
+          "check": { "org": "{{user}}" },
+          "fields": { "cost": { "read": "admin" }, "margin": { "read": "admin" } }
+        }
+      ]
+    }
+  },
+  "schema": {
+    "invoices": {
+      "columns": {
+        "org":     { "type": "text", "notNull": true },
+        "total":   { "type": "real" },
+        "cost":    { "type": "real" },
+        "margin":  { "type": "real" }
+      }
+    }
+  }
+}
+```
+
+Note the `result` in the first rule — a member may change a row of their
+own organisation, and may not move it to another one — and the explicit
+`deny` rule, which is not needed here but shows the shape.
+
+### 11.3 A public read-only app
+
+No auth, no rules, one table. The simplest app there is, and the one that
+shows why an app with no rules is open.
+
+```json
+{
+  "meta": { "configVersion": 1, "includesData": false, "includesSecrets": false },
+  "app": { "name": "prices", "type": "local" },
+  "config": {
+    "database": { "type": "sqlite" },
+    "acl": { "enabled": false, "rules": [] }
+  },
+  "schema": {
+    "prices": { "columns": { "sku": { "type": "text" }, "price": { "type": "real" } } }
+  }
+}
+```
+
+---
+
+## 12. Writing one
+
+The rules, in order:
+
+1. **Start from the name.** The name is the address; keep it short and
+   lower-case.
+2. **Choose the database.** `sqlite` for a local app, `memory` for
+   nothing at all, and a serverless provider for an app that runs
+   somewhere else. If the URL cannot say which cloud, say it in
+   `provider`.
+3. **Leave the secrets empty.** Put the name in the environment, not the
+   value in the file. A document with a secret in it says
+   `meta.includesSecrets: true` — and a document that says false and has
+   one is refused.
+4. **Declare the collections.** The columns are the promise the platform
+   makes about the rows.
+5. **Write the rules last, and read them as sentences.** "A user may
+   change a task that is not done" is a `check`. "…and it may only become
+   done" is a `result`. "…and the cost is not in the answer" is a
+   `fields`.
+6. **Check it.** `nanobase validate app.json` reports every problem at
+   once, each with the path of the field it is in.
+
+**A document to hand to a model.** The model writes the document; the
+user imports it. Four things make that work:
+
+- **The whole policy is in the document.** A model that cannot express
+  the rule cannot write it down, and a rule that is not written down is
+  not a rule. So `check`, `result` and `fields` are the vocabulary, and
+  they are the only ones.
+- **The document is checked before it is applied.** Every problem is
+  reported at once, with the path of the field it is in, so a model that
+  gets one wrong is told exactly what and where.
+- **A mistake is refused, not absorbed.** An unknown key is an error, and
+  a rule with a misspelled key is an error. The document says what it
+  means, or it is not read.
+- **The document is portable.** It carries its own database, its own
+  auth, its own secrets and its own rules, so the same file applied
+  twice makes two apps that share nothing.
+
+**The one thing to be careful of.** An app with no rules is open. A
+model asked for "a todo app with users" and given no rules to write
+will produce a document where every user may read and change every
+row. The rules are the part of the document that needs the most care,
+and §6 is the part to read before writing them.
+
+---
+
+## 13. Checking one
+
+```console
+$ nanobase validate todos.json
+```
+
+Every problem is reported at once, with the path of the field it is in:
+
+```console
+todos.json: ok
+  app       todos (local)
+  database  postgres (neon)
+  storage   local
+  auth      enabled
+  schema    1 collection(s)
+```
+
+and, when there are problems:
+
+```console
+$ nanobase validate todos.json
+nanobase: 3 problem(s)
+  config.database.provider: unknown provider "neon-postgres"
+  schema.todos.columns.due.type: unknown type "date-time"
+  app.name: is required
+```
+
+The same problems, in the platform's own envelope, are what the API
+answers with:
+
+```json
+{
+  "name": "Unprocessable",
+  "message": "3 problems",
+  "code": 422,
+  "className": "unprocessable",
+  "errors": {
+    "config.database.provider": "unknown provider \"neon-postgres\"",
+    "schema.todos.columns.due.type": "unknown type \"date-time\"",
+    "app.name": "is required"
+  }
+}
+```
+
+The same check runs on the way in: `nanobase app import`, `POST /api/apps`
+and a clone all refuse a document that does not pass it.
+
+> ◐ **The command line does not print the envelope.** It prints a
+> summary of the app and, when there is something wrong, one line per
+> problem — readable, but not the machine-readable form an editor or a
+> pipeline wants. `--json` will print the envelope instead.

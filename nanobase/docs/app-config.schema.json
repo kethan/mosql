@@ -1,0 +1,379 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kethan/mosql/blob/main/nanobase/docs/app-config.schema.json",
+  "title": "A nanobase app document",
+  "description": "One app, as one file. The unit of deployment: the same document applied to two targets gives two apps. Unknown keys are an error everywhere, because a document is executable policy and a key that is quietly ignored is a policy that is quietly wider than it looks.",
+  "type": "object",
+  "required": ["app"],
+  "additionalProperties": false,
+  "properties": {
+    "meta": { "$ref": "#/$defs/meta" },
+    "app": { "$ref": "#/$defs/app" },
+    "config": { "$ref": "#/$defs/config" },
+    "schema": { "$ref": "#/$defs/schema" },
+    "data": { "$ref": "#/$defs/data" }
+  },
+
+  "$defs": {
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nanobaseVersion": {
+          "type": "string",
+          "description": "The platform that wrote this file. Who wrote it, not what shape it is."
+        },
+        "configVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "The shape of the document itself. A document whose version is higher than the platform knows is refused, not half-loaded."
+        },
+        "includesData": {
+          "type": "boolean",
+          "description": "Whether the data block holds rows."
+        },
+        "includesSecrets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the document holds a secret value. A document that says false and carries one is refused. The default is false."
+        }
+      }
+    },
+
+    "app": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+          "description": "The app's name, and its address: the API takes it in the x-nanobase-app header and the command line takes it in `app show`. The platform matches it case-insensitively. The strict slug is the target; today the platform also accepts spaces and capitals."
+        },
+        "type": {
+          "enum": ["local", "remote"],
+          "description": "local — this machine holds it. remote — the rows are in a hosted service."
+        },
+        "description": {
+          "type": "string",
+          "description": "What the app is for."
+        }
+      }
+    },
+
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auth": { "$ref": "#/$defs/auth" },
+        "database": { "$ref": "#/$defs/database" },
+        "storage": { "$ref": "#/$defs/storage" },
+        "email": { "$ref": "#/$defs/email" },
+        "acl": { "$ref": "#/$defs/acl" },
+        "cors": { "$ref": "#/$defs/cors" },
+        "api": { "$ref": "#/$defs/api" }
+      }
+    },
+
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "emailPassword": { "type": "boolean" }
+          }
+        },
+        "providers": {
+          "type": "object",
+          "description": "The outside identity providers, by name: google, github, apple, discord, microsoft, and the rest the authentication engine knows.",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+          "additionalProperties": { "$ref": "#/$defs/provider" }
+        },
+        "secret": {
+          "type": "string",
+          "description": "A secret. The key the app's session tokens are signed with. Leave it empty and let SECRET_JWT_SECRET fill it."
+        },
+        "database": {
+          "$ref": "#/$defs/database",
+          "description": "A separate database for identities. Absent means the app's own database."
+        },
+        "redis": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "type": "string" }
+          }
+        },
+        "anonymous": {
+          "type": "boolean",
+          "description": "Whether a caller with no credential at all may reach this app."
+        }
+      }
+    },
+
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "clientId": { "type": "string" },
+        "clientSecret": { "type": "string", "description": "A secret." }
+      }
+    },
+
+    "database": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": ["sqlite", "memory", "libsql", "d1", "postgres", "mysql"],
+          "description": "The protocol the engine speaks. The scheme of the url picks the transport: tcp:// is a socket, https:// is the web."
+        },
+        "provider": {
+          "enum": ["turso", "d1", "neon", "tidb", "planetscale"],
+          "description": "Which cloud, when the URL cannot say. A postgres:// URL names a protocol, not a cloud."
+        },
+        "url": { "type": "string", "description": "Where it is. A secret when it carries a password." },
+        "token": { "type": "string", "description": "The credential, when it is not in the URL. A secret." }
+      }
+    },
+
+    "storage": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["local", "s3"] },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "basePath": { "type": "string" },
+            "publicUrl": { "type": "string" }
+          }
+        },
+        "s3": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": { "type": "string" },
+            "bucket": { "type": "string" },
+            "region": { "type": "string" },
+            "accessKey": { "type": "string", "description": "A secret." },
+            "secretKey": { "type": "string", "description": "A secret." },
+            "forcePathStyle": { "type": "boolean" }
+          }
+        }
+      }
+    },
+
+    "email": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "from": { "type": "string" },
+        "user": { "type": "string" },
+        "apiKey": { "type": "string", "description": "A secret." },
+        "password": { "type": "string", "description": "A secret." },
+        "secure": { "type": "boolean" }
+      }
+    },
+
+    "acl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+      }
+    },
+
+    "rule": {
+      "type": "object",
+      "required": ["id", "permissions"],
+      "additionalProperties": false,
+      "description": "One rule. Exactly these keys: a key that is not one of them is an error, because a misspelled check that is quietly ignored is a rule that quietly allows more than it looks like it allows.",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "permissions": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/permission" }
+        },
+        "check": {
+          "$ref": "#/$defs/filter",
+          "description": "The row as it is: which rows this caller may touch."
+        },
+        "result": {
+          "$ref": "#/$defs/filter",
+          "description": "The row as it will be: what the caller may make of it."
+        },
+        "fields": { "$ref": "#/$defs/fields" },
+        "effect": { "enum": ["allow", "deny"] }
+      }
+    },
+
+    "permission": {
+      "type": "string",
+      "pattern": "^[^:]+:[^:]+:[^:]+$",
+      "description": "role:resource:method. The role is owner, admin, user or *; the resource is a collection or *; the method is list, view, create, update, delete or *."
+    },
+
+    "filter": {
+      "type": "object",
+      "description": "A filter over the row. {{user}} and {{role}} are replaced with the caller's own values before it is read.",
+      "propertyNames": { "pattern": "^(\\$[a-z]+|[^$][^$]*)$" },
+      "additionalProperties": {
+        "anyOf": [
+          { "$ref": "#/$defs/scalar" },
+          { "$ref": "#/$defs/operators" }
+        ]
+      }
+    },
+
+    "operators": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The operators a filter may use. Nothing else: a check is data, and data cannot run. Note that $like is a query operator, not a check operator.",
+      "properties": {
+        "$eq": { "$ref": "#/$defs/scalar" },
+        "$ne": { "$ref": "#/$defs/scalar" },
+        "$gt": { "$ref": "#/$defs/scalar" },
+        "$gte": { "$ref": "#/$defs/scalar" },
+        "$lt": { "$ref": "#/$defs/scalar" },
+        "$lte": { "$ref": "#/$defs/scalar" },
+        "$in": { "type": "array" },
+        "$nin": { "type": "array" },
+        "$exists": { "type": "boolean" },
+        "$and": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
+        "$or": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
+        "$not": { "$ref": "#/$defs/filter" }
+      }
+    },
+
+    "scalar": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+
+    "fields": {
+      "type": "object",
+      "description": "Which fields of the row the caller may read and write. A field's rule is one word, meaning both read and write, or an object with read and/or write.",
+      "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+      "additionalProperties": {
+        "anyOf": [
+          { "$ref": "#/$defs/fieldRole" },
+          { "$ref": "#/$defs/fieldRule" }
+        ]
+      }
+    },
+
+    "fieldRole": {
+      "enum": ["everyone", "user", "admin", "owner", "never"]
+    },
+
+    "fieldRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "anyOf": [
+            { "$ref": "#/$defs/fieldRole" },
+            { "$ref": "#/$defs/filter" }
+          ]
+        },
+        "write": {
+          "anyOf": [
+            { "$ref": "#/$defs/fieldRole" },
+            { "$ref": "#/$defs/filter" }
+          ]
+        }
+      }
+    },
+
+    "cors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "origins": { "type": "array", "items": { "type": "string" } },
+        "allowCredentials": { "type": "boolean" },
+        "maxAge": { "type": "integer", "minimum": 0 }
+      }
+    },
+
+    "api": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pageSize": { "type": "integer", "minimum": 1 },
+        "maxLimit": { "type": "integer", "minimum": 1 },
+        "maxBodyBytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+
+    "schema": {
+      "type": "object",
+      "description": "The collections and their columns. The columns are the promise the platform makes about the rows.",
+      "propertyNames": { "$ref": "#/$defs/collectionName" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["columns"],
+        "properties": {
+          "columns": {
+            "type": "object",
+            "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+            "additionalProperties": { "$ref": "#/$defs/column" }
+          }
+        }
+      }
+    },
+
+    "collectionName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "not": { "enum": ["auth", "storage", "health"] }
+    },
+
+    "column": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "integer", "int", "bigint",
+            "real", "number", "float", "double", "numeric", "decimal",
+            "text", "string", "varchar", "char",
+            "boolean", "bool",
+            "datetime", "timestamp", "date",
+            "json", "jsonb"
+          ],
+          "description": "One of six kinds. The alias is accepted on the way in; the canonical name is what the platform writes back."
+        },
+        "primary": { "type": "boolean" },
+        "autoIncrement": { "type": "boolean" },
+        "notNull": { "type": "boolean" },
+        "unique": { "type": "boolean" },
+        "default": {}
+      }
+    },
+
+    "data": {
+      "type": "object",
+      "description": "The rows to create when the app is made. A document is a recipe, not a copy: applying it adds, and never removes.",
+      "propertyNames": { "$ref": "#/$defs/collectionName" },
+      "additionalProperties": { "type": "array", "items": { "type": "object" } }
+    }
+  }
+}
