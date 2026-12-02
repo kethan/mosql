@@ -26,13 +26,13 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 
 | crate | what it is | tests |
 | --- | --- | --- |
-| `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm, no dependency | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript |
-| `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 105 |
+| `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, and 10 for the JSON layer's own contract |
+| `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 110 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
-| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 396 (full) · 163 (serverless) |
-| `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 172, plus the official client **22/22** |
+| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 495 (full) · 200 (serverless) |
+| `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 171, plus the official client **22/22** |
 | `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
-| `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No crates.io dependency, no global state, and it builds for WebAssembly | 89 |
+| `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
 
 The JavaScript implementation is untouched and remains the oracle for
 parity.
@@ -45,7 +45,7 @@ each one is allowed to reach for.
 
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
-| Release size | 2,243,120 bytes (2.14 MiB) | 1,008,408 bytes (985 KiB) — **45 % of the full one** |
+| Release size | 2,336,016 bytes (2.23 MiB) | 1,096,152 bytes (1.05 MiB) — **47 % of the full one** |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
 | Listener | `nanobase serve`, `nanobase db serve` | **none** — no TCP code in the binary |
@@ -497,6 +497,54 @@ join them. It now writes into **one buffer**:
 * `rust/src/builder.rs` — `insert_many` appends columns, escaped
   values and rows into a single statement string.
 
+### The dependencies, measured
+
+Three parts of the platform were carrying a hand-written implementation
+of something that already exists, and each was measured against the
+best available version of the same thing before it was replaced.
+
+**The cryptographic primitives are RustCrypto's.** The hand-written
+SHA-256 ran at 233 MB/s; the same construction reaches 1.27 GB/s on a CPU
+with the SHA extensions, because the crate dispatches to the CPU's
+instructions at run time. PBKDF2 at the platform's 600,000 rounds goes
+from **417 ms to 86 ms**. Argon2id arrives with the same change and
+turns a *new* password's hash from 417 ms into **20 ms** — 20.8x faster,
+with one allocation where the old code made thirty-two thousand. The
+existing PBKDF2 hashes still verify: the algorithm, the cost and the
+salt are stored beside the hash, so an existing database keeps working.
+
+**The request parser is `httparse`'s** — the one `hyper` uses — and the
+connection keeps its read buffer between requests instead of rebuilding
+a reader for each one. The parser is 1.5x faster and its ninety-fifth
+percentile fell by 41%; at four connections the server reaches **1.63x**
+what it did (87,544 requests a second before, 142,311 now, on two
+shared cores). The reply body is bytes now: it used to go through
+`String::from_utf8_lossy`, which would have replaced every byte of a
+file that is not valid UTF-8.
+
+**The JSON layer is `serde_json`'s**, in its *ordered* mode:
+`preserve_order` is on, so a document keeps the order of its keys through
+`serde_json` and back — which the SQL depends on, because the column
+order of an `INSERT` is the order of the document's keys. The parse is
+1.49x faster and the write 1.73x faster, with thirteen fewer
+allocations. The document model itself was measured against `indexmap`
+as well and kept as it was: a document has a handful of keys, a hash
+lookup costs more than walking them, and the map behind every object
+doubled the size of the value that holds it.
+
+The dependency guards were revised with them. Three of the crates'
+verify scripts said "nothing from a registry", which stopped being true
+when the primitives and the parser came in; they now write the pinned
+list down and fail if it changes, and print the whole graph so its size
+is visible rather than implied. `scripts/deps-check.py` is the shared
+implementation, and it is used by every crate so the rule is the same
+everywhere.
+
+`ntex` was measured against all of this — 216 crates for a framework
+whose parts this platform uses are a small fraction of what it carries
+— and not used. The parts it would have replaced are the parts already
+written here. The comparison is in `.bench-scratch/NTEX-RESULTS.md`.
+
 ---
 
 ## 2. Every feature: what is here, what is missing, what is planned
@@ -640,7 +688,7 @@ One table per area, one row per feature, and the state of each:
 | A named cloud | **here** | `?provider=` in the URL, or `DriverConfig::from_url_with_provider` when the caller knows |
 | A refusal rather than a guess | **here** | A MySQL host that is neither TiDB nor PlanetScale is refused, with the message that says how to say which one it is |
 | The transports | **here** | `curl` for a native build, the host's `fetch` for a Worker |
-| No crates.io dependency | **here** | The JSON, the parser and the writer are this repository's own; the crate builds for WebAssembly |
+| No driver dependency | **here** | No `sqlx`, no Diesel, no HTTP client: the JSON comes from this repository's own `mosql` crate, and the crate builds for WebAssembly |
 | A `ureq` transport | **out** | The feature exists and is off: it is the one dependency that needs a registry, and `transport-curl` covers the same ground |
 
 ### The authentication engine (`better-auth-core`)
@@ -748,14 +796,14 @@ full edition only, and they are what the full edition grew by.
 | **A publishable key** | **next** | Every key is hashed and shown once, so a browser cannot hold one: a hash cannot be sent. The versioned API needs a second kind — `nbk_pub_…`, in the clear, naming the app, safe to put in a front end — beside the secret key, which stays for programs. |
 | **The result of a change, checked** | **next** | The app's rules are asked about a row as it *is*, not as it will be. A caller who may change their own row may therefore rewrite a field the rules never looked at — `owner`, `role`, anything else on the row. The same rule, asked about the merged row as well, closes it, and the platform's own service layer already has the two halves. |
 | **One service, not two** | **next** | `uflite` is the Feathers-style service layer — `find`, `get`, `create`, `update`, `patch`, `remove`, the `{total, limit, skip, data}` envelope, the `$limit`/`$skip`/`$sort`/`$select` modifiers — and the platform keeps a second copy of it in `service.rs`. One copy, so the two cannot drift, is what makes the versioned API's contract the same everywhere. |
-| The JavaScript runtime adapters (`src/drivers.js`, `src/client.js`, `src/schemaless.js`) | not ported, **by decision** | I/O glue that would pull in async + TLS + socket crates and break the zero-dependency goal. |
+| The JavaScript runtime adapters (`src/drivers.js`, `src/client.js`, `src/schemaless.js`) | not ported, **by decision** | I/O glue that would pull in async + TLS + socket crates; the crates here carry only what was measured to pay for itself. |
 | `uflite`'s `auth.js` and `sql-adapter-factory.js` | not ported | The same I/O glue; the authentication engine is `better-auth-core` instead. |
 | `schemaless`'s MongoDB backend | not ported | It is a driver, not a SQL dialect. |
 | Better Auth's generic-OAuth *transform callbacks*, *refresh parameters* and *discovery-derived logout* | deliberately out | The README says why for each. The headers a provider asks for are there. |
 | A `reqwest`-backed HTTP client in `better-auth-core` | reserved | It is the one dependency that needs a registry; the feature exists and is off. |
-| A `ureq`-backed transport in `mosql-core` | reserved | The same reason. The `transport-curl` transport covers the same ground without a registry, and `transport-worker` covers a Worker. |
+| A `ureq`-backed transport in `mosql-core` | reserved | The same reason. The `transport-curl` transport covers the same ground without a registry dependency of its own, and `transport-worker` covers a Worker. |
 | A `LICENSE` file at the repository root | missing | `license = "ISC"` matches `package.json`, and `include = ["LICENSE*"]` is already in place for it. |
-| The crate names on crates.io | unverified | The sandbox had no registry access. |
+| The crate names on crates.io | **partly taken** | The index was checked: `mosql`, `uflite`, `schemaless`, `nanobase` and `mosql-core` are free, but **`better-auth-core` and `worker` are already published by other people** — `better-auth-core` is at 1.0.0-alpha.5 and `worker` at 0.9.0. Publishing under those names needs a rename or a different scope first; `mosql-worker` and `mosql-auth` are both free. |
 
 ---
 
@@ -766,7 +814,7 @@ full edition only, and they are what the full edition grew by.
 | `mosql` | `rust/verify.sh` — fmt, clippy, the tests, **289 builder fixtures and 153 memory fixtures regenerated** against the JavaScript, a `no_std` build and a publish dry-run |
 | `uflite` | `uflite/verify.sh` |
 | `schemaless` | `schemaless/verify.sh` |
-| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **396 tests**: `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
+| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **495 tests**: `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |

@@ -536,6 +536,7 @@ bodies and the answer shapes — and the `set-auth-token` header that
 carries the session in cookie-free mode. See
 [`tests/client/README.md`](tests/client/README.md).
 
-The Rust crate's own dependencies are all in this repository, and the
-client suite does not change that: `node_modules` is a test-only dependency
-and never reaches the binary.
+The crate's own dependencies are the crates in this repository — and
+through them the JSON layer and the cryptographic primitives, which are
+`serde_json`'s and RustCrypto's. The client suite does not change that:
+`node_modules` is a test-only dependency and never reaches the binary.

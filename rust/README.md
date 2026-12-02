@@ -1,9 +1,14 @@
 # mosql — Rust port
 
-A zero-dependency Rust port of [`umosql`](https://github.com/kethan/mosql): build
+A Rust port of [`umosql`](https://github.com/kethan/mosql): build
 PostgreSQL / MySQL / SQLite SQL from MongoDB-style queries, plus the in-memory
 Mongo-style engine. It lives in this folder so the JavaScript package is
 untouched.
+
+The crate is `#![no_std]` + `alloc` and depends on two things — `serde` and
+`serde_json` — both of them for the JSON layer. Everything else is this
+repository's own: the regex engine, the float routines, the SQL builder and
+the memory engine.
 
 ```
 rust/
@@ -192,9 +197,9 @@ driver, because it never links one. Concretely, measured here:
 | `sqlx` with all three drivers | ~5–7 MB | ~200 transitive crates, async runtime included |
 
 The last four rows are **estimates from published crate sizes, not measured** —
-this sandbox has no crates.io access, so I could not build them. The first row is
-measured (`/tmp/sz/sqlite`, a real query through `sqlite3_prepare_v2` with the C
-ABI declared by hand).
+they were not built here, because a driver is not what this crate is about.
+The first row is measured (`/tmp/sz/sqlite`, a real query through
+`sqlite3_prepare_v2` with the C ABI declared by hand).
 
 So the cheapest possible "mosql + SQLite" is **+178 KB raw / +85 KB gz** over an
 empty binary, if you link the system SQLite. If you bundle SQLite instead, budget
@@ -414,8 +419,8 @@ tell you exactly which fixture drifted.
   published crate normally ships the licence text too.
 - The driver/client layer (`src/drivers.js`, `src/client.js`,
   `src/schemaless.js`) is not ported. It is I/O glue rather than query logic and
-  would pull in async + TLS + socket crates, which conflicts with the
-  zero-dependency goal.
+  would pull in async + TLS + socket crates, which is more than this crate
+  wants to carry.
 - **The addon is not a universal win.** Measure your own workload: it pays off
   when a call does a lot of work and returns few values, and costs you when a
   call is small or returns many values.

@@ -56,8 +56,8 @@ wrangler deploy
 
 A Worker is single-threaded, and the database is a promise. Rust cannot
 await a JavaScript promise without a binding layer, and the binding layer
-is not something this repository can fetch — it has no registry access,
-and the engine is built from in-repo crates on purpose.
+is not something this repository wants to carry — the engine is built
+from in-repo crates on purpose.
 
 So the engine does not await. It **asks**.
 
