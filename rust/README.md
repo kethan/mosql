@@ -141,6 +141,22 @@ every other tool agrees with is worth more than a parser that is smaller.
 Both dependencies are `no_std`, so the WASM and the bare-metal builds are
 unaffected.
 
+### Before, after, and Node.js
+
+The JSON layer is `serde_json`'s now. The three implementations, measured
+on the same machine on the same 492-byte document — the repository's own
+scanner before the change, `serde_json`'s after it, and Node's:
+
+| | before | after | Node.js 22.22.3 |
+|---|---:|---:|---:|
+| parse | 3,034 ns, 57 allocs, 3,232 B | **2,097 ns, 44 allocs, 2,975 B** | 3,024 ns |
+| write | 1,628 ns, 13 allocs, 1,098 B | **999 ns, 9 allocs, 938 B** | 1,740 ns |
+
+**1.45× faster to parse and 1.63× faster to write**, with fewer
+allocations, and faster than Node's own JSON on both. The query builder
+above it did not get slower — `find` is 1,027 ns against 1,131 ns before,
+and the other three cases are unchanged.
+
 ### Measured footprint
 
 Marginal cost over an otherwise empty Rust binary. The three binaries are in

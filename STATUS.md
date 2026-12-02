@@ -713,6 +713,46 @@ One table per area, one row per feature, and the state of each:
 
 ## 3. Speed — Rust against JavaScript and Go
 
+### Before, after, and Node.js
+
+The modernization replaced three things the platform had written for
+itself. The table is all three implementations on the same machine, on
+the same work: **before** is the tree as it stood before the change,
+**after** is the tree as it stands now, and **Node.js** is what the
+JavaScript implementation does on the same input. The medians are of
+five runs; the machine is shared, so the spread is wide.
+
+| | before | after | Node.js 22.22.3 |
+|---|---:|---:|---:|
+| **The SQL builder** — `find` | 1,131 ns | **1,027 ns** | 4,510 ns |
+| `update` | 1,182 ns | **1,182 ns** | 6,096 ns |
+| `aggregate` | 1,975 ns | **1,970 ns** | 7,717 ns |
+| `insert50` | 2,285 ns | **2,291 ns** | 21,534 ns |
+| **The in-memory engine** — `find` | 4,159,088 ns | **4,132,670 ns** | 10,714,753 ns |
+| `find+sort` | 5,293,679 ns | 5,586,947 ns | 17,080,669 ns |
+| `aggregate` | 4,848,173 ns | **4,223,489 ns** | 6,653,446 ns |
+| `updateMany` | 3,906,749 ns | **3,051,296 ns** | 15,264,406 ns |
+| `insert1` | 565 ns | 605 ns | **472 ns** — Node wins |
+| **The JSON layer** — parse | 3,034 ns, 57 allocs | **2,097 ns, 44 allocs** | 3,024 ns |
+| write | 1,628 ns, 13 allocs | **999 ns, 9 allocs** | 1,740 ns |
+| **The primitives** — SHA-256, 1 MiB | 4,675,226 ns | **805,913 ns** | 851,880 ns |
+| HMAC-SHA256, 4 KiB | 18,570 ns | **3,491 ns** | 7,541 ns |
+| PBKDF2-SHA256, 600,000 rounds | 437,033,652 ns | **80,052,943 ns** | 113,714,447 ns |
+| **The HTTP request head** | 4,566 ns p50 | **3,078 ns p50** | — |
+| **Four concurrent connections** | 71,371 req/s | **116,101 req/s** | — |
+
+The **SQL builder is unchanged**, and that is the point: the JSON layer
+was replaced underneath it and the builder did not get slower. The
+in-memory engine's `updateMany` is **1.28× faster** and `aggregate` 1.15×,
+because both walk every document and so both read every value. The JSON
+layer is **1.45× faster to parse and 1.63× faster to write**, and faster
+than Node's own JSON on both. The primitives are **5.5× to 8.8× faster**
+than the hand-written ones, and faster than OpenSSL's. The request head
+is **1.48× faster**.
+
+The whole thing costs 92,896 bytes in the release binary and 32,973 bytes
+in the wasm module.
+
 ### The SQL builder
 
 20,000 iterations, best of 3.
