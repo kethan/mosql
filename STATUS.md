@@ -29,7 +29,7 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm, no dependency | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript |
 | `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 105 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
-| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 377 (full) · 163 (serverless) |
+| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 396 (full) · 163 (serverless) |
 | `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 172, plus the official client **22/22** |
 | `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No crates.io dependency, no global state, and it builds for WebAssembly | 89 |
@@ -45,13 +45,13 @@ each one is allowed to reach for.
 
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
-| Release size | 2,224,144 bytes (2.12 MiB) | 1,008,408 bytes (985 KiB) — **45 % of the full one** |
+| Release size | 2,243,120 bytes (2.14 MiB) | 1,008,408 bytes (985 KiB) — **45 % of the full one** |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
 | Listener | `nanobase serve`, `nanobase db serve` | **none** — no TCP code in the binary |
 | Local database | SQLite, vendored and compiled in | **none** |
 | Build | `cargo build --release` | `cargo build --release --no-default-features --features serverless` |
-| Tests | 377 | 163 (a second, separate suite) |
+| Tests | 396 | 163 (a second, separate suite) |
 
 The split is enforced by Cargo features, not by convention:
 
@@ -535,9 +535,11 @@ One table per area, one row per feature, and the state of each:
 | Rows in every engine | **here** | The same operations in a local file, in memory, in Turso, in D1, in Neon, in TiDB, in PlanetScale, in a service over HTTP and over a socket |
 | Filters | **here** | `mosql`'s matcher: comparisons, `like`, `in`, `exists`, and the logical operators |
 | Paging | **here** | `page`, `perPage`, `offset`, `limit` |
+| A versioned API for the app's rows | **here** | `/api/v1/{collection}` — the app is named by the `x-nanobase-app` header and the collection by the path. A list is `{total, limit, skip, data}`, where `total` counts the rows the caller may see; an error is `{name, message, code, className, errors}` |
+| Named filters on that API | **here** | `?status=active` and `?age[$gte]=18` — the operators every engine understands. An operator the API does not offer is a 400 and not a filter that quietly matches nothing |
 | An app's own rules | **here** | Per-collection rules — `{"permissions": ["*:todos:list"], "check": {…}}` — with `{{user}}` and `{{role}}` filled in from the caller; the owner and the admins are not filtered, and a list is filtered row by row |
 | A row's owner | **partial** | Ownership is a rule the app writes, not a column the platform keeps |
-| Sorting | **missing** | The rows come back in the engine's order; there is no `sort` |
+| Sorting | **missing** | The rows come back in the engine's order; there is no `sort`. The versioned API does not offer one yet either: the database layer has to sort before the page is cut, which is the same work as letting `uflite`'s service layer answer instead of the platform's own copy |
 | Relations between collections | **missing** | A column is a value, not a link; there is no `expand` |
 | A field's own rules | **missing** | The rules are per collection, not per field |
 
@@ -741,7 +743,10 @@ full edition only, and they are what the full edition grew by.
 | --- | --- | --- |
 | **A clone's own signing secret** | **open** | The clone's document is the source's document, so the clone keeps the source's signing secret, its provider credentials and its storage keys — and a session token for the source works on the clone. The database token *is* treated differently (a clone that does not share the database does not inherit it). Whether a clone that does not share the source's database should get a secret of its own is a question about what a clone is for; it is not answered here, and nothing about it is silent: `STATUS.md` says what happens today. |
 | **A clone that fails half way** | **partial** | A copy that fails is undone: the rows it wrote are removed and the clone is removed from the platform. A *crash* in the middle is not: the rollback is not a transaction across the two stores, so a clone can survive a crash and be left half made. |
-| **An app's own sign-in endpoint** | **next** | The app document has the shape for it (`config.auth.features.emailPassword`) and the console writes it, but the platform still serves only the owner's token. A front end has to borrow the owner's token today. |
+| **An app's own sign-in endpoint** | **next** | The app document has the shape for it (`config.auth.features.emailPassword`) and the console writes it, but the platform still serves only the owner's token. A front end has to borrow the owner's token today. The engine is already written — `better-auth-core` — and it is mounted per app at `/api/v1/auth/*`; what is missing is the profile each app gets: its own secret, its own providers, its own store. |
+| **A publishable key** | **next** | Every key is hashed and shown once, so a browser cannot hold one: a hash cannot be sent. The versioned API needs a second kind — `nbk_pub_…`, in the clear, naming the app, safe to put in a front end — beside the secret key, which stays for programs. |
+| **The result of a change, checked** | **next** | The app's rules are asked about a row as it *is*, not as it will be. A caller who may change their own row may therefore rewrite a field the rules never looked at — `owner`, `role`, anything else on the row. The same rule, asked about the merged row as well, closes it, and the platform's own service layer already has the two halves. |
+| **One service, not two** | **next** | `uflite` is the Feathers-style service layer — `find`, `get`, `create`, `update`, `patch`, `remove`, the `{total, limit, skip, data}` envelope, the `$limit`/`$skip`/`$sort`/`$select` modifiers — and the platform keeps a second copy of it in `service.rs`. One copy, so the two cannot drift, is what makes the versioned API's contract the same everywhere. |
 | The JavaScript runtime adapters (`src/drivers.js`, `src/client.js`, `src/schemaless.js`) | not ported, **by decision** | I/O glue that would pull in async + TLS + socket crates and break the zero-dependency goal. |
 | `uflite`'s `auth.js` and `sql-adapter-factory.js` | not ported | The same I/O glue; the authentication engine is `better-auth-core` instead. |
 | `schemaless`'s MongoDB backend | not ported | It is a driver, not a SQL dialect. |
@@ -760,7 +765,7 @@ full edition only, and they are what the full edition grew by.
 | `mosql` | `rust/verify.sh` — fmt, clippy, the tests, **289 builder fixtures and 153 memory fixtures regenerated** against the JavaScript, a `no_std` build and a publish dry-run |
 | `uflite` | `uflite/verify.sh` |
 | `schemaless` | `schemaless/verify.sh` |
-| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, no external dependencies, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **377 tests**: `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
+| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, no external dependencies, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **396 tests**: `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |

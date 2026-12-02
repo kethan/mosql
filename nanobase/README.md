@@ -394,6 +394,37 @@ nanobase serve [--host H] [--port P]        run the API (default 0.0.0.0:8090)
 
 Every route but `health` and `login` wants `Authorization: Bearer <token>`.
 
+### The versioned API
+
+A second API, for the app's own rows rather than for the platform. The
+app is named by a header — `x-nanobase-app`, carrying the app's id or its
+name — and the collection by the path:
+
+| route | what it does |
+|---|---|
+| `GET /api/v1/health` | is the process up |
+| `GET /api/v1/{collection}` | the rows — `?$limit=…&$skip=…&field=…&field[$op]=…` |
+| `POST /api/v1/{collection}` | put a row in |
+| `GET /api/v1/{collection}/{id}` | one row |
+| `PATCH /api/v1/{collection}/{id}` | change the fields given |
+| `DELETE /api/v1/{collection}/{id}` | take the row out |
+
+Two shapes are fixed, so a client may rely on them. A list is
+`{"total": 42, "limit": 20, "skip": 0, "data": []}`, where `total` counts
+the rows the caller may see — after the app's own rules, before the page
+is cut. An error is
+`{"name": "NotFound", "message": "…", "code": 404, "className": "not-found", "errors": {}}`.
+
+The header says *which* app; the credential says whether the caller may
+use it. A key made for one app is refused for another.
+
+```console
+$ curl -s localhost:8090/api/v1/todos \
+    -H 'x-nanobase-app: todos' \
+    -H 'Authorization: Bearer nbk_…'
+{"total":2,"limit":20,"skip":0,"data":[{"id":"…","title":"write the thing"}]}
+```
+
 ```console
 $ curl -s -X POST localhost:8090/api/auth/login \
     -H 'content-type: application/json' \
