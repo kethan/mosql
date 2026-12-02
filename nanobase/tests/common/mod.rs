@@ -2,81 +2,16 @@
 //!
 //! Each `tests/*.rs` is its own crate, so this is included with
 //! `mod common;` and may leave helpers unused.
+//!
+//! The generator and the schema validator are here, because they do not
+//! need the platform: a document is a document in every edition. The
+//! platform helpers are behind the `native` feature, because the
+//! serverless edition has no API to talk to.
 
 #![allow(dead_code)]
 
 pub mod gen;
 pub mod schema;
 
-use std::sync::Arc;
-
-use mosql::{Object, Value};
-use nanobase::platform::{create_owner_with, now_secs, Platform, PlatformStore};
-use nanobase::{Api, AppDoc, MemoryStore, Request, Response, Service};
-
-/// A service whose apps' rows all live in memory: these tests are about
-/// the documents and the rules, not about the engine the rows are in.
-pub fn service() -> Arc<Service> {
-    let store = Arc::new(MemoryStore::new());
-    let mut p = Platform::default();
-    p.ensure_jwt_secret();
-    create_owner_with(&mut p, "ada@example.com", "correct horse", now_secs(), 1000).unwrap();
-    let store2 = Arc::clone(&store);
-    uflite::db::block_on(async move {
-        store2.save(&p).await.unwrap();
-    });
-    let db = Arc::new(nanobase::db::memory::MemoryDb::new());
-    let db2 = Arc::clone(&db);
-    let svc = Service::new("apps", store as Arc<dyn PlatformStore>)
-        .unwrap()
-        .with_dbs(Arc::new(move |_record: &nanobase::platform::AppRecord| {
-            Ok(db2.clone() as Arc<dyn nanobase::db::AppDb>)
-        }));
-    Arc::new(svc)
-}
-
-/// An API over [`service`].
-pub fn api() -> Api {
-    Api::new(service())
-}
-
-/// The body of a response, parsed.
-pub fn body_of(response: &Response) -> Value {
-    let text = String::from_utf8(response.body.clone()).unwrap();
-    mosql::parse_json(&text).unwrap()
-}
-
-/// An object from pairs.
-pub fn obj(pairs: &[(&str, Value)]) -> Value {
-    let mut o = Object::new();
-    for (k, v) in pairs {
-        o.set(*k, v.clone());
-    }
-    Value::Object(o)
-}
-
-/// The platform owner's session token.
-pub fn token(api: &Api) -> String {
-    let response = api.handle(Request::new("POST", "/api/auth/login").with_json(obj(&[
-        ("email", Value::str("ada@example.com")),
-        ("password", Value::str("correct horse")),
-    ])));
-    body_of(&response)
-        .get("token")
-        .and_then(|v| v.as_str())
-        .expect("a token")
-        .to_string()
-}
-
-/// A request with the app header and the owner's token.
-pub fn request(method: &str, path: &str, app: &str, token: &str) -> Request {
-    Request::new(method, path)
-        .with_header("x-nanobase-app", app)
-        .with_header("authorization", &format!("Bearer {token}"))
-}
-
-/// Parse a document, panicking on a problem: the documents in these tests
-/// are written to be valid.
-pub fn doc(text: &str) -> AppDoc {
-    AppDoc::parse(text).unwrap_or_else(|e| panic!("the document is not valid: {e}\n{text}"))
-}
+#[cfg(feature = "native")]
+pub mod platform;

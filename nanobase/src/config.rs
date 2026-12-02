@@ -927,10 +927,7 @@ impl AppDoc {
             return false;
         }
         let bytes = crate::crypto::random_bytes(32);
-        let secret = bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let secret = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         self.config.auth.secret = Some(secret);
         true
     }
@@ -1317,9 +1314,25 @@ impl AppDoc {
                 }
                 if col.auto_increment && !(col.primary && col.kind == ColumnType::Integer) {
                     issues.push(Issue::new(
-                        cpath,
+                        cpath.clone(),
                         "autoIncrement is only valid on an integer primary key",
                     ));
+                }
+                // A default is the value a row gets when the caller
+                // leaves the column out, so it has to be a value the
+                // column can hold. A text column whose default is a
+                // number is a promise the platform cannot keep.
+                if let Some(default) = &col.default {
+                    if !default.is_null() && !col.kind.accepts(default) {
+                        issues.push(Issue::new(
+                            format!("{cpath}.default"),
+                            format!(
+                                "{} does not fit a {} column",
+                                describe(default),
+                                col.raw_type
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -1674,7 +1687,17 @@ fn read_meta(v: Option<&Value>, issues: &mut Vec<Issue>) -> Meta {
         issues.push(Issue::new("meta", "must be an object"));
         return m;
     };
-    unknown_keys(o, "meta", &["nanobaseVersion", "configVersion", "includesData", "includesSecrets"], issues);
+    unknown_keys(
+        o,
+        "meta",
+        &[
+            "nanobaseVersion",
+            "configVersion",
+            "includesData",
+            "includesSecrets",
+        ],
+        issues,
+    );
     if let Some(s) = opt_str(o, "nanobaseVersion") {
         m.nanobase_version = s.to_string();
     }
@@ -1946,7 +1969,12 @@ fn read_local(v: &Value, issues: &mut Vec<Issue>) -> LocalStorage {
         ));
         return l;
     };
-    unknown_keys(o, "config.storage.local", &["basePath", "publicUrl"], issues);
+    unknown_keys(
+        o,
+        "config.storage.local",
+        &["basePath", "publicUrl"],
+        issues,
+    );
     if let Some(p) = opt_str(o, "basePath") {
         l.base_path = p.to_string();
     }
@@ -2053,19 +2081,13 @@ fn check_field_rule(rule: &Value, path: &str, issues: &mut Vec<Issue>) {
                         if !FIELD_ROLES.contains(&word) {
                             issues.push(Issue::new(
                                 key_path,
-                                format!(
-                                    "must be one of {}, or a check",
-                                    FIELD_ROLES.join(", ")
-                                ),
+                                format!("must be one of {}, or a check", FIELD_ROLES.join(", ")),
                             ));
                         }
                     } else if !value.is_object() {
                         issues.push(Issue::new(
                             key_path,
-                            format!(
-                                "must be one of {}, or a check",
-                                FIELD_ROLES.join(", ")
-                            ),
+                            format!("must be one of {}, or a check", FIELD_ROLES.join(", ")),
                         ));
                     }
                 }
@@ -2193,7 +2215,8 @@ fn check_operator(operator: &str, value: &Value, path: &str, issues: &mut Vec<Is
     }
 }
 
-fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {    let mut a = AclConfig::default();
+fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
+    let mut a = AclConfig::default();
     let Some(x) = v.filter(|x| !x.is_null()) else {
         return a;
     };
@@ -2362,7 +2385,14 @@ fn read_column(
     unknown_keys(
         o,
         &cpath,
-        &["type", "primary", "autoIncrement", "notNull", "unique", "default"],
+        &[
+            "type",
+            "primary",
+            "autoIncrement",
+            "notNull",
+            "unique",
+            "default",
+        ],
         issues,
     );
     let raw = opt_str(o, "type").unwrap_or("");

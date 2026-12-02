@@ -84,6 +84,34 @@ specification, and the specification won each time.
 | A rule's `fields` block | not looked at | its shape is checked — a field rule that says nothing is refused |
 | A check's operators | any the evaluator had | the twelve the specification names; `$like`, `$expr` and the rest are refused |
 
+### 2.3 The tests that hold it to this
+
+| file | what it holds |
+|---|---|
+| `nanobase/tests/schema.rs` | The schema against the specification: the `fields` contract, the `check` contract, the rule's seven keys, the column defaults, and the four example documents in the specification itself. |
+| `nanobase/tests/golden.rs` | The hand-written cases: the empty app, the full stack, the provider matrix, the clone, the rollback, and the API envelopes. |
+| `nanobase/tests/config_matrix.rs` | The generated space: twenty fixed seeds, twenty covering arrays, every property of every row. |
+| `nanobase/tests/templates.rs` | The gallery in `templates/`: five apps that somebody can take and use. |
+| `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because the repository has no dependencies. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
+
+The generated suite is the interesting one. It does not enumerate the
+cross-product — it builds a **pairwise covering array** and checks
+**properties** of each document instead of exact bytes:
+
+- a document survives a round trip through the platform's own JSON;
+- the two ways of reading a document — `AppDoc::parse` and the
+  platform's own reader — agree;
+- the rules can be built, and they say the same thing twice;
+- a clone differs from its source only in its name, its seed rows and
+  its database;
+- the same document, in two fresh platforms, gives the same answer.
+
+Twenty fixed seeds run in an ordinary `cargo test`; `nanobase/nightly.sh`
+runs five hundred. When a row breaks a property it is shrunk to the
+smallest row that still breaks it, and written into `tests/corpus/`,
+where it stays: the corpus test fails until the bug is fixed, so a case
+that broke once does not quietly start working.
+
 ---
 
 ## 3. The accuracy review

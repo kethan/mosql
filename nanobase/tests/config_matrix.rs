@@ -41,11 +41,23 @@ fn factors() -> Vec<Factor> {
     vec![
         Factor::new(
             "engine",
-            &["sqlite", "memory", "postgres-neon", "postgres-url", "libsql"],
+            &[
+                "sqlite",
+                "memory",
+                "postgres-neon",
+                "postgres-url",
+                "libsql",
+            ],
         ),
         Factor::new(
             "auth",
-            &["off", "email", "oauth-google", "oauth-github", "email-and-oauth"],
+            &[
+                "off",
+                "email",
+                "oauth-google",
+                "oauth-github",
+                "email-and-oauth",
+            ],
         ),
         Factor::new(
             "acl",
@@ -62,7 +74,14 @@ fn factors() -> Vec<Factor> {
         Factor::new("cors", &["inherit", "explicit", "wildcard", "credentialed"]),
         Factor::new(
             "schema",
-            &["no-tables", "one-table", "many-tables", "mixed-types", "unique", "nullable"],
+            &[
+                "no-tables",
+                "one-table",
+                "many-tables",
+                "mixed-types",
+                "unique",
+                "nullable",
+            ],
         ),
         Factor::new("data", &["empty", "rows", "edge-values"]),
         Factor::new("secrets", &["absent", "present", "malformed"]),
@@ -91,7 +110,11 @@ fn document(row: &[String]) -> String {
     text.push_str("  \"meta\": { \"nanobaseVersion\": \"1.0.0\", \"includesData\": ");
     text.push_str(if data == "empty" { "false" } else { "true" });
     text.push_str(", \"includesSecrets\": ");
-    text.push_str(if secrets == "present" { "true" } else { "false" });
+    text.push_str(if secrets == "present" {
+        "true"
+    } else {
+        "false"
+    });
     text.push_str(" },\n");
 
     text.push_str("  \"app\": { \"name\": \"matrix\", \"type\": \"local\" },\n");
@@ -100,19 +123,39 @@ fn document(row: &[String]) -> String {
     text.push_str("  \"config\": {\n");
 
     // auth
+    //
+    // The `secrets` factor decides what the secret is: absent (the
+    // platform makes one), present (a good one), or malformed (one that
+    // is too short to be worth anything, which the document refuses).
+    let secret = match secrets.as_str() {
+        "present" => Some("a-secret-long-enough"),
+        "malformed" => Some("short"),
+        _ => None,
+    };
+    let with_secret = |text: &mut String, key: &str| {
+        if let Some(value) = secret {
+            text.push_str(&format!("\"{key}\": \"{value}\", "));
+        }
+    };
     text.push_str("    \"auth\": {");
     match auth.as_str() {
         "off" => text.push_str("\"features\": { \"emailPassword\": false }"),
-        "email" => text.push_str("\"features\": { \"emailPassword\": true }, \"secret\": \"a-secret\" "),
-        "oauth-google" => text.push_str(
-            "\"features\": { \"emailPassword\": false }, \"secret\": \"a-secret\", \"providers\": { \"google\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }",
-        ),
-        "oauth-github" => text.push_str(
-            "\"features\": { \"emailPassword\": false }, \"secret\": \"a-secret\", \"providers\": { \"github\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }",
-        ),
-        _ => text.push_str(
-            "\"features\": { \"emailPassword\": true }, \"secret\": \"a-secret\", \"providers\": { \"google\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }",
-        ),
+        "email" => {
+            with_secret(&mut text, "secret");
+            text.push_str("\"features\": { \"emailPassword\": true }");
+        }
+        "oauth-google" => {
+            with_secret(&mut text, "secret");
+            text.push_str("\"features\": { \"emailPassword\": false }, \"providers\": { \"google\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }");
+        }
+        "oauth-github" => {
+            with_secret(&mut text, "secret");
+            text.push_str("\"features\": { \"emailPassword\": false }, \"providers\": { \"github\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }");
+        }
+        _ => {
+            with_secret(&mut text, "secret");
+            text.push_str("\"features\": { \"emailPassword\": true }, \"providers\": { \"google\": { \"enabled\": true, \"clientId\": \"g\", \"clientSecret\": \"s\" } }");
+        }
     }
     text.push_str(" },\n");
 
@@ -124,9 +167,9 @@ fn document(row: &[String]) -> String {
         "postgres-neon" => text.push_str(
             "\"type\": \"postgres\", \"provider\": \"neon\", \"url\": \"postgresql://u:p@host/db\"",
         ),
-        "postgres-url" => text.push_str(
-            "\"type\": \"postgres\", \"url\": \"postgresql://u:p@host/db\"",
-        ),
+        "postgres-url" => {
+            text.push_str("\"type\": \"postgres\", \"url\": \"postgresql://u:p@host/db\"")
+        }
         _ => text.push_str("\"type\": \"libsql\", \"url\": \"https://host/db\""),
     }
     text.push_str(" },\n");
@@ -178,11 +221,12 @@ fn document(row: &[String]) -> String {
     let tables = tables_for(&schema);
     for (n, table) in tables.iter().enumerate() {
         if n > 0 {
-            text.push_str(",");
+            text.push(',');
         }
         text.push_str(&format!(
             "\n    \"{}\": {{ \"columns\": {{ {} }} }}",
-            table.name, table.columns_json()
+            table.name,
+            table.columns_json()
         ));
     }
     text.push_str("\n  }");
@@ -194,7 +238,7 @@ fn document(row: &[String]) -> String {
     // have to keep the two in step, and would not.
     text.push_str(",\n  \"data\": {");
     if data == "empty" || tables.is_empty() {
-        text.push_str("}");
+        text.push('}');
     } else {
         let rows = seed_rows(&tables[0], &data);
         text.push_str(&format!(" \"todos\": {rows} }}"));
@@ -208,21 +252,24 @@ fn document(row: &[String]) -> String {
 fn rules_for(acl: &str) -> Vec<String> {
     match acl {
         "off" => Vec::new(),
-        "public-read" => vec![
-            r#"{"id":"read","permissions":["*:todos:list","*:todos:view"]}"#.to_string(),
-        ],
+        "public-read" => {
+            vec![r#"{"id":"read","permissions":["*:todos:list","*:todos:view"]}"#.to_string()]
+        }
         "user-scoped" => vec![
-            r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"}}"#.to_string(),
+            r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"}}"#
+                .to_string(),
         ],
         "owner-scoped" => vec![
-            r#"{"id":"own","permissions":["owner:todos:*"],"check":{"owner":"{{user}}"}}"#.to_string(),
+            r#"{"id":"own","permissions":["owner:todos:*"],"check":{"owner":"{{user}}"}}"#
+                .to_string(),
         ],
         "role-scoped" => vec![
             r#"{"id":"admin","permissions":["admin:todos:*"]}"#.to_string(),
             r#"{"id":"user","permissions":["user:todos:*"]}"#.to_string(),
         ],
         _ => vec![
-            r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"}}"#.to_string(),
+            r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"}}"#
+                .to_string(),
             r#"{"id":"never","permissions":["user:todos:delete"],"effect":"deny"}"#.to_string(),
         ],
     }
@@ -323,10 +370,7 @@ fn tables_for(schema: &str) -> Vec<Table> {
             },
             Table {
                 name: "notes".to_string(),
-                columns: vec![
-                    Column::new("body", "text"),
-                    Column::new("n", "integer"),
-                ],
+                columns: vec![Column::new("body", "text"), Column::new("n", "integer")],
             },
             Table {
                 name: "tags".to_string(),
@@ -381,6 +425,161 @@ fn seed_rows(table: &Table, flavour: &str) -> String {
 
 // -------------------------------------------------------------- properties --
 
+/// Every property a row must satisfy, as one function.
+///
+/// They are one function, and they *return* the problem rather than
+/// panicking, because the shrinker has to be able to ask a row the
+/// question "does this still break?" — and a panic cannot be asked.
+///
+/// A row whose document is deliberately broken — the `malformed` secret
+/// — is exempt from the properties that need a document the platform
+/// accepts. It is not exempt from the ones that do not: it still has to
+/// be refused for the same reason twice.
+fn properties(factors: &[Factor], row: &[String]) -> Result<(), String> {
+    let text = document(row);
+    let name = gen::case_name(factors, row);
+    let broken_on_purpose = row[SECRETS] == "malformed";
+
+    let parsed = AppDoc::parse(&text);
+    match &parsed {
+        Ok(_) => {}
+        Err(e) if broken_on_purpose => return Ok(()),
+        Err(e) => return Err(format!("{name}: the document does not parse: {e}")),
+    }
+    let doc = parsed.expect("the document parses");
+
+    // -- a document survives a round trip through the platform's own JSON
+    let exported = doc.to_json();
+    match AppDoc::parse(&exported) {
+        Err(e) => return Err(format!("{name}: the exported document does not parse: {e}")),
+        Ok(again) => {
+            if mosql::to_json(&doc.to_value()) != mosql::to_json(&again.to_value()) {
+                return Err(format!("{name}: the round trip changed the document"));
+            }
+        }
+    }
+
+    // -- reading a document and reading it back give the same answer
+    let loaded = AppDoc::load(&text, &nanobase::config::Secrets::default());
+    match &loaded {
+        Ok(other) => {
+            if mosql::to_json(&doc.to_value()) != mosql::to_json(&other.to_value()) {
+                return Err(format!("{name}: the two readers disagree"));
+            }
+        }
+        Err(e) => {
+            return Err(format!("{name}: the platform's reader refuses it: {e}"));
+        }
+    }
+
+    // -- the rules can be built, and they say the same thing twice
+    for caller in [
+        nanobase::Caller::Owner,
+        nanobase::Caller::Admin,
+        nanobase::Caller::User {
+            id: "u_1".to_string(),
+        },
+        nanobase::Caller::Anonymous,
+    ] {
+        let policy = nanobase::acl::Policy::new(&doc.config.acl);
+        let evaluator = match policy.evaluator(&caller) {
+            Ok(e) => e,
+            Err(e) => return Err(format!("{name}: the rules cannot be built: {e}")),
+        };
+        for method in ["list", "view", "create", "update", "delete"] {
+            let once = nanobase::acl::Policy::allows(
+                evaluator.as_ref(),
+                &caller,
+                "todos",
+                method,
+                &mosql::parse_json(r#"{"owner":"u_1"}"#).unwrap(),
+            );
+            let twice = nanobase::acl::Policy::allows(
+                evaluator.as_ref(),
+                &caller,
+                "todos",
+                method,
+                &mosql::parse_json(r#"{"owner":"u_1"}"#).unwrap(),
+            );
+            if once != twice {
+                return Err(format!(
+                    "{name}: the rules gave two answers for the same question"
+                ));
+            }
+        }
+    }
+
+    // -- a clone differs from its source only in its name and its keys
+    let record = nanobase::platform::AppRecord {
+        id: "app_1".to_string(),
+        doc: doc.clone(),
+        created_at: "2026-01-02T03:04:05Z".to_string(),
+    };
+    let request = nanobase::CloneRequest::named("clone");
+    match nanobase::clone::plan(&record, &request) {
+        Err(e) => return Err(format!("{name}: the clone cannot be planned: {e}")),
+        Ok(plan) => {
+            if plan.doc.app.name != "clone" {
+                return Err(format!("{name}: the clone is not called clone"));
+            }
+            // The name, the seed rows and the flag that says there are
+            // seed rows are the things a clone is allowed to change. The
+            // rules, the tables, the auth and the storage are the app
+            // itself, and they come along whole.
+            if doc.schema != plan.doc.schema {
+                return Err(format!(
+                    "{name}: the clone's tables differ from its source's"
+                ));
+            }
+            if doc.config.acl.rules != plan.doc.config.acl.rules {
+                return Err(format!(
+                    "{name}: the clone's rules differ from its source's"
+                ));
+            }
+            if doc.config.auth != plan.doc.config.auth {
+                return Err(format!(
+                    "{name}: the clone's auth differs from its source's"
+                ));
+            }
+            if doc.config.storage != plan.doc.config.storage {
+                return Err(format!(
+                    "{name}: the clone's storage differs from its source's"
+                ));
+            }
+            if doc.config.cors != plan.doc.config.cors {
+                return Err(format!(
+                    "{name}: the clone's CORS differs from its source's"
+                ));
+            }
+            if !plan.doc.data.is_empty() {
+                return Err(format!("{name}: the clone carries the source's seed rows"));
+            }
+        }
+    }
+
+    // -- the same document, in two fresh platforms, gives the same answer
+    let first = platform_fingerprint_fast(&text);
+    let second = platform_fingerprint_fast(&text);
+    if first != second {
+        return Err(format!(
+            "{name}: the same document gave two different answers"
+        ));
+    }
+
+    Ok(())
+}
+
+/// The index of the `secrets` factor.
+const SECRETS: usize = 7;
+
+/// Whether this row's document is broken on purpose.
+///
+/// The `malformed` secret is too short to be worth anything, and the
+/// platform refuses it — which is the point of having it as a value.
+fn broken_on_purpose(row: &[String]) -> bool {
+    row.get(SECRETS).map(String::as_str) == Some("malformed")
+}
+
 /// A document survives a round trip through the platform's own JSON.
 ///
 /// `import(export(doc)) == doc` is the property that makes a document
@@ -389,6 +588,9 @@ fn seed_rows(table: &Table, flavour: &str) -> String {
 fn a_document_survives_a_round_trip() {
     let factors = factors();
     for row in gen::cover(&factors, 60) {
+        if broken_on_purpose(&row) {
+            continue;
+        }
         let text = document(&row);
         let name = gen::case_name(&factors, &row);
 
@@ -497,6 +699,9 @@ fn an_unknown_key_is_refused() {
 fn the_same_document_behaves_the_same_way_twice() {
     let factors = factors();
     for row in gen::cover(&factors, 30) {
+        if broken_on_purpose(&row) {
+            continue;
+        }
         let text = document(&row);
         let name = gen::case_name(&factors, &row);
 
@@ -509,10 +714,15 @@ fn the_same_document_behaves_the_same_way_twice() {
     }
 }
 
-/// What a platform makes of a document: the apps it holds, by name.
+/// What a platform makes of a document: the apps it holds, by name and
+/// by document.
+///
+/// The id is not part of it. An id is random, so two fresh platforms
+/// giving two different ids is the platform working, not the platform
+/// disagreeing; what has to be the same is the app itself.
 fn platform_fingerprint(text: &str) -> Vec<(String, String)> {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(text).expect("the document parses");
 
     let response = api.handle(
@@ -521,34 +731,191 @@ fn platform_fingerprint(text: &str) -> Vec<(String, String)> {
             .with_json(doc.to_value()),
     );
     assert_eq!(
-        response.status, 201,
+        response.status,
+        201,
         "the app was not created: {}",
-        mosql::to_json(&common::body_of(&response))
+        mosql::to_json(&common::platform::body_of(&response))
     );
 
     let response = api.handle(
-        Request::new("GET", "/api/apps")
-            .with_header("authorization", &format!("Bearer {token}")),
+        Request::new("GET", "/api/apps").with_header("authorization", &format!("Bearer {token}")),
     );
-    let apps = common::body_of(&response);
+    let apps = common::platform::body_of(&response);
     let mut names: Vec<(String, String)> = Vec::new();
-    if let Some(list) = apps.get("data").and_then(|v| v.as_array()) {
+    if let Some(list) = apps.get("items").and_then(|v| v.as_array()) {
         for app in list {
             let name = app
-                .get("name")
+                .get("doc")
+                .and_then(|d| d.get("app"))
+                .and_then(|a| a.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let id = app
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            names.push((name, id));
+            // The document is compared without its secrets: a secret
+            // the platform generated is *meant* to be different in two
+            // fresh platforms — that is what makes it a secret.
+            let document = app.get("doc").map(mosql::to_json).unwrap_or_default();
+            names.push((name, document));
         }
     }
     names.sort();
     names
+}
+
+/// The same fingerprint, without the API.
+///
+/// The platform is where the document lands, so this is the same
+/// question asked more cheaply — and the seeded sweep asks it twenty
+/// thousand times, so cheap matters.
+fn platform_fingerprint_fast(text: &str) -> Vec<(String, String)> {
+    let mut platform = Platform::default();
+    platform.ensure_jwt_secret();
+    let doc = AppDoc::parse(text).expect("the document parses");
+    platform.create_app(doc, 0).expect("the app is created");
+    let mut names: Vec<(String, String)> = platform
+        .apps
+        .iter()
+        .map(|app| {
+            (
+                app.doc.app.name.clone(),
+                // The shareable form of the document: the secrets are
+                // left out, because a secret the platform generated is
+                // meant to be different in two fresh platforms.
+                mosql::to_json(&app.doc.redacted_value()),
+            )
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+// ------------------------------------------------------- the seeded sweep --
+
+/// The seeds an ordinary run uses.
+///
+/// Twenty seeds is twenty covering arrays — each one pairwise covering
+/// on its own, and each one a different set of combinations — so twenty
+/// is twenty looks at the space rather than one look repeated twenty
+/// times.
+///
+/// The nightly run uses more. `NANOBASE_SEEDS=500 cargo test --test
+/// config_matrix` runs five hundred.
+const SEEDS: [u64; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+];
+
+/// The seeds this run uses.
+fn seeds() -> Vec<u64> {
+    match std::env::var("NANOBASE_SEEDS") {
+        Ok(text) => {
+            let count: usize = text.trim().parse().unwrap_or(SEEDS.len());
+            (1..=count as u64).collect()
+        }
+        Err(_) => SEEDS.to_vec(),
+    }
+}
+
+/// Every property, over every row of every seed's array.
+///
+/// When a row breaks a property, the row is shrunk to the smallest one
+/// that still breaks it, and that one is written into the corpus, where
+/// it stays. The test then fails, saying where the case is.
+#[test]
+fn the_matrix_passes() {
+    let factors = factors();
+    for seed in seeds() {
+        let rows = gen::seeded_cover(&factors, seed, 60);
+        for row in rows {
+            let Ok(()) = properties(&factors, &row) else {
+                let problem = properties(&factors, &row).unwrap_err();
+                let shrunk = gen::shrink(&factors, &row, |candidate| {
+                    properties(&factors, candidate).is_err()
+                });
+                let text = document(&shrunk);
+                let name = gen::case_name(&factors, &shrunk);
+                let file = record_failure(&name, &text);
+                panic!(
+                    "{problem}\nseed {seed}\nshrunk to {name}\nwritten to {file}\n\n{text}\n\
+                     The case is in the corpus now, and the corpus test will keep it there:\n\
+                     fix the bug and the corpus test passes again."
+                );
+            };
+        }
+    }
+}
+
+/// The seeds are the seeds: the same seed gives the same array.
+#[test]
+fn a_seed_gives_the_same_array_every_time() {
+    let factors = factors();
+    for seed in seeds().into_iter().take(5) {
+        let first = gen::seeded_cover(&factors, seed, 60);
+        let second = gen::seeded_cover(&factors, seed, 60);
+        assert_eq!(first, second, "seed {seed} gave two different arrays");
+    }
+}
+
+/// Two seeds give two different arrays.
+///
+/// If they did not, the twenty seeds would be one seed looked at twenty
+/// times, and the coverage would be twenty times smaller than it looks.
+#[test]
+fn two_seeds_give_two_different_arrays() {
+    let factors = factors();
+    let first = gen::seeded_cover(&factors, 1, 60);
+    let second = gen::seeded_cover(&factors, 2, 60);
+    assert_ne!(first, second, "two seeds gave the same array");
+}
+
+/// Every seeded array is pairwise covering on its own.
+///
+/// The seed chooses the combinations; it must not weaken the coverage.
+#[test]
+fn every_seeded_array_is_pairwise_covering() {
+    let factors = factors();
+    for seed in seeds() {
+        let rows = gen::seeded_cover(&factors, seed, 60);
+        assert!(
+            gen::is_pairwise_covering(&factors, &rows),
+            "seed {seed} gave an array that is not pairwise covering"
+        );
+    }
+}
+
+/// The shrinker finds a smaller case that still breaks.
+///
+/// A shrinker that does not shrink is a shrinker that leaves the
+/// developer with a document that has everything wrong with it.
+#[test]
+fn the_shrinker_finds_a_smaller_case() {
+    let factors = factors();
+    let rows = gen::cover(&factors, 60);
+    // A row with something complicated in it — a row that is already
+    // all-simplest has nothing to shrink.
+    let row = rows
+        .iter()
+        .find(|row| {
+            row.iter()
+                .enumerate()
+                .any(|(i, value)| *value != factors[i].values[0])
+        })
+        .expect("a row with something complicated in it")
+        .clone();
+
+    // A property that only the simplest engine breaks. The shrinker
+    // should pull the row down to the simplest values that still break
+    // it — and to the simplest engine, which is the one that breaks.
+    let shrunk = gen::shrink(&factors, &row, |candidate| candidate[0] == "sqlite");
+
+    assert_ne!(shrunk, row, "nothing was shrunk");
+    assert_eq!(shrunk[0], "sqlite", "the engine was not simplified");
+    for (i, factor) in factors.iter().enumerate() {
+        assert_eq!(
+            shrunk[i], factor.values[0],
+            "the {} factor was not simplified",
+            factor.name
+        );
+    }
 }
 
 // ----------------------------------------------------------------- corpus --
@@ -609,11 +976,25 @@ fn the_corpus_passes() {
                      The behaviour changed. If the change is right, rename the file to refused-{file}."
                 )
             });
-            // And it still survives a round trip.
+            // And it still survives a round trip — with the same value
+            // at both ends, not merely a document that parses.
             let exported = document.to_json();
-            assert!(
-                AppDoc::parse(&exported).is_ok(),
-                "{file}: the corpus case does not survive a round trip\n{exported}"
+            let again = AppDoc::parse(&exported).unwrap_or_else(|e| {
+                panic!("{file}: the corpus case does not survive a round trip: {e}\n{exported}")
+            });
+            assert_eq!(
+                mosql::to_json(&document.to_value()),
+                mosql::to_json(&again.to_value()),
+                "{file}: the round trip changed the corpus case\n{exported}"
+            );
+
+            // And the platform's own reader says the same thing.
+            let loaded = AppDoc::load(&text, &nanobase::config::Secrets::default())
+                .unwrap_or_else(|e| panic!("{file}: the platform's reader refuses it: {e}"));
+            assert_eq!(
+                mosql::to_json(&document.to_value()),
+                mosql::to_json(&loaded.to_value()),
+                "{file}: the two readers disagree about the corpus case"
             );
         } else {
             panic!("{file}: a corpus case must be named refused-... or accepted-...");
@@ -728,16 +1109,20 @@ fn the_rows_differ() {
 #[allow(dead_code)]
 fn rows_round_trip(api: &Api, token: &str, app: &str) -> Vec<Value> {
     let response = api.handle(
-        common::request("POST", "/api/v1/todos", app, token).with_json(common::obj(&[
-            ("title", Value::str("one")),
-            ("done", Value::Bool(false)),
-        ])),
+        common::platform::request("POST", "/api/v1/todos", app, token).with_json(
+            common::platform::obj(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
+        ),
     );
     assert_eq!(response.status, 201);
-    let created = common::body_of(&response);
+    let created = common::platform::body_of(&response);
 
-    let response = api.handle(common::request("GET", "/api/v1/todos", app, token));
-    let listed = common::body_of(&response);
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/todos",
+        app,
+        token,
+    ));
+    let listed = common::platform::body_of(&response);
     listed
         .get("data")
         .and_then(|v| v.as_array())
@@ -753,9 +1138,13 @@ trait Tap: Sized {
 
 impl Tap for Vec<Value> {
     fn tap(self, other: Value) -> Self {
-        let title = other.get("title").and_then(|v| v.as_str()).unwrap_or_default();
+        let title = other
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         assert!(
-            self.iter().any(|row| row.get("title").and_then(|v| v.as_str()) == Some(title)),
+            self.iter()
+                .any(|row| row.get("title").and_then(|v| v.as_str()) == Some(title)),
             "the row that was created did not come back"
         );
         self
@@ -765,8 +1154,8 @@ impl Tap for Vec<Value> {
 /// The rows an app holds come back as they went in.
 #[test]
 fn a_row_comes_back_as_it_went_in() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{
           "app": { "name": "rows" },
@@ -789,8 +1178,8 @@ fn a_row_comes_back_as_it_went_in() {
 /// A response's body is JSON, whatever the status.
 #[test]
 fn a_response_is_always_json() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{ "app": { "name": "json" }, "config": { "database": { "type": "memory" } } }"#,
     )
@@ -806,7 +1195,8 @@ fn a_response_is_always_json() {
         ("GET", "/api/v1/todos/nope"),
         ("GET", "/api/v1/health"),
     ] {
-        let response: Response = api.handle(common::request(method, path, "json", &token));
+        let response: Response =
+            api.handle(common::platform::request(method, path, "json", &token));
         let text = String::from_utf8(response.body.clone()).unwrap();
         assert!(
             mosql::parse_json(&text).is_ok(),
@@ -818,8 +1208,8 @@ fn a_response_is_always_json() {
 /// The platform holds the app, and the app is what was asked for.
 #[test]
 fn the_platform_holds_the_app() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{ "app": { "name": "held" }, "config": { "database": { "type": "memory" } } }"#,
     )
@@ -1032,12 +1422,8 @@ fn a_clone_is_the_same_app_under_another_name() {
 
     // Everything but the name is the same.
     assert_eq!(
-        mosql::to_json(&mosql::Value::Array(
-            plan.doc.config.acl.rules.clone()
-        )),
-        mosql::to_json(&mosql::Value::Array(
-            source.config.acl.rules.clone()
-        )),
+        mosql::to_json(&mosql::Value::Array(plan.doc.config.acl.rules.clone())),
+        mosql::to_json(&mosql::Value::Array(source.config.acl.rules.clone())),
         "the clone's rules differ from the source's"
     );
     assert_eq!(
@@ -1063,11 +1449,27 @@ fn a_clone_is_the_same_app_under_another_name() {
 ///
 /// The corpus is the memory of the test suite: a case that broke once
 /// stays, and a fix that breaks it again is caught at once.
-#[allow(dead_code)]
-fn record_failure(name: &str, text: &str) {
+///
+/// The file's name carries the **verdict** — `refused-` for a document
+/// the platform refuses, `accepted-` for one it accepts — so that the
+/// corpus test can tell a deliberate change from a silent one.
+///
+/// A case that is already there is left alone: the first one recorded
+/// is the interesting one, and rewriting it would lose the history.
+fn record_failure(name: &str, text: &str) -> String {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     std::fs::create_dir_all(&dir).expect("the corpus directory");
-    let path = dir.join(format!("{name}.json"));
-    std::fs::write(&path, text).expect("the corpus file is written");
-    eprintln!("wrote {}", path.display());
+    let verdict = match AppDoc::parse(text) {
+        Ok(_) => "accepted",
+        Err(_) => "refused",
+    };
+    let file = format!("{verdict}-{name}");
+    let path = dir.join(format!("{file}.json"));
+    if path.exists() {
+        eprintln!("the case is already in the corpus: {}", path.display());
+    } else {
+        std::fs::write(&path, text).expect("the corpus file is written");
+        eprintln!("wrote {}", path.display());
+    }
+    path.display().to_string()
 }

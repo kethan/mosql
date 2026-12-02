@@ -37,7 +37,8 @@ pub struct Schema {
 impl Schema {
     /// Read a schema from its JSON text.
     pub fn parse(text: &str) -> Schema {
-        let root = mosql::parse_json(text).unwrap_or_else(|e| panic!("the schema is not JSON: {e}"));
+        let root =
+            mosql::parse_json(text).unwrap_or_else(|e| panic!("the schema is not JSON: {e}"));
         Schema { root }
     }
 
@@ -352,7 +353,11 @@ impl Schema {
         if let Some(condition) = s.get("if") {
             let mut inner = Vec::new();
             self.check(condition, value, path, &mut inner);
-            let branch = if inner.is_empty() { s.get("then") } else { s.get("else") };
+            let branch = if inner.is_empty() {
+                s.get("then")
+            } else {
+                s.get("else")
+            };
             if let Some(branch) = branch {
                 self.check(branch, value, path, errors);
             }
@@ -379,7 +384,8 @@ fn is_type(name: &str, value: &Value) -> bool {
 }
 
 /// Join a path and a key.
-fn join(path: &str, key: &str) -> String {    if path.is_empty() {
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() {
         key.to_string()
     } else {
         format!("{path}.{key}")
@@ -435,7 +441,10 @@ fn strip_anchors(branch: &str) -> (String, bool, bool) {
 enum Atom {
     Literal(char),
     Any,
-    Class { negated: bool, items: Vec<ClassItem> },
+    Class {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
 }
 
 /// One member of a character class.
@@ -503,8 +512,8 @@ fn parse_atoms(pattern: &str) -> Vec<(Atom, Quant)> {
                     body.push(chars[j]);
                     j += 1;
                 }
-                let numeric = !body.is_empty()
-                    && body.chars().all(|c| c.is_ascii_digit() || c == ',');
+                let numeric =
+                    !body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || c == ',');
                 if numeric && j < chars.len() {
                     i = j + 1;
                     let (min, max) = match body.split_once(',') {
@@ -554,13 +563,7 @@ fn parse_class(body: &str) -> Atom {
 ///
 /// `full` says the pattern has to consume the whole text — that is what
 /// the `$` anchor means.
-fn match_atoms(
-    atoms: &[(Atom, Quant)],
-    ai: usize,
-    t: &[char],
-    ti: usize,
-    full: bool,
-) -> bool {
+fn match_atoms(atoms: &[(Atom, Quant)], ai: usize, t: &[char], ti: usize, full: bool) -> bool {
     if ai >= atoms.len() {
         return !full || ti == t.len();
     }

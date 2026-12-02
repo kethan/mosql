@@ -111,16 +111,101 @@ pub fn cover(factors: &[Factor], limit: usize) -> Vec<Row> {
 }
 
 /// Remember which pairs of values this row covers.
-fn record(
-    covered: &mut BTreeSet<(PairKey, String, String)>,
-    factors: &[Factor],
-    row: &[String],
-) {
+fn record(covered: &mut BTreeSet<(PairKey, String, String)>, factors: &[Factor], row: &[String]) {
     for i in 0..factors.len() {
         for j in (i + 1)..factors.len() {
             covered.insert(((i, j), row[i].clone(), row[j].clone()));
         }
     }
+}
+
+/// A covering array for one seed.
+///
+/// The seed shuffles the values of every factor before the array is
+/// built, so that two seeds explore two different sets of combinations.
+/// Each array is still pairwise covering on its own — the seed does not
+/// weaken the coverage, it only changes which combinations appear, so
+/// that twenty seeds are twenty looks at the same space rather than one
+/// look repeated twenty times.
+///
+/// The factors' own order is their order of simplicity: the first value
+/// of a factor is the simplest one, which is what the shrinker reaches
+/// for.
+pub fn seeded_cover(factors: &[Factor], seed: u64, limit: usize) -> Vec<Row> {
+    let mut rng = Rng::new(seed);
+    let mut shuffled: Vec<Factor> = Vec::with_capacity(factors.len());
+    for factor in factors {
+        let mut values = factor.values.clone();
+        // A Fisher-Yates shuffle, so the order is a function of the seed
+        // alone and the same on every machine.
+        for i in (1..values.len()).rev() {
+            let j = rng.below(i + 1);
+            values.swap(i, j);
+        }
+        shuffled.push(Factor {
+            name: factor.name.clone(),
+            values,
+        });
+    }
+    cover(&shuffled, limit)
+}
+
+/// The factor order, from simplest to most complex.
+///
+/// A factor's values are written simplest first, so the shrinker can
+/// walk towards the beginning of the list.
+pub fn simplicity(factor: &Factor) -> Vec<String> {
+    factor.values.clone()
+}
+
+/// Shrink a failing case to the smallest one that still fails.
+///
+/// The result is a row that still breaks the property, with as few
+/// factors at their complicated end as possible. It is not the smallest
+/// possible row — that would need a search — but it is small enough to
+/// read, and it is found the same way every time, so a failure always
+/// shrinks to the same case.
+///
+/// `fails` is the property: given a row, does it break?
+pub fn shrink<F>(factors: &[Factor], row: &[String], mut fails: F) -> Vec<String>
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let mut current = row.to_vec();
+
+    // One pass over the factors, each trying its simpler values. A
+    // factor that is already at its simplest is left alone.
+    for i in 0..factors.len() {
+        let Some(position) = factors[i].values.iter().position(|v| *v == current[i]) else {
+            continue;
+        };
+        for candidate in factors[i].values.iter().take(position) {
+            let mut attempt = current.clone();
+            attempt[i] = candidate.clone();
+            if fails(&attempt) {
+                current = attempt;
+                break;
+            }
+        }
+    }
+
+    // A second pass, because a factor that could not be simplified
+    // before another one was may be simplifiable now.
+    for i in 0..factors.len() {
+        let Some(position) = factors[i].values.iter().position(|v| *v == current[i]) else {
+            continue;
+        };
+        for candidate in factors[i].values.iter().take(position) {
+            let mut attempt = current.clone();
+            attempt[i] = candidate.clone();
+            if fails(&attempt) {
+                current = attempt;
+                break;
+            }
+        }
+    }
+
+    current
 }
 
 /// The factor pair with the most value-pairs still uncovered.
@@ -183,11 +268,11 @@ fn best_value(
         // How many pairs this value would add, against every factor
         // already filled in.
         let mut score = 0i64;
-        for m in 0..factors.len() {
+        for (m, other) in row.iter().enumerate() {
             if m == k {
                 continue;
             }
-            let Some(other) = row[m].as_ref() else {
+            let Some(other) = other.as_ref() else {
                 continue;
             };
             if !pair_is_covered(covered, k, m, candidate, other) {

@@ -19,7 +19,7 @@ mod common;
 use mosql::Value;
 use nanobase::config::AppDoc;
 use nanobase::platform::Platform;
-use nanobase::{Api, Request};
+use nanobase::Request;
 
 /// A golden case: a document, and what the platform should say about it.
 struct Case {
@@ -313,7 +313,11 @@ fn the_golden_set_is_not_all_the_same() {
     let mut unique = documents.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!(unique.len(), documents.len(), "the golden set has a duplicate");
+    assert_eq!(
+        unique.len(),
+        documents.len(),
+        "the golden set has a duplicate"
+    );
     assert!(
         documents.len() >= 12,
         "the golden set has {} cases, which is too few to be worth much",
@@ -324,8 +328,8 @@ fn the_golden_set_is_not_all_the_same() {
 /// A golden case is created, and the app it names is the app that exists.
 #[test]
 fn a_golden_app_is_created() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     for case in cases() {
         if !case.accepted {
             continue;
@@ -341,7 +345,7 @@ fn a_golden_app_is_created() {
             201,
             "{}: the app was not created: {}",
             case.name,
-            mosql::to_json(&common::body_of(&response))
+            mosql::to_json(&common::platform::body_of(&response))
         );
     }
 }
@@ -375,8 +379,8 @@ fn a_golden_app_clones() {
 /// that was asked for.
 #[test]
 fn the_platform_keeps_the_document_it_was_given() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{
           "app": { "name": "kept" },
@@ -400,7 +404,7 @@ fn the_platform_keeps_the_document_it_was_given() {
         Request::new("GET", "/api/apps/kept")
             .with_header("authorization", &format!("Bearer {token}")),
     );
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     let stored = body.get("doc").expect("the app has a document");
     let rules = stored
         .get("config")
@@ -466,11 +470,16 @@ fn an_unknown_key_is_an_error_at_every_level() {
 /// The API answers an unknown route the same way whatever the app.
 #[test]
 fn an_unknown_route_is_a_404() {
-    let api = common::api();
-    let token = common::token(&api);
-    let response = api.handle(common::request("GET", "/api/v1/nope", "x", &token));
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/nope",
+        "x",
+        &token,
+    ));
     assert_eq!(response.status, 404);
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("NotFound"));
     assert_eq!(body.get("code").and_then(|v| v.as_f64()), Some(404.0));
 }
@@ -478,10 +487,10 @@ fn an_unknown_route_is_a_404() {
 /// The health check is open, and says what it is.
 #[test]
 fn the_health_check_is_open() {
-    let api = common::api();
+    let api = common::platform::api();
     let response = api.handle(Request::new("GET", "/api/v1/health"));
     assert_eq!(response.status, 200);
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(true));
 }
 
@@ -493,8 +502,8 @@ fn the_health_check_is_open() {
 /// for a row that is not there.
 #[test]
 fn a_collection_with_no_rows_is_an_empty_list() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{ "app": { "name": "empty-app" }, "config": { "database": { "type": "memory" } } }"#,
     )
@@ -504,9 +513,14 @@ fn a_collection_with_no_rows_is_an_empty_list() {
             .with_header("authorization", &format!("Bearer {token}"))
             .with_json(doc.to_value()),
     );
-    let response = api.handle(common::request("GET", "/api/v1/nothing", "empty-app", &token));
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/nothing",
+        "empty-app",
+        &token,
+    ));
     assert_eq!(response.status, 200);
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     assert_eq!(body.get("total").and_then(|v| v.as_f64()), Some(0.0));
     assert!(body.get("data").and_then(|v| v.as_array()).is_some());
 }
@@ -514,8 +528,8 @@ fn a_collection_with_no_rows_is_an_empty_list() {
 /// A list is the envelope the specification says it is.
 #[test]
 fn a_list_is_the_envelope() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{
           "app": { "name": "envelope" },
@@ -530,9 +544,14 @@ fn a_list_is_the_envelope() {
             .with_json(doc.to_value()),
     );
 
-    let response = api.handle(common::request("GET", "/api/v1/todos", "envelope", &token));
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/todos",
+        "envelope",
+        &token,
+    ));
     assert_eq!(response.status, 200);
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     for key in ["total", "limit", "skip", "data"] {
         assert!(
             body.get(key).is_some(),
@@ -547,8 +566,8 @@ fn a_list_is_the_envelope() {
 /// A limit above the cap is refused, not quietly clamped.
 #[test]
 fn a_limit_above_the_cap_is_refused() {
-    let api = common::api();
-    let token = common::token(&api);
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
     let doc = AppDoc::parse(
         r#"{ "app": { "name": "capped" }, "config": { "database": { "type": "memory" } } }"#,
     )
@@ -559,9 +578,14 @@ fn a_limit_above_the_cap_is_refused() {
             .with_json(doc.to_value()),
     );
 
-    let response = api.handle(common::request("GET", "/api/v1/todos?$limit=101", "capped", &token));
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/todos?$limit=101",
+        "capped",
+        &token,
+    ));
     assert_eq!(response.status, 400);
-    let body = common::body_of(&response);
+    let body = common::platform::body_of(&response);
     assert_eq!(body.get("code").and_then(|v| v.as_f64()), Some(400.0));
 }
 

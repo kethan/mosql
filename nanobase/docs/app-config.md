@@ -438,7 +438,7 @@ be one of the reserved names in §9.
 | `autoIncrement` | boolean | the platform gives the column a number |
 | `notNull` | boolean | the column may not be empty |
 | `unique` | boolean | no two rows may share a value in it |
-| `default` | any | the value a row gets when the caller leaves it out |
+| `default` | any | ✅ the value a row gets when the caller leaves it out. It has to be a value the column can hold — a `text` column's default is a string, an `integer` column's is a whole number |
 
 ### 5.3 The six types ✅
 

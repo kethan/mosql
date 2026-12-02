@@ -62,6 +62,7 @@ fn accepts_rule(body: &str) -> bool {
 }
 
 /// The problem the schema reports, if any.
+#[allow(dead_code)]
 fn rule_problem(body: &str) -> String {
     let s = schema();
     let document = with_rules(&rule(body));
@@ -194,7 +195,9 @@ fn the_field_role_words_are_the_five() {
 #[test]
 fn a_field_rule_object_has_read_and_write_and_nothing_else() {
     assert!(accepts_rule(r#""fields": { "email": { "read": "user" } }"#));
-    assert!(accepts_rule(r#""fields": { "email": { "write": "never" } }"#));
+    assert!(accepts_rule(
+        r#""fields": { "email": { "write": "never" } }"#
+    ));
     assert!(accepts_rule(
         r#""fields": { "email": { "read": "user", "write": "admin" } }"#
     ));
@@ -215,7 +218,9 @@ fn a_field_rule_object_has_read_and_write_and_nothing_else() {
 /// §6.4: a field rule may also be a check, in the same shape as `check`.
 #[test]
 fn a_field_rule_may_be_a_check() {
-    assert!(accepts_rule(r#""fields": { "email": { "read": { "id": "{{user}}" } } }"#));
+    assert!(accepts_rule(
+        r#""fields": { "email": { "read": { "id": "{{user}}" } } }"#
+    ));
     assert!(accepts_rule(
         r#""fields": { "email": { "write": { "id": "{{user}}", "done": false } } }"#
     ));
@@ -363,6 +368,41 @@ fn a_check_may_name_any_field() {
     }
 }
 
+/// §5.2 and §5.3: a default is the value a row gets when the caller
+/// leaves the column out, so it has to be a value the column can hold.
+#[test]
+fn a_default_has_to_fit_its_column() {
+    let cases: [(&str, Option<&str>, bool); 12] = [
+        ("integer", Some("1"), true),
+        ("integer", Some("1.5"), false),
+        ("integer", Some("\"x\""), false),
+        ("int", Some("7"), true),
+        ("real", Some("1.5"), true),
+        ("real", Some("2"), true),
+        ("text", Some("\"hi\""), true),
+        ("text", Some("3"), false),
+        ("boolean", Some("false"), true),
+        ("boolean", Some("\"no\""), false),
+        ("datetime", Some("\"2026-01-01T00:00:00Z\""), true),
+        ("json", Some("{\"a\":1}"), true),
+    ];
+    for (kind, default, wanted) in cases {
+        let column = match default {
+            Some(value) => format!(r#"{{ "type": "{kind}", "default": {value} }}"#),
+            None => format!(r#"{{ "type": "{kind}" }}"#),
+        };
+        let document = format!(
+            r#"{{ "app": {{ "name": "case" }}, "schema": {{ "todos": {{ "columns": {{ "n": {column} }} }} }} }}"#
+        );
+        let value = mosql::parse_json(&document).expect("the case is JSON");
+        assert_eq!(
+            schema().is_valid(&value),
+            wanted,
+            "a {kind} column with the default {default:?}"
+        );
+    }
+}
+
 // --------------------------------------------------- the platform agrees --
 
 /// The platform and the schema agree about every rule above.
@@ -375,8 +415,14 @@ fn a_check_may_name_any_field() {
 fn the_platform_and_the_schema_agree() {
     let cases: [(&str, bool); 14] = [
         (r#""fields": { "email": "user" }"#, true),
-        (r#""fields": { "email": { "read": "user", "write": "never" } }"#, true),
-        (r#""fields": { "email": { "read": { "id": "{{user}}" } } }"#, true),
+        (
+            r#""fields": { "email": { "read": "user", "write": "never" } }"#,
+            true,
+        ),
+        (
+            r#""fields": { "email": { "read": { "id": "{{user}}" } } }"#,
+            true,
+        ),
         (r#""fields": { "email": {} }"#, false),
         (r#""fields": { "email": "nobody" }"#, false),
         (r#""fields": { "email": { "readd": "user" } }"#, false),
@@ -389,7 +435,7 @@ fn the_platform_and_the_schema_agree() {
         (r#""check": { "owner": "{{user}}" }"#, true),
         (r#""effect": "deny""#, true),
     ];
-    for (body, schema_says) in cases {
+    for (body, expected) in cases {
         let text = format!(
             r#"{{ "app": {{ "name": "case" }}, "config": {{ "acl": {{ "enabled": true, "rules": {rules} }} }} }}"#,
             rules = rule(body)
@@ -397,8 +443,8 @@ fn the_platform_and_the_schema_agree() {
         let schema_says = schema().is_valid(&mosql::parse_json(&text).expect("JSON"));
         let platform_says = nanobase::AppDoc::parse(&text).is_ok();
         assert_eq!(
-            schema_says, schema_says,
-            "the case is written wrong: {body}"
+            schema_says, expected,
+            "the schema does not agree with the contract about {body}"
         );
         assert_eq!(
             schema_says, platform_says,
@@ -461,8 +507,14 @@ fn collect_keywords(node: &Value, out: &mut Vec<String>) {
                 }
             }
             // A single schema.
-            "items" | "additionalProperties" | "propertyNames" | "not" | "if" | "then"
-            | "else" | "contains" => collect_keywords(child, out),
+            "items"
+            | "additionalProperties"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains" => collect_keywords(child, out),
             _ => {}
         }
     }

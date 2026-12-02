@@ -4,16 +4,27 @@
   "title": "A nanobase app document",
   "description": "One app, as one file. The unit of deployment: the same document applied to two targets gives two apps. Unknown keys are an error everywhere, because a document is executable policy and a key that is quietly ignored is a policy that is quietly wider than it looks.",
   "type": "object",
-  "required": ["app"],
+  "required": [
+    "app"
+  ],
   "additionalProperties": false,
   "properties": {
-    "meta": { "$ref": "#/$defs/meta" },
-    "app": { "$ref": "#/$defs/app" },
-    "config": { "$ref": "#/$defs/config" },
-    "schema": { "$ref": "#/$defs/schema" },
-    "data": { "$ref": "#/$defs/data" }
+    "meta": {
+      "$ref": "#/$defs/meta"
+    },
+    "app": {
+      "$ref": "#/$defs/app"
+    },
+    "config": {
+      "$ref": "#/$defs/config"
+    },
+    "schema": {
+      "$ref": "#/$defs/schema"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
   },
-
   "$defs": {
     "meta": {
       "type": "object",
@@ -40,10 +51,11 @@
         }
       }
     },
-
     "app": {
       "type": "object",
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -52,8 +64,11 @@
           "description": "The app's name, and its address: the API takes it in the x-nanobase-app header and the command line takes it in `app show`. The platform matches it case-insensitively. The strict slug is the target; today the platform also accepts spaces and capitals."
         },
         "type": {
-          "enum": ["local", "remote"],
-          "description": "local — this machine holds it. remote — the rows are in a hosted service."
+          "enum": [
+            "local",
+            "remote"
+          ],
+          "description": "local \u2014 this machine holds it. remote \u2014 the rows are in a hosted service."
         },
         "description": {
           "type": "string",
@@ -61,21 +76,33 @@
         }
       }
     },
-
     "config": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "auth": { "$ref": "#/$defs/auth" },
-        "database": { "$ref": "#/$defs/database" },
-        "storage": { "$ref": "#/$defs/storage" },
-        "email": { "$ref": "#/$defs/email" },
-        "acl": { "$ref": "#/$defs/acl" },
-        "cors": { "$ref": "#/$defs/cors" },
-        "api": { "$ref": "#/$defs/api" }
+        "auth": {
+          "$ref": "#/$defs/auth"
+        },
+        "database": {
+          "$ref": "#/$defs/database"
+        },
+        "storage": {
+          "$ref": "#/$defs/storage"
+        },
+        "email": {
+          "$ref": "#/$defs/email"
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
+        },
+        "cors": {
+          "$ref": "#/$defs/cors"
+        },
+        "api": {
+          "$ref": "#/$defs/api"
+        }
       }
     },
-
     "auth": {
       "type": "object",
       "additionalProperties": false,
@@ -84,14 +111,20 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "emailPassword": { "type": "boolean" }
+            "emailPassword": {
+              "type": "boolean"
+            }
           }
         },
         "providers": {
           "type": "object",
           "description": "The outside identity providers, by name: google, github, apple, discord, microsoft, and the rest the authentication engine knows.",
-          "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
-          "additionalProperties": { "$ref": "#/$defs/provider" }
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/provider"
+          }
         },
         "secret": {
           "type": "string",
@@ -106,8 +139,12 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean" },
-            "url": { "type": "string" }
+            "enabled": {
+              "type": "boolean"
+            },
+            "url": {
+              "type": "string"
+            }
           }
         },
         "anonymous": {
@@ -116,100 +153,184 @@
         }
       }
     },
-
     "provider": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "clientId": { "type": "string" },
-        "clientSecret": { "type": "string", "description": "A secret." }
+        "enabled": {
+          "type": "boolean"
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "clientSecret": {
+          "type": "string",
+          "description": "A secret."
+        }
       }
     },
-
     "database": {
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "additionalProperties": false,
       "properties": {
         "type": {
-          "enum": ["sqlite", "memory", "libsql", "d1", "postgres", "mysql"],
+          "enum": [
+            "sqlite",
+            "memory",
+            "libsql",
+            "d1",
+            "postgres",
+            "mysql"
+          ],
           "description": "The protocol the engine speaks. The scheme of the url picks the transport: tcp:// is a socket, https:// is the web."
         },
         "provider": {
-          "enum": ["turso", "d1", "neon", "tidb", "planetscale"],
+          "enum": [
+            "turso",
+            "d1",
+            "neon",
+            "tidb",
+            "planetscale"
+          ],
           "description": "Which cloud, when the URL cannot say. A postgres:// URL names a protocol, not a cloud."
         },
-        "url": { "type": "string", "description": "Where it is. A secret when it carries a password." },
-        "token": { "type": "string", "description": "The credential, when it is not in the URL. A secret." }
+        "url": {
+          "type": "string",
+          "description": "Where it is. A secret when it carries a password."
+        },
+        "token": {
+          "type": "string",
+          "description": "The credential, when it is not in the URL. A secret."
+        }
       }
     },
-
     "storage": {
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "enum": ["local", "s3"] },
+        "type": {
+          "enum": [
+            "local",
+            "s3"
+          ]
+        },
         "local": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "basePath": { "type": "string" },
-            "publicUrl": { "type": "string" }
+            "basePath": {
+              "type": "string"
+            },
+            "publicUrl": {
+              "type": "string"
+            }
           }
         },
         "s3": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "endpoint": { "type": "string" },
-            "bucket": { "type": "string" },
-            "region": { "type": "string" },
-            "accessKey": { "type": "string", "description": "A secret." },
-            "secretKey": { "type": "string", "description": "A secret." },
-            "forcePathStyle": { "type": "boolean" }
+            "endpoint": {
+              "type": "string"
+            },
+            "bucket": {
+              "type": "string"
+            },
+            "region": {
+              "type": "string"
+            },
+            "accessKey": {
+              "type": "string",
+              "description": "A secret."
+            },
+            "secretKey": {
+              "type": "string",
+              "description": "A secret."
+            },
+            "forcePathStyle": {
+              "type": "boolean"
+            }
           }
         }
       }
     },
-
     "email": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "host": { "type": "string" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "from": { "type": "string" },
-        "user": { "type": "string" },
-        "apiKey": { "type": "string", "description": "A secret." },
-        "password": { "type": "string", "description": "A secret." },
-        "secure": { "type": "boolean" }
+        "enabled": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "from": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "A secret."
+        },
+        "password": {
+          "type": "string",
+          "description": "A secret."
+        },
+        "secure": {
+          "type": "boolean"
+        }
       }
     },
-
     "acl": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+        "enabled": {
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rule"
+          }
+        }
       }
     },
-
     "rule": {
       "type": "object",
-      "required": ["id", "permissions"],
+      "required": [
+        "id",
+        "permissions"
+      ],
       "additionalProperties": false,
       "description": "One rule. Exactly these keys: a key that is not one of them is an error, because a misspelled check that is quietly ignored is a rule that quietly allows more than it looks like it allows.",
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "name": { "type": "string" },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
         "permissions": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/permission" }
+          "items": {
+            "$ref": "#/$defs/permission"
+          }
         },
         "check": {
           "$ref": "#/$defs/filter",
@@ -219,92 +340,183 @@
           "$ref": "#/$defs/filter",
           "description": "The row as it will be: what the caller may make of it."
         },
-        "fields": { "$ref": "#/$defs/fields" },
-        "effect": { "enum": ["allow", "deny"] }
+        "fields": {
+          "$ref": "#/$defs/fields"
+        },
+        "effect": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        }
       }
     },
-
     "permission": {
       "type": "string",
       "pattern": "^[^:]+:[^:]+:[^:]+$",
       "description": "role:resource:method. The role is owner, admin, user or *; the resource is a collection or *; the method is list, view, create, update, delete or *."
     },
-
     "filter": {
       "type": "object",
       "description": "A filter over the row. {{user}} and {{role}} are replaced with the caller's own values before it is read. A key is either a field of the row or one of the operators.",
       "additionalProperties": false,
       "properties": {
-        "$and": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
-        "$or": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
-        "$not": { "$ref": "#/$defs/filter" },
-        "$eq": { "$ref": "#/$defs/scalar" },
-        "$ne": { "$ref": "#/$defs/scalar" },
-        "$gt": { "$ref": "#/$defs/scalar" },
-        "$gte": { "$ref": "#/$defs/scalar" },
-        "$lt": { "$ref": "#/$defs/scalar" },
-        "$lte": { "$ref": "#/$defs/scalar" },
-        "$in": { "type": "array" },
-        "$nin": { "type": "array" },
-        "$exists": { "type": "boolean" }
+        "$and": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filter"
+          }
+        },
+        "$or": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filter"
+          }
+        },
+        "$not": {
+          "$ref": "#/$defs/filter"
+        },
+        "$eq": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$ne": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$gt": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$gte": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$lt": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$lte": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$in": {
+          "type": "array"
+        },
+        "$nin": {
+          "type": "array"
+        },
+        "$exists": {
+          "type": "boolean"
+        }
       },
       "patternProperties": {
         "^[^$]": {
           "anyOf": [
-            { "$ref": "#/$defs/scalar" },
-            { "$ref": "#/$defs/operators" },
-            { "type": "array" }
+            {
+              "$ref": "#/$defs/scalar"
+            },
+            {
+              "$ref": "#/$defs/operators"
+            },
+            {
+              "type": "array"
+            }
           ]
         }
       }
     },
-
     "operators": {
       "type": "object",
       "additionalProperties": false,
       "description": "The operators a field's value may be tested with. Nothing else: a check is data, and data cannot run. Note that $like is a query operator, not a check operator.",
       "properties": {
-        "$eq": { "$ref": "#/$defs/scalar" },
-        "$ne": { "$ref": "#/$defs/scalar" },
-        "$gt": { "$ref": "#/$defs/scalar" },
-        "$gte": { "$ref": "#/$defs/scalar" },
-        "$lt": { "$ref": "#/$defs/scalar" },
-        "$lte": { "$ref": "#/$defs/scalar" },
-        "$in": { "type": "array" },
-        "$nin": { "type": "array" },
-        "$exists": { "type": "boolean" },
-        "$and": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
-        "$or": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
-        "$not": { "$ref": "#/$defs/filter" }
+        "$eq": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$ne": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$gt": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$gte": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$lt": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$lte": {
+          "$ref": "#/$defs/scalar"
+        },
+        "$in": {
+          "type": "array"
+        },
+        "$nin": {
+          "type": "array"
+        },
+        "$exists": {
+          "type": "boolean"
+        },
+        "$and": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filter"
+          }
+        },
+        "$or": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filter"
+          }
+        },
+        "$not": {
+          "$ref": "#/$defs/filter"
+        }
       }
     },
-
     "scalar": {
-      "type": ["string", "number", "boolean", "null"]
+      "type": [
+        "string",
+        "number",
+        "boolean",
+        "null"
+      ]
     },
-
     "fields": {
       "type": "object",
       "minProperties": 1,
       "description": "Which fields of the row the caller may read and write. A field's rule is one word, meaning both read and write, or an object with read and/or write.",
       "propertyNames": {
         "allOf": [
-          { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
-          { "not": { "enum": ["id", "createdAt", "updatedAt"] } }
+          {
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$"
+          },
+          {
+            "not": {
+              "enum": [
+                "id",
+                "createdAt",
+                "updatedAt"
+              ]
+            }
+          }
         ]
       },
       "additionalProperties": {
         "anyOf": [
-          { "$ref": "#/$defs/fieldRole" },
-          { "$ref": "#/$defs/fieldRule" }
+          {
+            "$ref": "#/$defs/fieldRole"
+          },
+          {
+            "$ref": "#/$defs/fieldRule"
+          }
         ]
       }
     },
-
     "fieldRole": {
-      "enum": ["everyone", "user", "admin", "owner", "never"]
+      "enum": [
+        "everyone",
+        "user",
+        "admin",
+        "owner",
+        "never"
+      ]
     },
-
     "fieldRule": {
       "type": "object",
       "additionalProperties": false,
@@ -313,111 +525,324 @@
       "properties": {
         "read": {
           "anyOf": [
-            { "$ref": "#/$defs/fieldRole" },
-            { "$ref": "#/$defs/filter" }
+            {
+              "$ref": "#/$defs/fieldRole"
+            },
+            {
+              "$ref": "#/$defs/filter"
+            }
           ]
         },
         "write": {
           "anyOf": [
-            { "$ref": "#/$defs/fieldRole" },
-            { "$ref": "#/$defs/filter" }
+            {
+              "$ref": "#/$defs/fieldRole"
+            },
+            {
+              "$ref": "#/$defs/filter"
+            }
           ]
         }
       }
     },
-
     "cors": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "origins": { "type": "array", "items": { "type": "string" } },
-        "allowCredentials": { "type": "boolean" },
-        "maxAge": { "type": "integer", "minimum": 0 }
+        "enabled": {
+          "type": "boolean"
+        },
+        "origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowCredentials": {
+          "type": "boolean"
+        },
+        "maxAge": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
-
     "api": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "pageSize": { "type": "integer", "minimum": 1 },
-        "maxLimit": { "type": "integer", "minimum": 1 },
-        "maxBodyBytes": { "type": "integer", "minimum": 1 }
+        "pageSize": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxLimit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxBodyBytes": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
-
     "schema": {
       "type": "object",
       "description": "The collections and their columns. The columns are the promise the platform makes about the rows.",
-      "propertyNames": { "$ref": "#/$defs/collectionName" },
+      "propertyNames": {
+        "$ref": "#/$defs/collectionName"
+      },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["columns"],
+        "required": [
+          "columns"
+        ],
         "properties": {
           "columns": {
             "type": "object",
             "minProperties": 1,
             "propertyNames": {
               "allOf": [
-                { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
-                { "not": { "enum": ["id", "createdAt", "updatedAt"] } }
+                {
+                  "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$"
+                },
+                {
+                  "not": {
+                    "enum": [
+                      "id",
+                      "createdAt",
+                      "updatedAt"
+                    ]
+                  }
+                }
               ]
             },
-            "additionalProperties": { "$ref": "#/$defs/column" }
+            "additionalProperties": {
+              "$ref": "#/$defs/column"
+            }
           }
         }
       }
     },
-
     "collectionName": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,62}$",
-      "not": { "enum": ["auth", "storage", "health"] }
+      "not": {
+        "enum": [
+          "auth",
+          "storage",
+          "health"
+        ]
+      }
     },
-
     "column": {
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "additionalProperties": false,
       "properties": {
         "type": {
           "enum": [
-            "integer", "int", "bigint",
-            "real", "number", "float", "double", "numeric", "decimal",
-            "text", "string", "varchar", "char",
-            "boolean", "bool",
-            "datetime", "timestamp", "date",
-            "json", "jsonb"
+            "integer",
+            "int",
+            "bigint",
+            "real",
+            "number",
+            "float",
+            "double",
+            "numeric",
+            "decimal",
+            "text",
+            "string",
+            "varchar",
+            "char",
+            "boolean",
+            "bool",
+            "datetime",
+            "timestamp",
+            "date",
+            "json",
+            "jsonb"
           ],
           "description": "One of six kinds. The alias is accepted on the way in; the canonical name is what the platform writes back."
         },
-        "primary": { "type": "boolean" },
-        "autoIncrement": { "type": "boolean" },
-        "notNull": { "type": "boolean" },
-        "unique": { "type": "boolean" },
+        "primary": {
+          "type": "boolean"
+        },
+        "autoIncrement": {
+          "type": "boolean"
+        },
+        "notNull": {
+          "type": "boolean"
+        },
+        "unique": {
+          "type": "boolean"
+        },
         "default": {}
       },
       "allOf": [
         {
-          "if": { "properties": { "autoIncrement": { "const": true } }, "required": ["autoIncrement"] },
+          "if": {
+            "properties": {
+              "autoIncrement": {
+                "const": true
+              }
+            },
+            "required": [
+              "autoIncrement"
+            ]
+          },
           "then": {
             "properties": {
-              "primary": { "const": true },
-              "type": { "enum": ["integer", "int", "bigint"] }
+              "primary": {
+                "const": true
+              },
+              "type": {
+                "enum": [
+                  "integer",
+                  "int",
+                  "bigint"
+                ]
+              }
             },
-            "required": ["primary"]
+            "required": [
+              "primary"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "integer",
+                  "int",
+                  "bigint"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "real",
+                  "number",
+                  "float",
+                  "double",
+                  "numeric",
+                  "decimal"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "text",
+                  "string",
+                  "varchar",
+                  "char"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "boolean",
+                  "bool"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "datetime",
+                  "timestamp",
+                  "date"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string"
+              }
+            }
           }
         }
       ]
     },
-
     "data": {
       "type": "object",
       "description": "The rows to create when the app is made. A document is a recipe, not a copy: applying it adds, and never removes.",
-      "propertyNames": { "$ref": "#/$defs/collectionName" },
-      "additionalProperties": { "type": "array", "items": { "type": "object" } }
+      "propertyNames": {
+        "$ref": "#/$defs/collectionName"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      }
     }
   }
 }
