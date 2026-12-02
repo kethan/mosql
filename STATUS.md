@@ -828,6 +828,28 @@ full edition only, and they are what the full edition grew by.
 
 ## 5. Pending work
 
+### The seams, and what is behind them
+
+Four traits in this repository say "the host decides how the bytes
+travel". They are the shape every optional provider would plug into, and
+it is worth being exact about what is behind each one — because a config
+field and a working implementation are very different things.
+
+| seam | trait | what is behind it today |
+| --- | --- | --- |
+| the outbound call | `nanobase::httpclient::HttpClient` | `PlainHttpClient` (`http://` only) and `CurlHttpClient` (both, through the system `curl`) |
+| the serverless database | `mosql_core::driver::Transport` | `CurlTransport` and `HostTransport` — five providers implemented over them: Turso, Neon, PlanetScale, TiDB, D1 |
+| the object store | `uflite::storage::S3Client` | **nothing.** `NoS3Client` refuses. Local disk is implemented in full; SigV4 and TLS are explicitly *not* in this crate |
+| the mail | `better_auth_core::auth::Mailer` | `ConsoleMailer` (stderr) and `MemoryMailer` (a `Vec`, for tests) |
+| the Worker's I/O | `worker::bus::Bus` | D1, KV and R2, all three optional, all three through one question-in-flight bus |
+
+Two more shapes are here without anything behind them, and they are
+listed below with the rest of the pending work: `config.auth.redis`
+(a `{ enabled, url }` field and no client) and the `Event` enum that
+fires in the process but is sent nowhere.
+
+### The rest
+
 | item | state | why |
 | --- | --- | --- |
 | **A clone's own signing secret** | **open** | The clone's document is the source's document, so the clone keeps the source's signing secret, its provider credentials and its storage keys — and a session token for the source works on the clone. The database token *is* treated differently (a clone that does not share the database does not inherit it). Whether a clone that does not share the source's database should get a secret of its own is a question about what a clone is for; it is not answered here, and nothing about it is silent: `STATUS.md` says what happens today. |
@@ -843,6 +865,12 @@ full edition only, and they are what the full edition grew by.
 | A `reqwest`-backed HTTP client in `better-auth-core` | reserved | It is the one dependency that needs a registry; the feature exists and is off. |
 | A `ureq`-backed transport in `mosql-core` | reserved | The same reason. The `transport-curl` transport covers the same ground without a registry dependency of its own, and `transport-worker` covers a Worker. |
 | A `LICENSE` file at the repository root | missing | `license = "ISC"` matches `package.json`, and `include = ["LICENSE*"]` is already in place for it. |
+| **A Redis session cache** | **open** | `config.auth.redis` is a `{ enabled, url }` field and nothing else: there is no client, no RESP encoder and no cache behind it. The only cache in the tree is `worker/src/cache.rs`, over Cloudflare KV, and it is Worker-only. A shared session cache for more than one process is the thing this is for. |
+| **The object store, reachable** | **open** | `config.storage.s3` is validated (endpoint, bucket) and then never used: no route reaches the storage service, and no `S3Client` is implemented anywhere. The trait is there — four calls — and the local implementation is complete, including presigned uploads and downloads. What is missing is a client and a route. |
+| **A mail that leaves the process** | **open** | `Mailer` has two implementations and both stay inside it: stderr, and a `Vec` in a test. Nothing sends over SMTP and nothing calls an email API. |
+| **Scheduled jobs and cron** | **open** | `Event` (`Created`, `Updated`, `Patched`, `Removed`) fires in the process, and there is no queue, no worker, no retry and no scheduler. `STATUS.md` says it plainly: *nothing happens without a request*. |
+| **Webhooks on a change** | **open** | The events fire and are not sent anywhere. The `hmac` and `sha2` primitives a signed webhook needs are already here — for the API keys — so the signing half is not the work; the dispatch and the retry policy are. |
+| **Real-time** | **open** | No SSE and no WebSocket: `websocket`, `EventStream` and `text/event-stream` appear nowhere in the tree. `worker/src/bus.rs` is the shape one would take — the engine asks, the host answers — but it is deliberately one question at a time, and a streaming response wants a different primitive. |
 | The crate names on crates.io | **partly taken** | The index was checked: `mosql`, `uflite`, `schemaless`, `nanobase` and `mosql-core` are free, but **`better-auth-core` and `worker` are already published by other people** — `better-auth-core` is at 1.0.0-alpha.5 and `worker` at 0.9.0. Publishing under those names needs a rename or a different scope first; `mosql-worker` and `mosql-auth` are both free. |
 
 ---
