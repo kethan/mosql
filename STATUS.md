@@ -891,3 +891,18 @@ fires in the process but is sent nowhere.
 CI gives each stage its own step, so a red X says which stage broke. The
 packaging is its own job (`packaged`), because it is the one check that
 has to pass for every crate at once.
+
+### The provider audit
+
+A directory of fifty-odd providers across eight pillars — databases, KV,
+object storage, email, identity, real-time, jobs and webhooks — was
+checked against this tree, row by row. The result is in
+[`docs/provider-audit.md`](docs/provider-audit.md), and what the cheapest
+useful subset of it would be is in
+[`docs/provider-brainstorm.md`](docs/provider-brainstorm.md).
+
+The short version: the fifty providers are **five protocols wearing fifty
+URL formats**, and four of the five are HTTP. The tree already has the
+HTTP seam. The one missing primitive is not a provider — it is **SigV4**,
+a signing function that the eight S3-compatible stores share and that
+the `hmac` and `sha2` already in this tree can do.
