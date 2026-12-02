@@ -52,8 +52,133 @@ pub struct Rule {
     pub id: String,
     pub name: Option<String>,
     pub permissions: Vec<String>,
+    /// The row the rule is about, before the change.
     pub check: Option<Value>,
+    /// The row the rule allows to become. Judged after the change.
+    pub result: Option<Value>,
+    /// The fields the rule says something about.
+    pub fields: Option<Value>,
     pub effect: Effect,
+}
+
+/// Which way a field is being used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// The field is being read.
+    Read,
+    /// The field is being written.
+    Write,
+}
+
+/// Who may read or write a field.
+///
+/// The order is the strictness: `Never` is the strictest and `Everyone`
+/// the most open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FieldAccess {
+    /// Nobody.
+    Never,
+    /// The platform's owner.
+    Owner,
+    /// The owner, or a credential with the admin scope.
+    Admin,
+    /// Anybody but the owner and an admin.
+    User,
+    /// Anybody, including a caller with no credential.
+    Everyone,
+}
+
+impl FieldAccess {
+    /// The word a document writes for this access.
+    pub fn word(self) -> &'static str {
+        match self {
+            FieldAccess::Never => "never",
+            FieldAccess::Owner => "owner",
+            FieldAccess::Admin => "admin",
+            FieldAccess::User => "user",
+            FieldAccess::Everyone => "everyone",
+        }
+    }
+
+    /// The access a word stands for.
+    pub fn from_word(word: &str) -> Option<FieldAccess> {
+        match word {
+            "never" => Some(FieldAccess::Never),
+            "owner" => Some(FieldAccess::Owner),
+            "admin" => Some(FieldAccess::Admin),
+            "user" => Some(FieldAccess::User),
+            "everyone" => Some(FieldAccess::Everyone),
+            _ => None,
+        }
+    }
+
+    /// Whether a caller in this role may use the field.
+    pub fn allows_role(self, role: &str) -> bool {
+        match self {
+            FieldAccess::Never => false,
+            FieldAccess::Owner => role == "owner",
+            FieldAccess::Admin => role == "owner" || role == "admin",
+            FieldAccess::User => role != "owner" && role != "admin",
+            FieldAccess::Everyone => true,
+        }
+    }
+}
+
+/// What the rules say about one field, in one direction.
+#[derive(Debug, Clone, PartialEq)]
+enum FieldRule {
+    /// A word: everybody named by it may use the field.
+    Role(FieldAccess),
+    /// A check: the field may be used when the check accepts the row.
+    Check(Value),
+}
+
+/// The rules about one field, gathered from the rules that matched.
+#[derive(Debug, Clone, Default)]
+struct FieldDecision {
+    /// Somebody said `never`.
+    never: bool,
+    /// The strictest role anybody asked for.
+    role: Option<FieldAccess>,
+    /// Every check anybody asked for; all of them must accept the row.
+    checks: Vec<Value>,
+    /// A rule with `effect: deny` said something: its rule is absolute.
+    absolute: bool,
+}
+
+impl FieldDecision {
+    fn add(&mut self, rule: &FieldRule) {
+        match rule {
+            FieldRule::Role(access) => {
+                if *access == FieldAccess::Never {
+                    self.never = true;
+                }
+                self.role = Some(match self.role {
+                    Some(current) => current.min(*access),
+                    None => *access,
+                });
+            }
+            FieldRule::Check(check) => self.checks.push(check.clone()),
+        }
+    }
+
+    /// Whether the caller may use the field.
+    fn allows(&self, role: &str, context: &Value) -> Result<bool> {
+        if self.never {
+            return Ok(false);
+        }
+        if let Some(access) = self.role {
+            if !access.allows_role(role) {
+                return Ok(false);
+            }
+        }
+        for check in &self.checks {
+            if !matcher::filter(check, Some(context))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// A validated policy.
@@ -177,6 +302,149 @@ impl Acl {
             Decision::DefaultDeny
         })
     }
+
+    /// The decision for a write.
+    ///
+    /// A rule's `check` is judged against the row **before** the change
+    /// and its `result` against the row **after** it: a rule with a
+    /// check but no result says "you may touch these rows", and a rule
+    /// with a result says "…and the row may only become this".
+    ///
+    /// Every matching rule's result must accept the row after the
+    /// change. A rule that applies and says the row may only become
+    /// something else is a rule the caller has broken, whatever the
+    /// other rules allow.
+    ///
+    /// A read is judged by [`Acl::decide`] and not by this: a `result`
+    /// says what a row may *become*, and a row that is not being changed
+    /// is not becoming anything.
+    pub fn decide_write(
+        &self,
+        before: &Value,
+        after: &Value,
+        permission: &str,
+    ) -> Result<Decision> {
+        if !self.enabled {
+            return Ok(Decision::Allow);
+        }
+        if !is_permission(permission) {
+            return Ok(Decision::DefaultDeny);
+        }
+        let mut allowed = false;
+        for rule in &self.rules {
+            if !rule
+                .permissions
+                .iter()
+                .any(|p| matches_permission(p, permission))
+            {
+                continue;
+            }
+            let matched = match &rule.check {
+                None => true,
+                Some(check) => matcher::filter(check, Some(before))?,
+            };
+            if !matched {
+                continue;
+            }
+            if rule.effect == Effect::Deny {
+                return Ok(Decision::Deny);
+            }
+            allowed = true;
+            if let Some(result) = &rule.result {
+                if !matcher::filter(result, Some(after))? {
+                    return Ok(Decision::DefaultDeny);
+                }
+            }
+        }
+        Ok(if allowed {
+            Decision::Allow
+        } else {
+            Decision::DefaultDeny
+        })
+    }
+
+    /// Whether the caller may read or write a field of the row.
+    ///
+    /// `permission` says who is asking — its first segment is the
+    /// caller's role — and `context` is the row the field is in. The
+    /// rules that apply to the row are the rules that match the
+    /// permission and whose check accepts the row.
+    ///
+    /// The rules compose: the strictest wins, and every check anybody
+    /// asked for must accept the row. A rule with `effect: "deny"` is
+    /// absolute — its own field rule decides, whatever any other rule
+    /// grants.
+    pub fn may_use_field(
+        &self,
+        context: &Value,
+        permission: &str,
+        field: &str,
+        direction: Direction,
+    ) -> Result<bool> {
+        if !self.enabled {
+            return Ok(true);
+        }
+        let role = permission.split(':').next().unwrap_or("");
+        let mut allowed = FieldDecision::default();
+        let mut denied: Option<FieldDecision> = None;
+        for rule in &self.rules {
+            if !rule
+                .permissions
+                .iter()
+                .any(|p| matches_permission(p, permission))
+            {
+                continue;
+            }
+            let matched = match &rule.check {
+                None => true,
+                Some(check) => matcher::filter(check, Some(context))?,
+            };
+            if !matched {
+                continue;
+            }
+            let Some(fields) = &rule.fields else { continue };
+            let Some(entry) = fields.as_object().and_then(|o| o.get(field)) else {
+                continue;
+            };
+            let Some(field_rule) = field_rule_for(entry, direction) else {
+                continue;
+            };
+            if rule.effect == Effect::Deny {
+                let decision = denied.get_or_insert_with(FieldDecision::default);
+                decision.absolute = true;
+                decision.add(&field_rule);
+                continue;
+            }
+            allowed.add(&field_rule);
+        }
+        // A deny rule's field rule is absolute: it decides on its own.
+        if let Some(decision) = &denied {
+            return decision.allows(role, context);
+        }
+        allowed.allows(role, context)
+    }
+}
+
+/// The rule about one field, in one direction.
+///
+/// `None` when the rule says nothing about that direction — a rule
+/// with only a `write` says nothing about reading.
+fn field_rule_for(entry: &Value, direction: Direction) -> Option<FieldRule> {
+    match entry {
+        Value::Str(word) => FieldAccess::from_word(word).map(FieldRule::Role),
+        Value::Object(o) => {
+            let key = match direction {
+                Direction::Read => "read",
+                Direction::Write => "write",
+            };
+            match o.get(key)? {
+                Value::Str(word) => FieldAccess::from_word(word).map(FieldRule::Role),
+                Value::Object(check) => Some(FieldRule::Check(Value::Object(check.clone()))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn validate_rule(rule: &Value) -> Result<Rule> {
@@ -225,6 +493,24 @@ fn validate_rule(rule: &Value) -> Result<Rule> {
         Some(c) if c.is_object() => Some(c.clone()),
         Some(_) => return Err(Error::bad_request("ACL rule check must be an object")),
     };
+    // `result` is the same shape as `check`, and is judged against the
+    // row after the change.
+    let result = match ro.get("result") {
+        None => None,
+        Some(c) if c.is_object() => Some(c.clone()),
+        Some(_) => return Err(Error::bad_request("ACL rule result must be an object")),
+    };
+    // `fields` says who may read and who may write each field.
+    let fields = match ro.get("fields") {
+        None => None,
+        Some(f) if f.is_object() => {
+            for (name, rule) in f.as_object().expect("an object").iter() {
+                validate_field_rule(name, rule)?;
+            }
+            Some(f.clone())
+        }
+        Some(_) => return Err(Error::bad_request("ACL rule fields must be an object")),
+    };
     // Absent means `allow`, so uflite's own policies mean what they always did.
     let effect = match ro.get("effect") {
         None => Effect::Allow,
@@ -241,8 +527,65 @@ fn validate_rule(rule: &Value) -> Result<Rule> {
         name,
         permissions: perms,
         check,
+        result,
+        fields,
         effect,
     })
+}
+
+/// Check one field's rule.
+///
+/// A field's rule is either a word — everybody, user, admin, owner,
+/// never — or an object with `read` and `write`, each of them a word or
+/// a check. A rule that says nothing is refused: a field that says
+/// nothing about who may read it is a field everybody may read, and
+/// that is not what anybody means to write.
+fn validate_field_rule(name: &str, rule: &Value) -> Result<()> {
+    match rule {
+        Value::Str(word) => {
+            if FieldAccess::from_word(word).is_none() {
+                return Err(Error::bad_request(&format!(
+                    "Unknown ACL field role: {word}"
+                )));
+            }
+            Ok(())
+        }
+        Value::Object(o) => {
+            if o.is_empty() {
+                return Err(Error::bad_request(&format!(
+                    "ACL field {name} says nothing: it needs read or write"
+                )));
+            }
+            for (key, value) in o.iter() {
+                match key.as_str() {
+                    "read" | "write" => match value {
+                        Value::Str(word) => {
+                            if FieldAccess::from_word(word).is_none() {
+                                return Err(Error::bad_request(&format!(
+                                    "Unknown ACL field role: {word}"
+                                )));
+                            }
+                        }
+                        Value::Object(_) => {}
+                        _ => {
+                            return Err(Error::bad_request(&format!(
+                                "ACL field {name} {key} must be a role or a check"
+                            )))
+                        }
+                    },
+                    other => {
+                        return Err(Error::bad_request(&format!(
+                            "Unknown ACL field key: {other}"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::bad_request(&format!(
+            "ACL field {name} must be a role or an object"
+        ))),
+    }
 }
 
 impl Rule {
@@ -260,6 +603,12 @@ impl Rule {
         );
         if let Some(c) = &self.check {
             o.set("check", c.clone());
+        }
+        if let Some(r) = &self.result {
+            o.set("result", r.clone());
+        }
+        if let Some(f) = &self.fields {
+            o.set("fields", f.clone());
         }
         if self.effect == Effect::Deny {
             o.set("effect", Value::str("deny"));

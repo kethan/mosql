@@ -5,7 +5,7 @@ mod common;
 
 use common::{expect_err, json};
 use mosql::Value;
-use uflite::acl::{is_permission, matches_permission, Acl, Decision, Effect};
+use uflite::acl::{is_permission, matches_permission, Acl, Decision, Direction, Effect};
 
 /// `acl(rules)` — an enabled policy with these rules.
 fn acl(rules: &str) -> Acl {
@@ -563,6 +563,8 @@ fn typed_construction_matches_json_construction() {
             name: None,
             permissions: vec!["admin:users:delete".into()],
             check: Some(json(r#"{"user.role": "admin"}"#)),
+            result: None,
+            fields: None,
             effect: uflite::acl::Effect::Allow,
         }],
     )
@@ -588,6 +590,8 @@ fn typed_construction_matches_json_construction() {
             name: None,
             permissions: vec![],
             check: None,
+            result: None,
+            fields: None,
             effect: uflite::acl::Effect::Allow,
         }]
     )
@@ -678,6 +682,89 @@ fn deny_round_trips_through_json() {
         acl.rules()[0].to_value().get("effect"),
         Some(&json("\"deny\""))
     );
+}
+
+/// A rule's `result` is judged against the row after the change, and
+/// only there: a read is judged by the check alone.
+#[test]
+fn a_result_is_judged_on_the_row_after_the_change() {
+    let acl = acl(r#"[
+        {"id":"a","permissions":["user:posts:*"],"result":{"done":true}}
+    ]"#);
+    let before = json(r#"{"id":"p1","done":false}"#);
+    let after = json(r#"{"id":"p1","done":true}"#);
+    // The write that keeps the promise is allowed.
+    assert!(acl
+        .decide_write(&before, &after, "user:posts:update")
+        .unwrap()
+        .is_allowed());
+    // The write that breaks it is not.
+    assert!(!acl
+        .decide_write(&before, &before, "user:posts:update")
+        .unwrap()
+        .is_allowed());
+    // A read is judged by the check alone: a `result` says what a row
+    // may *become*, and a row that is not changing is not becoming
+    // anything.
+    assert!(acl.can(&before, "user:posts:list").unwrap());
+}
+
+/// A rule with `effect: "deny"` is absolute about a field: its own
+/// field rule decides, whatever another rule grants.
+#[test]
+fn a_deny_rule_is_absolute_about_a_field() {
+    let acl = acl(r#"[
+        {"id":"open","permissions":["user:posts:list"],"fields":{"secret":"everyone"}},
+        {"id":"closed","permissions":["user:posts:list"],"effect":"deny","fields":{"secret":"never"}}
+    ]"#);
+    let row = json(r#"{"id":"p1","secret":"hidden"}"#);
+    // The deny rule denies the operation itself...
+    assert!(!acl.can(&row, "user:posts:list").unwrap());
+    // ... and its field rule is absolute.
+    assert!(!acl
+        .may_use_field(&row, "user:posts:list", "secret", Direction::Read)
+        .unwrap());
+}
+
+/// The strictest rule about a field wins.
+#[test]
+fn the_strictest_rule_about_a_field_wins() {
+    let acl = acl(r#"[
+        {"id":"open","permissions":["user:posts:list"],"fields":{"secret":"everyone"}},
+        {"id":"closed","permissions":["user:posts:list"],"fields":{"secret":"never"}}
+    ]"#);
+    let row = json(r#"{"id":"p1","secret":"hidden"}"#);
+    assert!(!acl
+        .may_use_field(&row, "user:posts:list", "secret", Direction::Read)
+        .unwrap());
+    assert!(acl
+        .may_use_field(&row, "user:posts:list", "title", Direction::Read)
+        .unwrap());
+}
+
+/// A field no rule mentions is not restricted.
+#[test]
+fn a_field_no_rule_mentions_is_free() {
+    let acl = acl(r#"[
+        {"id":"a","permissions":["user:posts:list"],"fields":{"secret":"never"}}
+    ]"#);
+    let row = json(r#"{"id":"p1","secret":"hidden"}"#);
+    assert!(acl
+        .may_use_field(&row, "user:posts:list", "title", Direction::Read)
+        .unwrap());
+}
+
+/// A rule with `fields` is understood: the keys are the ones it knows.
+#[test]
+fn a_field_rule_that_says_nothing_is_refused() {
+    assert!(Acl::new(&json(
+        r#"{"enabled":true,"rules":[{"id":"a","permissions":["user:posts:list"],"fields":{"secret":{}}}]}"#
+    ))
+    .is_err());
+    assert!(Acl::new(&json(
+        r#"{"enabled":true,"rules":[{"id":"a","permissions":["user:posts:list"],"fields":{"secret":"nobody"}}]}"#
+    ))
+    .is_err());
 }
 
 #[test]

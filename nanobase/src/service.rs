@@ -24,7 +24,7 @@ use mosql::{Object, Value};
 use uflite::db::block_on;
 use uflite::error::{Error, Result};
 
-use crate::acl::{Acl, Caller, Policy};
+use crate::acl::{Acl, Caller, Direction, Policy};
 use crate::clone::{CloneRequest, CloneSummary};
 use crate::config::AppDoc;
 use crate::db::AppDb;
@@ -782,6 +782,56 @@ impl Service {
         Ok(value)
     }
 
+    /// Leave out the fields the caller may not read.
+    ///
+    /// A field a rule closes is not in the answer: the caller does not
+    /// learn that the field is there, and does not learn what is in it.
+    fn hide_fields(
+        &self,
+        acl: Option<&Acl>,
+        caller: &Caller,
+        collection: &str,
+        method: &str,
+        row: Value,
+    ) -> Value {
+        let Some(object) = row.as_object() else {
+            return row;
+        };
+        let mut out = Object::new();
+        for (name, value) in object.iter() {
+            if Policy::may_use_field(acl, caller, collection, method, &row, name, Direction::Read) {
+                out.set(name.clone(), value.clone());
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// Refuse a write to a field the caller may not write.
+    ///
+    /// The refusal names the field, so that the caller knows which one
+    /// of the fields it sent is the one it may not set.
+    fn check_fields_writable(
+        &self,
+        acl: Option<&Acl>,
+        caller: &Caller,
+        collection: &str,
+        method: &str,
+        row: &Value,
+    ) -> Result<()> {
+        let Some(object) = row.as_object() else {
+            return Ok(());
+        };
+        for name in object.keys() {
+            if !Policy::may_use_field(acl, caller, collection, method, row, name, Direction::Write)
+            {
+                return Err(Error::bad_request(format!(
+                    "the app's rules do not allow the field {name:?} to be written"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Check a row against the columns the app declares.
     ///
     /// The row being written: the whole row for an insert, the fields
@@ -1066,7 +1116,11 @@ impl Service {
         let rows = self.db(app)?.find(collection, query, None, None)?;
         let allowed = Policy::filter(Some(&acl), caller, collection, "list", rows);
         let offset = offset.unwrap_or(0) as usize;
-        let mut page: Vec<Value> = allowed.into_iter().skip(offset).collect();
+        let mut page: Vec<Value> = allowed
+            .into_iter()
+            .map(|row| self.hide_fields(Some(&acl), caller, collection, "list", row))
+            .skip(offset)
+            .collect();
         if let Some(limit) = limit {
             page.truncate(limit as usize);
         }
@@ -1091,7 +1145,10 @@ impl Service {
         };
         let matching = self.db(app)?.find(collection, &id_filter(id), None, None)?;
         let allowed = Policy::filter(Some(&acl), caller, collection, "view", matching);
-        Ok(allowed.into_iter().next())
+        Ok(allowed
+            .into_iter()
+            .next()
+            .map(|row| self.hide_fields(Some(&acl), caller, collection, "view", row)))
     }
 
     /// One row, by its id.
@@ -1129,11 +1186,12 @@ impl Service {
         row: &Value,
     ) -> Result<Value> {
         if let Some(acl) = self.policy_for(app, caller)? {
-            if !Policy::allows(Some(&acl), caller, collection, "create", row) {
+            if !Policy::allows_write(Some(&acl), caller, collection, "create", row, row) {
                 return Err(Error::forbidden(
                     "the app's rules do not allow this row to be created",
                 ));
             }
+            self.check_fields_writable(Some(&acl), caller, collection, "create", row)?;
         }
         self.insert_row(app, collection, row)
     }
@@ -1167,6 +1225,16 @@ impl Service {
             .get("id")
             .cloned()
             .ok_or_else(|| Error::internal("a row needs an id"))?;
+        // The row as it will be: the stored row with the changes merged
+        // into it. A rule's `result` is judged against this.
+        let mut after = row.clone();
+        merge(&mut after, changes);
+        if !Policy::allows_write(Some(&acl), caller, collection, "update", row, &after) {
+            return Err(Error::forbidden(
+                "the app's rules do not allow this row to become that",
+            ));
+        }
+        self.check_fields_writable(Some(&acl), caller, collection, "update", changes)?;
         let mut filter = Object::new();
         filter.set("id", id);
         self.update_row(app, collection, &Value::Object(filter), changes)

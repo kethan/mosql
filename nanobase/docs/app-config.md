@@ -15,17 +15,18 @@ everything that is not allowed is refused with a message that says why.
 - ◐ — this specification says what it will be. The platform does not do it
   yet, and a document that uses it is refused or ignored until it does.
 
-**The gaps, in one place.** ◐ A document written to this specification
-today is accepted, but four things in it are not yet true:
+**The gaps, in one place.** A document written to this specification
+today is accepted, and these are the things in it that the platform does
+not yet do:
 
 | # | what | what happens today |
 |---|---|---|
 | 1 | ~~an unknown key is an error~~ ✅ | it is refused, with its path — see §1 |
 | 2 | ~~a rule's keys are checked~~ ✅ | they are refused, with their path — see §6 |
-| 3 | a `result` is judged on the row after the change | only the row before it is judged — see §6.3 |
-| 4 | `fields` limits what may be read and written | there are no field rules — see §6.4 |
-| 5 | the columns are enforced | they are checked only against the `data` block — see §5.3 |
-| 6 | the `data` block is written | it is counted and reported — see §7 |
+| 3 | ~~a `result` is judged on the row after the change~~ ✅ | it is refused with `403` — see §6.3 |
+| 4 | ~~`fields` limits what may be read and written~~ ✅ | a closed field is left out; a closed write is refused — see §6.4 |
+| 5 | ~~the columns are enforced~~ ✅ | a row that does not fit is refused with `400` — see §5.3 |
+| 6 | ~~the `data` block is written~~ ✅ | the rows go in when the app is made — see §7 |
 
 Everything else in this document is true of the platform as it stands.
 The gaps are in the order they will be closed.
@@ -189,10 +190,11 @@ model should be.
 | `type` | `local` \| `remote` | `local` — the app's own machine holds it. `remote` — the rows are in a hosted service |
 | `description` | string | ✅ what the app is for. Shown in a list of apps, and useful to whoever writes the front end |
 
-> ◐ **`description` is not stored today.** The platform keeps the name and
-> the kind, and drops the rest of the `app` block. It is here because a
-> document that describes itself is worth more to the person reading it
-> than one that does not, and the field costs nothing.
+> ✅ **`description` is stored.** The platform keeps the name, the kind
+> and the description, and shows the description in a list of apps. It is
+> here because a document that describes itself is worth more to the
+> person reading it than one that does not, and the field costs
+> nothing.
 
 **The name is the slug.** ✅ It is matched case-insensitively, and it is
 what the platform stores. ◐ A name that is not
@@ -454,17 +456,25 @@ be one of the reserved names in §9.
 The alias is accepted on the way in; the canonical name is what the
 platform writes back.
 
-**The columns are a promise the platform keeps.** ◐ Today the platform
-stores a row as a document, and the columns are checked only against the
-`data` block of the document itself — the type of a value, and whether a
-`notNull` column without a default is missing. **Nothing is checked when
-a client writes a row through the API.** `unique` is not checked at all,
-not even in the `data` block.
+**The columns are a promise the platform keeps.** ✅ The platform stores a
+row as a document, and the columns are checked on the way in: the type of
+a value, and whether a `notNull` column without a default is missing. A
+row that does not fit is refused with `400`, and the refusal names the
+field:
 
-So today a document may say `{"type": "integer", "unique": true}` and the
-platform will happily store two rows with the same value. The platform
-will enforce them: the type on the way in, `notNull` on the way in, and
-`unique` as a constraint the database holds.
+```
+todos.count: 3 does not fit a integer column
+```
+
+The check is made in the service, so it is made whoever writes the row —
+through the API, through the CLI, or through the `data` block of a
+document. A collection the app does not declare is not checked: the
+platform does not know what its rows may hold.
+
+> ◐ **`unique` is not checked at all.** A document may say
+> `{"type": "integer", "unique": true}` and the platform will happily
+> store two rows with the same value. The platform will hold it as a
+> constraint the database holds.
 
 ---
 
@@ -483,8 +493,8 @@ quietly allows more than it looks like it allows.
 | `name` | no | what the rule is for, in words. Shown to whoever reads the app |
 | `permissions` | yes | what the rule is about. At least one |
 | `check` | no | the row **as it is** — which rows this caller may touch |
-| `result` | no | ◐ the row **as it will be** — what the caller may make of it |
-| `fields` | no | ◐ which fields of the row the caller may read and write |
+| `result` | no | ✅ the row **as it will be** — what the caller may make of it |
+| `fields` | no | ✅ which fields of the row the caller may read and write |
 | `effect` | no | `allow` (the default) or `deny` |
 
 > ✅ **The rule's keys are checked.** `uflite`, the evaluator, refuses
@@ -561,7 +571,7 @@ it is judged.
 > there is no way to write a rule that says "the row must belong to this
 > app".
 
-### 6.3 `result` — the row as it will be ◐
+### 6.3 `result` — the row as it will be ✅
 
 `result` is the same shape as `check`, and is judged against the row
 **after** the change:
@@ -579,7 +589,7 @@ rows". A rule with a `result` says "…and the row may only become this".
 > it to done" is a `result`. Asking one check about both images would also
 > forbid repairing a row whose owner is wrong.
 
-**When each is judged.** ◐
+**When each is judged.** ✅
 
 | operation | `check` is judged against | `result` is judged against |
 |---|---|---|
@@ -592,13 +602,17 @@ The post-image for an update is the row as it will be: the stored row
 merged with the changes. A `PATCH` that sets `owner` to somebody else is
 judged on the row with the new owner in it.
 
-> ◐ **Today an update is judged only on the row before it.** A rule's
-> `check` is read against the existing row, and the merged row is never
-> looked at. That is why a `result` is needed: without a post-image, a
-> caller may set any field to any value, including one the rule meant to
-> protect. The platform will judge the merged row.
+> ✅ **The platform judges the merged row.** A rule's `check` is read
+> against the row before the change and its `result` against the row
+> after it — the stored row with the changes merged into it. A `PATCH`
+> that sets `owner` to somebody else is judged on the row with the new
+> owner in it, and a write that breaks a `result` is refused with `403`.
+>
+> A read is judged by the `check` alone: a `result` says what a row may
+> *become*, and a row that is not being changed is not becoming
+> anything.
 
-### 6.4 `fields` — which fields ◐ ✅
+### 6.4 `fields` — which fields ✅
 
 ```json
 "fields": {
@@ -628,18 +642,29 @@ A field's rule may also be a **check**, in the same shape as `check`:
 → anybody who may see the row may see it, but only your own email is
 visible to you.
 
-**The fields the platform keeps for itself.** ◐ A field the caller may not
+**The fields the platform keeps for itself.** ✅ A field the caller may not
 read is left out of the answer. A field the caller may not write is
-refused with `400`. `$select` may only name fields the caller may read.
+refused with `400`, and the refusal names the field:
 
-> ✅ **The shape of a field rule is checked, even though its meaning is
-> not yet enforced.** A field rule that says nothing — `{}` — is
-> refused; a field the platform keeps for itself — `id`, `createdAt`,
-> `updatedAt` — may not be closed by the app; and a word that is not
-> one of the five is refused. What is not yet enforced is what the rule
-> *means*: the field is still readable and writable by everybody.
+```
+the app's rules do not allow the field "cost" to be written
+```
 
-**When several rules speak about one field, the strictest wins.** ◐ This
+A field no rule mentions is not restricted: the rules are about what
+they say, not about everything they do not say.
+
+> ✅ **The shape of a field rule is checked, and so is its meaning.** A
+> field rule that says nothing — `{}` — is refused; a field the platform
+> keeps for itself — `id`, `createdAt`, `updatedAt` — may not be closed
+> by the app; and a word that is not one of the five is refused.
+>
+> **How the rules about one field compose.** The strictest wins: a rule
+> that says a field is `never` beats a rule that says everybody may read
+> it. A rule with `effect: "deny"` is absolute — its own field rule
+> decides, whatever any other rule grants. Every check anybody asked
+> for must accept the row.
+
+**When several rules speak about one field, the strictest wins.** ✅ This
 is the same rule as `effect: "deny"`: a rule that says a field is
 `never` beats a rule that says everybody may read it. A field that no
 rule mentions is not restricted — the rules are about what they say, not
@@ -654,7 +679,7 @@ So the rules compose like this, for one field and one direction:
 and a rule with `effect: "deny"` makes its field rule absolute: the field
 is not readable, or not writable, no matter what any other rule grants.
 
-> ◐ **The built-in defaults are the platform's, not the app's.** The
+> ✅ **The built-in defaults are the platform's, not the app's.** The
 > defaults in §6.7 are applied by the platform to the user record, and an
 > app's own rule about the same field is the *stricter* of the two — the
 > platform never opens a field an app has closed, and an app may close
@@ -745,11 +770,12 @@ the app, its tables, its rules and its rows. Removing a row from the
 document does not remove it from the database — a document only ever
 adds.
 
-> ◐ **Today the rows are not written at all.** The `data` block is
+> ✅ **The rows are written when the app is made.** The `data` block is
 > checked against the `schema` — the types, the `notNull` columns — and
-> then counted, and reported: `nanobase app new` says how many rows the
-> document carries. Nothing is inserted. A document is imported, its
-> rules take effect, and its rows are still to come.
+> then written, collection by collection, into the app's own database.
+> The rows go in before the platform is saved, so that a row the
+> database refuses does not leave an app behind with half its rows: the
+> app is taken away again and the refusal is reported.
 
 ---
 

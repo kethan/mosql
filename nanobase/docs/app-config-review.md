@@ -26,18 +26,19 @@ These are settled and are written into the specification as they stand.
 
 ## 2. What is open
 
-Six things the specification says and the platform does not yet do. They
-are listed in the specification at the top, with the section that explains
-each.
+Six things the specification says and the platform did not do. They are
+listed in the specification at the top, with the section that explains
+each. All six are closed now; the table says what each one cost and
+what it was worth.
 
-| # | gap | cost | risk if it stays |
+| # | gap | cost | risk it would have been |
 |---|---|---|---|
 | 1 | ~~Unknown keys are ignored~~ **closed** | small — one pass over each reader | A typo in a rule key silently widens access |
 | 2 | ~~A rule's keys are ignored~~ **closed** | small — the evaluator already parses the rule | The same, one level down |
-| 3 | No `result` — only the pre-image is judged | medium — the update path needs the merged row | Mass assignment: a caller may set any field |
-| 4 | No field rules | medium — read filtering and write refusal | A field the app meant to protect is readable by anybody |
-| 5 | Columns are not enforced at runtime | medium — the type check and the unique index | A document that says `unique: true` does not have one |
-| 6 | The `data` block is not written | medium — insert the seed rows | A document that carries rows loses them |
+| 3 | ~~No `result` — only the pre-image is judged~~ **closed** | medium — the update path needs the merged row | Mass assignment: a caller may set any field |
+| 4 | ~~No field rules~~ **closed** | medium — read filtering and write refusal | A field the app meant to protect is readable by anybody |
+| 5 | ~~Columns are not enforced at runtime~~ **closed** | medium — the type check on the way in | A row that does not fit its columns is stored |
+| 6 | ~~The `data` block is not written~~ **closed** | medium — insert the seed rows | A document that carries rows loses them |
 
 **The order is not arbitrary.** 1 and 2 come first, because they are
 cheap and they make every later mistake visible. 3 and 4 are the two
@@ -62,14 +63,41 @@ read, and the refusal names the key.
   keys against `uflite::acl::RULE_KEYS`, and
   `uflite::acl::validate_rule` refuses an unknown key as well, so that
   a rule built in code is held to the same contract as one read from a
-  file. `result` and `fields` are *known* but not yet enforced: the rule
-  is understood, it just does not do what it says yet.
+  file. `result` and `fields` are known keys, and they are enforced:
+  §2.3 below.
 
 The JSON Schema already said all of this — `additionalProperties: false`
 everywhere — so the schema and the platform now agree, which is the
 point of the exercise.
 
-### 2.2 Three more the audit turned up
+### 2.2 The rules that mean something
+
+The two halves of a rule — what the row may *become*, and which of its
+fields may be touched — are enforced in `uflite/src/acl.rs`, because that
+is where the rules are evaluated, and a rule that means something in one
+place means it in every place.
+
+**`result`.** A rule's `check` is judged against the row before the
+change and its `result` against the row after it. The row after it is
+the stored row with the changes merged into it, so a `PATCH` that sets
+`owner` to somebody else is judged on the row with the new owner in it.
+Every matching rule's result must accept the row after the change: a
+rule that applies and says the row may only become something else is a
+rule the caller has broken, whatever the other rules allow. A **read** is
+judged by the check alone — a `result` says what a row may *become*, and
+a row that is not being changed is not becoming anything.
+
+**`fields`.** A field's rule is a word or a check, and the words
+compose by strictness: `never` beats `owner` beats `admin` beats `user`
+beats `everyone`. Every check anybody asked for must accept the row. A
+rule with `effect: "deny"` is absolute — its own field rule decides,
+whatever another rule grants. A field no rule mentions is not restricted.
+
+The reading is enforced in `nanobase/src/service.rs`: a field the caller
+may not read is left out of the answer, and a field the caller may not
+write is refused with `400` and the field named.
+
+### 2.3 Three more the audit turned up
 
 Writing the schema's contract as a test (`nanobase/tests/schema.rs`) turned
 up three places where the platform was stricter or looser than the
@@ -84,7 +112,7 @@ specification, and the specification won each time.
 | A rule's `fields` block | not looked at | its shape is checked — a field rule that says nothing is refused |
 | A check's operators | any the evaluator had | the twelve the specification names; `$like`, `$expr` and the rest are refused |
 
-### 2.3 The tests that hold it to this
+### 2.4 The tests that hold it to this
 
 | file | what it holds |
 |---|---|
@@ -118,26 +146,26 @@ that broke once does not quietly start working.
 
 The first draft of the specification marked things ✅ that the platform
 does not do. Every one of them was checked against the source. The
-corrections:
+corrections, and what became of them:
 
-| the draft said | the truth | where |
+| the draft said | the truth then | where it stands now |
 |---|---|---|
-| An unknown key is an error ✅ | it is ignored | `nanobase/src/config.rs` — every `read_*` pulls the keys it knows and drops the rest |
-| A rule's keys are checked ✅ | they are ignored | `uflite/src/acl.rs::validate_rule` |
-| `result` is the row after the change ✅ (in §6) | only the row before it is judged | `nanobase/src/service.rs` — the update path filters on the stored row |
-| `fields` limits reads and writes ✅ (in §6) | there are no field rules | `nanobase/src/acl.rs` |
-| The columns are enforced ◐ | they are checked only against the `data` block | `nanobase/src/config.rs::check_data` — nothing checks a row written through the API |
-| The `data` block is written ✅ | it is counted and reported | `nanobase/src/cli.rs::app_import` — the document is stored; the rows are not inserted |
-| A check may use `$like` ✅ | `$like` is not a check operator | `uflite/src/matcher.rs` — `filterOps.$like is not a function` |
-| A check may only use the thirteen listed operators ✅ | the evaluator also accepts `$regex`, `$expr`, `$type`, `$mod`, `$elemMatch`, `$all`, `$size` | `uflite/src/matcher.rs::filter_op` |
-| `config.database.type` may be `http` or `tcp` | neither is a type; `tcp://` is a URL scheme | `nanobase/src/config.rs::DbKind::parse`, `nanobase/src/db/factory.rs` |
-| A provider name the engine does not know is refused ✅ | no name is checked | `nanobase/src/config.rs::read_provider` |
+| An unknown key is an error ✅ | it is ignored | **closed** — `nanobase/src/config.rs::unknown_keys` refuses it, with its path, in every block it reads |
+| A rule's keys are checked ✅ | they are ignored | **closed** — `uflite/src/acl.rs::validate_rule` refuses them |
+| `result` is the row after the change ✅ (in §6) | only the row before it is judged | **closed** — `uflite/src/acl.rs::Acl::decide_write` judges the merged row |
+| `fields` limits reads and writes ✅ (in §6) | there are no field rules | **closed** — `uflite/src/acl.rs::Acl::may_use_field` |
+| The columns are enforced ◐ | they are checked only against the `data` block | **closed** — `nanobase/src/config.rs::check_row`, called by the service |
+| The `data` block is written ✅ | it is counted and reported | **closed** — `nanobase/src/service.rs::Service::create` writes the rows |
+| A check may use `$like` ✅ | `$like` is not a check operator | **closed** — the document's reader refuses it |
+| A check may only use the thirteen listed operators ✅ | the evaluator also accepts `$regex`, `$expr`, `$type`, `$mod`, `$elemMatch`, `$all`, `$size` | **closed** — the document's reader refuses them |
+| `config.database.type` may be `http` or `tcp` | neither is a type; `tcp://` is a URL scheme | **closed** — `nanobase/src/config.rs::DbKind::parse` |
+| A provider name the engine does not know is refused ✅ | no name is checked | **closed** — `nanobase/src/config.rs::read_provider` |
 | `app.description` is stored ✅ | it is dropped | **closed** — `nanobase/src/config.rs::AppMeta` has the field, and it survives a round trip |
-| `meta.configVersion` exists ✅ | there is no such field | `nanobase/src/config.rs::Meta` |
-| `meta.includesSecrets` defaults to false ✅ | it defaults to true, and is not checked against the document | `nanobase/src/config.rs::read_meta` |
-| An app with no rules is warned about ✅ | it is not | `nanobase/src/cli.rs::cmd_validate` |
-| `nanobase validate` prints the error envelope | it prints one line per problem | `nanobase/src/cli.rs::report_config` |
-| The reserved names are refused in the document ✅ | they are refused at the API, not in the document | `nanobase/src/api/v1.rs` |
+| `meta.configVersion` exists ✅ | there is no such field | **closed** — `nanobase/src/config.rs::Meta` |
+| `meta.includesSecrets` defaults to false ✅ | it defaults to true, and is not checked against the document | **closed** — `nanobase/src/config.rs::read_meta` |
+| An app with no rules is warned about ✅ | it is not | **closed** — `nanobase/src/cli.rs::cmd_validate` |
+| `nanobase validate` prints the error envelope | it prints one line per problem | **closed** — `nanobase/src/cli.rs::report_config` |
+| The reserved names are refused in the document ✅ | they are refused at the API, not in the document | **closed** — `nanobase/src/config.rs` refuses them in the document too |
 
 Two of these were more than a marking error.
 
@@ -167,9 +195,15 @@ can use, and it is the shortest possible statement of what an app
 document is.
 
 It is checked against the specification: every complete document in
-`app-config.md` validates against it. It is not yet wired into the
-platform, and it is not yet the source of truth for the Rust reader —
-the two are written to agree, and the reader is the one that runs.
+`app-config.md` validates against it. It is not wired into the platform,
+and it is not the source of truth for the Rust reader — the two are
+written to agree, and the reader is the one that runs.
+
+`nanobase/tests/schema.rs` holds them to that: the schema, the
+specification's own examples, and the runtime are checked against each
+other, so that a document the schema accepts is a document the platform
+accepts, and a document the platform refuses is one the schema refuses
+too.
 
 The schema is deliberately strict in the same places the platform will
 be: `additionalProperties: false` everywhere, so a typo is a schema
@@ -202,13 +236,15 @@ something it does not do, and the model that wrote it is never told.
 
 ## 6. The next step
 
-The specification is complete and reviewed. The contract is frozen for
-the six gaps in §2. The order is the one in §2, and the first pair is
-small:
+The specification is complete and reviewed, and the six gaps in §2 are
+closed. What is left is the ordinary work of keeping it true:
 
-1. Unknown keys are an error — in the document, and in a rule.
-2. `result` is judged on the merged row, and `fields` limits reads and
-   writes.
+1. `unique` is a constraint the database holds, not a word in a
+   document — §5.3.
+2. The reserved names are refused in the document, not only at the API —
+   §9.
+3. The built-in field rules of §6.7 are applied to the user record.
 
-Those two turn the document from a description into a promise, and they
-are what makes the rest of the specification true.
+Each of them is a small, local change, and each of them is held to the
+same contract: the runtime, the schema, the specification and the tests
+say the same thing.

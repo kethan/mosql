@@ -67,6 +67,7 @@ fn factors() -> Vec<Factor> {
                 "user-scoped",
                 "owner-scoped",
                 "role-scoped",
+                "result-scoped",
                 "with-deny",
             ],
         ),
@@ -276,6 +277,7 @@ fn document_named(row: &[String], tag: &str) -> String {
 /// | `user:todos:*` with a check | do everything to their own row, and nothing to anybody else's |
 /// | `owner:todos:*` | nothing — the rule is for the platform's owner, who is above the rules |
 /// | `admin:todos:*` and `user:todos:*` | do everything to every row |
+/// | the own-row rule with a `result` | do everything to their own row, but only if the row becomes done |
 /// | the own-row rule and a deny on delete | do everything to their own row except delete it |
 fn expected_visibility(acl: &str, mine: bool, method: &str) -> bool {
     match acl {
@@ -284,9 +286,130 @@ fn expected_visibility(acl: &str, mine: bool, method: &str) -> bool {
         "user-scoped" => mine,
         "owner-scoped" => false,
         "role-scoped" => true,
+        "result-scoped" => mine,
         "with-deny" => mine && method != "delete",
         _ => true,
     }
+}
+
+/// Two rows: one that keeps the promise and one that breaks it.
+///
+/// The rows have to fit the columns the app declares, or the refusal
+/// would be about the columns and not about the result. The field the
+/// promise is about is the first column there is; every other column
+/// that must be there gets a value of its own kind.
+fn rows_for(
+    def: &nanobase::config::CollectionDef,
+    result: &mosql::Object,
+) -> Option<(Value, Value)> {
+    use nanobase::config::ColumnType;
+    let (name, column) = def.columns.iter().next()?;
+    // A value the column can hold, and a different one.
+    let (good, bad) = match column.kind {
+        ColumnType::Integer => (Value::Int(1), Value::Int(2)),
+        ColumnType::Real => (Value::Float(1.5), Value::Float(2.5)),
+        ColumnType::Boolean => (Value::Bool(true), Value::Bool(false)),
+        ColumnType::Datetime => (
+            Value::str("2026-01-02T03:04:05Z"),
+            Value::str("2026-01-03T03:04:05Z"),
+        ),
+        ColumnType::Json => (
+            mosql::parse_json(r#"{"a":1}"#).unwrap(),
+            mosql::parse_json(r#"{"a":2}"#).unwrap(),
+        ),
+        ColumnType::Text => (Value::str("kept"), Value::str("broken")),
+    };
+    let mut good_row = mosql::Object::new();
+    let mut bad_row = mosql::Object::new();
+    for (other, other_column) in &def.columns {
+        if other == name {
+            continue;
+        }
+        if other_column.not_null && other_column.default.is_none() {
+            let value = match other_column.kind {
+                ColumnType::Integer => Value::Int(1),
+                ColumnType::Real => Value::Float(1.5),
+                ColumnType::Boolean => Value::Bool(true),
+                ColumnType::Datetime => Value::str("2026-01-02T03:04:05Z"),
+                ColumnType::Json => mosql::parse_json(r#"{"a":1}"#).unwrap(),
+                ColumnType::Text => Value::str("needed"),
+            };
+            good_row.set(other.clone(), value.clone());
+            bad_row.set(other.clone(), value);
+        }
+    }
+    good_row.set(name.clone(), good);
+    bad_row.set(name.clone(), bad);
+    // The promise has to be about the field the row changes, or the two
+    // rows are the same row.
+    let promised = result.get(name).is_some();
+    if !promised {
+        return None;
+    }
+    Some((Value::Object(good_row), Value::Object(bad_row)))
+}
+
+/// A rule's `result` is kept: a write that breaks it is refused, and a
+/// write that keeps it is allowed.
+///
+/// The app is made from the document, a row that breaks the promise is
+/// written, and the platform must refuse it. A row that keeps the
+/// promise is written next, and the platform must allow it.
+fn result_is_kept(doc: &AppDoc) -> Result<(), String> {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let response = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("authorization", &format!("Bearer {token}"))
+            .with_json(doc.to_value()),
+    );
+    if response.status != 201 {
+        return Err(format!(
+            "the app was not created: {}",
+            mosql::to_json(&common::platform::body_of(&response))
+        ));
+    }
+    // The promise the rules make: what the row must become.
+    let Some(result) = doc
+        .config
+        .acl
+        .rules
+        .iter()
+        .find_map(|rule| rule.get("result"))
+        .and_then(|result| result.as_object())
+    else {
+        return Ok(());
+    };
+    // The columns the app declares: the row has to fit them, or the
+    // refusal would be about the columns and not about the result.
+    let Some(def) = doc.schema.get("todos") else {
+        return Ok(());
+    };
+    // A row that keeps the promise, and one that breaks it.
+    let (good, bad) = match rows_for(def, result) {
+        Some(pair) => pair,
+        None => return Ok(()),
+    };
+
+    let refused = api.handle(
+        common::platform::request("POST", "/api/v1/todos", &doc.app.name, &token).with_json(bad),
+    );
+    if refused.status != 403 {
+        return Err(format!(
+            "a write that breaks the result was not refused: {}",
+            mosql::to_json(&common::platform::body_of(&refused))
+        ));
+    }
+    let allowed = api.handle(
+        common::platform::request("POST", "/api/v1/todos", &doc.app.name, &token).with_json(good),
+    );
+    if allowed.status != 201 {
+        return Err(format!(
+            "a write that keeps the result was refused: {}",
+            mosql::to_json(&common::platform::body_of(&allowed))
+        ));
+    }
+    Ok(())
 }
 
 /// A row written through the API comes back as it went in.
@@ -445,6 +568,13 @@ fn rules_for(acl: &str) -> Vec<String> {
         "role-scoped" => vec![
             r#"{"id":"admin","permissions":["admin:todos:*"]}"#.to_string(),
             r#"{"id":"user","permissions":["user:todos:*"]}"#.to_string(),
+        ],
+        // A rule that says what the row may become: the row must be
+        // done. The `result` is judged against the row after the
+        // change, so a write that leaves the row open is refused.
+        "result-scoped" => vec![
+            r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"},"result":{"done":true}}"#
+                .to_string(),
         ],
         _ => vec![
             r#"{"id":"own","permissions":["user:todos:*"],"check":{"owner":"{{user}}"}}"#
@@ -721,6 +851,23 @@ fn properties(factors: &[Factor], row: &[String], tag: &str) -> Result<(), Strin
                     if mine { "their own" } else { "somebody else's" }
                 ));
             }
+        }
+    }
+
+    // -- a rule that says what a row may become is kept
+    //
+    // A rule with a `result` refuses a write that would make the row
+    // something else, and allows one that keeps the promise. The rule
+    // the generator writes says the row must be done.
+    if doc
+        .config
+        .acl
+        .rules
+        .iter()
+        .any(|rule| rule.get("result").is_some())
+    {
+        if let Err(problem) = result_is_kept(&doc) {
+            return Err(format!("{name}: {problem}"));
         }
     }
 

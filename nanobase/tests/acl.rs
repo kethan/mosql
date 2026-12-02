@@ -252,6 +252,168 @@ fn a_rule_refuses_a_write() {
     assert_eq!(response.status, 403, "the rules refused the row");
 }
 
+/// A rule's `result` says what the row may become.
+///
+/// The check is judged against the row before the change and the result
+/// against the row after it, so a write that would make the row
+/// something else is refused — and a write that keeps the promise is
+/// allowed.
+#[test]
+fn a_result_says_what_the_row_may_become() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"close","permissions":["user:todos:update"],"result":{"done":true}}]"#,
+    );
+    let (key_id, key) = make_key(
+        &api,
+        &token,
+        "editor",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+    put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("open")),
+            ("done", Value::Bool(false)),
+            ("owner", Value::str(key_id.clone())),
+        ]),
+    );
+    let rows = body_of(&api.handle(authed("GET", &format!("/api/apps/{app}/db/todos"), &token)));
+    let id = rows
+        .get("items")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .find(|row| row.get("owner").and_then(|v| v.as_str()) == Some(key_id.as_str()))
+        .and_then(|row| row.get("id").and_then(|v| v.as_str()))
+        .expect("the row")
+        .to_string();
+
+    // The row may not stay open: the result says it must be done.
+    let refused = api.handle(
+        authed("PATCH", &format!("/api/apps/{app}/db/todos"), &key).with_json(obj(&[
+            ("filter", obj(&[("id", Value::str(id.clone()))])),
+            ("changes", obj(&[("done", Value::Bool(false))])),
+        ])),
+    );
+    assert_eq!(refused.status, 403, "the result was broken");
+
+    // The row may be closed: the result is satisfied.
+    let allowed = api.handle(
+        authed("PATCH", &format!("/api/apps/{app}/db/todos"), &key).with_json(obj(&[
+            ("filter", obj(&[("id", Value::str(id.clone()))])),
+            ("changes", obj(&[("done", Value::Bool(true))])),
+        ])),
+    );
+    assert_eq!(allowed.status, 200, "the result was kept");
+}
+
+/// A field the rules close is not in the answer, and may not be
+/// written.
+#[test]
+fn a_field_the_rules_close_is_closed() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"own","permissions":["user:todos:*"],"fields":{
+             "secret":{"read":"never","write":"never"},
+             "email":{"write":"never"}
+           }}]"#,
+    );
+    let (_id, key) = make_key(
+        &api,
+        &token,
+        "reader",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+    put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("open")),
+            ("secret", Value::str("hidden")),
+            ("email", Value::str("a@example.com")),
+        ]),
+    );
+
+    // The closed field is not in the answer.
+    let rows = body_of(&api.handle(authed("GET", &format!("/api/apps/{app}/db/todos"), &key)));
+    let row = &rows.get("items").and_then(|v| v.as_array()).unwrap()[0];
+    assert_eq!(row.get("title").and_then(|v| v.as_str()), Some("open"));
+    assert!(
+        row.get("secret").is_none(),
+        "the closed field is in the answer: {}",
+        mosql::to_json(row)
+    );
+    assert_eq!(
+        row.get("email").and_then(|v| v.as_str()),
+        Some("a@example.com"),
+        "a field closed for writing is still readable"
+    );
+
+    // The closed field may not be written.
+    let refused = api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/todos"), &key).with_json(obj(&[
+            ("title", Value::str("new")),
+            ("secret", Value::str("x")),
+        ])),
+    );
+    assert_eq!(refused.status, 400, "the closed field was written");
+
+    // A field that is not closed may be written.
+    let allowed = api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/todos"), &key)
+            .with_json(obj(&[("title", Value::str("new"))])),
+    );
+    assert_eq!(allowed.status, 200, "the open field was refused");
+}
+
+/// When several rules speak about one field, the strictest wins.
+#[test]
+fn the_strictest_rule_about_a_field_wins() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"open","permissions":["user:todos:*"],"fields":{"secret":"everyone"}},
+            {"id":"closed","permissions":["user:todos:*"],"fields":{"secret":"never"}}]"#,
+    );
+    let (_id, key) = make_key(&api, &token, "reader", &["apps:read", "rows:read"], &app);
+    put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("open")),
+            ("secret", Value::str("hidden")),
+        ]),
+    );
+    let rows = body_of(&api.handle(authed("GET", &format!("/api/apps/{app}/db/todos"), &key)));
+    let row = &rows.get("items").and_then(|v| v.as_array()).unwrap()[0];
+    assert!(
+        row.get("secret").is_none(),
+        "the closed field is in the answer: {}",
+        mosql::to_json(row)
+    );
+}
+
 #[test]
 fn a_rule_says_whose_rows_may_be_changed() {
     let api = api();

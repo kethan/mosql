@@ -41,7 +41,7 @@
 //! that is not private" useful.
 
 use mosql::Value;
-pub use uflite::acl::Acl;
+pub use uflite::acl::{Acl, Direction};
 
 use crate::config::AclConfig;
 
@@ -159,6 +159,55 @@ impl Policy {
         }
         let permission = Policy::permission(caller.role(), collection, method);
         acl.can(row, &permission).unwrap_or(false)
+    }
+
+    /// May this caller make this row into that row?
+    ///
+    /// A rule's `check` is judged against the row before the change and
+    /// its `result` against the row after it. The row after it is the
+    /// stored row with the changes merged into it.
+    pub fn allows_write(
+        acl: Option<&Acl>,
+        caller: &Caller,
+        collection: &str,
+        method: &str,
+        before: &Value,
+        after: &Value,
+    ) -> bool {
+        let Some(acl) = acl else {
+            return true;
+        };
+        if Policy::is_superuser(caller) {
+            return true;
+        }
+        let permission = Policy::permission(caller.role(), collection, method);
+        acl.decide_write(before, after, &permission)
+            .map(|d| d.is_allowed())
+            .unwrap_or(false)
+    }
+
+    /// May this caller read or write this field of this row?
+    ///
+    /// A field no rule mentions is not restricted: the rules are about
+    /// what they say, not about everything they do not say.
+    pub fn may_use_field(
+        acl: Option<&Acl>,
+        caller: &Caller,
+        collection: &str,
+        method: &str,
+        row: &Value,
+        field: &str,
+        direction: Direction,
+    ) -> bool {
+        let Some(acl) = acl else {
+            return true;
+        };
+        if Policy::is_superuser(caller) {
+            return true;
+        }
+        let permission = Policy::permission(caller.role(), collection, method);
+        acl.may_use_field(row, &permission, field, direction)
+            .unwrap_or(false)
     }
 
     /// The rows of a list the caller may see.
