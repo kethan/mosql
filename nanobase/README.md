@@ -6,13 +6,24 @@ One binary. It keeps a platform database of **apps**, and each app brings its
 own database, auth providers, storage bucket and permission rules. The runtime
 API is per-app: `/api/v1/apps/{appId}`.
 
-**No crates.io dependencies.** JSON, the query builder, the in-memory engine
-and permission evaluation come from [`mosql`](../rust) and [`uflite`](../uflite).
-SQLite is compiled into the binary from the official amalgamation in
-[`vendor/sqlite`](vendor/sqlite) (public domain, the same copy `rusqlite`
-ships), with every optional feature omitted at the preprocessor level — that is
-the lever a prebuilt library does not give. Building needs a C compiler; that
-is the only tool beyond Rust itself.
+**A small, pinned dependency set.** JSON, the query builder, the in-memory
+engine and permission evaluation come from [`mosql`](../rust) and
+[`uflite`](../uflite). SQLite is compiled into the binary from the official
+amalgamation in [`vendor/sqlite`](vendor/sqlite) (public domain, the same
+copy `rusqlite` ships), with every optional feature omitted at the preprocessor
+level — that is the lever a prebuilt library does not give. Building needs a C
+compiler; that is the only tool beyond Rust itself.
+
+Seven crates come from a registry, and every one of them is pinned in
+[`Cargo.toml`](Cargo.toml): the six cryptographic primitives
+(`sha2`, `hmac`, `pbkdf2`, `scrypt`, `argon2`, `aes-gcm`) and the HTTP request
+parser (`httparse`). The primitives are there for a measured reason — the
+hand-written SHA-256 this crate used to carry ran at 233 MB/s where the same
+construction reaches 1.27 GB/s on a CPU with the SHA extensions, and Argon2id
+turns a login from 417 ms into 20 ms — and the parser reads a request head in
+a third of the time the hand-written one did. The JSON layer brings
+`serde_json` along behind it. `verify.sh` writes the list down, so that adding
+one of them is a deliberate act.
 
 Release binary today: **~1.9 MB** (SQLite is ~0.9 MB of it, the console
 ~0.1 MB), against a 3 MB budget that [`verify.sh`](verify.sh) enforces.

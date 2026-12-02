@@ -505,8 +505,11 @@ pub struct Connection {
     start: usize,
     /// Where the unconsumed bytes end.
     end: usize,
-    /// The response head, built here and reused.
-    out: String,
+    /// The response head, built here and reused. It is bytes rather than
+    /// text because the body may be bytes too: a file served from storage
+    /// is not text, and a reply that goes through a string would replace
+    /// everything that is not valid UTF-8 with a replacement character.
+    out: Vec<u8>,
 }
 
 #[cfg(feature = "native")]
@@ -518,7 +521,7 @@ impl Connection {
             buf: Vec::with_capacity(READ_BUFFER_BYTES),
             start: 0,
             end: 0,
-            out: String::with_capacity(1024),
+            out: Vec::with_capacity(1024),
         }
     }
 
@@ -661,20 +664,20 @@ impl Connection {
             &mut self.out,
             format_args!("content-length: {}\r\n", response.body.len()),
         );
-        self.out.push_str(if keep_alive {
-            "connection: keep-alive\r\n"
+        self.out.extend_from_slice(if keep_alive {
+            b"connection: keep-alive\r\n"
         } else {
-            "connection: close\r\n"
+            b"connection: close\r\n"
         });
-        self.out.push_str("\r\n");
+        self.out.extend_from_slice(b"\r\n");
         // The head and the body go out together when the body is small
         // enough to be worth copying: one write is one system call, and
         // the call is more expensive than the copy.
         if response.body.len() <= SMALL_BODY_BYTES {
-            self.out.push_str(&String::from_utf8_lossy(&response.body));
-            self.stream.write_all(self.out.as_bytes())
+            self.out.extend_from_slice(&response.body);
+            self.stream.write_all(&self.out)
         } else {
-            self.stream.write_all(self.out.as_bytes())?;
+            self.stream.write_all(&self.out)?;
             self.stream.write_all(&response.body)
         }
     }
@@ -780,8 +783,8 @@ impl Connection {
 
 /// Write formatted text into a buffer without allocating.
 #[cfg(feature = "native")]
-fn put(out: &mut String, args: std::fmt::Arguments<'_>) {
-    let _ = std::fmt::Write::write_fmt(out, args);
+fn put(out: &mut Vec<u8>, args: std::fmt::Arguments<'_>) {
+    let _ = out.write_fmt(args);
 }
 
 /// Where the head ends: the first blank line, counting its own newline.
@@ -988,6 +991,50 @@ mod tests {
             ..Request::new("POST", "/x")
         };
         assert!(bad.json().is_err());
+    }
+
+    /// A body is bytes, not text: a file served out of storage is not
+    /// UTF-8, and a reply that went through a string would replace every
+    /// byte that is not valid UTF-8 with a replacement character.
+    #[test]
+    fn a_binary_body_arrives_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Every byte value, so nothing is valid UTF-8 by accident.
+        let body: Vec<u8> = (0..=255u8).collect();
+        let served = std::sync::Arc::new(body.clone());
+        std::thread::spawn(move || {
+            serve_on(listener, 1, move |_req| Response {
+                status: 200,
+                headers: vec![("content-type".into(), "application/octet-stream".into())],
+                body: served.as_ref().clone(),
+            })
+            .unwrap();
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(b"GET /f HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        let mut length = 0;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(len) = line.strip_prefix("content-length: ") {
+                length = len.trim().parse().unwrap();
+            }
+        }
+        assert_eq!(length, body.len());
+        let mut got = vec![0u8; length];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(got, body);
     }
 
     #[test]

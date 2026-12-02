@@ -16,6 +16,14 @@ cargo clippy --all-targets -- -D warnings
 echo "== test =="
 cargo test --tests
 
+echo "== dependencies =="
+# The two path dependencies are in-repo, so nothing here comes from a
+# registry directly. The graph behind them does: `mosql` brings the JSON
+# layer, which is `serde_json`'s. The check below prints the whole set, so
+# its size is visible rather than implied, and a dependency added to this
+# crate's own manifest fails it.
+python3 ../scripts/deps-check.py ''
+
 if [[ "${1:-}" == "--quick" ]]; then
   # `cargo package` resolves the `mosql` and `uflite` versions against the
   # crates.io index, which an offline sandbox cannot reach; CI's publish

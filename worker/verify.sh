@@ -75,18 +75,16 @@ if run test; then
 fi
 
 if run deps; then
-  echo "== no external dependencies =="
-  # The three path dependencies are in-repo and themselves dependency-free,
-  # so the module has nothing in it that was not chosen line by line.
-  if sed -n '/^\[dependencies\]/,/^\[/p' Cargo.toml \
-      | grep -vE '^\[|^$|^#|path *=' \
-      | grep -q .; then
-    echo "verify: Cargo.toml gained an external dependency" >&2
-    echo "the Worker is built without a registry; add what you need to" >&2
-    echo "mosql/, uflite/ or nanobase/ instead." >&2
-    exit 1
-  fi
-  echo "no external dependencies: ok"
+  echo "== dependencies =="
+  # The three path dependencies are in-repo, so nothing here comes from a
+  # registry directly.
+  #
+  # The graph behind them does carry some: `mosql` brings the JSON layer
+  # (`serde_json`, `indexmap` and the rest), and `nanobase` brings the
+  # cryptographic primitives and the request parser. The check below prints
+  # the whole set, so its size is visible rather than implied, and a
+  # dependency added to this crate's own manifest fails it.
+  python3 ../scripts/deps-check.py ''
 fi
 
 if run module; then

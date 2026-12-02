@@ -37,7 +37,9 @@ use std::sync::Arc;
 
 use uflite::error::{Error, Result};
 
-use crate::config::{DatabaseConfig, DbKind, DbProvider};
+#[cfg(feature = "curl")]
+use crate::config::DbProvider;
+use crate::config::{DatabaseConfig, DbKind};
 #[cfg(feature = "curl")]
 use crate::db::http::HttpDb;
 use crate::db::memory::MemoryDb;

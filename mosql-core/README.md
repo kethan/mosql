@@ -32,11 +32,12 @@ let rows = driver
 
 and gets back a driver that takes SQL and parameters.
 
-**No crates.io dependencies.** The JSON model, the parser and the writer come
-from [`mosql`](../rust), which has none either. There is no `sqlx`, no Diesel,
-no OpenSSL, no Tokio, no Serde, no `url` crate, no base64 crate, no `chrono` —
-so the crate builds for a WebAssembly module as happily as for a server, and
-the whole thing is a few tens of kilobytes.
+**Two dependencies, both of them the JSON layer.** The JSON model, the parser
+and the writer come from [`mosql`](../rust), whose only dependencies are
+`serde` and `serde_json`. There is no `sqlx`, no Diesel, no OpenSSL, no Tokio,
+no `url` crate, no base64 crate, no `chrono` — so the crate builds for a
+WebAssembly module as happily as for a server, and the whole thing is a few
+tens of kilobytes.
 
 ## The URLs
 

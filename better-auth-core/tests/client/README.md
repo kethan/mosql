@@ -57,7 +57,8 @@ JavaScript stack writes is one the Rust server accepts.
 
 ## Note on dependencies
 
-The Rust crate itself has no dependencies from a registry, and nothing here
+The Rust crate itself takes nothing from a registry but the JSON layer and
+the cryptographic primitives, and nothing here
 changes that: `node_modules` is a test-only dependency of the compatibility
 suite and never reaches the binary. The `deps` stage of `verify.sh` still
 checks the crate's own manifest.

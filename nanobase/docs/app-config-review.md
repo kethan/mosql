@@ -158,7 +158,7 @@ flag nobody checks is a flag nobody can rely on.
 | `nanobase/tests/config_matrix.rs` | The generated space: twenty fixed seeds, twenty covering arrays, every property of every row. |
 | `nanobase/tests/config.rs` | The document reader: the metadata contract (`configVersion`, `meta.includesSecrets`), the secret paths, the redaction, and the environment's place in both. |
 | `nanobase/tests/templates.rs` | The gallery in `templates/`: five apps that somebody can take and use. |
-| `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because the repository has no dependencies. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
+| `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because there is no `jsonschema` crate to reach for. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
 
 The generated suite is the interesting one. It does not enumerate the
 cross-product — it builds a **pairwise covering array** and checks

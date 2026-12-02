@@ -118,6 +118,17 @@ RUSTFLAGS="-D warnings" cargo build --lib --target "$TARGET" --profile wasm \
 ok
 
 # ---------------------------------------------------------------------------
+step "dependencies"
+# The JSON layer is `serde_json`'s, and `serde` is the trait it speaks
+# through. Both are `no_std`, so the wasm and the bare-metal builds keep
+# working. The list is written down here, so that adding one of them is a
+# deliberate act rather than a side effect of an edit to the manifest.
+python3 ../scripts/deps-check.py '
+serde ^1.0.229
+serde_json ^1.0.154
+'
+ok
+
 step "tests (parity suites + examples)"
 cargo test --tests
 ok

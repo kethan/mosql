@@ -126,36 +126,57 @@ whatever driver it already uses. That keeps this table short:
 
 ```toml
 [dependencies]
-mosql = "0.1"        # zero dependencies, no features to turn on
+mosql = "0.1"        # the JSON layer is serde_json's; no features to turn on
 ```
+
+The crate depends on `serde` and `serde_json`, and on nothing else. The JSON
+layer used to be written here; it is `serde_json`'s now, because its scanner
+is 1.5x faster and its writer is 1.7x faster, and because a parser that
+every other tool agrees with is worth more than a parser that is smaller.
+Both dependencies are `no_std`, so the WASM and the bare-metal builds are
+unaffected.
 
 ### Measured footprint
 
-Marginal cost over an otherwise empty Rust binary, measured on this machine:
+Marginal cost over an otherwise empty Rust binary. The three binaries are in
+[`footprint/`](footprint) — an empty one, one that builds a query, and one
+that also runs the in-memory engine — so the numbers can be checked rather
+than believed:
+
+```sh
+cargo build --release --manifest-path footprint/Cargo.toml
+ls -l footprint/target/release/{base,builder,engine}
+```
+
+With `lto = "fat"` + `codegen-units = 1` + `strip = true`, which is the
+profile the crate ships with:
 
 | configuration | raw | gzip | cold build |
 | --- | ---: | ---: | ---: |
-| empty binary (`std` only) — baseline | 437,960 B | 185,544 B | 0.2 s |
-| **+ mosql query builder** | **+232,184 B** | **+99,849 B** | +7.5 s |
-| **+ mosql builder + memory engine** | **+376,144 B** | **+160,683 B** | +7.2 s |
-| **+ mosql + SQLite** (system lib, dynamic) | **+238,008 B** | **+102,129 B** | +6.6 s |
+| empty binary (`std` only) — baseline | 300,864 B | 152,535 B | 16.7 s |
+| **+ mosql query builder** | **+172,456 B** | **+83,218 B** | 18.1 s |
+| **+ mosql builder + memory engine** | **+182,400 B** | **+95,891 B** | 18.6 s |
 
-With `lto = "fat"` + `codegen-units = 1` + `strip = true` the same numbers drop
-to:
+Without the link-time optimization the same three binaries are:
 
-| configuration | raw | gzip | cold build |
-| --- | ---: | ---: | ---: |
-| empty binary — baseline | 300,864 B | 152,536 B | 3.9 s |
-| **+ mosql query builder** | **+147,368 B** | **+71,987 B** | +8.4 s |
-| **+ mosql builder + memory engine** | **+234,888 B** | **+112,516 B** | +10.2 s |
-| **+ mosql + SQLite** (system lib, dynamic) | **+152,960 B** | **+74,438 B** | +9.9 s |
+| configuration | raw | gzip |
+| --- | ---: | ---: |
+| empty binary (`std` only) — baseline | 435,696 B | 184,856 B |
+| **+ mosql query builder** | **+214,632 B** | **+94,071 B** |
+| **+ mosql builder + memory engine** | **+268,312 B** | **+130,206 B** |
 
-**Turn LTO on — it removes 37% of mosql's binary size**, because a generic
-`Value`-walking library leaves a lot of monomorphized dead code behind otherwise.
-The compile-time cost is the same order as the saving, so it is a size/time
-trade, not a free win.
+**Turn LTO on — it removes a fifth of mosql's binary size** (the builder goes
+from 214,632 bytes to 172,456), because a generic `Value`-walking library
+leaves a lot of monomorphized dead code behind otherwise. The compile-time
+cost is the same order as the saving, so it is a size/time trade, not a free
+win.
 
-The memory engine alone adds **+87 KB raw / +41 KB gz** on top of the builder.
+The memory engine alone adds **+9,944 raw / +12,673 gz** on top of the
+builder.
+
+The JSON layer is `serde_json`'s, and it accounts for **+27,128 B raw /
++11,238 B gz** of the builder's cost — and for about six seconds of a cold
+build. In exchange the parse is 1.5x faster and the write 1.7x faster.
 
 ### Adding SQLite / Postgres / MySQL
 
@@ -175,13 +196,13 @@ this sandbox has no crates.io access, so I could not build them. The first row i
 measured (`/tmp/sz/sqlite`, a real query through `sqlite3_prepare_v2` with the C
 ABI declared by hand).
 
-So the cheapest possible "mosql + SQLite" is **+153 KB raw / +74 KB gz** over an
+So the cheapest possible "mosql + SQLite" is **+178 KB raw / +85 KB gz** over an
 empty binary, if you link the system SQLite. If you bundle SQLite instead, budget
 roughly **+1.5 MB raw** for the pair.
 
 For Postgres and MySQL the pragmatic answer is: **do not put them in mosql.** Use
 `sqlx` or `tokio-postgres`/`mysql_async` in your app for the connection, and
-mosql only for the SQL. mosql's contribution stays at +147 KB no matter how many
+mosql only for the SQL. mosql's contribution stays at +172 KB no matter how many
 drivers your app has.
 
 ### API note

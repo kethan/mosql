@@ -4,10 +4,11 @@ A complete authentication server that speaks the [Better Auth](https://better-au
 route contract, with **no cookies**: clients hold a bearer token and send
 it in `Authorization: Bearer …`.
 
-It is written in Rust with no dependencies from crates.io — the HTTP
-server, the JSON, the SQLite driver, the JWT signer, the TOTP generator
-and the OAuth client are all in this repository. The release binary is
-about 1.8 MB.
+It is written in Rust with the HTTP server, the SQLite driver, the JWT
+signer, the TOTP generator and the OAuth client all in this repository.
+The only crates it takes from a registry are the ones the repository's
+own crates already use: the cryptographic primitives, the request parser
+and the JSON layer. The release binary is about 1.9 MB.
 
 ```console
 $ cargo build --release
@@ -535,6 +536,6 @@ bodies and the answer shapes — and the `set-auth-token` header that
 carries the session in cookie-free mode. See
 [`tests/client/README.md`](tests/client/README.md).
 
-The Rust crate has no dependencies from a registry, and the client suite
-does not change that: `node_modules` is a test-only dependency and never
-reaches the binary.
+The Rust crate's own dependencies are all in this repository, and the
+client suite does not change that: `node_modules` is a test-only dependency
+and never reaches the binary.

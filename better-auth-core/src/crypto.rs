@@ -846,8 +846,7 @@ mod tests {
             nanobase::crypto::aes256_gcm_encrypt(&key, &[0u8; 12], &[0u8; 16], b"").unwrap();
         assert_eq!(hex(&sealed[..16]), "cea7403d4d606b6e074ec5d3baf39d18");
         assert_eq!(hex(&sealed[16..]), "d0d1c8a799996bf0265b98b5d48ab919");
-        let opened =
-            nanobase::crypto::aes256_gcm_decrypt(&key, &[0u8; 12], &sealed, b"").unwrap();
+        let opened = nanobase::crypto::aes256_gcm_decrypt(&key, &[0u8; 12], &sealed, b"").unwrap();
         assert_eq!(opened, vec![0u8; 16]);
     }
 

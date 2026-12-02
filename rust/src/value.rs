@@ -9,7 +9,7 @@
 //! `Value` reproduces both. It also carries a `Date` variant so the Rust API can
 //! express the `new Date()` values the JS builder accepts from user code.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -268,329 +268,30 @@ pub fn fmt_number(x: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// JSON serialization (JSON.stringify compatible, compact)
+// JSON writing
 // ---------------------------------------------------------------------------
 
+/// Write a JSON document, compact, the way `JSON.stringify` writes one.
+///
+/// The writer is `serde_json`'s; the value it writes is this crate's own.
+/// A float is written in JavaScript's form rather than the shortest one that
+/// round-trips, because the text ends up inside the SQL this crate
+/// generates.
 pub fn to_json(value: &Value) -> String {
-    let mut out = String::new();
-    write_json(value, &mut out);
-    out
-}
-
-fn write_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(i) => out.push_str(&i.to_string()),
-        Value::Float(f) => {
-            if f.is_finite() {
-                out.push_str(&fmt_number(*f));
-            } else {
-                out.push_str("null");
-            }
-        }
-        Value::Str(s) => write_json_string(s, out),
-        Value::Date(d) => write_json_string(d, out),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(obj) => {
-            out.push('{');
-            for (i, (k, v)) in obj.entries.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json_string(k, out);
-                out.push(':');
-                write_json(v, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    crate::json::write(value)
 }
 
 // ---------------------------------------------------------------------------
 // JSON parsing
 // ---------------------------------------------------------------------------
 
-/// Canonical representation of a JavaScript number: integral values inside the
-/// safe range become [`Value::Int`], everything else [`Value::Float`]. This
-/// matches what `parse_json` produces, so a value read directly from JS
-/// behaves identically to the same value parsed from JSON.
+/// Parse a JSON document.
 ///
-/// Only the Node-API converter needs it; the wasm build reads JSON instead. It
-/// is gated exactly like `node_api`, its only caller, so that a default build
-/// neither compiles it nor — on Windows — tries to link a bridge that is not
-/// there.
-#[cfg(all(not(target_arch = "wasm32"), feature = "napi"))]
-pub fn from_f64(x: f64) -> Value {
-    if x.is_finite() && crate::float::fract(x) == 0.0 && x.abs() < 9.007_199_254_740_992e15 {
-        Value::Int(x as i64)
-    } else {
-        Value::Float(x)
-    }
-}
-
+/// The scanner is `serde_json`'s. The value it builds is this crate's own:
+/// an object keeps the order of its keys, a whole number stays an integer,
+/// and a float keeps the double it was written as.
 pub fn parse_json(input: &str) -> Result<Value> {
-    let mut p = Parser {
-        b: input.as_bytes(),
-        i: 0,
-    };
-    p.skip_ws();
-    let v = p.value()?;
-    p.skip_ws();
-    if p.i != p.b.len() {
-        return Err(Error::new("Unexpected trailing characters in JSON"));
-    }
-    Ok(v)
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn skip_ws(&mut self) {
-        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
-            self.i += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn value(&mut self) -> Result<Value> {
-        match self.peek() {
-            None => Err(Error::new("Unexpected end of JSON input")),
-            Some(b'n') => self.literal("null", Value::Null),
-            Some(b't') => self.literal("true", Value::Bool(true)),
-            Some(b'f') => self.literal("false", Value::Bool(false)),
-            Some(b'"') => self.string().map(Value::Str),
-            Some(b'[') => self.array(),
-            Some(b'{') => self.object(),
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(c) => Err(Error::new(format!("Unexpected token `{}`", c as char))),
-        }
-    }
-
-    fn literal(&mut self, word: &str, value: Value) -> Result<Value> {
-        if self.b[self.i..].starts_with(word.as_bytes()) {
-            self.i += word.len();
-            Ok(value)
-        } else {
-            Err(Error::new(format!("Unexpected token, expected `{}`", word)))
-        }
-    }
-
-    fn string(&mut self) -> Result<String> {
-        // caller guarantees current byte is '"'
-        self.i += 1;
-        let mut out = String::new();
-        loop {
-            let c = *self
-                .b
-                .get(self.i)
-                .ok_or_else(|| Error::new("Unterminated string"))?;
-            self.i += 1;
-            match c {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let e = *self
-                        .b
-                        .get(self.i)
-                        .ok_or_else(|| Error::new("Unterminated escape"))?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&hi) {
-                                // surrogate pair
-                                if self.b.get(self.i) == Some(&b'\\')
-                                    && self.b.get(self.i + 1) == Some(&b'u')
-                                {
-                                    self.i += 2;
-                                    let lo = self.hex4()?;
-                                    if (0xDC00..0xE000).contains(&lo) {
-                                        let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                        continue;
-                                    }
-                                }
-                                out.push('\u{FFFD}');
-                            } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                            }
-                        }
-                        other => {
-                            return Err(Error::new(format!(
-                                "Bad escape character `\\{}`",
-                                other as char
-                            )))
-                        }
-                    }
-                }
-                c if c < 0x20 => return Err(Error::new("Unescaped control character in string")),
-                c if c < 0x80 => out.push(c as char),
-                _ => {
-                    // Multi-byte UTF-8: decode by collecting continuation bytes.
-                    let start = self.i - 1;
-                    let mut end = start + 1;
-                    while end < self.b.len() && (self.b[end] & 0xC0) == 0x80 {
-                        end += 1;
-                    }
-                    self.i = end;
-                    match core::str::from_utf8(&self.b[start..end]) {
-                        Ok(s) => out.push_str(s),
-                        Err(_) => out.push('\u{FFFD}'),
-                    }
-                }
-            }
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32> {
-        if self.i + 4 > self.b.len() {
-            return Err(Error::new("Bad unicode escape"));
-        }
-        let s = core::str::from_utf8(&self.b[self.i..self.i + 4])
-            .map_err(|_| Error::new("Bad unicode escape"))?;
-        let v = u32::from_str_radix(s, 16).map_err(|_| Error::new("Bad unicode escape"))?;
-        self.i += 4;
-        Ok(v)
-    }
-
-    fn number(&mut self) -> Result<Value> {
-        let start = self.i;
-        if self.peek() == Some(b'-') {
-            self.i += 1;
-        }
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.i += 1;
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.i += 1;
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.i += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
-            is_float = true;
-            self.i += 1;
-            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
-                self.i += 1;
-            }
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.i += 1;
-            }
-        }
-        let raw =
-            core::str::from_utf8(&self.b[start..self.i]).map_err(|_| Error::new("Bad number"))?;
-        if !is_float {
-            if let Ok(i) = raw.parse::<i64>() {
-                return Ok(Value::Int(i));
-            }
-        }
-        raw.parse::<f64>()
-            .map(Value::Float)
-            .map_err(|_| Error::new(format!("Bad number `{}`", raw)))
-    }
-
-    fn array(&mut self) -> Result<Value> {
-        self.i += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Value::Array(items));
-        }
-        loop {
-            self.skip_ws();
-            items.push(self.value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Value::Array(items));
-                }
-                _ => return Err(Error::new("Expected `,` or `]` in array")),
-            }
-        }
-    }
-
-    fn object(&mut self) -> Result<Value> {
-        self.i += 1; // '{'
-        let mut obj = Object::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Value::Object(obj));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(Error::new("Expected `\"` in object"));
-            }
-            let key = self.string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(Error::new("Expected `:` in object"));
-            }
-            self.i += 1;
-            self.skip_ws();
-            let value = self.value()?;
-            obj.set(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Value::Object(obj));
-                }
-                _ => return Err(Error::new("Expected `,` or `}` in object")),
-            }
-        }
-    }
+    crate::json::parse(input)
 }
 
 /// Parse an ISO-8601 instant into UTC fields.

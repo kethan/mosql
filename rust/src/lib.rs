@@ -36,6 +36,7 @@ pub mod dispatch;
 mod error;
 mod escape;
 pub mod float;
+mod json;
 mod json_path;
 #[cfg(feature = "memory")]
 pub mod memory;
