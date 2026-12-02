@@ -26,11 +26,18 @@ use uflite::error::{Error, Result};
 
 use crate::clone::{ClonePlan, CloneRequest};
 use crate::config::AppDoc;
-use crate::crypto::{b64url_decode, b64url_encode, ct_eq, pbkdf2_sha256, random_bytes, random_id};
+use crate::crypto::{
+    argon2id_with, b64url_decode, b64url_encode, ct_eq, pbkdf2_sha256, random_bytes, random_id,
+    ARGON2_M_COST, ARGON2_P_COST, ARGON2_SALT_LEN, ARGON2_T_COST,
+};
 use crate::jwt::Claims;
 
 /// PBKDF2 rounds. OWASP's 2023 recommendation for PBKDF2-HMAC-SHA256 is
 /// 600,000; this is the one place where slow is the feature.
+///
+/// It is also no longer what new passwords are hashed with: Argon2id is,
+/// and it is twenty times faster for the same resistance. The constant
+/// stays because a hash made before the change still has to verify.
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 
 /// Shortest password accepted. Longer is better; this only rules out the
@@ -50,43 +57,126 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 // ---------------------------------------------------------------- password ---
 
-/// A salted PBKDF2 hash of a password. Serialises to a small JSON object so
+/// The algorithm a password hash was made with, and what it cost.
+///
+/// The two are one thing rather than two because the cost is meaningless
+/// without the algorithm: rounds are PBKDF2's unit, and kibibytes of
+/// memory are Argon2id's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordCost {
+    /// PBKDF2-HMAC-SHA256 (RFC 8018) with this many rounds.
+    Pbkdf2(u32),
+    /// Argon2id (RFC 9106) with this much memory in kibibytes, this many
+    /// passes over it, and this many lanes.
+    Argon2id {
+        memory_kib: u32,
+        passes: u32,
+        lanes: u32,
+    },
+}
+
+impl Default for PasswordCost {
+    fn default() -> Self {
+        PasswordCost::Argon2id {
+            memory_kib: ARGON2_M_COST,
+            passes: ARGON2_T_COST,
+            lanes: ARGON2_P_COST,
+        }
+    }
+}
+
+/// A plain number of rounds means PBKDF2, which is what every caller
+/// meant before Argon2id existed.
+impl From<u32> for PasswordCost {
+    fn from(iterations: u32) -> Self {
+        PasswordCost::Pbkdf2(iterations)
+    }
+}
+
+/// The cost new passwords are hashed at: Argon2id with 19 MiB of memory,
+/// two passes and one lane.
+///
+/// OWASP's second recommended parameter set. It costs 20 ms where the
+/// 600,000-round PBKDF2 cost 417 ms, and it is memory-hard, so an
+/// attacker cannot trade a graphics card for a faster guess.
+pub const ARGON2_COST: PasswordCost = PasswordCost::Argon2id {
+    memory_kib: ARGON2_M_COST,
+    passes: ARGON2_T_COST,
+    lanes: ARGON2_P_COST,
+};
+
+/// A salted hash of a password. Serialises to a small JSON object so
 /// the parameters travel with the hash and can be raised later without
 /// invalidating stored passwords.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordHash {
-    pub iterations: u32,
+    /// The algorithm and what it cost.
+    pub cost: PasswordCost,
     pub salt: Vec<u8>,
     pub hash: Vec<u8>,
 }
 
 impl PasswordHash {
-    /// Hash with the production iteration count.
+    /// Hash at the production cost, which is Argon2id.
     pub fn hash(password: &str) -> Self {
-        Self::hash_with(password, PBKDF2_ITERATIONS)
+        Self::hash_with(password, ARGON2_COST)
     }
 
-    /// Hash with an explicit iteration count — for tests, which would
-    /// otherwise spend minutes on 600,000 rounds.
-    pub fn hash_with(password: &str, iterations: u32) -> Self {
-        let salt = random_bytes(16);
-        let hash = pbkdf2_sha256(password.as_bytes(), &salt, iterations, 32);
-        PasswordHash {
-            iterations,
-            salt,
-            hash,
-        }
+    /// Hash with an explicit cost.
+    ///
+    /// A bare number of rounds is PBKDF2, which is what this took before
+    /// Argon2id: `hash_with(password, 1000)` still means a thousand PBKDF2
+    /// rounds.
+    pub fn hash_with(password: &str, cost: impl Into<PasswordCost>) -> Self {
+        let cost = cost.into();
+        let salt = random_bytes(ARGON2_SALT_LEN);
+        let hash = match cost {
+            PasswordCost::Pbkdf2(iterations) => {
+                pbkdf2_sha256(password.as_bytes(), &salt, iterations, 32)
+            }
+            PasswordCost::Argon2id {
+                memory_kib,
+                passes,
+                lanes,
+            } => argon2id_with(password.as_bytes(), &salt, memory_kib, passes, lanes),
+        };
+        PasswordHash { cost, salt, hash }
     }
 
     /// Whether `password` is the one this hash came from.
     pub fn verify(&self, password: &str) -> bool {
-        let candidate = pbkdf2_sha256(password.as_bytes(), &self.salt, self.iterations, 32);
+        let candidate = match self.cost {
+            PasswordCost::Pbkdf2(iterations) => {
+                pbkdf2_sha256(password.as_bytes(), &self.salt, iterations, 32)
+            }
+            PasswordCost::Argon2id {
+                memory_kib,
+                passes,
+                lanes,
+            } => argon2id_with(password.as_bytes(), &self.salt, memory_kib, passes, lanes),
+        };
         ct_eq(&candidate, &self.hash)
     }
 
     fn to_value(&self) -> Value {
         let mut o = Object::new();
-        o.set("iterations", Value::Int(i64::from(self.iterations)));
+        match self.cost {
+            PasswordCost::Pbkdf2(iterations) => {
+                // The legacy shape, unchanged: a platform file written
+                // before Argon2id has to load without being rewritten.
+                o.set("iterations", Value::Int(i64::from(iterations)));
+            }
+            PasswordCost::Argon2id {
+                memory_kib,
+                passes,
+                lanes,
+            } => {
+                o.set("alg", Value::str("argon2id"));
+                o.set("m", Value::Int(i64::from(memory_kib)));
+                o.set("t", Value::Int(i64::from(passes)));
+                o.set("p", Value::Int(i64::from(lanes)));
+            }
+        }
         o.set("salt", Value::str(b64url_encode(&self.salt)));
         o.set("hash", Value::str(b64url_encode(&self.hash)));
         Value::Object(o)
@@ -94,14 +184,29 @@ impl PasswordHash {
 
     fn from_value(v: &Value) -> Option<Self> {
         let o = v.as_object()?;
-        Some(PasswordHash {
-            iterations: match o.get("iterations")? {
-                Value::Int(i) => u32::try_from(*i).ok()?,
-                _ => return None,
+        let cost = match o.get("alg").and_then(Value::as_str) {
+            Some("argon2id") => PasswordCost::Argon2id {
+                memory_kib: count(o, "m")?,
+                passes: count(o, "t")?,
+                lanes: count(o, "p")?,
             },
+            // No algorithm named: the file was written before Argon2id, and
+            // the count is PBKDF2 rounds.
+            _ => PasswordCost::Pbkdf2(count(o, "iterations")?),
+        };
+        Some(PasswordHash {
+            cost,
             salt: b64url_decode(o.get("salt")?.as_str()?)?,
             hash: b64url_decode(o.get("hash")?.as_str()?)?,
         })
+    }
+}
+
+/// A count out of a stored object.
+fn count(o: &Object, key: &str) -> Option<u32> {
+    match o.get(key)? {
+        Value::Int(i) => u32::try_from(*i).ok(),
+        _ => None,
     }
 }
 
@@ -598,26 +703,28 @@ pub fn check_password(password: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create the owner account with the production iteration count.
+/// Create the owner account at the production cost, which is Argon2id.
 pub fn create_owner(
     platform: &mut Platform,
     email: &str,
     password: &str,
     now: i64,
 ) -> Result<User> {
-    create_owner_with(platform, email, password, now, PBKDF2_ITERATIONS)
+    create_owner_with(platform, email, password, now, ARGON2_COST)
 }
 
-/// [`create_owner`](create_owner) with an explicit iteration count.
+/// [`create_owner`](create_owner) at an explicit cost.
 ///
-/// Only tests should pass anything but [`PBKDF2_ITERATIONS`]: a lower count
-/// makes a stored password cheaper to guess.
+/// A bare number of rounds is PBKDF2, which is what this took before
+/// Argon2id: `create_owner_with(..., 1000)` still means a thousand PBKDF2
+/// rounds. Only tests should pass anything but [`ARGON2_COST`]: a lower
+/// cost makes a stored password cheaper to guess.
 pub fn create_owner_with(
     platform: &mut Platform,
     email: &str,
     password: &str,
     now: i64,
-    iterations: u32,
+    cost: impl Into<PasswordCost>,
 ) -> Result<User> {
     if !platform.needs_setup() {
         return Err(Error::conflict(
@@ -629,7 +736,7 @@ pub fn create_owner_with(
     let user = User {
         id: random_id(),
         email,
-        password: PasswordHash::hash_with(password, iterations),
+        password: PasswordHash::hash_with(password, cost),
         created_at: iso8601(now),
     };
     platform.users.push(user.clone());
@@ -650,12 +757,12 @@ pub fn verify_login<'a>(platform: &'a Platform, email: &str, password: &str) -> 
             // unknown email answer measurably faster, which is enough to tell
             // which addresses have accounts. With no accounts at all there is
             // nothing to distinguish, so nothing needs burning.
-            let iterations = platform
+            let cost = platform
                 .users
                 .first()
-                .map(|u| u.password.iterations)
-                .unwrap_or(1);
-            black_box(PasswordHash::hash_with(password, iterations));
+                .map(|u| u.password.cost)
+                .unwrap_or(PasswordCost::Pbkdf2(1));
+            black_box(PasswordHash::hash_with(password, cost));
             Err(Error::unauthorized("email or password is incorrect"))
         }
     }

@@ -244,3 +244,80 @@ fn random_ids_are_unique_and_shaped() {
     sorted.dedup();
     assert_eq!(sorted.len(), ids.len(), "ids collided");
 }
+
+// --------------------------------------------------------------- Argon2id ---
+
+#[test]
+fn argon2id_matches_the_reference_vector() {
+    // The PHC reference vector: Argon2id, version 19, 256 KiB of memory,
+    // two passes, one lane, the password "password" and the salt
+    // "somesalt". Small enough to run in a test suite, and a vector
+    // rather than this crate's own output.
+    let out = argon2id_with(b"password", b"somesalt", 256, 2, 1);
+    assert_eq!(
+        hex(&out),
+        "9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe"
+    );
+}
+
+#[test]
+fn argon2id_depends_on_the_password_and_the_salt() {
+    let a = argon2id_with(b"password", b"somesalt", 256, 2, 1);
+    let b = argon2id_with(b"passwore", b"somesalt", 256, 2, 1);
+    let c = argon2id_with(b"password", b"somesalu", 256, 2, 1);
+    assert_ne!(a, b);
+    assert_ne!(a, c);
+    assert!(argon2id_verify_with(b"password", b"somesalt", &a, 256, 2, 1));
+    assert!(!argon2id_verify_with(b"passwore", b"somesalt", &a, 256, 2, 1));
+}
+
+#[test]
+fn argon2id_cost_changes_the_hash() {
+    let cheap = argon2id_with(b"password", b"somesalt", 256, 2, 1);
+    let dearer = argon2id_with(b"password", b"somesalt", 512, 2, 1);
+    assert_ne!(cheap, dearer);
+    // And the cost is part of the check, not just of the hash.
+    assert!(!argon2id_verify_with(b"password", b"somesalt", &dearer, 256, 2, 1));
+}
+
+// ---------------------------------------------------------------- AES-GCM ---
+
+#[test]
+fn aes_256_gcm_matches_the_spec_test_case() {
+    // The GCM specification's test case 14: a zero key, a zero nonce and
+    // one block of zero plaintext.
+    let key = [0u8; 32];
+    let nonce = [0u8; 12];
+    let out = aes256_gcm_encrypt(&key, &nonce, &[0u8; 16], b"").expect("gcm encrypts");
+    assert_eq!(
+        hex(&out[..16]),
+        "cea7403d4d606b6e074ec5d3baf39d18"
+    );
+    assert_eq!(hex(&out[16..]), "d0d1c8a799996bf0265b98b5d48ab919");
+}
+
+#[test]
+fn aes_256_gcm_round_trips() {
+    let key = [7u8; 32];
+    let nonce = [9u8; 12];
+    let sealed = aes256_gcm_encrypt(&key, &nonce, b"a secret", b"a label").expect("gcm encrypts");
+    let opened = aes256_gcm_decrypt(&key, &nonce, &sealed, b"a label").expect("gcm decrypts");
+    assert_eq!(opened, b"a secret");
+}
+
+#[test]
+fn aes_256_gcm_refuses_a_changed_ciphertext() {
+    let key = [7u8; 32];
+    let nonce = [9u8; 12];
+    let mut sealed = aes256_gcm_encrypt(&key, &nonce, b"a secret", b"").expect("gcm encrypts");
+    sealed[0] ^= 1;
+    assert!(aes256_gcm_decrypt(&key, &nonce, &sealed, b"").is_none());
+}
+
+#[test]
+fn aes_256_gcm_refuses_the_wrong_label() {
+    let key = [7u8; 32];
+    let nonce = [9u8; 12];
+    let sealed = aes256_gcm_encrypt(&key, &nonce, b"a secret", b"a label").expect("gcm encrypts");
+    assert!(aes256_gcm_decrypt(&key, &nonce, &sealed, b"another label").is_none());
+}

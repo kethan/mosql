@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use nanobase::crypto::random_id;
 use nanobase::platform::{
     check_email, check_password, create_owner_with, iso8601, issue_token, normalize_email,
-    verify_login, FileStore, MemoryStore, PasswordHash, Platform, PlatformStore,
+    verify_login, FileStore, MemoryStore, PasswordCost, PasswordHash, Platform, PlatformStore,
+    ARGON2_COST,
 };
 
 /// A cheap iteration count. The production one is 600,000 rounds, which is the
@@ -135,10 +136,27 @@ fn a_hash_round_trips_through_the_platform_file() {
 #[test]
 fn the_hash_records_its_iteration_count() {
     let hash = PasswordHash::hash_with("pw", 1234);
-    assert_eq!(hash.iterations, 1234);
+    assert_eq!(hash.cost, PasswordCost::Pbkdf2(1234));
     // A stored hash is verified with the count it was made with, so the
     // production count can be raised later without invalidating old hashes.
     assert!(hash.verify("pw"));
+}
+
+#[test]
+fn a_new_password_is_hashed_with_argon2id() {
+    let hash = PasswordHash::hash("correct horse");
+    assert_eq!(hash.cost, ARGON2_COST);
+    assert!(hash.verify("correct horse"));
+    assert!(!hash.verify("wrong horse"));
+}
+
+#[test]
+fn a_pbkdf2_hash_still_verifies() {
+    // The hash this crate wrote before Argon2id: it has to keep working.
+    let hash = PasswordHash::hash_with("correct horse", 1000);
+    assert_eq!(hash.cost, PasswordCost::Pbkdf2(1000));
+    assert!(hash.verify("correct horse"));
+    assert!(!hash.verify("wrong horse"));
 }
 
 // ------------------------------------------------------------- onboarding ---

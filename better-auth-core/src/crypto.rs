@@ -615,270 +615,22 @@ fn percent_encode(text: &str) -> String {
 
 // ------------------------------------------------------------- AES-256-GCM ---
 
-/// The AES S-box, derived rather than transcribed: the multiplicative inverse
-/// in GF(2^8) followed by the affine transform. Generating it removes any
-/// chance of a typo in a 256-entry table.
-const fn sbox() -> [u8; 256] {
-    const fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-        let mut p = 0u8;
-        let mut i = 0;
-        while i < 8 {
-            if b & 1 != 0 {
-                p ^= a;
-            }
-            let hi = a & 0x80;
-            a <<= 1;
-            if hi != 0 {
-                a ^= 0x1b;
-            }
-            b >>= 1;
-            i += 1;
-        }
-        p
-    }
-    let mut table = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut inverse = 0u8;
-        if i != 0 {
-            let mut candidate: u16 = 1;
-            while candidate < 256 {
-                if gf_mul(i as u8, candidate as u8) == 1 {
-                    inverse = candidate as u8;
-                    break;
-                }
-                candidate += 1;
-            }
-        }
-        let mut x = inverse;
-        let mut rotated = 0u8;
-        let mut r = 0;
-        while r < 4 {
-            // The affine step XORs the four rotations into one byte.
-            rotated ^= x.rotate_left(r + 1);
-            r += 1;
-        }
-        x ^= rotated ^ 0x63;
-        table[i] = x;
-        i += 1;
-    }
-    table
-}
-
-static SBOX: [u8; 256] = sbox();
-
-/// Encryption only: GCM is a stream mode, so it never needs the inverse
-/// cipher. Fourteen rounds for a 256-bit key.
-struct Aes256 {
-    round_keys: [[u8; 16]; 15],
-}
-
-impl Aes256 {
-    fn new(key: &[u8; 32]) -> Self {
-        let mut w = [[0u8; 4]; 60];
-        for i in 0..8 {
-            w[i].copy_from_slice(&key[i * 4..i * 4 + 4]);
-        }
-        let rcon: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
-        for i in 8..60 {
-            let mut temp = w[i - 1];
-            if i % 8 == 0 {
-                temp.rotate_left(1);
-                for byte in temp.iter_mut() {
-                    *byte = SBOX[*byte as usize];
-                }
-                temp[0] ^= rcon[i / 8 - 1];
-            } else if i % 8 == 4 {
-                for byte in temp.iter_mut() {
-                    *byte = SBOX[*byte as usize];
-                }
-            }
-            for j in 0..4 {
-                w[i][j] = w[i - 8][j] ^ temp[j];
-            }
-        }
-        let mut round_keys = [[0u8; 16]; 15];
-        for r in 0..15 {
-            for c in 0..4 {
-                round_keys[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
-            }
-        }
-        Aes256 { round_keys }
-    }
-
-    fn encrypt_block(&self, block: &mut [u8; 16]) {
-        for (b, k) in block.iter_mut().zip(self.round_keys[0]) {
-            *b ^= k;
-        }
-        // Each round adds its own key, and the last one skips the column
-        // mixing. Walking the keys rather than counting the rounds keeps
-        // the two together: the round and its key are one thing.
-        for (round, key) in self.round_keys.iter().enumerate().skip(1) {
-            let mut shifted = [0u8; 16];
-            for i in 0..16 {
-                shifted[i] = SBOX[usize::from(block[SHIFT_ROWS[i]])];
-            }
-            let mut mixed = shifted;
-            if round != 14 {
-                for c in 0..4 {
-                    let col = &shifted[c * 4..c * 4 + 4];
-                    for (r, coefficients) in
-                        [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]]
-                            .iter()
-                            .enumerate()
-                    {
-                        let mut value = 0u8;
-                        for (k, &coefficient) in coefficients.iter().enumerate() {
-                            value ^= gf_mul(col[k], coefficient);
-                        }
-                        mixed[c * 4 + r] = value;
-                    }
-                }
-            }
-            *block = mixed;
-            for (b, k) in block.iter_mut().zip(key) {
-                *b ^= *k;
-            }
-        }
-    }
-}
-
-// State layout is column-major: byte r + 4c. Row r rotates left by r.
-const SHIFT_ROWS: [usize; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11];
-
-fn gf_mul(a: u8, b: u8) -> u8 {
-    let mut a = a;
-    let mut b = b;
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            p ^= a;
-        }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1b;
-        }
-        b >>= 1;
-    }
-    p
-}
-
-/// Multiplication in GF(2^128) with GCM's reduction polynomial.
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        if (x >> (127 - i)) & 1 == 1 {
-            z ^= v;
-        }
-        let lsb = v & 1;
-        v >>= 1;
-        if lsb == 1 {
-            v ^= 0xE1u128 << 120;
-        }
-    }
-    z
-}
-
-struct Gcm {
-    cipher: Aes256,
-    h: u128,
-}
-
-impl Gcm {
-    fn new(key: &[u8; 32]) -> Self {
-        let cipher = Aes256::new(key);
-        let mut zero = [0u8; 16];
-        cipher.encrypt_block(&mut zero);
-        Gcm {
-            cipher,
-            h: u128::from_be_bytes(zero),
-        }
-    }
-
-    fn ghash(&self, aad: &[u8], ciphertext: &[u8]) -> u128 {
-        let mut y = 0u128;
-        let absorb = |data: &[u8], y: &mut u128| {
-            for chunk in data.chunks(16) {
-                let mut block = [0u8; 16];
-                block[..chunk.len()].copy_from_slice(chunk);
-                *y = gf128_mul(*y ^ u128::from_be_bytes(block), self.h);
-            }
-        };
-        absorb(aad, &mut y);
-        absorb(ciphertext, &mut y);
-        let lengths = ((aad.len() as u128) * 8) << 64 | ((ciphertext.len() as u128) * 8);
-        gf128_mul(y ^ lengths, self.h)
-    }
-
-    fn keystream(&self, j0: u128, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len + 16);
-        let mut counter = j0;
-        while out.len() < len {
-            counter = increment(counter);
-            let mut block = counter.to_be_bytes();
-            self.cipher.encrypt_block(&mut block);
-            out.extend_from_slice(&block);
-        }
-        out
-    }
-
-    fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> (Vec<u8>, [u8; 16]) {
-        let j0 = nonce_j0(nonce);
-        let stream = self.keystream(j0, plaintext.len());
-        let ciphertext: Vec<u8> = plaintext.iter().zip(&stream).map(|(p, k)| p ^ k).collect();
-        let s = self.ghash(aad, &ciphertext);
-        let mut tag_block = j0.to_be_bytes();
-        self.cipher.encrypt_block(&mut tag_block);
-        let tag = u128::from_be_bytes(tag_block) ^ s;
-        (ciphertext, tag.to_be_bytes())
-    }
-
-    fn decrypt(
-        &self,
-        nonce: &[u8; 12],
-        ciphertext: &[u8],
-        tag: &[u8; 16],
-        aad: &[u8],
-    ) -> Option<Vec<u8>> {
-        let j0 = nonce_j0(nonce);
-        let s = self.ghash(aad, ciphertext);
-        let mut tag_block = j0.to_be_bytes();
-        self.cipher.encrypt_block(&mut tag_block);
-        let expected = (u128::from_be_bytes(tag_block) ^ s).to_be_bytes();
-        if !ct_eq(&expected, tag) {
-            return None;
-        }
-        let stream = self.keystream(j0, ciphertext.len());
-        Some(ciphertext.iter().zip(&stream).map(|(c, k)| c ^ k).collect())
-    }
-}
-
-fn nonce_j0(nonce: &[u8; 12]) -> u128 {
-    // J0 = IV ‖ 0³¹ ‖ 1, read as one big-endian 128-bit block.
-    let mut block = [0u8; 16];
-    block[..12].copy_from_slice(nonce);
-    u128::from_be_bytes(block) | 1
-}
-
-fn increment(counter: u128) -> u128 {
-    // Only the low 32 bits change.
-    (counter & !0xffff_ffff) | ((counter + 1) & 0xffff_ffff)
-}
-
 /// AES-256-GCM under a 32-byte key. Output is `v1.<base64url(nonce ‖ ct ‖ tag)>`.
+///
+/// The nonce is twelve random bytes and the tag is sixteen, which is what
+/// the format has always been; only the implementation changed. The
+/// primitive is `nanobase`'s, which is RustCrypto's, so it uses the CPU's
+/// AES instructions where the machine has them.
 pub fn aead_encrypt(key: &[u8; 32], plaintext: &[u8]) -> String {
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&random_bytes(12));
-    let gcm = Gcm::new(key);
-    let (ciphertext, tag) = gcm.encrypt(&nonce, plaintext, b"");
+    let nonce: [u8; 12] = random_bytes(12).try_into().expect("twelve bytes");
+    let sealed = nanobase::crypto::aes256_gcm_encrypt(key, &nonce, plaintext, b"")
+        .expect("gcm encrypts a short secret");
     let mut packed = nonce.to_vec();
-    packed.extend_from_slice(&ciphertext);
-    packed.extend_from_slice(&tag);
+    packed.extend_from_slice(&sealed);
     format!("v1.{}", b64url_encode(&packed))
 }
 
+/// The inverse of [`aead_encrypt`].
 pub fn aead_decrypt(key: &[u8; 32], packed: &str) -> Option<Vec<u8>> {
     let body = packed.strip_prefix("v1.")?;
     let bytes = b64url_decode(body)?;
@@ -886,9 +638,7 @@ pub fn aead_decrypt(key: &[u8; 32], packed: &str) -> Option<Vec<u8>> {
         return None;
     }
     let nonce: [u8; 12] = bytes[..12].try_into().ok()?;
-    let ciphertext = &bytes[12..bytes.len() - 16];
-    let tag: [u8; 16] = bytes[bytes.len() - 16..].try_into().ok()?;
-    Gcm::new(key).decrypt(&nonce, ciphertext, &tag, b"")
+    nanobase::crypto::aes256_gcm_decrypt(key, &nonce, &bytes[12..], b"")
 }
 
 /// The key a TOTP secret is sealed with, derived from the instance secret
@@ -1085,27 +835,20 @@ mod tests {
     }
 
     #[test]
-    fn aes_256_block_known_answer() {
-        // FIPS-197 appendix C.3.
-        let key = [0u8; 32];
-        let mut block = [0u8; 16];
-        Aes256::new(&key).encrypt_block(&mut block);
-        assert_eq!(hex(&block), "dc95c078a2408989ad48a21492842087");
-    }
-
-    #[test]
     fn gcm_matches_the_spec_test_cases() {
         let key = [0u8; 32];
-        let gcm = Gcm::new(&key);
-        // GCM spec test case 13: empty plaintext.
-        let (c, t) = gcm.encrypt(&[0u8; 12], b"", b"");
-        assert!(c.is_empty());
-        assert_eq!(hex(&t), "530f8afbc74536b9a963b4f1c4cb738b");
+        // GCM spec test case 13: empty plaintext, so only the tag is left.
+        let sealed = nanobase::crypto::aes256_gcm_encrypt(&key, &[0u8; 12], b"", b"").unwrap();
+        assert_eq!(sealed.len(), 16);
+        assert_eq!(hex(&sealed), "530f8afbc74536b9a963b4f1c4cb738b");
         // Test case 14: one zero block.
-        let (c, t) = gcm.encrypt(&[0u8; 12], &[0u8; 16], b"");
-        assert_eq!(hex(&c), "cea7403d4d606b6e074ec5d3baf39d18");
-        assert_eq!(hex(&t), "d0d1c8a799996bf0265b98b5d48ab919");
-        assert_eq!(gcm.decrypt(&[0u8; 12], &c, &t, b""), Some(vec![0u8; 16]));
+        let sealed =
+            nanobase::crypto::aes256_gcm_encrypt(&key, &[0u8; 12], &[0u8; 16], b"").unwrap();
+        assert_eq!(hex(&sealed[..16]), "cea7403d4d606b6e074ec5d3baf39d18");
+        assert_eq!(hex(&sealed[16..]), "d0d1c8a799996bf0265b98b5d48ab919");
+        let opened =
+            nanobase::crypto::aes256_gcm_decrypt(&key, &[0u8; 12], &sealed, b"").unwrap();
+        assert_eq!(opened, vec![0u8; 16]);
     }
 
     #[test]

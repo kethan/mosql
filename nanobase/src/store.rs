@@ -17,7 +17,9 @@ use mosql::Value;
 use uflite::error::{Error, Result};
 
 use crate::config::AppDoc;
-use crate::platform::{AppRecord, BoxFuture, PasswordHash, Platform, PlatformStore, User};
+use crate::platform::{
+    AppRecord, BoxFuture, PasswordCost, PasswordHash, Platform, PlatformStore, User,
+};
 use crate::sqlite::Connection;
 
 /// The schema. Written with `IF NOT EXISTS` so opening an existing file is
@@ -35,7 +37,11 @@ CREATE TABLE IF NOT EXISTS users (
     iterations  INTEGER NOT NULL,
     salt        TEXT NOT NULL,
     hash        TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    alg         TEXT,
+    m           INTEGER,
+    t           INTEGER,
+    p           INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS apps (
@@ -65,6 +71,20 @@ pub struct SqliteStore {
     path: PathBuf,
 }
 
+/// Add a column to a table when it is not there yet.
+///
+/// The schema is written with `IF NOT EXISTS`, which leaves an existing
+/// table exactly as it was. A column added to the schema therefore has to
+/// be added here as well, for the databases that were made before it.
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    for row in conn.query(&format!("PRAGMA table_info({table})"), &[])? {
+        if row.get("name").and_then(Value::as_str) == Some(column) {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+}
+
 impl SqliteStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         SqliteStore { path: path.into() }
@@ -91,6 +111,12 @@ impl SqliteStore {
         }
         let conn = Connection::open(&self.path)?;
         conn.execute_batch(SCHEMA)?;
+        // `CREATE TABLE IF NOT EXISTS` leaves a table that already exists
+        // alone, so the columns added to the schema above have to be added
+        // here for a database that was made before them.
+        for (column, decl) in [("alg", "TEXT"), ("m", "INTEGER"), ("t", "INTEGER"), ("p", "INTEGER")] {
+            add_column(&conn, "users", column, decl)?;
+        }
         Ok(conn)
     }
 
@@ -190,7 +216,7 @@ impl SqliteStore {
         }
 
         for row in conn.query(
-            "SELECT id, email, iterations, salt, hash, created_at FROM users
+            "SELECT id, email, iterations, salt, hash, created_at, alg, m, t, p FROM users
              ORDER BY created_at, id",
             &[],
         )? {
@@ -200,10 +226,22 @@ impl SqliteStore {
                     .map(str::to_string)
                     .ok_or_else(|| Error::internal(format!("users.{name} is not text")))
             };
-            let iterations = match row.get("iterations") {
-                Some(Value::Int(i)) => u32::try_from(*i)
-                    .map_err(|_| Error::internal("users.iterations is out of range"))?,
-                _ => return Err(Error::internal("users.iterations is not an integer")),
+            let number = |name: &str| -> Result<u32> {
+                match row.get(name) {
+                    Some(Value::Int(i)) => u32::try_from(*i)
+                        .map_err(|_| Error::internal(format!("users.{name} is out of range"))),
+                    _ => Err(Error::internal(format!("users.{name} is not an integer"))),
+                }
+            };
+            // A row with no algorithm named was written before Argon2id,
+            // and its count is PBKDF2 rounds.
+            let cost = match row.get("alg").and_then(Value::as_str) {
+                Some("argon2id") => PasswordCost::Argon2id {
+                    memory_kib: number("m")?,
+                    passes: number("t")?,
+                    lanes: number("p")?,
+                },
+                _ => PasswordCost::Pbkdf2(number("iterations")?),
             };
             let salt = row
                 .get("salt")
@@ -218,11 +256,7 @@ impl SqliteStore {
             platform.users.push(User {
                 id: text("id")?,
                 email: text("email")?,
-                password: PasswordHash {
-                    iterations,
-                    salt,
-                    hash,
-                },
+                password: PasswordHash { cost, salt, hash },
                 created_at: text("created_at")?,
             });
         }
@@ -325,16 +359,30 @@ impl SqliteStore {
             )?;
 
             for user in &platform.users {
+                let (iterations, alg, m, t, p) = match user.password.cost {
+                    PasswordCost::Pbkdf2(iterations) => {
+                        (iterations, None, None, None, None)
+                    }
+                    PasswordCost::Argon2id {
+                        memory_kib,
+                        passes,
+                        lanes,
+                    } => (0, Some("argon2id"), Some(memory_kib), Some(passes), Some(lanes)),
+                };
                 conn.execute(
-                    "INSERT INTO users (id, email, iterations, salt, hash, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO users (id, email, iterations, salt, hash, created_at, alg, m, t, p)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     &[
                         Value::str(user.id.clone()),
                         Value::str(user.email.clone()),
-                        Value::Int(i64::from(user.password.iterations)),
+                        Value::Int(i64::from(iterations)),
                         Value::str(crate::crypto::b64url_encode(&user.password.salt)),
                         Value::str(crate::crypto::b64url_encode(&user.password.hash)),
                         Value::str(user.created_at.clone()),
+                        alg.map_or(Value::Null, Value::str),
+                        m.map_or(Value::Null, |v| Value::Int(i64::from(v))),
+                        t.map_or(Value::Null, |v| Value::Int(i64::from(v))),
+                        p.map_or(Value::Null, |v| Value::Int(i64::from(v))),
                     ],
                 )?;
             }
