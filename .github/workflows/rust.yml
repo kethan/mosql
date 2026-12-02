@@ -381,3 +381,25 @@ jobs:
       - name: cargo publish --dry-run
         working-directory: rust
         run: cargo publish --dry-run
+
+  # Every crate, packaged. `cargo publish --dry-run` above can only cover
+  # `mosql`, because the other six name a path dependency by version and
+  # `cargo publish` will not publish a crate whose dependency is not on
+  # crates.io yet. `cargo package` will: it resolves the same way, and the
+  # patch the script passes points the registry name back at the crate in
+  # this repository — which is where it will resolve to once it is
+  # published. So this builds the tarball every consumer would download,
+  # and rebuilds it from the tarball to prove it stands on its own.
+  packaged:
+    name: packaged
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo package (every crate)
+        shell: bash
+        run: ./scripts/package-all.sh

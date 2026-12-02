@@ -818,5 +818,8 @@ full edition only, and they are what the full edition grew by.
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |
+| every crate | `scripts/package-all.sh` — **all seven, packaged and rebuilt from the tarball**. `cargo publish --dry-run` can only cover `mosql`, because the other six name a path dependency by version and Cargo will not publish a crate whose dependency is not on crates.io yet. `cargo package` will: it resolves the same way, and the patch the script passes points the registry name back at the crate in this repository — where it will resolve once it is published. The tarball is then extracted and compiled there, so a file left out of `include`, a dependency the published manifest forgot, or a build script that needs something the tarball does not carry fails here rather than on the consumer's machine |
 
-CI gives each stage its own step, so a red X says which stage broke.
+CI gives each stage its own step, so a red X says which stage broke. The
+packaging is its own job (`packaged`), because it is the one check that
+has to pass for every crate at once.

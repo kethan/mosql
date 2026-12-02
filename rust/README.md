@@ -384,8 +384,23 @@ they cannot drift:
 
 CI (`.github/workflows/rust.yml`) runs the same script on Linux, macOS and
 Windows, plus a dedicated `no_std` job, a job that builds the wasm modules and
-the Node addon and replays the corpus through both, and a `cargo publish
---dry-run` gate against the live crates.io index.
+the Node addon and replays the corpus through both, a `cargo publish
+--dry-run` gate against the live crates.io index, and a `packaged` job that
+packages **all seven** crates and rebuilds each one from its tarball.
+
+That last job is not the same as the publish dry-run, and it exists because
+of a specific gap: `cargo publish` refuses to publish a crate whose
+dependency is not on crates.io yet, and six of the seven crates here depend
+on another one in this repository. `cargo package` resolves the same way but
+does not mind, and the patch the script passes points the registry name back
+at the crate in this repository — which is where it will resolve once it is
+published. The tarball is then extracted and compiled there, so a file left
+out of `include` fails here rather than on a consumer's machine.
+
+```bash
+./scripts/package-all.sh            # from the repository root
+./scripts/package-all.sh --offline  # without touching the network
+```
 
 Regenerate the fixture corpus from the JavaScript implementation:
 
