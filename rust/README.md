@@ -381,6 +381,19 @@ node wasm/test.mjs                  # replay the corpus through the wasm ABI
 node node/test.mjs                  # replay the corpus through the addon
 
 ROUNDS=5 ./bench/run-all.sh         # one comparison table, Rust vs JS vs addon vs wasm
+./bench/compare.sh                  # the same work: before, after, and Node.js
+```
+
+`compare.sh` is the harness behind the "before, after, and Node.js" table
+below. It builds the tree as it stands now, builds the tree as it stood
+before the change (as a git worktree of a named commit), and runs Node.js
+on the same input — so the three numbers differ only in the
+implementation:
+
+```bash
+./bench/compare.sh json      # the JSON layer
+./bench/compare.sh crypto    # the cryptographic primitives
+BASELINE=<commit> ./bench/compare.sh   # against a different baseline
 ```
 
 `verify.sh` is the single source of truth — CI and `publish.sh` both call it, so
