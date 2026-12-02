@@ -95,7 +95,8 @@
         },
         "secret": {
           "type": "string",
-          "description": "A secret. The key the app's session tokens are signed with. Leave it empty and let SECRET_JWT_SECRET fill it."
+          "minLength": 8,
+          "description": "A secret. The key the app's session tokens are signed with. Leave it out and the platform generates one, or let SECRET_JWT_SECRET fill it."
         },
         "database": {
           "$ref": "#/$defs/database",
@@ -231,20 +232,37 @@
 
     "filter": {
       "type": "object",
-      "description": "A filter over the row. {{user}} and {{role}} are replaced with the caller's own values before it is read.",
-      "propertyNames": { "pattern": "^(\\$[a-z]+|[^$][^$]*)$" },
-      "additionalProperties": {
-        "anyOf": [
-          { "$ref": "#/$defs/scalar" },
-          { "$ref": "#/$defs/operators" }
-        ]
+      "description": "A filter over the row. {{user}} and {{role}} are replaced with the caller's own values before it is read. A key is either a field of the row or one of the operators.",
+      "additionalProperties": false,
+      "properties": {
+        "$and": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
+        "$or": { "type": "array", "items": { "$ref": "#/$defs/filter" } },
+        "$not": { "$ref": "#/$defs/filter" },
+        "$eq": { "$ref": "#/$defs/scalar" },
+        "$ne": { "$ref": "#/$defs/scalar" },
+        "$gt": { "$ref": "#/$defs/scalar" },
+        "$gte": { "$ref": "#/$defs/scalar" },
+        "$lt": { "$ref": "#/$defs/scalar" },
+        "$lte": { "$ref": "#/$defs/scalar" },
+        "$in": { "type": "array" },
+        "$nin": { "type": "array" },
+        "$exists": { "type": "boolean" }
+      },
+      "patternProperties": {
+        "^[^$]": {
+          "anyOf": [
+            { "$ref": "#/$defs/scalar" },
+            { "$ref": "#/$defs/operators" },
+            { "type": "array" }
+          ]
+        }
       }
     },
 
     "operators": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The operators a filter may use. Nothing else: a check is data, and data cannot run. Note that $like is a query operator, not a check operator.",
+      "description": "The operators a field's value may be tested with. Nothing else: a check is data, and data cannot run. Note that $like is a query operator, not a check operator.",
       "properties": {
         "$eq": { "$ref": "#/$defs/scalar" },
         "$ne": { "$ref": "#/$defs/scalar" },
@@ -267,8 +285,14 @@
 
     "fields": {
       "type": "object",
+      "minProperties": 1,
       "description": "Which fields of the row the caller may read and write. A field's rule is one word, meaning both read and write, or an object with read and/or write.",
-      "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+      "propertyNames": {
+        "allOf": [
+          { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+          { "not": { "enum": ["id", "createdAt", "updatedAt"] } }
+        ]
+      },
       "additionalProperties": {
         "anyOf": [
           { "$ref": "#/$defs/fieldRole" },
@@ -284,6 +308,8 @@
     "fieldRule": {
       "type": "object",
       "additionalProperties": false,
+      "minProperties": 1,
+      "description": "A rule about one field. It says something about reading it, about writing it, or about both - an empty rule says nothing and is an error.",
       "properties": {
         "read": {
           "anyOf": [
@@ -332,7 +358,13 @@
         "properties": {
           "columns": {
             "type": "object",
-            "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+            "minProperties": 1,
+            "propertyNames": {
+              "allOf": [
+                { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
+                { "not": { "enum": ["id", "createdAt", "updatedAt"] } }
+              ]
+            },
             "additionalProperties": { "$ref": "#/$defs/column" }
           }
         }
@@ -366,7 +398,19 @@
         "notNull": { "type": "boolean" },
         "unique": { "type": "boolean" },
         "default": {}
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "autoIncrement": { "const": true } }, "required": ["autoIncrement"] },
+          "then": {
+            "properties": {
+              "primary": { "const": true },
+              "type": { "enum": ["integer", "int", "bigint"] }
+            },
+            "required": ["primary"]
+          }
+        }
+      ]
     },
 
     "data": {

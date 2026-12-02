@@ -173,6 +173,8 @@ pub struct AppMeta {
     /// `local` or `remote`. `remote` means the app's database is a hosted
     /// service rather than a file on this machine.
     pub app_type: AppType,
+    /// What the app is for, in words. Shown to whoever reads the app.
+    pub description: Option<String>,
 }
 
 /// Where an app's data lives, from the user's point of view.
@@ -814,6 +816,7 @@ impl AppDoc {
             app: AppMeta {
                 name: name.into(),
                 app_type: AppType::Local,
+                description: None,
             },
             config: AppConfig {
                 database: DatabaseConfig::default(),
@@ -910,6 +913,26 @@ impl AppDoc {
     /// [`parse`](AppDoc::parse).
     pub fn to_json(&self) -> String {
         to_json(&self.to_value())
+    }
+
+    /// Give the app a signing secret, if it has auth and no secret of its
+    /// own.
+    ///
+    /// The document may leave `config.auth.secret` out — the platform
+    /// generates one rather than refusing the file. This is where that
+    /// happens, at the moment the app is made, so that two apps made from
+    /// the same document do not share a key.
+    pub fn ensure_secret(&mut self) -> bool {
+        if !self.config.auth.is_enabled() || self.config.auth.secret.is_some() {
+            return false;
+        }
+        let bytes = crate::crypto::random_bytes(32);
+        let secret = bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        self.config.auth.secret = Some(secret);
+        true
     }
 
     /// The document as JSON with secrets replaced by `null` and
@@ -1146,6 +1169,9 @@ impl AppDoc {
                 None
             }
         };
+        if let Some(o) = root {
+            unknown_keys(o, "", &["meta", "app", "config", "schema", "data"], issues);
+        }
         AppDoc {
             meta: read_meta(root.and_then(|o| o.get("meta")), issues),
             app: read_app(root.and_then(|o| o.get("app")), issues),
@@ -1160,17 +1186,17 @@ impl AppDoc {
             issues.push(Issue::new("app.name", problem));
         }
 
+        // A missing secret is not a problem: the platform generates one
+        // when the app is made. A secret that *is* given has to be worth
+        // something — a short one is a key somebody can guess.
         if self.config.auth.is_enabled() {
-            match self.config.auth.secret.as_deref() {
-                None => issues.push(Issue::new(
-                    "config.auth.secret",
-                    "is required when auth is enabled",
-                )),
-                Some(s) if s.len() < 8 => issues.push(Issue::new(
-                    "config.auth.secret",
-                    "must be at least 8 characters (32 or more is recommended)",
-                )),
-                Some(_) => {}
+            if let Some(s) = self.config.auth.secret.as_deref() {
+                if s.len() < 8 {
+                    issues.push(Issue::new(
+                        "config.auth.secret",
+                        "must be at least 8 characters (32 or more is recommended)",
+                    ));
+                }
             }
         }
         // Provider credentials are not required *here*: they normally come
@@ -1451,6 +1477,10 @@ fn app_meta_to_value(a: &AppMeta) -> Value {
     let mut o = Object::new();
     o.set("name", Value::str(a.name.clone()));
     o.set("type", Value::str(a.app_type.as_str()));
+    match &a.description {
+        Some(d) => o.set("description", Value::str(d.clone())),
+        None => o.set("description", Value::Null),
+    }
     Value::Object(o)
 }
 
@@ -1617,6 +1647,26 @@ fn data_to_value(data: &Data) -> Value {
 
 // ---------------------------------------------------------- section readers ---
 
+/// Report every key in `o` that the platform does not know.
+///
+/// A document is executable policy, so a key that is quietly ignored is a
+/// policy that is quietly wider than it looks like: `config.acl.rulez`
+/// instead of `config.acl.rules` is an app with no rules, and an app with
+/// no rules is open. Each unknown key is reported with its own path, so
+/// that the person who wrote the document is told *where* it is.
+fn unknown_keys(o: &Object, path: &str, known: &[&str], issues: &mut Vec<Issue>) {
+    for key in o.keys() {
+        if !known.contains(&key) {
+            let full = if path.is_empty() {
+                key.to_string()
+            } else {
+                format!("{path}.{key}")
+            };
+            issues.push(Issue::new(full, "is not a key this platform knows"));
+        }
+    }
+}
+
 fn read_meta(v: Option<&Value>, issues: &mut Vec<Issue>) -> Meta {
     let mut m = Meta::default();
     let Some(x) = v else { return m };
@@ -1624,6 +1674,7 @@ fn read_meta(v: Option<&Value>, issues: &mut Vec<Issue>) -> Meta {
         issues.push(Issue::new("meta", "must be an object"));
         return m;
     };
+    unknown_keys(o, "meta", &["nanobaseVersion", "configVersion", "includesData", "includesSecrets"], issues);
     if let Some(s) = opt_str(o, "nanobaseVersion") {
         m.nanobase_version = s.to_string();
     }
@@ -1636,6 +1687,7 @@ fn read_app(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppMeta {
     let mut a = AppMeta {
         name: String::new(),
         app_type: AppType::Local,
+        description: None,
     };
     let Some(x) = v else {
         issues.push(Issue::new("app", "is required: a document needs a name"));
@@ -1645,9 +1697,11 @@ fn read_app(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppMeta {
         issues.push(Issue::new("app", "must be an object"));
         return a;
     };
+    unknown_keys(o, "app", &["name", "type", "description"], issues);
     a.name = req_str(o, "name", "app.name", issues)
         .unwrap_or_default()
         .to_string();
+    a.description = opt_str(o, "description").map(str::to_string);
     match opt_str(o, "type") {
         Some(t) => match AppType::parse(t) {
             Some(kind) => a.app_type = kind,
@@ -1663,16 +1717,28 @@ fn read_app(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppMeta {
 
 fn read_config(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppConfig {
     let mut c = AppConfig::default();
+    // The `config` block is optional: a document with only a name is a
+    // valid app, and it gets the defaults — SQLite, local storage, no
+    // auth, no rules. The block is there for the apps that need to say
+    // something different, not to be filled in.
     let Some(x) = v else {
-        issues.push(Issue::new("config", "is required"));
         return c;
     };
     let Some(o) = x.as_object() else {
         issues.push(Issue::new("config", "must be an object"));
         return c;
     };
+    unknown_keys(
+        o,
+        "config",
+        &["auth", "database", "storage", "email", "acl", "cors"],
+        issues,
+    );
     c.auth = read_auth(o.get("auth"), issues);
-    c.database = read_database(o.get("database"), "config.database", issues, true);
+    // The `database` block is optional too: an app that says nothing
+    // about its engine gets the default — a SQLite file. A block that
+    // is there but says nothing is a different thing, and is refused.
+    c.database = read_database(o.get("database"), "config.database", issues, false);
     c.storage = read_storage(o.get("storage"), issues);
     c.email = o.get("email").cloned().filter(|e| !e.is_null());
     c.acl = read_acl(o.get("acl"), issues);
@@ -1690,6 +1756,19 @@ fn read_auth(v: Option<&Value>, issues: &mut Vec<Issue>) -> AuthConfig {
         issues.push(Issue::new("config.auth", "must be an object"));
         return a;
     };
+    unknown_keys(
+        o,
+        "config.auth",
+        &[
+            "features",
+            "providers",
+            "secret",
+            "database",
+            "redis",
+            "anonymous",
+        ],
+        issues,
+    );
     if let Some(db) = o.get("database").filter(|d| !d.is_null()) {
         a.database = Some(read_database(
             Some(db),
@@ -1735,6 +1814,7 @@ fn read_provider(v: &Value, path: &str, issues: &mut Vec<Issue>) -> Provider {
         issues.push(Issue::new(path, "must be an object"));
         return p;
     };
+    unknown_keys(o, path, &["enabled", "clientId", "clientSecret"], issues);
     p.enabled = opt_bool(o, "enabled", false);
     p.client_id = opt_str(o, "clientId").map(str::to_string);
     p.client_secret = opt_str(o, "clientSecret").map(str::to_string);
@@ -1758,6 +1838,7 @@ fn read_database(
         issues.push(Issue::new(path, "must be an object"));
         return d;
     };
+    unknown_keys(o, path, &["type", "provider", "url", "token"], issues);
     // The cloud, when the user names one. It is read before the type,
     // because a provider says which protocol it speaks: a document that
     // says `provider: "neon"` and no type means PostgreSQL.
@@ -1836,6 +1917,7 @@ fn read_storage(v: Option<&Value>, issues: &mut Vec<Issue>) -> StorageConfig {
         issues.push(Issue::new("config.storage", "must be an object"));
         return s;
     };
+    unknown_keys(o, "config.storage", &["type", "local", "s3"], issues);
     match opt_str(o, "type") {
         Some(t) => match StorageKind::parse(t) {
             Some(kind) => s.kind = kind,
@@ -1864,6 +1946,7 @@ fn read_local(v: &Value, issues: &mut Vec<Issue>) -> LocalStorage {
         ));
         return l;
     };
+    unknown_keys(o, "config.storage.local", &["basePath", "publicUrl"], issues);
     if let Some(p) = opt_str(o, "basePath") {
         l.base_path = p.to_string();
     }
@@ -1891,8 +1974,226 @@ fn read_s3(v: &Value, issues: &mut Vec<Issue>) -> S3Storage {
     s
 }
 
-fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
-    let mut a = AclConfig::default();
+/// The five words a field's rule may be.
+///
+/// `everyone` is anybody, including a caller with no credential at all;
+/// `user` is anybody who is neither the owner nor an admin; `never` is
+/// nobody.
+const FIELD_ROLES: [&str; 5] = ["everyone", "user", "admin", "owner", "never"];
+
+/// The fields the platform keeps for itself.
+///
+/// An app may not close them: `id` is the row's own identity, and the
+/// two timestamps are the platform's record of when it was written.
+const PLATFORM_FIELDS: [&str; 3] = ["id", "createdAt", "updatedAt"];
+
+/// Check the shape of a rule's `fields` block.
+///
+/// The rule is: a map of field name to a rule about that field, where
+/// the rule is one of the five words, or an object with `read` and/or
+/// `write` — and each of those is a word or a check.
+fn check_fields(value: &Value, path: &str, issues: &mut Vec<Issue>) {
+    let Some(fields) = value.as_object() else {
+        issues.push(Issue::new(path, "must be an object of field name -> rule"));
+        return;
+    };
+    if fields.is_empty() {
+        issues.push(Issue::new(
+            path,
+            "must not be empty: a field rule that says nothing says nothing",
+        ));
+        return;
+    }
+    for (name, rule) in fields.iter() {
+        let field_path = format!("{path}.{name}");
+        if PLATFORM_FIELDS.contains(&name.as_str()) {
+            issues.push(Issue::new(
+                field_path.clone(),
+                "is a field the platform keeps, and may not be closed by the app",
+            ));
+            continue;
+        }
+        if !is_name(name) {
+            issues.push(Issue::new(
+                field_path.clone(),
+                format!("field name {name:?} must be letters, digits or _, starting with a letter"),
+            ));
+            continue;
+        }
+        check_field_rule(rule, &field_path, issues);
+    }
+}
+
+/// Check the rule about one field: a word, or an object with `read` and
+/// `write`.
+fn check_field_rule(rule: &Value, path: &str, issues: &mut Vec<Issue>) {
+    let Some(text) = rule.as_str() else {
+        let Some(o) = rule.as_object() else {
+            issues.push(Issue::new(
+                path,
+                format!(
+                    "must be one of {}, or an object with read and write",
+                    FIELD_ROLES.join(", ")
+                ),
+            ));
+            return;
+        };
+        if o.is_empty() {
+            issues.push(Issue::new(
+                path,
+                "says nothing: a field rule must have read or write",
+            ));
+            return;
+        }
+        for (key, value) in o.iter() {
+            let key_path = format!("{path}.{key}");
+            match key.as_str() {
+                "read" | "write" => {
+                    if let Some(word) = value.as_str() {
+                        if !FIELD_ROLES.contains(&word) {
+                            issues.push(Issue::new(
+                                key_path,
+                                format!(
+                                    "must be one of {}, or a check",
+                                    FIELD_ROLES.join(", ")
+                                ),
+                            ));
+                        }
+                    } else if !value.is_object() {
+                        issues.push(Issue::new(
+                            key_path,
+                            format!(
+                                "must be one of {}, or a check",
+                                FIELD_ROLES.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                _ => issues.push(Issue::new(
+                    key_path,
+                    "is not a key this platform knows: a field rule has read and write",
+                )),
+            }
+        }
+        return;
+    };
+    if !FIELD_ROLES.contains(&text) {
+        issues.push(Issue::new(
+            path,
+            format!(
+                "must be one of {}, or an object with read and write",
+                FIELD_ROLES.join(", ")
+            ),
+        ));
+    }
+}
+
+/// The operators a check may use.
+///
+/// The evaluator understands more — `$regex`, `$expr`, `$type`, `$mod`,
+/// `$elemMatch`, `$all`, `$size` — and a check may not use them: a check
+/// is data, and data cannot run. A rule that means one thing on one
+/// engine and another thing on the next is not a rule.
+const CHECK_OPERATORS: [&str; 12] = [
+    "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$and", "$or", "$not",
+];
+
+/// Whether a value is a scalar: a string, a number, a boolean or null.
+fn is_scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null
+    )
+}
+
+/// Check a filter — the shape of a `check` or a `result`.
+///
+/// A filter's keys are either the operators, or the fields of the row
+/// the filter is about. A field's value is a scalar, an array, or
+/// another filter — which is how `{ "owner": { "$eq": "…" } }` is
+/// written.
+fn check_filter(value: &Value, path: &str, issues: &mut Vec<Issue>) {
+    let Some(o) = value.as_object() else {
+        issues.push(Issue::new(path, "must be an object"));
+        return;
+    };
+    for (key, child) in o.iter() {
+        let key_path = format!("{path}.{key}");
+        if key.starts_with('$') {
+            check_operator(key, child, &key_path, issues);
+        } else if child.is_object() {
+            // A field tested with operators: `{ "owner": { "$eq": "…" } }`.
+            check_operator_object(child, &key_path, issues);
+        } else if !child.is_array() && !is_scalar(child) {
+            issues.push(Issue::new(
+                key_path,
+                "must be a value, an array, or a set of operators",
+            ));
+        }
+    }
+}
+
+/// Check an object whose keys are all operators.
+fn check_operator_object(value: &Value, path: &str, issues: &mut Vec<Issue>) {
+    let Some(o) = value.as_object() else {
+        issues.push(Issue::new(path, "must be an object of operators"));
+        return;
+    };
+    for (key, child) in o.iter() {
+        let key_path = format!("{path}.{key}");
+        if !key.starts_with('$') {
+            issues.push(Issue::new(
+                key_path,
+                "is not an operator: a field is tested with operators, not the other way about",
+            ));
+            continue;
+        }
+        check_operator(key, child, &key_path, issues);
+    }
+}
+
+/// Check one operator and the value it is given.
+fn check_operator(operator: &str, value: &Value, path: &str, issues: &mut Vec<Issue>) {
+    if !CHECK_OPERATORS.contains(&operator) {
+        issues.push(Issue::new(
+            path,
+            format!(
+                "is not an operator a check may use; a check may use {}",
+                CHECK_OPERATORS.join(", ")
+            ),
+        ));
+        return;
+    }
+    match operator {
+        "$and" | "$or" => {
+            let Some(list) = value.as_array() else {
+                issues.push(Issue::new(path, "must be an array of filters"));
+                return;
+            };
+            for (i, sub) in list.iter().enumerate() {
+                check_filter(sub, &format!("{path}[{i}]"), issues);
+            }
+        }
+        "$not" => check_filter(value, path, issues),
+        "$in" | "$nin" => {
+            if !value.is_array() {
+                issues.push(Issue::new(path, "must be an array of values"));
+            }
+        }
+        "$exists" => {
+            if !matches!(value, Value::Bool(_)) {
+                issues.push(Issue::new(path, "must be true or false"));
+            }
+        }
+        _ => {
+            if !is_scalar(value) {
+                issues.push(Issue::new(path, "must be a single value"));
+            }
+        }
+    }
+}
+
+fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {    let mut a = AclConfig::default();
     let Some(x) = v.filter(|x| !x.is_null()) else {
         return a;
     };
@@ -1900,10 +2201,47 @@ fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
         issues.push(Issue::new("config.acl", "must be an object"));
         return a;
     };
+    unknown_keys(o, "config.acl", &["enabled", "rules"], issues);
     a.enabled = opt_bool(o, "enabled", false);
     if let Some(rules) = o.get("rules").filter(|r| !r.is_null()) {
         match rules.as_array() {
-            Some(list) => a.rules = list.clone(),
+            Some(list) => {
+                // A rule has exactly the keys the evaluator knows. A
+                // misspelled `check` that is quietly ignored is a rule
+                // that quietly allows more than it looks like it allows,
+                // so it is refused here — at the door, where the person
+                // who wrote the document is still listening.
+                for (i, rule) in list.iter().enumerate() {
+                    let Some(ro) = rule.as_object() else { continue };
+                    let path = format!("config.acl.rules[{i}]");
+                    for key in ro.keys() {
+                        if !uflite::acl::RULE_KEYS.contains(&key) {
+                            issues.push(Issue::new(
+                                format!("{path}.{key}"),
+                                "is not a key this platform knows",
+                            ));
+                        }
+                    }
+                    // The shape of the `fields` block is checked here,
+                    // even though what it *means* is not yet enforced.
+                    // A rule that says nothing — an empty field rule, a
+                    // field the platform keeps, a word that is not one
+                    // of the five — is a rule that says less than it
+                    // looks like it says, and that is the mistake this
+                    // whole check exists to catch.
+                    if let Some(fields) = ro.get("fields").filter(|f| !f.is_null()) {
+                        check_fields(fields, &format!("{path}.fields"), issues);
+                    }
+                    // A check and a result are filters, and a filter may
+                    // only use the operators a check may use.
+                    for key in ["check", "result"] {
+                        if let Some(filter) = ro.get(key).filter(|f| !f.is_null()) {
+                            check_filter(filter, &format!("{path}.{key}"), issues);
+                        }
+                    }
+                }
+                a.rules = list.clone();
+            }
             None => issues.push(Issue::new("config.acl.rules", "must be an array")),
         }
     }
@@ -1919,6 +2257,12 @@ fn read_cors(v: Option<&Value>, issues: &mut Vec<Issue>) -> CorsConfig {
         issues.push(Issue::new("config.cors", "must be an object"));
         return c;
     };
+    unknown_keys(
+        o,
+        "config.cors",
+        &["enabled", "allowCredentials", "maxAge", "origins"],
+        issues,
+    );
     c.enabled = opt_bool(o, "enabled", false);
     c.allow_credentials = opt_bool(o, "allowCredentials", false);
     match o.get("maxAge") {
@@ -1974,6 +2318,9 @@ fn read_schema(v: Option<&Value>, issues: &mut Vec<Issue>) -> Schema {
             ));
         }
         let mut def = CollectionDef::default();
+        if let Some(co) = collection.as_object() {
+            unknown_keys(co, &path, &["columns"], issues);
+        }
         let columns = collection
             .as_object()
             .and_then(|c| c.get("columns"))
@@ -2012,6 +2359,12 @@ fn read_column(
         issues.push(Issue::new(cpath, "must be an object with a \"type\""));
         return;
     };
+    unknown_keys(
+        o,
+        &cpath,
+        &["type", "primary", "autoIncrement", "notNull", "unique", "default"],
+        issues,
+    );
     let raw = opt_str(o, "type").unwrap_or("");
     let Some(kind) = ColumnType::parse(raw) else {
         issues.push(Issue::new(

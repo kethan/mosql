@@ -801,6 +801,11 @@ impl Platform {
         if let Some(problem) = crate::config::check_app_name(&doc.app.name) {
             return Err(Error::unprocessable(format!("app name {problem}")));
         }
+        // An app that has auth and no secret of its own gets one here,
+        // so that two apps made from the same document do not share a
+        // key.
+        let mut doc = doc;
+        doc.ensure_secret();
         let name = doc.app.name.trim().to_string();
         if let Some(existing) = self.app_by_name(&name) {
             return Err(Error::conflict(format!(

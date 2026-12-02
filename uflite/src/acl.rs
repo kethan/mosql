@@ -63,9 +63,18 @@ pub struct Acl {
     rules: Vec<Rule>,
 }
 
+/// Every key a rule may have.
+///
+/// `result` and `fields` are known but not yet enforced by the
+/// evaluator: the rule is understood, it just does not do what it says
+/// yet. They are still *accepted*, so that a document written against
+/// the fuller contract is not refused for being ahead of the platform.
+pub const RULE_KEYS: [&str; 7] = [
+    "id", "name", "permissions", "check", "result", "fields", "effect",
+];
+
 /// `a:b:c` — exactly three non-empty segments.
-pub fn is_permission(value: &str) -> bool {
-    let parts: Vec<&str> = value.split(':').collect();
+pub fn is_permission(value: &str) -> bool {    let parts: Vec<&str> = value.split(':').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
 }
 
@@ -174,6 +183,20 @@ fn validate_rule(rule: &Value) -> Result<Rule> {
     let Some(ro) = rule.as_object() else {
         return Err(Error::bad_request("Invalid ACL rule"));
     };
+    // A rule has exactly these keys. A misspelled `check` that is quietly
+    // ignored is a rule that quietly allows more than it looks like it
+    // allows, so an unknown key is refused rather than dropped.
+    //
+    // `result` and `fields` are known but not yet enforced: the rule is
+    // understood, it just does not do what it says yet. Refusing them
+    // would refuse a document that is merely ahead of the platform.
+    for key in ro.keys() {
+        if !RULE_KEYS.contains(&key) {
+            return Err(Error::bad_request(&format!(
+                "Unknown ACL rule key: {key}"
+            )));
+        }
+    }
     let id = match ro.get("id") {
         Some(Value::Str(s)) if !s.is_empty() => s.clone(),
         _ => return Err(Error::bad_request("ACL rule id is required")),

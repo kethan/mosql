@@ -567,7 +567,16 @@ fn parse_collects_structural_problems() {
     let err = AppDoc::parse("{}").unwrap_err();
     let paths: Vec<String> = err.issues.iter().map(|i| i.path.clone()).collect();
     assert!(paths.contains(&"app".to_string()), "{paths:?}");
-    assert!(paths.contains(&"config".to_string()), "{paths:?}");
+    // `config` is optional: only `app` is required. A document with a
+    // name and nothing else is an app with the defaults.
+    assert!(!paths.contains(&"config".to_string()), "{paths:?}");
+}
+
+#[test]
+fn a_document_with_only_a_name_is_an_app() {
+    let doc = AppDoc::parse(r#"{ "app": { "name": "bare" } }"#).expect("a bare app is valid");
+    assert_eq!(doc.app.name, "bare");
+    assert_eq!(doc.config.database.kind, nanobase::config::DbKind::Sqlite);
 }
 
 #[test]
@@ -592,7 +601,7 @@ fn the_error_envelope_is_the_contracts() {
 fn the_error_is_displayable() {
     let err = AppDoc::parse("{}").unwrap_err();
     let text = err.to_string();
-    assert!(text.contains("config"), "{text}");
+    assert!(text.contains("app"), "{text}");
     assert!(text.contains(": "), "{text}");
 }
 
@@ -622,7 +631,7 @@ fn an_empty_app_can_be_shaped_by_hand() {
     doc.config
         .acl
         .rules
-        .push(parse_json(r#"{"role":"user"}"#).unwrap());
+        .push(parse_json(r#"{"id":"own","permissions":["user:todos:*"]}"#).unwrap());
     let mut todos = nanobase::CollectionDef::default();
     todos.columns.insert(
         "id".to_string(),

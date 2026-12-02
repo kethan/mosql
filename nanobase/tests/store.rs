@@ -206,7 +206,7 @@ fn a_document_round_trips_byte_for_byte() {
                 "auth": {"database": {"type": "memory"}, "secret": "0123456789abcdef0123456789abcdef"},
                 "database": {"type": "sqlite"},
                 "storage": {"type": "local", "local": {"basePath": "./data/files", "publicUrl": "https://cdn.example.com"}},
-                "acl": {"enabled": true, "rules": [{"role": "member", "collection": "notes", "read": true}]}
+                "acl": {"enabled": true, "rules": [{"id": "member", "permissions": ["user:notes:list", "user:notes:view"]}]}
             },
             "schema": {"notes": {"columns": {
                 "id": {"type": "integer", "primary": true, "autoIncrement": true},

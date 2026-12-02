@@ -16,12 +16,12 @@ everything that is not allowed is refused with a message that says why.
   yet, and a document that uses it is refused or ignored until it does.
 
 **The gaps, in one place.** ◐ A document written to this specification
-today is accepted, but six things in it are not yet true:
+today is accepted, but four things in it are not yet true:
 
 | # | what | what happens today |
 |---|---|---|
-| 1 | an unknown key is an error | it is ignored — see §1 |
-| 2 | a rule's keys are checked | they are ignored — see §6 |
+| 1 | ~~an unknown key is an error~~ ✅ | it is refused, with its path — see §1 |
+| 2 | ~~a rule's keys are checked~~ ✅ | they are refused, with their path — see §6 |
 | 3 | a `result` is judged on the row after the change | only the row before it is judged — see §6.3 |
 | 4 | `fields` limits what may be read and written | there are no field rules — see §6.4 |
 | 5 | the columns are enforced | they are checked only against the `data` block — see §5.3 |
@@ -53,7 +53,7 @@ The gaps are in the order they will be closed.
       "providers": {
         "google": { "enabled": true, "clientId": "…", "clientSecret": "…" }
       },
-      "secret": "…",
+      "secret": "0123456789abcdef0123456789abcdef",
       "database": { "type": "sqlite" },
       "redis": { "enabled": false }
     },
@@ -123,17 +123,18 @@ Five blocks, and every one of them is optional except `app`:
 | `schema` | the collections and their columns |
 | `data` | the rows to create when the app is made |
 
-**Unknown keys are an error, everywhere.** ◐ — a key the platform does not
+**Unknown keys are an error, everywhere.** ✅ — a key the platform does not
 know is reported with the path of the key it is in, and the document is
 refused. A document is executable policy: a key that is quietly ignored is
 a policy that is quietly wider than it looks like.
 
-> ◐ **Today the platform ignores them.** The document is read key by key,
-> and a key it does not recognise is simply not read — no error, no
-> warning. A document with `config.acl.rulez` instead of
-> `config.acl.rules` is an app with no rules, and an app with no rules is
-> open. This is the single most dangerous gap between this specification
-> and the platform, and it is closed first.
+> ✅ **The platform refuses them.** Every block lists the keys it knows,
+> and a key that is not on the list is an issue at its own path:
+> `config.acl.rulez: is not a key this platform knows`. The check is in
+> `nanobase/src/config.rs::unknown_keys`, and it runs at the top level
+> and in every block under it. A document with `config.acl.rulez`
+> instead of `config.acl.rules` is refused, rather than being an app
+> with no rules — and an app with no rules is open.
 
 ---
 
@@ -186,7 +187,7 @@ model should be.
 |---|---|---|
 | `name` | string | the app's name. It is also its address: the API takes it in the `x-nanobase-app` header, and the command line takes it in `app show todos` |
 | `type` | `local` \| `remote` | `local` — the app's own machine holds it. `remote` — the rows are in a hosted service |
-| `description` | string | ◐ what the app is for. Shown in a list of apps, and useful to whoever writes the front end |
+| `description` | string | ✅ what the app is for. Shown in a list of apps, and useful to whoever writes the front end |
 
 > ◐ **`description` is not stored today.** The platform keeps the name and
 > the kind, and drops the rest of the `app` block. It is here because a
@@ -211,7 +212,7 @@ value and a table name, and all three want the same characters.
     "providers": {
       "google": { "enabled": true, "clientId": "…", "clientSecret": "…" }
     },
-    "secret": "…",
+    "secret": "0123456789abcdef0123456789abcdef",
     "database": { "type": "sqlite" },
     "redis": { "enabled": false, "url": "…" }
   }
@@ -222,7 +223,7 @@ value and a table name, and all three want the same characters.
 |---|---|---|
 | `features.emailPassword` | boolean | may a person sign up with an email and a password |
 | `providers` | object | the outside identity providers, by name: `google`, `github`, `apple`, … Each is `{ enabled, clientId?, clientSecret? }` |
-| `secret` | string | **a secret.** The key the app's session tokens are signed with. If it is absent, the platform generates one |
+| `secret` | string | **a secret.** The key the app's session tokens are signed with. If it is absent, the platform generates one. If it is present, it must be at least 8 characters — 32 or more is better |
 | `database` | database block | a separate database for identities, when the app's own tables should not hold them. Absent means the app's own database |
 | `redis` | object | `{ enabled, url? }` — a shared session cache, for more than one process. Absent means no cache |
 | `anonymous` | boolean | ◐ may a caller with no credential at all reach this app |
@@ -258,6 +259,11 @@ auth, and must not be forced to configure a secret.
 | `provider` | string | which cloud, when the URL cannot say: `turso`, `d1`, `neon`, `tidb`, `planetscale` |
 | `url` | string | where it is. **May be a secret** when it carries a password |
 | `token` | string | the credential, when it is not in the URL. **A secret** |
+
+**The block is optional.** ✅ An app that says nothing about its engine
+gets the default — a SQLite file — and an app that names one must say
+what it is. A block that is there but says nothing is a different thing,
+and is refused.
 
 **`type` says the protocol; `provider` says the cloud.** ✅ A
 `postgres://` URL names a protocol, not a cloud: Neon, Vercel Postgres and
@@ -481,11 +487,13 @@ quietly allows more than it looks like it allows.
 | `fields` | no | ◐ which fields of the row the caller may read and write |
 | `effect` | no | `allow` (the default) or `deny` |
 
-> ◐ **Today the rule's keys are not checked.** `uflite`, the evaluator,
-> reads `id`, `name`, `permissions`, `check` and `effect`, and ignores
-> everything else. A rule with `chek` instead of `check` is a rule with no
-> condition — it matches every row. Closed together with the unknown-key
-> rule of §1.
+> ✅ **The rule's keys are checked.** `uflite`, the evaluator, refuses
+> a rule with a key it does not know, and so does the document reader,
+> which checks each rule against the same list: a rule with `chek`
+> instead of `check` is refused, rather than being a rule with no
+> condition — which matches every row. `result` and `fields` are known
+> but not yet enforced: the rule is understood, it just does not do what
+> it says yet.
 
 ### 6.1 `permissions` ✅
 

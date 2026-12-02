@@ -32,8 +32,8 @@ each.
 
 | # | gap | cost | risk if it stays |
 |---|---|---|---|
-| 1 | Unknown keys are ignored | small — one pass over each reader | A typo in a rule key silently widens access |
-| 2 | A rule's keys are ignored | small — the evaluator already parses the rule | The same, one level down |
+| 1 | ~~Unknown keys are ignored~~ **closed** | small — one pass over each reader | A typo in a rule key silently widens access |
+| 2 | ~~A rule's keys are ignored~~ **closed** | small — the evaluator already parses the rule | The same, one level down |
 | 3 | No `result` — only the pre-image is judged | medium — the update path needs the merged row | Mass assignment: a caller may set any field |
 | 4 | No field rules | medium — read filtering and write refusal | A field the app meant to protect is readable by anybody |
 | 5 | Columns are not enforced at runtime | medium — the type check and the unique index | A document that says `unique: true` does not have one |
@@ -45,6 +45,44 @@ halves of the same idea — a rule that says what the row may *become*, and
 a rule that says which of its fields may be touched — and they are worth
 doing together, because both need the merged row in hand. 5 and 6 are
 about the rows rather than the rules, and can follow.
+
+### 2.1 What "closed" means here
+
+Both gaps are closed at the same door: the document is refused when it is
+read, and the refusal names the key.
+
+- **The document** — every block now lists the keys it knows, and a key
+  that is not on the list is an issue at its own path:
+  `config.acl.rulez: is not a key this platform knows`. The check is in
+  `nanobase/src/config.rs::unknown_keys`, and it is applied at the top
+  level and in every block under it — `meta`, `app`, `config`, `auth`,
+  `providers`, `database`, `storage`, `acl`, `cors`, `schema`, a
+  collection and a column.
+- **A rule** — `nanobase/src/config.rs::read_acl` checks each rule's
+  keys against `uflite::acl::RULE_KEYS`, and
+  `uflite::acl::validate_rule` refuses an unknown key as well, so that
+  a rule built in code is held to the same contract as one read from a
+  file. `result` and `fields` are *known* but not yet enforced: the rule
+  is understood, it just does not do what it says yet.
+
+The JSON Schema already said all of this — `additionalProperties: false`
+everywhere — so the schema and the platform now agree, which is the
+point of the exercise.
+
+### 2.2 Three more the audit turned up
+
+Writing the schema's contract as a test (`nanobase/tests/schema.rs`) turned
+up three places where the platform was stricter or looser than the
+specification, and the specification won each time.
+
+| what | before | now |
+|---|---|---|
+| The `config` block | required — a document with only a name was refused | optional; a bare document is an app with the defaults |
+| The `config.database` block | required once `config` was there | optional too; an app that says nothing about its engine gets SQLite |
+| The `config.auth.secret` | required when auth was on | optional; the platform generates one when the app is made (`AppDoc::ensure_secret`), and a secret that *is* given must be at least 8 characters |
+| `app.description` | dropped | stored, and kept through a round trip |
+| A rule's `fields` block | not looked at | its shape is checked — a field rule that says nothing is refused |
+| A check's operators | any the evaluator had | the twelve the specification names; `$like`, `$expr` and the rest are refused |
 
 ---
 
@@ -66,7 +104,7 @@ corrections:
 | A check may only use the thirteen listed operators ✅ | the evaluator also accepts `$regex`, `$expr`, `$type`, `$mod`, `$elemMatch`, `$all`, `$size` | `uflite/src/matcher.rs::filter_op` |
 | `config.database.type` may be `http` or `tcp` | neither is a type; `tcp://` is a URL scheme | `nanobase/src/config.rs::DbKind::parse`, `nanobase/src/db/factory.rs` |
 | A provider name the engine does not know is refused ✅ | no name is checked | `nanobase/src/config.rs::read_provider` |
-| `app.description` is stored ✅ | it is dropped | `nanobase/src/config.rs::AppMeta` has no such field |
+| `app.description` is stored ✅ | it is dropped | **closed** — `nanobase/src/config.rs::AppMeta` has the field, and it survives a round trip |
 | `meta.configVersion` exists ✅ | there is no such field | `nanobase/src/config.rs::Meta` |
 | `meta.includesSecrets` defaults to false ✅ | it defaults to true, and is not checked against the document | `nanobase/src/config.rs::read_meta` |
 | An app with no rules is warned about ✅ | it is not | `nanobase/src/cli.rs::cmd_validate` |
