@@ -32,6 +32,21 @@ use mosql::{to_json, Object, Value};
 /// The `meta.nanobaseVersion` this build writes.
 pub const NANOBASE_VERSION: &str = "1.0.0";
 
+/// The shape of an app document this build understands.
+///
+/// A document that says a higher number was written by a newer
+/// platform, and is refused whole: half-loading a document is worse
+/// than not loading it.
+pub const CONFIG_VERSION: i64 = 1;
+
+/// The fields of the free-form `config.email` block that hold a secret.
+///
+/// The block itself is stored as it is written — the platform does not
+/// read it — but these two fields are named as secrets in the
+/// specification, and so they are redacted, named, and held to the
+/// `meta.includesSecrets` promise like any other.
+pub const EMAIL_SECRET_FIELDS: [&str; 2] = ["apiKey", "password"];
+
 /// One thing wrong with a document, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -148,6 +163,8 @@ impl From<ConfigError> for uflite::error::Error {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meta {
     pub nanobase_version: String,
+    /// The shape of the document itself. `1` is the shape this build knows.
+    pub config_version: Option<i64>,
     /// Whether the `data` block is present (and so will overwrite rows).
     pub includes_data: bool,
     /// Whether secrets are present in cleartext. Always `false` in a redacted
@@ -160,8 +177,12 @@ impl Default for Meta {
     fn default() -> Self {
         Meta {
             nanobase_version: NANOBASE_VERSION.to_string(),
+            config_version: None,
             includes_data: false,
-            includes_secrets: true,
+            // A document that does not mention the flag is treated as
+            // carrying no secrets — which is what a document written
+            // by a model should be.
+            includes_secrets: false,
         }
     }
 }
@@ -838,6 +859,7 @@ impl AppDoc {
     pub fn from_value(v: &Value) -> Result<Self, ConfigError> {
         let mut issues = Vec::new();
         let doc = Self::read(v, &mut issues);
+        doc.check_secret_promise(&mut issues);
         doc.check(&mut issues);
         if issues.is_empty() {
             Ok(doc)
@@ -886,6 +908,9 @@ impl AppDoc {
             .map_err(|e| ConfigError::one("$", format!("not valid JSON: {e}")))?;
         let mut issues = Vec::new();
         let doc = Self::read(&v, &mut issues);
+        // The promise is about the file, so it is held to the file:
+        // before the environment fills anything in.
+        doc.check_secret_promise(&mut issues);
         let doc = doc.overlay(secrets);
         doc.check(&mut issues);
         if issues.is_empty() {
@@ -901,6 +926,7 @@ impl AppDoc {
     /// an [`AppDoc`] assembled field by field.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut issues = Vec::new();
+        self.check_secret_promise(&mut issues);
         self.check(&mut issues);
         if issues.is_empty() {
             Ok(())
@@ -929,6 +955,10 @@ impl AppDoc {
         let bytes = crate::crypto::random_bytes(32);
         let secret = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         self.config.auth.secret = Some(secret);
+        // The document now carries a secret, and it says so: the flag
+        // is a promise about the file, and the platform keeps its own
+        // promises.
+        self.meta.includes_secrets = true;
         true
     }
 
@@ -946,9 +976,9 @@ impl AppDoc {
     ///
     /// Every secret the document holds: the auth secret, the providers'
     /// client secrets, the auth database's token, the app's own
-    /// database token, and the storage keys. A document that has been
-    /// redacted is safe to write down, to paste into a ticket, and to
-    /// hand to somebody else.
+    /// database token, the storage keys, and the mail credentials. A
+    /// document that has been redacted is safe to write down, to paste
+    /// into a ticket, and to hand to somebody else.
     ///
     /// What is left is the shape: which database the app talks to, which
     /// providers it uses, which bucket it writes to — and the URL, which
@@ -970,6 +1000,20 @@ impl AppDoc {
         if let Some(s3) = &mut self.config.storage.s3 {
             s3.access_key = None;
             s3.secret_key = None;
+        }
+        // The mail block is free-form JSON, but two of its fields are
+        // named in the specification as secrets, and a free-form block
+        // is not a place to keep one by accident.
+        if let Some(Value::Object(email)) = &mut self.config.email {
+            for field in EMAIL_SECRET_FIELDS {
+                if email
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    email.remove(field);
+                }
+            }
         }
     }
 
@@ -1043,6 +1087,20 @@ impl AppDoc {
             }
             if s3.secret_key.is_some() {
                 paths.push("config.storage.s3.secretKey".to_string());
+            }
+        }
+        // The mail block is free-form, but the specification names two
+        // of its fields as secrets, and a secret is a secret whichever
+        // block it is written in.
+        if let Some(Value::Object(email)) = &self.config.email {
+            for field in EMAIL_SECRET_FIELDS {
+                if email
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    paths.push(format!("config.email.{field}"));
+                }
             }
         }
         paths
@@ -1243,6 +1301,31 @@ impl AppDoc {
         self.check_storage(&self.config.storage, issues);
         self.check_schema(&self.schema, issues);
         self.check_data(&self.schema, &self.data, issues);
+    }
+
+    /// The promise in `meta.includesSecrets`, held to the document.
+    ///
+    /// The flag says what the document holds, and the document is read
+    /// again to see whether it says so: a document that carries a
+    /// secret and says it carries none is refused, because a shared
+    /// document that leaks a credential by accident is the worst thing
+    /// this platform can do.
+    ///
+    /// It is a separate door from [`check`](AppDoc::check) because it is
+    /// about the file: a document read from the environment is checked
+    /// *before* the environment fills anything in, so that a file which
+    /// lies about its own secrets is refused even when the environment
+    /// happens to supply one.
+    fn check_secret_promise(&self, issues: &mut Vec<Issue>) {
+        if self.meta.includes_secrets {
+            return;
+        }
+        for path in self.secret_paths() {
+            issues.push(Issue::new(
+                path,
+                "is a secret, and the document says meta.includesSecrets is false",
+            ));
+        }
     }
 
     fn check_database(&self, db: &DatabaseConfig, path: &str, issues: &mut Vec<Issue>) {
@@ -1464,6 +1547,9 @@ fn write_pretty(v: &Value, indent: usize, out: &mut String) {
 fn meta_to_value(m: &Meta) -> Value {
     let mut o = Object::new();
     o.set("nanobaseVersion", Value::str(m.nanobase_version.clone()));
+    if let Some(version) = m.config_version {
+        o.set("configVersion", Value::Int(version));
+    }
     o.set("includesData", Value::Bool(m.includes_data));
     o.set("includesSecrets", Value::Bool(m.includes_secrets));
     Value::Object(o)
@@ -1735,7 +1821,30 @@ fn read_meta(v: Option<&Value>, issues: &mut Vec<Issue>) -> Meta {
         m.nanobase_version = s.to_string();
     }
     m.includes_data = opt_bool(o, "includesData", false);
-    m.includes_secrets = opt_bool(o, "includesSecrets", true);
+    m.includes_secrets = opt_bool(o, "includesSecrets", false);
+    // The shape of the document: a document from a newer platform is
+    // refused whole, not half-loaded. A version below one is not a
+    // shape at all — the first shape is 1.
+    match o.get("configVersion") {
+        None => {}
+        Some(Value::Int(version)) => {
+            if *version > CONFIG_VERSION {
+                issues.push(Issue::new(
+                    "meta.configVersion",
+                    format!(
+                        "is {version}, and this platform knows up to {CONFIG_VERSION}: the document is from a newer platform"
+                    ),
+                ));
+            } else if *version < 1 {
+                issues.push(Issue::new(
+                    "meta.configVersion",
+                    format!("is {version}, and the first shape of a document is 1"),
+                ));
+            }
+            m.config_version = Some(*version);
+        }
+        Some(_) => issues.push(Issue::new("meta.configVersion", "must be an integer")),
+    }
     m
 }
 
@@ -2606,9 +2715,16 @@ impl AppDoc {
     /// leak one app's credentials into another.
     pub fn overlay(&self, secrets: &Secrets) -> AppDoc {
         let mut doc = self.clone();
+        // A secret the environment supplies is a secret the document
+        // now holds, so the flag follows it. The file's own promise was
+        // already held to the file, before any of this happened.
+        let mut filled = false;
 
         if doc.config.auth.secret.is_none() {
-            doc.config.auth.secret = secrets.jwt_secret().map(str::to_string);
+            if let Some(secret) = secrets.jwt_secret().filter(|s| !s.is_empty()) {
+                doc.config.auth.secret = Some(secret.to_string());
+                filled = true;
+            }
         }
         for (name, provider) in doc.config.auth.providers.iter_mut() {
             if provider.client_id.as_deref().unwrap_or("").is_empty() {
@@ -2618,21 +2734,24 @@ impl AppDoc {
                     .map(str::to_string);
             }
             if provider.client_secret.as_deref().unwrap_or("").is_empty() {
-                provider.client_secret = secrets
+                if let Some(secret) = secrets
                     .provider_client_secret(name)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                {
+                    provider.client_secret = Some(secret.to_string());
+                    filled = true;
+                }
             }
         }
 
-        fill_database(
+        filled |= fill_database(
             &mut doc.config.database,
             secrets,
             "SECRET_DATA_DB_URL",
             "SECRET_DATA_DB_TOKEN",
         );
         if let Some(db) = doc.config.auth.database.as_mut() {
-            fill_database(db, secrets, "SECRET_AUTH_DB_URL", "SECRET_AUTH_DB_TOKEN");
+            filled |= fill_database(db, secrets, "SECRET_AUTH_DB_URL", "SECRET_AUTH_DB_TOKEN");
         }
 
         if let Some(s3) = doc.config.storage.s3.as_mut() {
@@ -2640,10 +2759,22 @@ impl AppDoc {
                 s3.endpoint = secrets.get("SECRET_S3_ENDPOINT").map(str::to_string);
             }
             if s3.access_key.as_deref().unwrap_or("").is_empty() {
-                s3.access_key = secrets.get("SECRET_S3_ACCESS_KEY").map(str::to_string);
+                if let Some(key) = secrets
+                    .get("SECRET_S3_ACCESS_KEY")
+                    .filter(|s| !s.is_empty())
+                {
+                    s3.access_key = Some(key.to_string());
+                    filled = true;
+                }
             }
             if s3.secret_key.as_deref().unwrap_or("").is_empty() {
-                s3.secret_key = secrets.get("SECRET_S3_SECRET_KEY").map(str::to_string);
+                if let Some(key) = secrets
+                    .get("SECRET_S3_SECRET_KEY")
+                    .filter(|s| !s.is_empty())
+                {
+                    s3.secret_key = Some(key.to_string());
+                    filled = true;
+                }
             }
         }
 
@@ -2654,10 +2785,18 @@ impl AppDoc {
                 .unwrap_or("")
                 .is_empty()
             {
-                if let Some(key) = secrets.get("SECRET_EMAIL_API_KEY") {
+                if let Some(key) = secrets
+                    .get("SECRET_EMAIL_API_KEY")
+                    .filter(|s| !s.is_empty())
+                {
                     email.set("apiKey", Value::str(key));
+                    filled = true;
                 }
             }
+        }
+
+        if filled {
+            doc.meta.includes_secrets = true;
         }
 
         doc
@@ -2682,11 +2821,22 @@ impl AppDoc {
     }
 }
 
-fn fill_database(db: &mut DatabaseConfig, secrets: &Secrets, url: &str, token: &str) {
+/// Fill in a database's URL and token from the environment.
+///
+/// Says whether a *secret* was filled in: a token is a secret whatever
+/// it is, and a URL is a secret only when it carries a password. A
+/// value that was already in the file is not counted — the file's own
+/// promise is held to the file, and this is about what the environment
+/// adds.
+fn fill_database(db: &mut DatabaseConfig, secrets: &Secrets, url: &str, token: &str) -> bool {
+    let mut filled = false;
     if db.url.as_deref().unwrap_or("").is_empty() {
         db.url = secrets.get(url).map(str::to_string);
+        filled |= has_credentials(db.url.as_deref());
     }
     if db.token.as_deref().unwrap_or("").is_empty() {
         db.token = secrets.get(token).map(str::to_string);
+        filled |= db.token.as_deref().is_some_and(|t| !t.is_empty());
     }
+    filled
 }

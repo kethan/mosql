@@ -183,6 +183,8 @@ fn a_clone_of_an_app_in_a_serverless_database_has_no_database_of_its_own() {
     doc.config.database.kind = DbKind::Postgres;
     doc.config.database.raw_type = "postgres".to_string();
     doc.config.database.url = Some("postgres://user:pass@host/production".to_string());
+    // The document carries a secret, and it says so.
+    doc.meta.includes_secrets = true;
     doc.config.database.token = Some("production-secret".to_string());
 
     let store = nanobase::platform::MemoryStore::default();
@@ -225,6 +227,8 @@ fn a_clone_that_shares_the_database_says_so() {
     doc.config.database.kind = DbKind::Postgres;
     doc.config.database.raw_type = "postgres".to_string();
     doc.config.database.url = Some("postgres://user:pass@host/production".to_string());
+    // The document carries a secret, and it says so.
+    doc.meta.includes_secrets = true;
 
     let store = nanobase::platform::MemoryStore::default();
     let service = Service::new("apps", Arc::new(store)).unwrap();
@@ -363,6 +367,8 @@ fn copying_the_rows_of_a_serverless_app_needs_a_destination() {
     doc.config.database.kind = DbKind::Postgres;
     doc.config.database.raw_type = "postgres".to_string();
     doc.config.database.url = Some("postgres://user:pass@host/production".to_string());
+    // The document carries a secret, and it says so.
+    doc.meta.includes_secrets = true;
 
     let store = nanobase::platform::MemoryStore::default();
     let service = Service::new("apps", Arc::new(store)).unwrap();

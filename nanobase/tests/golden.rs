@@ -45,7 +45,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "the full stack",
             document: r#"{
-              "meta": { "nanobaseVersion": "1.0.0", "includesData": true, "includesSecrets": false },
+              "meta": { "nanobaseVersion": "1.0.0", "includesData": true, "includesSecrets": true },
               "app": { "name": "full", "type": "local" },
               "config": {
                 "auth": {
@@ -119,6 +119,7 @@ fn cases() -> Vec<Case> {
             name: "one provider",
             document: r#"{
               "app": { "name": "one-provider" },
+              "meta": { "includesSecrets": true },
               "config": {
                 "auth": { "providers": { "google": { "enabled": true, "clientId": "g", "clientSecret": "s" } } },
                 "database": { "type": "memory" }
@@ -131,6 +132,7 @@ fn cases() -> Vec<Case> {
             name: "several providers",
             document: r#"{
               "app": { "name": "many-providers" },
+              "meta": { "includesSecrets": true },
               "config": {
                 "auth": { "providers": {
                   "google": { "enabled": true, "clientId": "g", "clientSecret": "s" },

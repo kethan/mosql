@@ -153,28 +153,30 @@ a policy that is quietly wider than it looks like.
 | key | type | what it is |
 |---|---|---|
 | `nanobaseVersion` | string | the platform that wrote this file. It says who wrote it, not what shape it is |
-| `configVersion` | integer | ◐ the shape of the document itself. `1` is the shape this specification describes |
+| `configVersion` | integer | ✅ the shape of the document itself. `1` is the shape this specification describes |
 | `includesData` | boolean | whether the `data` block holds rows. A document without rows says `false` |
 | `includesSecrets` | boolean | whether the document holds a secret **value**. See §10 |
 
-**`configVersion` is how a document travels.** ◐ A document whose
+**`configVersion` is how a document travels.** ✅ A document whose
 `configVersion` is higher than the platform knows is refused with a
-message that says so — not half-loaded. A document with a lower one is
-migrated forward and then checked.
+message that says so — not half-loaded. The first shape is `1`, and a
+version below it is refused as well: there is no older shape to migrate
+from. A document that names no version is a document of the shape the
+platform knows.
 
-**`includesSecrets` is checked against the document, not trusted.** ◐ A
+**`includesSecrets` is checked against the document, not trusted.** ✅ A
 document that says `false` and carries a secret is **refused**: the flag
 is a promise about the file, and a file that breaks its promise is not
 read. The default is `false`, so a document that does not mention it is
 treated as carrying no secrets — which is what a document written by a
 model should be.
 
-> ◐ **Today the flag is neither checked nor defaulted this way.** It
-> defaults to `true`, and it is set to `false` only by a redaction. The
-> platform knows exactly which paths hold a secret — it redacts them, and
-> it names them — so checking the flag against the document it has
-> already read is a small addition, and it is what stops a shared
-> document from leaking a credential by accident.
+> ✅ **The flag is checked against the document the platform has already
+> read.** The platform knows exactly which paths hold a secret — it
+> redacts them, and it names them — so it counts them and refuses the
+> file when the flag and the paths disagree. A secret that comes from the
+> environment is the platform's doing and not the file's, so the platform
+> sets the flag when it puts one in.
 
 ---
 
@@ -339,6 +341,11 @@ socket.
 ◐ **Today this block is free-form JSON** ✅ — the platform stores it and
 hands it back, and does not read it. This specification defines what it
 will be. `password` is a secret.
+
+> ✅ **Two of its fields are secrets the platform knows.** `apiKey` and
+> `password` are named in §10, so they are redacted, named in the list of
+> secret paths, and held to the `meta.includesSecrets` promise like any
+> other secret. The rest of the block is left as it is written.
 
 ### 4.5 `config.acl` ✅
 
@@ -876,8 +883,12 @@ password, a token, a client secret or a key. The fields that may hold one:
 | `config.auth.providers.<name>.clientSecret` | the provider's secret |
 | `config.storage.s3.accessKey` | the bucket's key |
 | `config.storage.s3.secretKey` | the bucket's secret |
-| `config.email.apiKey` ◐ | the mail key |
-| `config.email.password` ◐ | the mail password |
+| `config.email.apiKey` | the mail key |
+| `config.email.password` | the mail password |
+
+The two mail fields are the only secrets in a block the platform does not
+read: `config.email` is free-form JSON today (§4.4), and the platform
+still knows which of its fields are credentials.
 
 **The way to write a document that holds no secret** is to leave the field
 empty and let the environment fill it. The names are fixed:
@@ -904,11 +915,17 @@ empty and let the environment fill it. The names are fixed:
 - **It says so in the file.** `meta.includesSecrets` is true when the
   document holds one, and false when it does not.
 
-> ◐ **The file does not yet say so.** A document that carries a secret
-> and says `includesSecrets: false` is read as it stands. The platform
-> already knows every secret path in the document — it redacts them, and
-> it names them — so the check is: read the document, count its secret
-> paths, and refuse the file if the flag and the paths disagree.
+> ✅ **The file is held to it.** A document that carries a secret and
+> says `includesSecrets: false` is **refused**, and the refusal names
+> the path: `config.auth.secret: is a secret, and the document says
+> meta.includesSecrets is false`. The platform already knows every secret
+> path in the document — it redacts them, and it names them — so the
+> check is: read the document, count its secret paths, and refuse the
+> file if the flag and the paths disagree.
+>
+> A secret that comes from the environment is not the file's to answer
+> for: the file says nothing about it, and the platform sets the flag
+> when it puts one in.
 
 ---
 

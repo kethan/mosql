@@ -21,7 +21,7 @@
     "database": {
       "type": "postgres",
       "provider": "neon",
-      "url": "postgresql://user:password@host/database"
+      "url": "postgresql://host/database"
     },
     "storage": {
       "type": "s3",

@@ -112,13 +112,51 @@ specification, and the specification won each time.
 | A rule's `fields` block | not looked at | its shape is checked — a field rule that says nothing is refused |
 | A check's operators | any the evaluator had | the twelve the specification names; `$like`, `$expr` and the rest are refused |
 
-### 2.4 The tests that hold it to this
+### 2.4 The promise about secrets
+
+`meta.includesSecrets` is a promise a document makes about itself, and
+the specification now holds the document to it.
+
+**The decision.** The flag says what the document holds, and the document
+is read again to see whether it says so: a document that carries a secret
+and says `includesSecrets: false` is refused, with the path of the secret
+named. The default is `false`, so a document that says nothing is taken
+at its word — which is the safe reading, and the right one for a
+document a model wrote.
+
+**The awkward part.** A secret may come from the environment rather than
+from the file. The file says nothing about it, and the platform puts it
+in. Two things follow, and they are the whole design:
+
+- The promise is checked against the **file**, before the environment
+  fills anything in. A file that lies about its own secrets is refused
+  even when the environment happens to supply another one.
+- The platform sets the flag when it puts a secret in, so the document
+  that comes out — the one that is stored — says true, which is true of
+  it.
+
+This is why the check is its own door (`AppDoc::check_secret_promise`)
+rather than a line in the ordinary check: the ordinary check runs on
+the document that has been overlaid, and the promise is about the one
+that has not.
+
+**What it cost.** One method, and the promise checked in three places —
+a document read from a file, a document read with an environment, and a
+document built in code.
+
+**What it was worth.** The worst thing this platform can do is hand out
+a credential it did not mean to. A document that says it holds no
+secrets is a document somebody is about to paste into a ticket, and a
+flag nobody checks is a flag nobody can rely on.
+
+### 2.5 The tests that hold it to this
 
 | file | what it holds |
 |---|---|
 | `nanobase/tests/schema.rs` | The schema against the specification: the `fields` contract, the `check` contract, the rule's seven keys, the column defaults, and the four example documents in the specification itself. |
 | `nanobase/tests/golden.rs` | The hand-written cases: the empty app, the full stack, the provider matrix, the clone, the rollback, and the API envelopes. |
 | `nanobase/tests/config_matrix.rs` | The generated space: twenty fixed seeds, twenty covering arrays, every property of every row. |
+| `nanobase/tests/config.rs` | The document reader: the metadata contract (`configVersion`, `meta.includesSecrets`), the secret paths, the redaction, and the environment's place in both. |
 | `nanobase/tests/templates.rs` | The gallery in `templates/`: five apps that somebody can take and use. |
 | `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because the repository has no dependencies. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
 
@@ -161,8 +199,8 @@ corrections, and what became of them:
 | `config.database.type` may be `http` or `tcp` | neither is a type; `tcp://` is a URL scheme | **closed** — `nanobase/src/config.rs::DbKind::parse` |
 | A provider name the engine does not know is refused ✅ | no name is checked | **closed** — `nanobase/src/config.rs::read_provider` |
 | `app.description` is stored ✅ | it is dropped | **closed** — `nanobase/src/config.rs::AppMeta` has the field, and it survives a round trip |
-| `meta.configVersion` exists ✅ | there is no such field | **closed** — `nanobase/src/config.rs::Meta` |
-| `meta.includesSecrets` defaults to false ✅ | it defaults to true, and is not checked against the document | **closed** — `nanobase/src/config.rs::read_meta` |
+| `meta.configVersion` exists ✅ | there is no such field | **closed** — `nanobase/src/config.rs::Meta`, and a document from a newer platform is refused whole |
+| `meta.includesSecrets` defaults to false ✅ | it defaults to true, and is not checked against the document | **closed** — `nanobase/src/config.rs::read_meta`, and the flag is held to the document (§2.4) |
 | An app with no rules is warned about ✅ | it is not | **closed** — `nanobase/src/cli.rs::cmd_validate` |
 | `nanobase validate` prints the error envelope | it prints one line per problem | **closed** — `nanobase/src/cli.rs::report_config` |
 | The reserved names are refused in the document ✅ | they are refused at the API, not in the document | **closed** — `nanobase/src/config.rs` refuses them in the document too |
@@ -209,6 +247,22 @@ The schema is deliberately strict in the same places the platform will
 be: `additionalProperties: false` everywhere, so a typo is a schema
 error and not a silently absent field.
 
+**Where they do not agree, and why.** Two blocks are marked ◐ in the
+specification, and the platform does not read them yet:
+
+- `config.email` is free-form JSON in the platform — it is stored and
+  handed back as it is written — while the schema names its fields and
+  refuses the others. The platform knows the two secret fields of that
+  block (§2.4) and nothing else about it.
+- `config.api` is described by the schema and refused by the platform,
+  because the limits it names are not the limits the platform applies.
+  The refusal is deliberate: a document that says `maxBodyBytes: 1024`
+  and is quietly given the platform's own limit is worse than a
+  document that is told its limit is not in effect.
+
+Those are the only two, and the second is listed in §6. Everywhere else
+the schema and the reader say the same thing, and the test says so too.
+
 ---
 
 ## 5. What this document is for
@@ -237,13 +291,18 @@ something it does not do, and the model that wrote it is never told.
 ## 6. The next step
 
 The specification is complete and reviewed, and the six gaps in §2 are
-closed. What is left is the ordinary work of keeping it true:
+closed. `unique` is enforced at runtime (§5.3), the reserved names are
+refused in the document as well as at the API (§9), and the promise in
+`meta.includesSecrets` is held to the document (§2.4). What is left is
+the ordinary work of keeping it true:
 
-1. `unique` is a constraint the database holds, not a word in a
-   document — §5.3.
-2. The reserved names are refused in the document, not only at the API —
-   §9.
-3. The built-in field rules of §6.7 are applied to the user record.
+1. The built-in field rules of §6.7 are applied to the user record.
+2. `config.api` is read, or refused for the reason it is refused today.
+   The schema describes it and the platform does not implement it, so a
+   document written to the schema is refused by the platform with
+   `config.api: is not a key this platform knows`. Either the platform
+   reads it, or the schema stops describing it — but the two must not
+   disagree.
 
 Each of them is a small, local change, and each of them is held to the
 same contract: the runtime, the schema, the specification and the tests

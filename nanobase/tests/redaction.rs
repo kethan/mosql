@@ -87,6 +87,8 @@ fn make_secret_app(api: &Api, token: &str) -> String {
     doc.config.database.raw_type = "postgres".to_string();
     doc.config.database.url = Some("postgres://me:hunter2@neon.example.com/mydb".to_string());
     doc.config.database.token = Some("neon-token".to_string());
+    // The document carries a secret, and it says so.
+    doc.meta.includes_secrets = true;
     let response = api.handle(authed("POST", "/api/apps", token).with_json(doc.to_value()));
     assert_eq!(response.status, 201, "the app was made");
     body_of(&response)

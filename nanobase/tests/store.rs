@@ -200,7 +200,7 @@ fn a_document_round_trips_byte_for_byte() {
     let store = SqliteStore::new(dir.path().join("platform.db"));
     let doc = AppDoc::parse(
         r#"{
-            "meta": {"nanobaseVersion": "0.1.0"},
+            "meta": {"nanobaseVersion": "0.1.0", "includesSecrets": true},
             "app": {"name": "notes", "type": "remote"},
             "config": {
                 "auth": {"database": {"type": "memory"}, "secret": "0123456789abcdef0123456789abcdef"},

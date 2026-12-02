@@ -18,8 +18,14 @@ use nanobase::config::DbProvider;
 use nanobase::{AppDoc, DatabaseConfig, DbKind};
 
 /// A document with a database block, as a person would write it.
+///
+/// The flag says whether the document holds a secret, and a URL with a
+/// password in it is one.
 fn document(database: &str) -> String {
-    format!(r#"{{"app": {{"name": "todos"}}, "config": {{"database": {database}}}}}"#)
+    let carries = database.contains('@');
+    format!(
+        r#"{{"app": {{"name": "todos"}}, "meta": {{"includesSecrets": {carries}}}, "config": {{"database": {database}}}}}"#
+    )
 }
 
 /// The database of a document, read from its JSON.

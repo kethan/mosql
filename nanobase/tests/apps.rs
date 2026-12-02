@@ -225,6 +225,8 @@ fn cloning_copies_the_document_as_written() {
     let mut doc = todos();
     doc.config.auth.secret = Some("0123456789abcdef".to_string());
     doc.config.auth.features.email_password = true;
+    // The document carries a secret, and it says so.
+    doc.meta.includes_secrets = true;
     let id = p.create_app(doc, NOW).unwrap().id.clone();
     let clone = p
         .clone_app(&id, &CloneRequest::named("todos-staging"), NOW)

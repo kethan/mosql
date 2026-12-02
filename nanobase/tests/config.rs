@@ -6,7 +6,7 @@ use nanobase::{AppDoc, AppType, ColumnType, ConfigError, DbKind, Secrets, Storag
 /// The document from the spec, verbatim.
 fn spec_doc() -> &'static str {
     r#"{
-  "meta": { "nanobaseVersion": "1.0.0", "includesData": true },
+  "meta": { "nanobaseVersion": "1.0.0", "includesData": true, "includesSecrets": true },
   "app": { "name": "Config Case", "type": "remote" },
   "config": {
     "auth": {
@@ -697,4 +697,201 @@ fn load_accepts_a_document_whose_secrets_come_from_the_environment() {
     ]);
     let doc = AppDoc::load(&text, &secrets).expect("valid");
     assert!(doc.incomplete_providers().is_empty());
+}
+
+// -------------------------------------------------------------- metadata ---
+
+/// The document the specification shows, with `meta` replaced.
+///
+/// The metadata is the small part of a document that says what the
+/// document *is* — which shape it is, and whether it holds a secret —
+/// and it is worth holding to the same contract as everything else.
+fn meta_doc(meta: &str) -> String {
+    format!(
+        r#"{{
+  "meta": {meta},
+  "app": {{ "name": "meta-case" }},
+  "config": {{ "database": {{ "type": "sqlite" }} }}
+}}"#
+    )
+}
+
+/// The problems a document has, with their messages.
+fn problems(doc: &str) -> Vec<(String, String)> {
+    match AppDoc::parse(doc) {
+        Err(e) => e
+            .issues
+            .iter()
+            .map(|i| (i.path.clone(), i.message.clone()))
+            .collect(),
+        Ok(_) => Vec::new(),
+    }
+}
+
+#[test]
+fn a_document_may_say_which_shape_it_is() {
+    let doc = meta_doc(r#"{ "configVersion": 1 }"#);
+    let d = AppDoc::parse(&doc).expect("shape 1 is the shape this build knows");
+    assert_eq!(d.meta.config_version, Some(1));
+}
+
+#[test]
+fn a_document_from_a_newer_platform_is_refused() {
+    // Half-loading a document from a newer platform is worse than not
+    // loading it at all: the parts that are understood would look like
+    // the whole of the document.
+    let doc = meta_doc(r#"{ "configVersion": 2 }"#);
+    let found = problems(&doc);
+    let problem = found
+        .iter()
+        .find(|(path, _)| path == "meta.configVersion")
+        .unwrap_or_else(|| panic!("the newer shape is not reported: {found:?}"));
+    assert!(
+        problem.1.contains("newer platform"),
+        "but it does not say why: {problem:?}"
+    );
+}
+
+#[test]
+fn a_version_below_the_first_shape_is_refused() {
+    let doc = meta_doc(r#"{ "configVersion": 0 }"#);
+    let found = problems(&doc);
+    assert!(
+        found.iter().any(|(path, _)| path == "meta.configVersion"),
+        "shape 0 is not a shape: {found:?}"
+    );
+}
+
+#[test]
+fn a_version_that_is_not_a_number_is_refused() {
+    let doc = meta_doc(r#"{ "configVersion": "one" }"#);
+    let found = problems(&doc);
+    assert!(
+        found.iter().any(|(path, _)| path == "meta.configVersion"),
+        "the shape is a number: {found:?}"
+    );
+}
+
+#[test]
+fn a_document_that_does_not_say_it_carries_no_secrets() {
+    // The flag is a promise, and the safe promise is the one a model
+    // makes by accident: a document that says nothing holds nothing.
+    let doc = meta_doc(r#"{ "nanobaseVersion": "1.0.0" }"#);
+    let d = AppDoc::parse(&doc).expect("parses");
+    assert!(!d.meta.includes_secrets);
+    assert!(d.secret_paths().is_empty());
+}
+
+#[test]
+fn a_document_that_carries_a_secret_and_denies_it_is_refused() {
+    let doc = r#"{
+  "meta": { "includesSecrets": false },
+  "app": { "name": "meta-case" },
+  "config": { "auth": { "secret": "0123456789abcdef" } }
+}"#;
+    let found = problems(doc);
+    let problem = found
+        .iter()
+        .find(|(path, _)| path == "config.auth.secret")
+        .unwrap_or_else(|| panic!("the secret is not reported: {found:?}"));
+    assert!(
+        problem.1.contains("includesSecrets"),
+        "but it does not say which promise it broke: {problem:?}"
+    );
+}
+
+#[test]
+fn a_document_that_admits_its_secret_is_accepted() {
+    let doc = r#"{
+  "meta": { "includesSecrets": true },
+  "app": { "name": "meta-case" },
+  "config": { "auth": { "secret": "0123456789abcdef" } }
+}"#;
+    let d = AppDoc::parse(doc).expect("the promise is kept");
+    assert!(d.meta.includes_secrets);
+    assert_eq!(d.secret_paths(), vec!["config.auth.secret".to_string()]);
+}
+
+#[test]
+fn the_mail_key_is_a_secret_too() {
+    // The mail block is free-form, but two of its fields are named as
+    // secrets, and a secret is a secret whichever block it is in.
+    let doc = r#"{
+  "app": { "name": "meta-case" },
+  "config": { "email": { "enabled": true, "host": "smtp.example.com", "apiKey": "mail-key" } }
+}"#;
+    let found = problems(doc);
+    assert!(
+        found.iter().any(|(path, _)| path == "config.email.apiKey"),
+        "the mail key is not reported: {found:?}"
+    );
+
+    let admitted = doc.replace(r#""app""#, r#""meta": { "includesSecrets": true }, "app""#);
+    let d = AppDoc::parse(&admitted).expect("the promise is kept");
+    assert!(d
+        .secret_paths()
+        .contains(&"config.email.apiKey".to_string()));
+}
+
+#[test]
+fn redaction_removes_the_mail_credentials() {
+    let doc = r#"{
+  "meta": { "includesSecrets": true },
+  "app": { "name": "meta-case" },
+  "config": { "email": {
+    "enabled": true, "host": "smtp.example.com", "from": "hello@example.com",
+    "apiKey": "mail-key", "password": "mail-password"
+  } }
+}"#;
+    let d = AppDoc::parse(doc).expect("parses");
+    let redacted = d.to_json_pretty_redacted();
+    assert!(!redacted.contains("mail-key"), "the mail key leaked");
+    assert!(
+        !redacted.contains("mail-password"),
+        "the mail password leaked"
+    );
+    // The rest of the block survives: it is not a secret.
+    assert!(redacted.contains("smtp.example.com"));
+    assert!(redacted.contains("hello@example.com"));
+}
+
+#[test]
+fn a_generated_secret_is_a_secret_the_document_admits_to() {
+    let mut d = AppDoc::empty("meta-case");
+    d.config.auth.features.email_password = true;
+    assert!(!d.meta.includes_secrets);
+    assert!(d.ensure_secret(), "a secret is generated");
+    assert!(d.meta.includes_secrets);
+    // And the promise is kept, so the document is still a good document.
+    d.validate().expect("valid");
+}
+
+#[test]
+fn a_secret_from_the_environment_does_not_make_the_file_a_liar() {
+    // The file says it holds no secret, and it holds none: the secret
+    // comes from the environment. The document that comes out holds
+    // one, and says so.
+    let text = meta_doc(r#"{ "includesSecrets": false }"#);
+    let secrets = Secrets::from_pairs([("SECRET_JWT_SECRET", "0123456789abcdef")]);
+    let d = AppDoc::load(&text, &secrets).expect("the file told the truth");
+    assert!(d.meta.includes_secrets);
+    assert_eq!(d.config.auth.secret.as_deref(), Some("0123456789abcdef"));
+}
+
+#[test]
+fn a_file_that_lies_is_refused_even_when_the_environment_supplies_one() {
+    // The file claims to hold no secret and holds one. The environment
+    // filling in another secret does not make the file honest.
+    let text = r#"{
+  "meta": { "includesSecrets": false },
+  "app": { "name": "meta-case" },
+  "config": { "auth": { "secret": "0123456789abcdef" } }
+}"#;
+    let secrets = Secrets::from_pairs([("SECRET_JWT_SECRET", "fedcba9876543210")]);
+    let err = AppDoc::load(text, &secrets).expect_err("the file lies");
+    assert!(
+        err.issues.iter().any(|i| i.path == "config.auth.secret"),
+        "the file's own secret is not reported: {:?}",
+        err.issues
+    );
 }

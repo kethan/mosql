@@ -86,6 +86,10 @@ fn factors() -> Vec<Factor> {
         ),
         Factor::new("data", &["empty", "rows", "edge-values"]),
         Factor::new("secrets", &["absent", "present", "malformed"]),
+        // The mail block is free-form, but two of its fields are
+        // secrets, and the promise in `meta.includesSecrets` is about
+        // those too.
+        Factor::new("email", &["none", "smtp", "smtp-with-key"]),
     ]
 }
 
@@ -115,17 +119,24 @@ fn document_named(row: &[String], tag: &str) -> String {
     let schema = get("schema");
     let data = get("data");
     let secrets = get("secrets");
+    let email = get("email");
 
     let mut text = String::new();
     text.push_str("{\n");
     text.push_str("  \"meta\": { \"nanobaseVersion\": \"1.0.0\", \"includesData\": ");
     text.push_str(if data == "empty" { "false" } else { "true" });
     text.push_str(", \"includesSecrets\": ");
-    text.push_str(if secrets == "present" {
-        "true"
-    } else {
-        "false"
-    });
+    // A document that carries a secret says so. The secret may be the
+    // auth secret, a provider's client secret, a database url with a
+    // password in it, the storage keys, or the mail key.
+    let carries_a_secret = secrets != "absent"
+        || auth.starts_with("oauth")
+        || auth == "email-and-oauth"
+        || engine == "postgres-neon"
+        || engine == "postgres-url"
+        || storage == "s3"
+        || email == "smtp-with-key";
+    text.push_str(if carries_a_secret { "true" } else { "false" });
     text.push_str(" },\n");
 
     // The name says which row made the app, so that one platform can
@@ -202,6 +213,21 @@ fn document_named(row: &[String], tag: &str) -> String {
         ),
     }
     text.push_str(" },\n");
+
+    // email
+    //
+    // The block is free-form JSON, and the platform stores it as it is
+    // written. Two of its fields are secrets, and the promise in
+    // `meta.includesSecrets` is about those as much as about any other.
+    match email.as_str() {
+        "none" => {}
+        "smtp" => text.push_str(
+            "    \"email\": { \"enabled\": true, \"host\": \"smtp.example.com\", \"port\": 587, \"from\": \"hello@example.com\", \"secure\": false },\n",
+        ),
+        _ => text.push_str(
+            "    \"email\": { \"enabled\": true, \"host\": \"smtp.example.com\", \"port\": 587, \"from\": \"hello@example.com\", \"apiKey\": \"mail-key\", \"secure\": false },\n",
+        ),
+    }
 
     // cors
     text.push_str("    \"cors\": {");
@@ -1805,6 +1831,7 @@ fn a_clone_is_the_same_app_under_another_name() {
     let source = AppDoc::parse(
         r#"{
           "app": { "name": "source" },
+          "meta": { "includesSecrets": true },
           "config": {
             "database": { "type": "memory" },
             "auth": { "features": { "emailPassword": true }, "secret": "a-long-enough-secret" },
