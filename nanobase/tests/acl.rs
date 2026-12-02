@@ -505,3 +505,158 @@ fn an_app_with_no_rules_is_untouched() {
     let (_id, key) = make_key(&api, &token, "reader", &["apps:read", "rows:read"], &app);
     assert_eq!(visible(&api, &key, &app, "todos").len(), 1);
 }
+
+/// A check is a Mongo-style filter, and it may use the twelve
+/// operators the specification names.
+///
+/// The evaluator is the one the JavaScript services use, so `$eq`,
+/// `$and` and the rest mean here what they mean there.
+#[test]
+fn a_check_may_use_the_mongo_operators() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "notes",
+        r#"[
+          {"id":"eq","permissions":["*:notes:list"],"check":{"kind":{"$eq":"book"}}},
+          {"id":"and","permissions":["*:notes:list"],
+           "check":{"$and":[{"kind":{"$eq":"film"}},{"owner":"{{user}}"}]}},
+          {"id":"exists","permissions":["*:notes:update"],"check":{"tag":{"$exists":true}}},
+          {"id":"in","permissions":["*:notes:delete"],"check":{"kind":{"$in":["book"]}}}
+        ]"#,
+    );
+    let (key, secret) = make_key(
+        &api,
+        &token,
+        "reader",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+
+    // Three rows: a book, a film of the caller's own, and a film of
+    // somebody else's.
+    let book = body_of(&api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/notes"), &token).with_json(obj(&[
+            ("kind", Value::str("book")),
+            ("owner", Value::str(key.as_str())),
+            ("tag", Value::str("t")),
+        ])),
+    ));
+    let book_id = book.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    let mine = body_of(&api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/notes"), &token).with_json(obj(&[
+            ("kind", Value::str("film")),
+            ("owner", Value::str(key.as_str())),
+        ])),
+    ));
+    let mine_id = mine.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    let theirs = body_of(&api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/notes"), &token).with_json(obj(&[
+            ("kind", Value::str("film")),
+            ("owner", Value::str("somebody-else")),
+        ])),
+    ));
+    let theirs_id = theirs
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // `$eq` allows the book, and `$and` allows the caller's own film.
+    // The third row is allowed by neither, because `$and` wants both of
+    // its clauses and the row is somebody else's.
+    let seen = visible(&api, &secret, &app, "notes");
+    assert!(
+        seen.contains(&book_id),
+        "the $eq rule allows the book: {seen:?}"
+    );
+    assert!(
+        seen.contains(&mine_id),
+        "the $and rule allows the caller's own film: {seen:?}"
+    );
+    assert!(
+        !seen.contains(&theirs_id),
+        "the $and rule refuses somebody else's film: {seen:?}"
+    );
+
+    // `$exists` decides whether a row may be changed: the tagged one
+    // may, the untagged one may not.
+    let changed = api.handle(
+        authed("PATCH", &format!("/api/apps/{app}/db/notes"), &secret).with_json(obj(&[
+            ("filter", obj(&[("id", Value::str(book_id.clone()))])),
+            ("changes", obj(&[("title", Value::str("changed"))])),
+        ])),
+    );
+    assert_eq!(changed.status, 200, "the tagged row may be changed");
+    let refused = api.handle(
+        authed("PATCH", &format!("/api/apps/{app}/db/notes"), &secret).with_json(obj(&[
+            ("filter", obj(&[("id", Value::str(mine_id.clone()))])),
+            ("changes", obj(&[("title", Value::str("changed"))])),
+        ])),
+    );
+    assert_eq!(refused.status, 404, "the untagged row may not");
+
+    // `$in` decides whether a row may be removed: only a book.
+    let removed = api.handle(
+        authed("DELETE", &format!("/api/apps/{app}/db/notes"), &secret).with_json(obj(&[(
+            "filter",
+            obj(&[("id", Value::str(book_id.clone()))]),
+        )])),
+    );
+    assert_eq!(removed.status, 200, "the $in rule allows the book");
+    assert_eq!(
+        body_of(&removed).get("removed").and_then(|v| v.as_f64()),
+        Some(1.0),
+        "the book went"
+    );
+    let refused = api.handle(
+        authed("DELETE", &format!("/api/apps/{app}/db/notes"), &secret).with_json(obj(&[(
+            "filter",
+            obj(&[("id", Value::str(theirs_id.clone()))]),
+        )])),
+    );
+    assert_eq!(refused.status, 200, "the answer is still an answer");
+    assert_eq!(
+        body_of(&refused).get("removed").and_then(|v| v.as_f64()),
+        Some(0.0),
+        "the $in rule refuses the film, so it stays"
+    );
+}
+
+/// An app with no `schema` block is schemaless.
+///
+/// The schema is a promise the platform keeps about the rows that go
+/// in — a row that does not fit its columns is refused — and not the
+/// shape of the table. A collection nothing declares is made when the
+/// first row arrives, and a field no column was declared for is kept.
+#[test]
+fn an_app_without_a_schema_is_schemaless() {
+    let api = api();
+    let token = token(&api);
+    // `AppDoc::empty` has no schema block at all.
+    let app = make_app(&api, &token, "notes", "[]");
+    let response = api.handle(
+        authed("POST", &format!("/api/apps/{app}/db/notes"), &token).with_json(obj(&[
+            ("title", Value::str("a row")),
+            ("anything", Value::str("goes")),
+        ])),
+    );
+    assert_eq!(response.status, 200, "the row went in");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("anything").and_then(|v| v.as_str()),
+        Some("goes"),
+        "the undeclared field was kept: {}",
+        mosql::to_json(&body)
+    );
+    // And it comes back as it went in.
+    let rows = body_of(&api.handle(authed("GET", &format!("/api/apps/{app}/db/notes"), &token)));
+    let items = rows.get("items").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].get("anything").and_then(|v| v.as_str()),
+        Some("goes")
+    );
+}
