@@ -163,6 +163,30 @@ fn the_token_identifies_the_owner() {
 
 // ------------------------------------------------------------------ apps ---
 
+/// A name that is already taken is a conflict, not a fault in the server.
+#[test]
+fn a_name_that_is_taken_is_a_conflict() {
+    let api = api();
+    let token = token(&api);
+    let auth = format!("Bearer {token}");
+    let created = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("Authorization", &auth)
+            .with_json(obj(&[("name", Value::str("todos"))])),
+    );
+    assert_eq!(created.status, 201);
+    let again = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("Authorization", &auth)
+            .with_json(obj(&[("name", Value::str("todos"))])),
+    );
+    assert_eq!(again.status, 409);
+    assert_eq!(
+        body_of(&again).get("code").and_then(|v| v.as_str()),
+        Some("CONFLICT")
+    );
+}
+
 #[test]
 fn an_app_is_created_listed_shown_and_removed() {
     let api = api();
@@ -292,7 +316,13 @@ fn a_removal_needs_the_id_to_confirm() {
             .with_header("Authorization", &auth)
             .with_json(obj(&[("confirm", Value::str("something else"))])),
     );
-    assert_eq!(refused.status, 500);
+    // The confirmation is wrong: the request cannot be acted on as sent.
+    // That is a 400, not a fault in the server.
+    assert_eq!(refused.status, 400);
+    assert_eq!(
+        body_of(&refused).get("code").and_then(|v| v.as_str()),
+        Some("INVALID_REQUEST")
+    );
     // And with the right confirmation it goes.
     let removed = api.handle(
         Request::new("DELETE", &format!("/api/apps/{id}"))
@@ -358,7 +388,12 @@ fn an_unknown_method_is_an_error() {
             .with_header("Authorization", &auth)
             .with_json(Value::Object(Object::new())),
     );
-    assert_eq!(called.status, 500);
+    // There is no such method: the route does not exist.
+    assert_eq!(called.status, 404);
+    assert_eq!(
+        body_of(&called).get("code").and_then(|v| v.as_str()),
+        Some("NOT_FOUND")
+    );
 }
 
 // ---------------------------------------------------------------- events ---

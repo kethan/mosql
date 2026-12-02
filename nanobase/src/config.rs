@@ -1346,45 +1346,8 @@ impl AppDoc {
                 continue;
             };
             for (i, row) in rows.iter().enumerate() {
-                let Some(obj) = row.as_object() else {
-                    issues.push(Issue::new(format!("data.{name}[{i}]"), "must be an object"));
-                    continue;
-                };
                 let base = format!("data.{name}[{i}]");
-
-                for (field, value) in obj.iter() {
-                    let Some(col) = def.columns.get(field) else {
-                        issues.push(Issue::new(
-                            format!("{base}.{field}"),
-                            format!(
-                                "is not a column of {name:?}; declared: {}",
-                                column_list(def)
-                            ),
-                        ));
-                        continue;
-                    };
-                    if value.is_null() {
-                        continue;
-                    }
-                    if !col.kind.accepts(value) {
-                        issues.push(Issue::new(
-                            format!("{base}.{field}"),
-                            format!("{} does not fit a {} column", describe(value), col.raw_type),
-                        ));
-                    }
-                }
-
-                for (cname, col) in &def.columns {
-                    if obj.get(cname).is_some() || col.primary && col.auto_increment {
-                        continue;
-                    }
-                    if col.not_null && col.default.is_none() {
-                        issues.push(Issue::new(
-                            format!("{base}.{cname}"),
-                            "is required: the column is notNull and has no default",
-                        ));
-                    }
-                }
+                issues.extend(check_row(def, name, row, &base));
             }
         }
     }
@@ -1660,6 +1623,56 @@ fn data_to_value(data: &Data) -> Value {
 
 // ---------------------------------------------------------- section readers ---
 
+/// Check one row against the columns a collection declares.
+///
+/// The checks are the ones the `data` block of a document gets, and they
+/// are the checks a row written through the API gets: the fields must be
+/// columns, the values must fit their column, and a `notNull` column
+/// without a default must be there.
+///
+/// `base` is the path the problems are reported under — `data.todos[0]`
+/// for a document, `todos.title` for a row on its way in.
+pub fn check_row(def: &CollectionDef, name: &str, row: &Value, base: &str) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let Some(obj) = row.as_object() else {
+        issues.push(Issue::new(base.to_string(), "must be an object"));
+        return issues;
+    };
+    for (field, value) in obj.iter() {
+        let Some(col) = def.columns.get(field) else {
+            issues.push(Issue::new(
+                format!("{base}.{field}"),
+                format!(
+                    "is not a column of {name:?}; declared: {}",
+                    column_list(def)
+                ),
+            ));
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if !col.kind.accepts(value) {
+            issues.push(Issue::new(
+                format!("{base}.{field}"),
+                format!("{} does not fit a {} column", describe(value), col.raw_type),
+            ));
+        }
+    }
+    for (cname, col) in &def.columns {
+        if obj.get(cname).is_some() || col.primary && col.auto_increment {
+            continue;
+        }
+        if col.not_null && col.default.is_none() {
+            issues.push(Issue::new(
+                format!("{base}.{cname}"),
+                "is required: the column is notNull and has no default",
+            ));
+        }
+    }
+    issues
+}
+
 /// Report every key in `o` that the platform does not know.
 ///
 /// A document is executable policy, so a key that is quietly ignored is a
@@ -1818,14 +1831,22 @@ fn read_auth(v: Option<&Value>, issues: &mut Vec<Issue>) -> AuthConfig {
         }
     }
     if let Some(f) = o.get("features").filter(|f| !f.is_null()) {
-        if let Some(fo) = f.as_object() {
-            a.features.email_password = opt_bool(fo, "emailPassword", false);
+        match f.as_object() {
+            Some(fo) => {
+                unknown_keys(fo, "config.auth.features", &["emailPassword"], issues);
+                a.features.email_password = opt_bool(fo, "emailPassword", false);
+            }
+            None => issues.push(Issue::new("config.auth.features", "must be an object")),
         }
     }
     if let Some(r) = o.get("redis").filter(|r| !r.is_null()) {
-        if let Some(ro) = r.as_object() {
-            a.redis.enabled = opt_bool(ro, "enabled", false);
-            a.redis.url = opt_str(ro, "url").map(str::to_string);
+        match r.as_object() {
+            Some(ro) => {
+                unknown_keys(ro, "config.auth.redis", &["enabled", "url"], issues);
+                a.redis.enabled = opt_bool(ro, "enabled", false);
+                a.redis.url = opt_str(ro, "url").map(str::to_string);
+            }
+            None => issues.push(Issue::new("config.auth.redis", "must be an object")),
         }
     }
     a
@@ -1993,6 +2014,19 @@ fn read_s3(v: &Value, issues: &mut Vec<Issue>) -> S3Storage {
         ));
         return s;
     };
+    unknown_keys(
+        o,
+        "config.storage.s3",
+        &[
+            "endpoint",
+            "bucket",
+            "region",
+            "accessKey",
+            "secretKey",
+            "forcePathStyle",
+        ],
+        issues,
+    );
     s.endpoint = opt_str(o, "endpoint").map(str::to_string);
     s.bucket = opt_str(o, "bucket").map(str::to_string);
     s.region = opt_str(o, "region").map(str::to_string);

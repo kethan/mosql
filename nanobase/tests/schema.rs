@@ -107,6 +107,69 @@ fn the_schema_is_well_formed() {
     }
 }
 
+/// The runtime and the schema agree about the keys they know.
+///
+/// The schema says a document with an unknown key is not valid. The
+/// runtime must say the same, or the two are two contracts. Each case
+/// is a document with one unknown key somewhere, and both have to refuse
+/// it.
+#[test]
+fn the_runtime_agrees_with_the_schema_about_unknown_keys() {
+    let s = schema();
+    let cases: [(&str, &str); 9] = [
+        (
+            "config",
+            r#"{ "app": { "name": "case" }, "config": { "nope": 1 } }"#,
+        ),
+        (
+            "config.auth",
+            r#"{ "app": { "name": "case" }, "config": { "auth": { "nope": 1 } } }"#,
+        ),
+        (
+            "config.auth.features",
+            r#"{ "app": { "name": "case" }, "config": { "auth": { "features": { "nope": true } } } }"#,
+        ),
+        (
+            "config.auth.redis",
+            r#"{ "app": { "name": "case" }, "config": { "auth": { "redis": { "nope": true } } } }"#,
+        ),
+        (
+            "config.auth.providers.google",
+            r#"{ "app": { "name": "case" }, "config": { "auth": { "providers": { "google": { "nope": true } } } } }"#,
+        ),
+        (
+            "config.database",
+            r#"{ "app": { "name": "case" }, "config": { "database": { "type": "sqlite", "nope": 1 } } }"#,
+        ),
+        (
+            "config.storage",
+            r#"{ "app": { "name": "case" }, "config": { "storage": { "type": "local", "nope": 1 } } }"#,
+        ),
+        (
+            "config.storage.s3",
+            r#"{ "app": { "name": "case" }, "config": { "storage": { "type": "s3", "s3": { "nope": 1 } } } }"#,
+        ),
+        (
+            "config.acl",
+            r#"{ "app": { "name": "case" }, "config": { "acl": { "enabled": true, "nope": 1 } } }"#,
+        ),
+    ];
+    for (where_, text) in cases {
+        let document = mosql::parse_json(text).expect("the case is JSON");
+        assert!(
+            !s.is_valid(&document),
+            "the schema accepts {where_} with an unknown key"
+        );
+        let problem = nanobase::config::AppDoc::parse(text)
+            .err()
+            .unwrap_or_else(|| panic!("the runtime accepts {where_} with an unknown key"));
+        assert!(
+            problem.to_string().contains("nope"),
+            "the runtime's refusal of {where_} does not name the key: {problem}"
+        );
+    }
+}
+
 /// Every keyword the schema uses is one the test's validator knows.
 ///
 /// A keyword nobody checks is a rule that is not enforced, which is the

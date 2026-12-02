@@ -739,28 +739,105 @@ impl Service {
     }
 
     /// Create an app. Fires [`Event::Created`].
+    ///
+    /// A document that carries rows is a recipe, and the recipe is
+    /// followed: the app is made, its tables are there, and its rows are
+    /// written. The rows are written before the platform is saved, so
+    /// that a row the database refuses does not leave an app behind with
+    /// half its rows.
     pub fn create(&self, doc: AppDoc) -> Result<Value> {
         let ctx = self.context("create", None);
         self.run_before(&ctx);
         let now = crate::platform::now_secs();
-        let record = {
+        let rows = doc.data.clone();
+        let name = doc.app.name.clone();
+        // The app is made first, so that its database is known, and the
+        // lock is let go before the rows are written: writing a row
+        // looks the app up, and the lookup would wait for a lock that
+        // is already held.
+        let (id, value) = {
             let mut platform = self.inner.platform.lock().expect("not poisoned");
             let created = platform.create_app(doc, now)?;
-            let value = record_value(created);
-            block_on(self.inner.store.save(&platform))?;
-            value
+            (created.id.clone(), record_value(created))
         };
+        if let Err(e) = self.write_seeded_rows(&id, &name, &rows) {
+            // The app goes away again: a platform that says an app
+            // exists while its rows are missing is worse than no app.
+            let mut platform = self.inner.platform.lock().expect("not poisoned");
+            platform.forget_app(&id);
+            let _ = block_on(self.inner.store.save(&platform));
+            return Err(e);
+        }
+        {
+            let platform = self.inner.platform.lock().expect("not poisoned");
+            block_on(self.inner.store.save(&platform))?;
+        }
         let ctx = EventContext {
-            id: record
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            record: Some(record.clone()),
+            id: value.get("id").and_then(|v| v.as_str()).map(str::to_string),
+            record: Some(value.clone()),
             ..ctx
         };
         self.run_after(&ctx);
         self.fire(Event::Created, &ctx);
-        Ok(record)
+        Ok(value)
+    }
+
+    /// Check a row against the columns the app declares.
+    ///
+    /// The row being written: the whole row for an insert, the fields
+    /// being changed for an update. A collection the app does not
+    /// declare is not checked — the platform does not know what its rows
+    /// may hold, and refusing everything would be worse than holding
+    /// everything.
+    ///
+    /// The platform's own fields are not the caller's to set: `id`,
+    /// `createdAt` and `updatedAt` are refused here as well as at the
+    /// API, so that a caller who goes around the API does not get to
+    /// write them.
+    fn check_row_against_the_schema(&self, app: &str, collection: &str, row: &Value) -> Result<()> {
+        let record = self.app_record(app)?;
+        let Some(def) = record.doc.schema.get(collection) else {
+            return Ok(());
+        };
+        let issues = crate::config::check_row(def, collection, row, collection);
+        if issues.is_empty() {
+            return Ok(());
+        }
+        let mut message = String::new();
+        for issue in &issues {
+            if !message.is_empty() {
+                message.push_str("; ");
+            }
+            message.push_str(&issue.to_string());
+        }
+        Err(Error::bad_request(format!(
+            "the row does not fit the columns of {collection:?}: {message}"
+        )))
+    }
+
+    /// Write the rows a document carries into the app's database.
+    ///
+    /// The rows are written as the platform's own owner: they are part
+    /// of the app, and the app's rules apply to the people who use it,
+    /// not to the recipe that made it.
+    ///
+    /// A platform with no database at all — one that only keeps
+    /// documents — has nowhere to put the rows, and says so.
+    fn write_seeded_rows(&self, app: &str, name: &str, rows: &crate::config::Data) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if self.inner.dbs.lock().expect("not poisoned").is_none() {
+            return Err(Error::internal(format!(
+                "the app {name} carries rows, but this platform has no database to put them in"
+            )));
+        }
+        for (collection, records) in rows {
+            for row in records {
+                self.insert_row(app, collection, row)?;
+            }
+        }
+        Ok(())
     }
 
     /// Clone an app.
@@ -1149,8 +1226,15 @@ impl Service {
     }
 
     /// Put a row in. Fires [`Event::Created`].
+    ///
+    /// The row is checked against the columns the app declares before it
+    /// goes in: a field that is not a column, a value that does not fit
+    /// its column, and a `notNull` column that is missing are all
+    /// refused. A collection the app does not declare is left alone —
+    /// the platform does not know what its rows may hold.
     pub fn insert_row(&self, app: &str, collection: &str, row: &Value) -> Result<Value> {
         refuse_internal(collection)?;
+        self.check_row_against_the_schema(app, collection, row)?;
         let ctx = self.row_context("db.insert", app, collection);
         self.run_before(&ctx);
         let db = self.db(app)?;
@@ -1186,6 +1270,7 @@ impl Service {
         changes: &Value,
     ) -> Result<Value> {
         refuse_internal(collection)?;
+        self.check_row_against_the_schema(app, collection, changes)?;
         let ctx = self.row_context("db.update", app, collection);
         self.run_before(&ctx);
         let db = self.db(app)?;

@@ -598,7 +598,7 @@ judged on the row with the new owner in it.
 > caller may set any field to any value, including one the rule meant to
 > protect. The platform will judge the merged row.
 
-### 6.4 `fields` — which fields ◐
+### 6.4 `fields` — which fields ◐ ✅
 
 ```json
 "fields": {
@@ -631,6 +631,13 @@ visible to you.
 **The fields the platform keeps for itself.** ◐ A field the caller may not
 read is left out of the answer. A field the caller may not write is
 refused with `400`. `$select` may only name fields the caller may read.
+
+> ✅ **The shape of a field rule is checked, even though its meaning is
+> not yet enforced.** A field rule that says nothing — `{}` — is
+> refused; a field the platform keeps for itself — `id`, `createdAt`,
+> `updatedAt` — may not be closed by the app; and a word that is not
+> one of the five is refused. What is not yet enforced is what the rule
+> *means*: the field is still readable and writable by everybody.
 
 **When several rules speak about one field, the strictest wins.** ◐ This
 is the same rule as `effect: "deny"`: a rule that says a field is
@@ -672,7 +679,12 @@ $and  $or  $not
 Nothing else. There is no `$where`, no function and no expression: a check
 is data, and data cannot run.
 
-> ◐ **Two corrections to what the platform does today.**
+> ✅ **The platform refuses the others.** A check that names an
+> operator outside the list is refused, with the path of the operator
+> that is not allowed — `config.acl.rules[0].check.n.$like: is not an
+> operator a check may use`. The same rule is applied to a `result`.
+>
+> ◐ **Two corrections to what the platform used to do.**
 >
 > **1. `$like` is not a check operator.** It is a *query* operator — the
 > runtime API understands it, and `?name[$like]=ali%` works. The ACL

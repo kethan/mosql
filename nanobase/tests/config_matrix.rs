@@ -93,6 +93,16 @@ fn factors() -> Vec<Factor> {
 /// Every factor maps to one part of the document, so a failing row says
 /// exactly which combination broke.
 fn document(row: &[String]) -> String {
+    document_named(row, "")
+}
+
+/// The document a row describes, with a name that says where it came
+/// from.
+///
+/// The tag is the seed and the row, so that two seeds that happen to
+/// produce the same row still produce two different apps — and one
+/// platform can hold them all.
+fn document_named(row: &[String], tag: &str) -> String {
     let map = gen::as_map(&factors(), row);
     let get = |name: &str| map.get(name).cloned().unwrap_or_default();
 
@@ -117,7 +127,12 @@ fn document(row: &[String]) -> String {
     });
     text.push_str(" },\n");
 
-    text.push_str("  \"app\": { \"name\": \"matrix\", \"type\": \"local\" },\n");
+    // The name says which row made the app, so that one platform can
+    // hold every app of the sweep without two of them colliding.
+    let digest = gen::digest(&format!("{tag}/{}", row.join("/")));
+    text.push_str(&format!(
+        "  \"app\": {{ \"name\": \"matrix-{digest:x}\", \"type\": \"local\" }},\n"
+    ));
 
     // -- config
     text.push_str("  \"config\": {\n");
@@ -246,6 +261,170 @@ fn document(row: &[String]) -> String {
 
     text.push_str("\n}\n");
     text
+}
+
+/// What the rules of one `acl` value allow a user to do.
+///
+/// The expectation is written out by hand, one row per rule set, so
+/// that a rule that changed its meaning would have to change this too.
+/// `mine` is the caller's own row; `theirs` is somebody else's.
+///
+/// | rules | a user may |
+/// |---|---|
+/// | none | do everything to every row |
+/// | `*:todos:list`, `*:todos:view` | read every row, and write none |
+/// | `user:todos:*` with a check | do everything to their own row, and nothing to anybody else's |
+/// | `owner:todos:*` | nothing — the rule is for the platform's owner, who is above the rules |
+/// | `admin:todos:*` and `user:todos:*` | do everything to every row |
+/// | the own-row rule and a deny on delete | do everything to their own row except delete it |
+fn expected_visibility(acl: &str, mine: bool, method: &str) -> bool {
+    match acl {
+        "off" => true,
+        "public-read" => matches!(method, "list" | "view"),
+        "user-scoped" => mine,
+        "owner-scoped" => false,
+        "role-scoped" => true,
+        "with-deny" => mine && method != "delete",
+        _ => true,
+    }
+}
+
+/// A row written through the API comes back as it went in.
+///
+/// The app is made through the API, a row is written, and the row that
+/// comes back is the row that was written.
+///
+/// Each round trip gets a platform of its own. The platform saves
+/// itself whole every time an app is made, so a platform that held
+/// every app of the sweep would spend most of its time writing out the
+/// apps it already had. A fresh platform keeps the cost of a round trip
+/// the same at the end of the sweep as at the beginning.
+fn api_round_trip(text: &str) -> Result<(), String> {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let doc = AppDoc::parse(text).expect("the document parses");
+
+    let response = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("authorization", &format!("Bearer {token}"))
+            .with_json(doc.to_value()),
+    );
+    if response.status != 201 {
+        return Err(format!(
+            "the app was not created: {}",
+            mosql::to_json(&common::platform::body_of(&response))
+        ));
+    }
+
+    // A row to write, if the document has one. The owner is above the
+    // rules, so the write is allowed whatever the rules say.
+    let Some(row) = doc
+        .data
+        .values()
+        .next()
+        .and_then(|rows| rows.first())
+        .cloned()
+    else {
+        return Ok(());
+    };
+
+    let response = api.handle(
+        common::platform::request("POST", "/api/v1/todos", &doc.app.name, &token).with_json(row),
+    );
+    if response.status != 201 {
+        return Err(format!(
+            "the row was not created: {}",
+            mosql::to_json(&common::platform::body_of(&response))
+        ));
+    }
+    let created = common::platform::body_of(&response);
+
+    let response = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/todos",
+        &doc.app.name,
+        &token,
+    ));
+    let listed = common::platform::body_of(&response);
+    let rows = listed
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // The rows the document carried are there: a document is a recipe,
+    // and the recipe makes the rows as well as the app.
+    for (collection, records) in &doc.data {
+        let listed = api.handle(common::platform::request(
+            "GET",
+            &format!("/api/v1/{collection}"),
+            &doc.app.name,
+            &token,
+        ));
+        let body = common::platform::body_of(&listed);
+        let rows = body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for row in records {
+            let found = rows.iter().any(|listed| {
+                row.as_object()
+                    .map(|o| {
+                        o.iter().all(|(key, value)| {
+                            listed.get(key).map(|v| v == value).unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if !found {
+                return Err(format!(
+                    "the row {} of {collection} was not written: {}",
+                    mosql::to_json(row),
+                    mosql::to_json(&body)
+                ));
+            }
+        }
+    }
+    // The same row: the same id, and every field the same. The order the
+    // fields come in does not matter — an object is a set of pairs, not
+    // a list.
+    let id = created.get("id").and_then(|v| v.as_str());
+    let found = rows.iter().any(|listed| {
+        let same_id = match (id, listed.get("id").and_then(|v| v.as_str())) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        same_id && same_row(&created, listed)
+    });
+    if !found {
+        return Err(format!(
+            "the row that was created did not come back: {} (list status {}, list {})",
+            mosql::to_json(&created),
+            response.status,
+            mosql::to_json(&listed)
+        ));
+    }
+    Ok(())
+}
+
+/// Two values that are the same, whatever order their fields come in.
+fn same_row(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            if a.len() != b.len() {
+                return false;
+            }
+            a.iter().all(|(key, value)| match b.get(key) {
+                Some(other) => same_row(value, other),
+                None => false,
+            })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_row(x, y))
+        }
+        _ => a == b,
+    }
 }
 
 /// The rules for one `acl` factor value.
@@ -435,8 +614,8 @@ fn seed_rows(table: &Table, flavour: &str) -> String {
 /// — is exempt from the properties that need a document the platform
 /// accepts. It is not exempt from the ones that do not: it still has to
 /// be refused for the same reason twice.
-fn properties(factors: &[Factor], row: &[String]) -> Result<(), String> {
-    let text = document(row);
+fn properties(factors: &[Factor], row: &[String], tag: &str) -> Result<(), String> {
+    let text = document_named(row, tag);
     let name = gen::case_name(factors, row);
     let broken_on_purpose = row[SECRETS] == "malformed";
 
@@ -507,6 +686,47 @@ fn properties(factors: &[Factor], row: &[String]) -> Result<(), String> {
                 ));
             }
         }
+    }
+
+    // -- the rules hide exactly the rows they say they hide
+    //
+    // The expectation is written out for each `acl` value, so a rule
+    // that changed its meaning would have to change this too.
+    let acl = gen::as_map(factors, row)
+        .get("acl")
+        .cloned()
+        .unwrap_or_default();
+    let caller = nanobase::Caller::User {
+        id: "u_1".to_string(),
+    };
+    let policy = nanobase::acl::Policy::new(&doc.config.acl);
+    let evaluator = policy
+        .evaluator(&caller)
+        .map_err(|e| format!("{name}: the rules cannot be built: {e}"))?;
+    for method in ["list", "view", "create", "update", "delete"] {
+        for (mine, row_value) in [(true, "u_1"), (false, "u_2")] {
+            let wanted = expected_visibility(&acl, mine, method);
+            let allowed = nanobase::acl::Policy::allows(
+                evaluator.as_ref(),
+                &caller,
+                "todos",
+                method,
+                &mosql::parse_json(&format!(r#"{{"owner":"{row_value}"}}"#)).unwrap(),
+            );
+            if allowed != wanted {
+                return Err(format!(
+                    "{name}: with the {acl} rules, a user may {} {} row — expected {}",
+                    if wanted { "" } else { "not " },
+                    method,
+                    if mine { "their own" } else { "somebody else's" }
+                ));
+            }
+        }
+    }
+
+    // -- a row written through the API comes back as it went in
+    if let Err(problem) = api_round_trip(&text) {
+        return Err(format!("{name}: {problem}"));
     }
 
     // -- a clone differs from its source only in its name and its keys
@@ -826,12 +1046,13 @@ fn the_matrix_passes() {
     for seed in seeds() {
         let rows = gen::seeded_cover(&factors, seed, 60);
         for row in rows {
-            let Ok(()) = properties(&factors, &row) else {
-                let problem = properties(&factors, &row).unwrap_err();
+            let tag = format!("s{seed}");
+            let Ok(()) = properties(&factors, &row, &tag) else {
+                let problem = properties(&factors, &row, &tag).unwrap_err();
                 let shrunk = gen::shrink(&factors, &row, |candidate| {
-                    properties(&factors, candidate).is_err()
+                    properties(&factors, candidate, &tag).is_err()
                 });
-                let text = document(&shrunk);
+                let text = document_named(&shrunk, &tag);
                 let name = gen::case_name(&factors, &shrunk);
                 let file = record_failure(&name, &text);
                 panic!(
@@ -1109,9 +1330,8 @@ fn the_rows_differ() {
 #[allow(dead_code)]
 fn rows_round_trip(api: &Api, token: &str, app: &str) -> Vec<Value> {
     let response = api.handle(
-        common::platform::request("POST", "/api/v1/todos", app, token).with_json(
-            common::platform::obj(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
-        ),
+        common::platform::request("POST", "/api/v1/todos", app, token)
+            .with_json(common::platform::obj(&[("title", Value::str("one"))])),
     );
     assert_eq!(response.status, 201);
     let created = common::platform::body_of(&response);

@@ -885,6 +885,18 @@ impl Platform {
         Ok(self.apps.remove(index))
     }
 
+    /// Forget an app, without asking for a confirmation.
+    ///
+    /// The way back out of a creation that went wrong: the app was made
+    /// and then its rows could not be written, and an app that exists
+    /// without its rows is worse than no app. The confirmation of
+    /// [`Platform::remove_app`] is for a person who means to delete
+    /// something; this is the platform tidying up after itself.
+    pub fn forget_app(&mut self, id: &str) -> Option<AppRecord> {
+        let index = self.apps.iter().position(|a| a.id == id)?;
+        Some(self.apps.remove(index))
+    }
+
     /// Replace an app's document, keeping its id and creation time.
     ///
     /// The import-over-an-existing-app path: a user with an edited export

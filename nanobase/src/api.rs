@@ -483,7 +483,7 @@ impl Api {
         let platform = self
             .service
             .platform()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         let claims = jwt::decode(token, platform.jwt_key(), now_secs())
             .map_err(|_| ApiError::unauthorized("INVALID_TOKEN", "the token is not valid"))?;
         if claims.role != ROLE_OWNER {
@@ -512,7 +512,7 @@ impl Api {
         let platform = self
             .service
             .platform()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         for (app, id) in platform.find_keys(preview) {
             match self.service.verify_key(&app, &id, secret) {
                 Ok(Some(key)) => return Ok(Some(key)),
@@ -538,7 +538,7 @@ impl Api {
         let platform = self
             .service
             .platform()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         let preview = apikey::preview_of(secret);
         let mut found = self.key_for(&preview, secret)?;
         if found.is_none() && self.may_reload() {
@@ -546,7 +546,7 @@ impl Api {
             // ago, in which case the server has not seen it yet.
             self.service
                 .reload()
-                .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+                .map_err(|e| platform_error("platform", e))?;
             found = self.key_for(&preview, secret)?;
         }
         let key = found
@@ -610,7 +610,7 @@ impl Api {
         let platform = self
             .service
             .platform()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         let wanted = platform
             .find_app(key)
             .map(|record| record.id.clone())
@@ -643,7 +643,7 @@ impl Api {
         let platform = self
             .service
             .platform()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         let user = verify_login(&platform, &email, &password)
             .map_err(|_| {
                 ApiError::unauthorized("INVALID_CREDENTIALS", "email or password is wrong")
@@ -886,7 +886,7 @@ impl Api {
         let mut apps = self
             .service
             .list()
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         // A key made for one app sees one app. Not an error — the key is
         // working; it simply cannot see the rest.
         if let Some(limit) = principal.app_limit() {
@@ -993,7 +993,7 @@ impl Api {
         match self
             .service
             .find(key)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?
+            .map_err(|e| platform_error("platform", e))?
         {
             Some(_) => Ok(()),
             None => Err(ApiError::not_found("NOT_FOUND", "no such app")),
@@ -1024,11 +1024,11 @@ impl Api {
         let app = if wanted {
             self.service
                 .find_with_secrets(key)
-                .map_err(|e| ApiError::internal(format!("platform: {e}")))?
+                .map_err(|e| platform_error("platform", e))?
         } else {
             self.service
                 .find(key)
-                .map_err(|e| ApiError::internal(format!("platform: {e}")))?
+                .map_err(|e| platform_error("platform", e))?
         }
         .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such app"))?;
         Ok(json(200, &app))
@@ -1056,7 +1056,7 @@ impl Api {
         let record = self
             .service
             .create(doc)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         Ok(json(201, &record))
     }
 
@@ -1105,7 +1105,7 @@ impl Api {
         let summary = self
             .service
             .clone_app(key, &request)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         Ok(json(201, &summary.to_value()))
     }
 
@@ -1121,7 +1121,7 @@ impl Api {
         let record = self
             .service
             .update(key, doc)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         Ok(json(200, &record))
     }
 
@@ -1130,7 +1130,7 @@ impl Api {
         let record = self
             .service
             .patch(key, &body)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         Ok(json(200, &record))
     }
 
@@ -1144,7 +1144,7 @@ impl Api {
         let record = self
             .service
             .remove(key, &confirm)
-            .map_err(|e| ApiError::internal(format!("platform: {e}")))?;
+            .map_err(|e| platform_error("platform", e))?;
         Ok(json(200, &record))
     }
 
@@ -1168,7 +1168,7 @@ impl Api {
         let value = self
             .service
             .call(name, &args)
-            .map_err(|e| ApiError::internal(format!("{name}: {e}")))?;
+            .map_err(|e| platform_error(name, e))?;
         Ok(json(200, &value))
     }
 }
@@ -1276,6 +1276,33 @@ fn db_error(e: uflite::error::Error) -> ApiError {
             format!("the app's rules: {e}"),
         ),
         status => ApiError::new(status, "DATABASE_ERROR", format!("database: {e}")),
+    }
+}
+
+/// The answer to a failure from the platform or the service.
+///
+/// The failure carries the status it means: a name that is already taken
+/// is a conflict, a document that breaks a rule is unprocessable, and a
+/// caller who may not do this is forbidden. Flattening all of them into a
+/// 500 would tell the caller the wrong thing about what went wrong, and
+/// would make a duplicate look like a fault in the server.
+///
+/// `context` says where the failure came from, so the message still says
+/// which part of the platform refused.
+fn platform_error(context: &str, e: uflite::error::Error) -> ApiError {
+    let message = format!("{context}: {e}");
+    match e.status() {
+        400 => ApiError::bad_request("INVALID_REQUEST", message),
+        401 => ApiError::unauthorized("UNAUTHORIZED", message),
+        403 => ApiError::forbidden("FORBIDDEN", message),
+        404 => ApiError::not_found("NOT_FOUND", message),
+        405 => ApiError::new(405, "METHOD_NOT_ALLOWED", message),
+        409 => ApiError::new(409, "CONFLICT", message),
+        413 => ApiError::new(413, "TOO_LARGE", message),
+        422 => ApiError::new(422, "INVALID_DOCUMENT", message),
+        429 => ApiError::new(429, "TOO_MANY_REQUESTS", message),
+        503 => ApiError::new(503, "UNAVAILABLE", message),
+        _ => ApiError::internal(message),
     }
 }
 

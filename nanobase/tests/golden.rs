@@ -350,6 +350,123 @@ fn a_golden_app_is_created() {
     }
 }
 
+/// The columns an app declares are kept when a row is written.
+///
+/// A field that is not a column, a value that does not fit its column
+/// and a `notNull` column that is missing are all refused — the schema
+/// is a promise, and the promise is kept at the API and not only in the
+/// document.
+#[test]
+fn the_columns_are_kept_when_a_row_is_written() {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let auth = format!("Bearer {token}");
+    let doc = r#"{
+      "app": { "name": "columns" },
+      "config": { "database": { "type": "memory" } },
+      "schema": { "todos": { "columns": {
+        "title": { "type": "text", "notNull": true },
+        "count": { "type": "integer" }
+      } } }
+    }"#;
+    let doc = nanobase::config::AppDoc::parse(doc).expect("the document is valid");
+    let created = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("Authorization", &auth)
+            .with_json(doc.to_value()),
+    );
+    assert_eq!(created.status, 201);
+
+    // A row that fits.
+    let good = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "columns", &token).with_json(
+            common::platform::obj(&[("title", Value::str("one")), ("count", Value::Int(3))]),
+        ),
+    );
+    assert_eq!(
+        good.status,
+        201,
+        "the good row was refused: {}",
+        mosql::to_json(&common::platform::body_of(&good))
+    );
+
+    // A field that is not a column.
+    let unknown = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "columns", &token).with_json(
+            common::platform::obj(&[("title", Value::str("two")), ("nope", Value::Int(1))]),
+        ),
+    );
+    assert_eq!(unknown.status, 400);
+    assert!(
+        common::platform::body_of(&unknown)
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .contains("nope"),
+        "the refusal does not name the field"
+    );
+
+    // A value that does not fit its column.
+    let wrong = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "columns", &token).with_json(
+            common::platform::obj(&[
+                ("title", Value::str("three")),
+                ("count", Value::str("three")),
+            ]),
+        ),
+    );
+    assert_eq!(wrong.status, 400);
+
+    // A `notNull` column that is missing.
+    let missing = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "columns", &token)
+            .with_json(common::platform::obj(&[("count", Value::Int(1))])),
+    );
+    assert_eq!(missing.status, 400);
+}
+
+/// The rows a document carries are written when the app is made.
+///
+/// A document is a recipe, not a copy: applying it creates the app, its
+/// tables, its rules and its rows.
+#[test]
+fn the_rows_a_document_carries_are_written() {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let document = r#"{
+      "app": { "name": "seeded", "type": "local" },
+      "config": { "database": { "type": "sqlite" } },
+      "schema": { "todos": { "columns": { "title": { "type": "text" } } } },
+      "data": { "todos": [ { "title": "one" }, { "title": "two" } ] }
+    }"#;
+    let doc = AppDoc::parse(document).expect("the document is valid");
+    let response = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("authorization", &format!("Bearer {token}"))
+            .with_json(doc.to_value()),
+    );
+    assert_eq!(response.status, 201);
+    let listed = api.handle(common::platform::request(
+        "GET",
+        "/api/v1/todos",
+        "seeded",
+        &token,
+    ));
+    assert_eq!(listed.status, 200);
+    let body = common::platform::body_of(&listed);
+    assert_eq!(body.get("total").and_then(|v| v.as_f64()), Some(2.0));
+    let titles: Vec<String> = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r.get("title").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(titles, vec!["one".to_string(), "two".to_string()]);
+}
+
 /// A clone of a golden app is the same app under another name.
 #[test]
 fn a_golden_app_clones() {

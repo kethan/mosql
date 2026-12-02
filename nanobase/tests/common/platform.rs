@@ -14,21 +14,35 @@ use nanobase::{Api, AppDoc, MemoryStore, Request, Response, Service};
 
 /// A service whose apps' rows all live in memory: these tests are about
 /// the documents and the rules, not about the engine the rows are in.
+///
+/// Every app gets its own database, as it would in the real platform —
+/// two apps that both have a `todos` collection keep their rows to
+/// themselves.
 pub fn service() -> Arc<Service> {
     let store = Arc::new(MemoryStore::new());
     let mut p = Platform::default();
     p.ensure_jwt_secret();
-    create_owner_with(&mut p, "ada@example.com", "correct horse", now_secs(), 1000).unwrap();
+    // One iteration: the tests sign in on every row of the sweep, and a
+    // slow hash would make the sweep slow for no gain. The hash is a
+    // fixture, not a secret.
+    create_owner_with(&mut p, "ada@example.com", "correct horse", now_secs(), 1).unwrap();
     let store2 = Arc::clone(&store);
     uflite::db::block_on(async move {
         store2.save(&p).await.unwrap();
     });
-    let db = Arc::new(nanobase::db::memory::MemoryDb::new());
-    let db2 = Arc::clone(&db);
+    let dbs: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, Arc<nanobase::db::memory::MemoryDb>>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let dbs2 = Arc::clone(&dbs);
     let svc = Service::new("apps", store as Arc<dyn PlatformStore>)
         .unwrap()
-        .with_dbs(Arc::new(move |_record: &nanobase::platform::AppRecord| {
-            Ok(db2.clone() as Arc<dyn nanobase::db::AppDb>)
+        .with_dbs(Arc::new(move |record: &nanobase::platform::AppRecord| {
+            let mut dbs = dbs2.lock().expect("not poisoned");
+            let db = dbs
+                .entry(record.id.clone())
+                .or_insert_with(|| Arc::new(nanobase::db::memory::MemoryDb::new()))
+                .clone();
+            Ok(db as Arc<dyn nanobase::db::AppDb>)
         }));
     Arc::new(svc)
 }

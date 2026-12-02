@@ -103,6 +103,11 @@ pub fn cover(factors: &[Factor], limit: usize) -> Vec<Row> {
             row[k] = Some(chosen);
         }
         let row: Row = row.into_iter().map(|v| v.unwrap_or_default()).collect();
+        // A row that is already there covers nothing new, and the
+        // space it takes is a space another row could use.
+        if rows.contains(&row) {
+            continue;
+        }
         record(&mut covered, factors, &row);
         rows.push(row);
     }
