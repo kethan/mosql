@@ -114,7 +114,12 @@ impl SqliteStore {
         // `CREATE TABLE IF NOT EXISTS` leaves a table that already exists
         // alone, so the columns added to the schema above have to be added
         // here for a database that was made before them.
-        for (column, decl) in [("alg", "TEXT"), ("m", "INTEGER"), ("t", "INTEGER"), ("p", "INTEGER")] {
+        for (column, decl) in [
+            ("alg", "TEXT"),
+            ("m", "INTEGER"),
+            ("t", "INTEGER"),
+            ("p", "INTEGER"),
+        ] {
             add_column(&conn, "users", column, decl)?;
         }
         Ok(conn)
@@ -360,14 +365,18 @@ impl SqliteStore {
 
             for user in &platform.users {
                 let (iterations, alg, m, t, p) = match user.password.cost {
-                    PasswordCost::Pbkdf2(iterations) => {
-                        (iterations, None, None, None, None)
-                    }
+                    PasswordCost::Pbkdf2(iterations) => (iterations, None, None, None, None),
                     PasswordCost::Argon2id {
                         memory_kib,
                         passes,
                         lanes,
-                    } => (0, Some("argon2id"), Some(memory_kib), Some(passes), Some(lanes)),
+                    } => (
+                        0,
+                        Some("argon2id"),
+                        Some(memory_kib),
+                        Some(passes),
+                        Some(lanes),
+                    ),
                 };
                 conn.execute(
                     "INSERT INTO users (id, email, iterations, salt, hash, created_at, alg, m, t, p)

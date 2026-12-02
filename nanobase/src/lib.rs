@@ -73,7 +73,7 @@ pub use config::{
 pub use db::DbServer;
 pub use db::{AppDb, DbOp, DbRequest, DbResponse};
 #[cfg(feature = "native")]
-pub use http::{read_request, serve, serve_on, write_response, Incoming};
+pub use http::{serve, serve_on, Incoming};
 pub use http::{ApiError, Request, Response};
 pub use httpclient::{AsyncHttpClient, HttpRequest, HttpResponse};
 #[cfg(feature = "curl")]
@@ -84,8 +84,8 @@ pub use httpclient::{PlainHttpClient, SyncHttpClient};
 pub use platform::FileStore;
 pub use platform::{
     check_email, check_password, create_owner, iso8601, issue_token, normalize_email, now_secs,
-    set_clock, verify_login, AppRecord, BoxFuture, MemoryStore, PasswordCost, PasswordHash, Platform,
-    PlatformStore, User, ARGON2_COST, MIN_PASSWORD_LEN, PBKDF2_ITERATIONS, ROLE_OWNER,
+    set_clock, verify_login, AppRecord, BoxFuture, MemoryStore, PasswordCost, PasswordHash,
+    Platform, PlatformStore, User, ARGON2_COST, MIN_PASSWORD_LEN, PBKDF2_ITERATIONS, ROLE_OWNER,
     SESSION_TTL_SECS,
 };
 #[cfg(any(feature = "native", feature = "serverless"))]

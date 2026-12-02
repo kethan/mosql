@@ -11,4 +11,4 @@ pub use nanobase::http::{
 // The socket half of the platform's HTTP module. A Worker is handed a
 // request and returns a response; there is no connection to read from.
 #[cfg(feature = "native")]
-pub use nanobase::http::{read_request, serve, serve_on, write_response, Incoming};
+pub use nanobase::http::{serve, serve_on, Incoming};

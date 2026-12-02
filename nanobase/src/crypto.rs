@@ -81,8 +81,8 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// HMAC over several slices, without concatenating them.
 pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key)
-        .expect("HMAC accepts a key of any length");
+    let mut mac =
+        <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts a key of any length");
     for part in parts {
         mac.update(part);
     }
@@ -242,7 +242,13 @@ pub fn aes256_gcm_encrypt(
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).ok()?;
     let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes256Gcm>::try_from(nonce.as_slice()).ok()?;
     cipher
-        .encrypt(&nonce, aes_gcm::aead::Payload { msg: plaintext, aad })
+        .encrypt(
+            &nonce,
+            aes_gcm::aead::Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .ok()
 }
 

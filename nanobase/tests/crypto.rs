@@ -267,8 +267,22 @@ fn argon2id_depends_on_the_password_and_the_salt() {
     let c = argon2id_with(b"password", b"somesalu", 256, 2, 1);
     assert_ne!(a, b);
     assert_ne!(a, c);
-    assert!(argon2id_verify_with(b"password", b"somesalt", &a, 256, 2, 1));
-    assert!(!argon2id_verify_with(b"passwore", b"somesalt", &a, 256, 2, 1));
+    assert!(argon2id_verify_with(
+        b"password",
+        b"somesalt",
+        &a,
+        256,
+        2,
+        1
+    ));
+    assert!(!argon2id_verify_with(
+        b"passwore",
+        b"somesalt",
+        &a,
+        256,
+        2,
+        1
+    ));
 }
 
 #[test]
@@ -277,7 +291,14 @@ fn argon2id_cost_changes_the_hash() {
     let dearer = argon2id_with(b"password", b"somesalt", 512, 2, 1);
     assert_ne!(cheap, dearer);
     // And the cost is part of the check, not just of the hash.
-    assert!(!argon2id_verify_with(b"password", b"somesalt", &dearer, 256, 2, 1));
+    assert!(!argon2id_verify_with(
+        b"password",
+        b"somesalt",
+        &dearer,
+        256,
+        2,
+        1
+    ));
 }
 
 // ---------------------------------------------------------------- AES-GCM ---
@@ -289,10 +310,7 @@ fn aes_256_gcm_matches_the_spec_test_case() {
     let key = [0u8; 32];
     let nonce = [0u8; 12];
     let out = aes256_gcm_encrypt(&key, &nonce, &[0u8; 16], b"").expect("gcm encrypts");
-    assert_eq!(
-        hex(&out[..16]),
-        "cea7403d4d606b6e074ec5d3baf39d18"
-    );
+    assert_eq!(hex(&out[..16]), "cea7403d4d606b6e074ec5d3baf39d18");
     assert_eq!(hex(&out[16..]), "d0d1c8a799996bf0265b98b5d48ab919");
 }
 

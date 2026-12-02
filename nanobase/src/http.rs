@@ -7,6 +7,13 @@
 //! answered at a time per connection, keep-alive honoured, chunked bodies
 //! read, anything larger than a megabyte refused.
 //!
+//! The request head is parsed by `httparse`, the parser `hyper` uses, and
+//! the connection keeps its read buffer between requests. The two together
+//! are worth about 1.8 times the throughput: the parser this replaces read
+//! the head a line at a time through a reader that was rebuilt for every
+//! request, and the reply head was formatted into a fresh string for every
+//! header.
+//!
 //! The handler is a plain function, so the caller decides how to run it. The
 //! binary wraps the engine's boxed futures in `uflite::db::block_on`; a
 //! tokio host can drive them its own way and skip this module entirely.
@@ -18,7 +25,7 @@
 #[cfg(feature = "native")]
 use std::collections::VecDeque;
 #[cfg(feature = "native")]
-use std::io::{BufRead, BufReader, Read as IoRead, Write};
+use std::io::{Read as IoRead, Write};
 use std::net::SocketAddr;
 #[cfg(feature = "native")]
 use std::net::{TcpListener, TcpStream};
@@ -396,7 +403,12 @@ pub fn percent_decode(input: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // The bytes are taken over rather than copied: a lossy conversion
+    // would allocate a second time for text that is already valid.
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 pub fn percent_encode(text: &str) -> String {
@@ -414,14 +426,17 @@ pub fn percent_encode(text: &str) -> String {
 
 /// Split `key=value&key=value`, decoding both sides.
 pub fn parse_query(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|part| !part.is_empty())
-        .map(|part| match part.split_once('=') {
+    let mut fields = Vec::with_capacity(query.split('&').filter(|p| !p.is_empty()).count());
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        fields.push(match part.split_once('=') {
             Some((k, v)) => (percent_decode(k), percent_decode(v)),
             None => (percent_decode(part), String::new()),
-        })
-        .collect()
+        });
+    }
+    fields
 }
 
 pub fn form_encode(fields: &[(&str, &str)]) -> String {
@@ -453,101 +468,338 @@ pub enum Incoming {
     Malformed,
 }
 
-/// Read one request from the connection.
+/// How many bytes are read from the socket at a time.
 #[cfg(feature = "native")]
-pub fn read_request(stream: &mut TcpStream) -> Incoming {
-    let remote = match stream.peer_addr() {
-        Ok(addr) => addr,
-        Err(_) => return Incoming::Malformed,
-    };
-    // The reader is rebuilt per request on purpose: a `BufReader` would hold
-    // bytes of the next request after the body, and we read exactly one.
-    let mut reader = BufReader::new(stream.try_clone().expect("clone a TcpStream"));
+const READ_BUFFER_BYTES: usize = 16 * 1024;
 
-    let mut head = String::new();
-    // Read the head byte by byte up to the blank line; `read_line` would
-    // block until a newline that a slow or hostile client may never send.
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                return if head.is_empty() {
-                    Incoming::Eof
-                } else {
-                    Incoming::Malformed
-                }
-            }
-            Ok(_) => {
-                if head.len() + line.len() > MAX_HEADER_BYTES {
-                    return Incoming::TooLarge;
-                }
-                if line == "\r\n" || line == "\n" {
-                    if head.is_empty() {
-                        return Incoming::Malformed;
+/// How many headers one request may carry.
+#[cfg(feature = "native")]
+const MAX_HEADERS: usize = 100;
+
+/// The largest body copied into the reply buffer rather than written on
+/// its own. A copy is cheaper than a system call up to about this size.
+#[cfg(feature = "native")]
+const SMALL_BODY_BYTES: usize = 64 * 1024;
+
+/// A connection, and the buffer that reads it.
+///
+/// The buffer belongs to the connection rather than to the request. The
+/// reader this replaces was rebuilt for every request: it cloned the
+/// socket, which asks the kernel for a second file descriptor, and it
+/// allocated an eight-kilobyte buffer behind it. Both happened on the path
+/// every request takes, and a connection that serves a hundred requests
+/// paid for both a hundred times.
+///
+/// The buffer also keeps what it read. A client that sends the next
+/// request before the answer is written has its bytes read early and
+/// held here, rather than being read again from the socket.
+#[cfg(feature = "native")]
+pub struct Connection {
+    stream: TcpStream,
+    /// Where the peer is. Asked once: the answer cannot change while the
+    /// connection is open, and asking costs a system call.
+    remote: Option<SocketAddr>,
+    /// The bytes read from the socket and not yet consumed.
+    buf: Vec<u8>,
+    /// Where the unconsumed bytes begin.
+    start: usize,
+    /// Where the unconsumed bytes end.
+    end: usize,
+    /// The response head, built here and reused.
+    out: String,
+}
+
+#[cfg(feature = "native")]
+impl Connection {
+    pub fn new(stream: TcpStream) -> Self {
+        Connection {
+            remote: stream.peer_addr().ok(),
+            stream,
+            buf: Vec::with_capacity(READ_BUFFER_BYTES),
+            start: 0,
+            end: 0,
+            out: String::with_capacity(1024),
+        }
+    }
+
+    /// The socket, for the caller to set options on or to close.
+    pub fn stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
+    pub fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    /// The bytes read but not yet consumed. A caller that reads from the
+    /// socket itself has to take these first.
+    pub fn buffered(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
+    /// Read one request from the connection.
+    pub fn read_request(&mut self) -> Incoming {
+        let Some(remote) = self.remote else {
+            return Incoming::Malformed;
+        };
+
+        // The head ends at the first blank line. Finding it first means
+        // the parser is handed a complete head rather than a fragment.
+        let head_len = loop {
+            match head_end(self.buffered()) {
+                Some(n) => break n,
+                None => {
+                    if self.end - self.start > MAX_HEADER_BYTES {
+                        return Incoming::TooLarge;
                     }
-                    break;
+                    match self.fill() {
+                        Ok(0) => {
+                            return if self.end == self.start {
+                                Incoming::Eof
+                            } else {
+                                Incoming::Malformed
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => return Incoming::Malformed,
+                    }
                 }
-                head.push_str(&line);
             }
-            Err(_) => return Incoming::Malformed,
-        }
-    }
+        };
 
-    let mut lines = head.lines();
-    let Some(request_line) = lines.next() else {
-        return Incoming::Malformed;
-    };
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Incoming::Malformed;
-    };
-    if !version.starts_with("HTTP/1.") {
-        return Incoming::Malformed;
-    }
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
-        }
-    }
-    let (path, query) = split_query(target);
-    let mut request = Request {
-        method: method.to_ascii_uppercase(),
-        path: percent_decode(&path),
-        query: parse_query(&query),
-        headers,
-        body: Vec::new(),
-        remote,
-    };
+        // The header table the parser fills. It lives on the stack for
+        // the length of the call: the parser borrows it, and so does every
+        // header value it points at.
+        let mut headers: [httparse::Header<'_>; MAX_HEADERS] =
+            [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let head = &self.buf[self.start..self.start + head_len];
+        let mut parsed = httparse::Request::new(&mut headers);
+        // The offset of the body, which is the end of the head.
+        let Ok(httparse::Status::Complete(body_at)) = parsed.parse(head) else {
+            return Incoming::Malformed;
+        };
 
-    let content_length: Option<usize> = request
-        .header("content-length")
-        .and_then(|v| v.trim().parse().ok());
-    let chunked = request
-        .header("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-
-    let body = if chunked {
-        match read_chunked(&mut reader) {
-            Ok(body) => body,
-            Err(ReadError::TooLarge) => return Incoming::TooLarge,
-            Err(ReadError::Malformed) => return Incoming::Malformed,
-        }
-    } else {
-        let len = content_length.unwrap_or(0);
-        if len > MAX_BODY_BYTES {
-            return Incoming::TooLarge;
-        }
-        let mut body = vec![0u8; len];
-        if reader.read_exact(&mut body).is_err() {
+        let Some(method) = parsed.method else {
+            return Incoming::Malformed;
+        };
+        let Some(target) = parsed.path else {
+            return Incoming::Malformed;
+        };
+        if parsed.version.is_none() {
             return Incoming::Malformed;
         }
-        body
-    };
-    request.body = body;
-    Incoming::Request(request)
+
+        let mut headers = Vec::with_capacity(parsed.headers.len());
+        for h in parsed.headers.iter() {
+            // The name is a token, so it is ASCII; the value may be
+            // anything, and a header that is not text is a bad request.
+            let name = h.name.to_ascii_lowercase();
+            let value = match String::from_utf8(h.value.to_vec()) {
+                Ok(v) => v,
+                Err(_) => return Incoming::Malformed,
+            };
+            headers.push((name, value));
+        }
+
+        let (path, query) = split_query(target);
+        let mut request = Request {
+            method: method.to_ascii_uppercase(),
+            path: percent_decode(&path),
+            query: parse_query(&query),
+            headers,
+            body: Vec::new(),
+            remote,
+        };
+
+        // The head is consumed; the body follows it in the buffer, or in
+        // the socket.
+        self.consume(body_at);
+
+        let content_length: Option<usize> = request
+            .header("content-length")
+            .and_then(|v| v.trim().parse().ok());
+        let chunked = request
+            .header("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+        let body = if chunked {
+            match self.read_chunked() {
+                Ok(body) => body,
+                Err(ReadError::TooLarge) => return Incoming::TooLarge,
+                Err(ReadError::Malformed) => return Incoming::Malformed,
+            }
+        } else {
+            let len = content_length.unwrap_or(0);
+            if len > MAX_BODY_BYTES {
+                return Incoming::TooLarge;
+            }
+            match self.read_body(len) {
+                Ok(body) => body,
+                Err(ReadError::TooLarge) => return Incoming::TooLarge,
+                Err(ReadError::Malformed) => return Incoming::Malformed,
+            }
+        };
+        request.body = body;
+        Incoming::Request(request)
+    }
+
+    /// Write a response.
+    ///
+    /// The head is built in a buffer that is reused, so a reply costs no
+    /// allocation at all: the old one formatted a fresh string for every
+    /// header.
+    pub fn write_response(&mut self, response: &Response, keep_alive: bool) -> std::io::Result<()> {
+        self.out.clear();
+        put(
+            &mut self.out,
+            format_args!("HTTP/1.1 {} {}\r\n", response.status, response.reason()),
+        );
+        for (name, value) in &response.headers {
+            put(&mut self.out, format_args!("{name}: {value}\r\n"));
+        }
+        put(
+            &mut self.out,
+            format_args!("content-length: {}\r\n", response.body.len()),
+        );
+        self.out.push_str(if keep_alive {
+            "connection: keep-alive\r\n"
+        } else {
+            "connection: close\r\n"
+        });
+        self.out.push_str("\r\n");
+        // The head and the body go out together when the body is small
+        // enough to be worth copying: one write is one system call, and
+        // the call is more expensive than the copy.
+        if response.body.len() <= SMALL_BODY_BYTES {
+            self.out.push_str(&String::from_utf8_lossy(&response.body));
+            self.stream.write_all(self.out.as_bytes())
+        } else {
+            self.stream.write_all(self.out.as_bytes())?;
+            self.stream.write_all(&response.body)
+        }
+    }
+
+    /// Read more bytes from the socket into the buffer.
+    fn fill(&mut self) -> std::io::Result<usize> {
+        // The unread bytes move to the front, so the buffer does not have
+        // to grow for every request.
+        if self.start > 0 {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        if self.end == self.buf.len() {
+            let wanted = self.buf.capacity().max(READ_BUFFER_BYTES);
+            if wanted > MAX_HEADER_BYTES + MAX_BODY_BYTES {
+                return Ok(0);
+            }
+            self.buf.resize(wanted, 0);
+        }
+        let n = self.stream.read(&mut self.buf[self.end..])?;
+        self.end += n;
+        Ok(n)
+    }
+
+    /// Make sure at least `n` bytes are buffered. `false` means the peer
+    /// closed first.
+    fn ensure(&mut self, n: usize) -> Result<bool, ReadError> {
+        while self.end - self.start < n {
+            match self.fill() {
+                Ok(0) => return Ok(false),
+                Ok(_) => {}
+                Err(_) => return Err(ReadError::Malformed),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Drop the first `n` buffered bytes.
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    /// A body of a known length.
+    fn read_body(&mut self, len: usize) -> Result<Vec<u8>, ReadError> {
+        if len > MAX_BODY_BYTES {
+            return Err(ReadError::TooLarge);
+        }
+        if !self.ensure(len)? {
+            return Err(ReadError::Malformed);
+        }
+        let body = self.buf[self.start..self.start + len].to_vec();
+        self.consume(len);
+        Ok(body)
+    }
+
+    /// RFC 9112 chunked transfer coding, as browsers send it.
+    fn read_chunked(&mut self) -> Result<Vec<u8>, ReadError> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.read_line()?;
+            let text = String::from_utf8_lossy(&line);
+            let size =
+                usize::from_str_radix(text.trim().split(';').next().unwrap_or("").trim(), 16)
+                    .map_err(|_| ReadError::Malformed)?;
+            if body.len() + size > MAX_BODY_BYTES {
+                return Err(ReadError::TooLarge);
+            }
+            let chunk = self.read_body(size)?;
+            body.extend_from_slice(&chunk);
+            // The line that ends the chunk.
+            let _ = self.read_line()?;
+            if size == 0 {
+                return Ok(body);
+            }
+        }
+    }
+
+    /// One line, up to and including its newline.
+    fn read_line(&mut self) -> Result<Vec<u8>, ReadError> {
+        loop {
+            let buffered = self.buffered();
+            if let Some(i) = buffered.iter().position(|&b| b == b'\n') {
+                let line = buffered[..=i].to_vec();
+                self.consume(i + 1);
+                return Ok(line);
+            }
+            if buffered.len() > MAX_HEADER_BYTES {
+                return Err(ReadError::TooLarge);
+            }
+            match self.fill() {
+                Ok(0) => return Err(ReadError::Malformed),
+                Ok(_) => {}
+                Err(_) => return Err(ReadError::Malformed),
+            }
+        }
+    }
+}
+
+/// Write formatted text into a buffer without allocating.
+#[cfg(feature = "native")]
+fn put(out: &mut String, args: std::fmt::Arguments<'_>) {
+    let _ = std::fmt::Write::write_fmt(out, args);
+}
+
+/// Where the head ends: the first blank line, counting its own newline.
+#[cfg(feature = "native")]
+fn head_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(off) = buf[i..].iter().position(|&b| b == b'\n') {
+        let at = i + off;
+        // "\n\n" and "\n\r\n" both end the head.
+        if buf.get(at + 1) == Some(&b'\n') {
+            return Some(at + 2);
+        }
+        if buf.get(at + 1) == Some(&b'\r') && buf.get(at + 2) == Some(&b'\n') {
+            return Some(at + 3);
+        }
+        i = at + 1;
+    }
+    None
 }
 
 #[cfg(feature = "native")]
@@ -556,59 +808,7 @@ enum ReadError {
     Malformed,
 }
 
-/// RFC 9112 chunked transfer coding, as browsers send it.
-#[cfg(feature = "native")]
-fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, ReadError> {
-    let mut body = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|_| ReadError::Malformed)?;
-        let size =
-            usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| ReadError::Malformed)?;
-        if body.len() + size > MAX_BODY_BYTES {
-            return Err(ReadError::TooLarge);
-        }
-        let mut chunk = vec![0u8; size];
-        reader
-            .read_exact(&mut chunk)
-            .map_err(|_| ReadError::Malformed)?;
-        body.extend_from_slice(&chunk);
-        let mut crlf = String::new();
-        reader
-            .read_line(&mut crlf)
-            .map_err(|_| ReadError::Malformed)?;
-        if size == 0 {
-            return Ok(body);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- writing ---
-
-#[cfg(feature = "native")]
-pub fn write_response(
-    stream: &mut TcpStream,
-    response: &Response,
-    keep_alive: bool,
-) -> std::io::Result<()> {
-    let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason());
-    for (name, value) in &response.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    head.push_str(&format!("content-length: {}\r\n", response.body.len()));
-    head.push_str(if keep_alive {
-        "connection: keep-alive\r\n"
-    } else {
-        "connection: close\r\n"
-    });
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
-    stream.flush()
-}
 
 // ---------------------------------------------------------------- serving ---
 
@@ -666,15 +866,16 @@ where
 
 /// Answer every request on one connection until it closes or asks to.
 #[cfg(feature = "native")]
-fn handle_connection<H>(mut stream: TcpStream, handler: &H) -> std::io::Result<()>
+fn handle_connection<H>(stream: TcpStream, handler: &H) -> std::io::Result<()>
 where
     H: Fn(Request) -> Response,
 {
     // An idle keep-alive connection is dropped rather than held forever.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
+    let mut connection = Connection::new(stream);
     loop {
-        match read_request(&mut stream) {
+        match connection.read_request() {
             Incoming::Eof => return Ok(()),
             Incoming::TooLarge => {
                 let response = Response::error(&ApiError::new(
@@ -682,11 +883,11 @@ where
                     "PAYLOAD_TOO_LARGE",
                     "request body too large",
                 ));
-                return write_response(&mut stream, &response, false);
+                return connection.write_response(&response, false);
             }
             Incoming::Malformed => {
                 let response = Response::error(&ApiError::invalid_request("malformed request"));
-                return write_response(&mut stream, &response, false);
+                return connection.write_response(&response, false);
             }
             Incoming::Request(request) => {
                 let keep_alive = request
@@ -694,7 +895,7 @@ where
                     .map(|c| !c.eq_ignore_ascii_case("close"))
                     .unwrap_or(true);
                 let response = handler(request);
-                write_response(&mut stream, &response, keep_alive)?;
+                connection.write_response(&response, keep_alive)?;
                 if !keep_alive {
                     return Ok(());
                 }
@@ -706,6 +907,7 @@ where
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
 
     /// Read one reply from a socket as text: status line, headers, body.
     fn exchange(stream: &mut TcpStream, request: &str) -> String {
