@@ -195,11 +195,18 @@ pub struct Acl {
 /// yet. They are still *accepted*, so that a document written against
 /// the fuller contract is not refused for being ahead of the platform.
 pub const RULE_KEYS: [&str; 7] = [
-    "id", "name", "permissions", "check", "result", "fields", "effect",
+    "id",
+    "name",
+    "permissions",
+    "check",
+    "result",
+    "fields",
+    "effect",
 ];
 
 /// `a:b:c` — exactly three non-empty segments.
-pub fn is_permission(value: &str) -> bool {    let parts: Vec<&str> = value.split(':').collect();
+pub fn is_permission(value: &str) -> bool {
+    let parts: Vec<&str> = value.split(':').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
 }
 
@@ -460,9 +467,7 @@ fn validate_rule(rule: &Value) -> Result<Rule> {
     // would refuse a document that is merely ahead of the platform.
     for key in ro.keys() {
         if !RULE_KEYS.contains(&key) {
-            return Err(Error::bad_request(&format!(
-                "Unknown ACL rule key: {key}"
-            )));
+            return Err(Error::bad_request(format!("Unknown ACL rule key: {key}")));
         }
     }
     let id = match ro.get("id") {
@@ -544,7 +549,7 @@ fn validate_field_rule(name: &str, rule: &Value) -> Result<()> {
     match rule {
         Value::Str(word) => {
             if FieldAccess::from_word(word).is_none() {
-                return Err(Error::bad_request(&format!(
+                return Err(Error::bad_request(format!(
                     "Unknown ACL field role: {word}"
                 )));
             }
@@ -552,7 +557,7 @@ fn validate_field_rule(name: &str, rule: &Value) -> Result<()> {
         }
         Value::Object(o) => {
             if o.is_empty() {
-                return Err(Error::bad_request(&format!(
+                return Err(Error::bad_request(format!(
                     "ACL field {name} says nothing: it needs read or write"
                 )));
             }
@@ -561,20 +566,20 @@ fn validate_field_rule(name: &str, rule: &Value) -> Result<()> {
                     "read" | "write" => match value {
                         Value::Str(word) => {
                             if FieldAccess::from_word(word).is_none() {
-                                return Err(Error::bad_request(&format!(
+                                return Err(Error::bad_request(format!(
                                     "Unknown ACL field role: {word}"
                                 )));
                             }
                         }
                         Value::Object(_) => {}
                         _ => {
-                            return Err(Error::bad_request(&format!(
+                            return Err(Error::bad_request(format!(
                                 "ACL field {name} {key} must be a role or a check"
                             )))
                         }
                     },
                     other => {
-                        return Err(Error::bad_request(&format!(
+                        return Err(Error::bad_request(format!(
                             "Unknown ACL field key: {other}"
                         )))
                     }
@@ -582,7 +587,7 @@ fn validate_field_rule(name: &str, rule: &Value) -> Result<()> {
             }
             Ok(())
         }
-        _ => Err(Error::bad_request(&format!(
+        _ => Err(Error::bad_request(format!(
             "ACL field {name} must be a role or an object"
         ))),
     }
