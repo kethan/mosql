@@ -9,10 +9,12 @@
 //!
 //! The request head is parsed by `httparse`, the parser `hyper` uses, and
 //! the connection keeps its read buffer between requests. The two together
-//! are worth about 1.8 times the throughput: the parser this replaces read
-//! the head a line at a time through a reader that was rebuilt for every
-//! request, and the reply head was formatted into a fresh string for every
-//! header.
+//! are worth about 1.6 times the throughput at four connections on two
+//! cores: the parser this replaces read the head a line at a time through a
+//! reader that was rebuilt for every request, and the reply head was
+//! formatted into a fresh string for every header. At one connection the
+//! difference is smaller, because the round trip is then mostly the cost
+//! of waking a thread.
 //!
 //! The handler is a plain function, so the caller decides how to run it. The
 //! binary wraps the engine's boxed futures in `uflite::db::block_on`; a
