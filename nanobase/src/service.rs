@@ -996,6 +996,33 @@ impl Service {
         Ok(page)
     }
 
+    /// One row, by its id, as this caller may see it.
+    ///
+    /// The rules are asked about a *view*, not about a list: a caller who
+    /// may list a collection may not necessarily read one of its rows. A row
+    /// the rules refuse looks like a row that is not there.
+    pub fn find_row_as(
+        &self,
+        caller: &Caller,
+        app: &str,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<Value>> {
+        let acl = self.policy_for(app, caller)?;
+        let Some(acl) = acl else {
+            return self.find_row(app, collection, id);
+        };
+        let matching = self.db(app)?.find(collection, &id_filter(id), None, None)?;
+        let allowed = Policy::filter(Some(&acl), caller, collection, "view", matching);
+        Ok(allowed.into_iter().next())
+    }
+
+    /// One row, by its id.
+    pub fn find_row(&self, app: &str, collection: &str, id: &str) -> Result<Option<Value>> {
+        refuse_internal(collection)?;
+        self.db(app)?.find_one(collection, &id_filter(id))
+    }
+
     /// How many rows match a filter, as this caller may see them.
     pub fn count_rows_as(
         &self,
@@ -1274,6 +1301,13 @@ impl Service {
         let hooks = self.inner.hooks.lock().expect("not poisoned");
         hooks.run(Phase::Error, method, &ctx);
     }
+}
+
+/// A filter for one row, by its id.
+fn id_filter(id: &str) -> Value {
+    let mut filter = Object::new();
+    filter.set("id", Value::str(id));
+    Value::Object(filter)
 }
 
 /// An app, as the world sees it.

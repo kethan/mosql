@@ -48,6 +48,8 @@ use crate::middleware::{self, CorsPolicy, HttpOptions};
 use crate::platform::{now_secs, verify_login, User, ROLE_OWNER, SESSION_TTL_SECS};
 use crate::service::{Event, Service};
 
+mod v1;
+
 /// Where the API hangs off the host.
 pub const API_PREFIX: &str = "/api";
 
@@ -193,7 +195,15 @@ impl Api {
         }
         let response = match self.route(&req) {
             Ok(response) => response,
-            Err(e) => Response::error(&e),
+            Err(e) => {
+                // The versioned API has its own error shape, and it is the
+                // one a client is told to expect.
+                if req.path.starts_with("/api/v1") {
+                    Response::json(e.status, &e.to_wire())
+                } else {
+                    Response::error(&e)
+                }
+            }
         };
         middleware::secure(cors.apply(&req, response), false)
     }
@@ -258,6 +268,9 @@ impl Api {
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
         match segments.as_slice() {
+            // The versioned runtime API: the app is named by a header and
+            // the collection by the path.
+            ["api", "v1", rest @ ..] => v1::route(self, req, rest),
             ["api", "health"] => Ok(health()),
             ["api", "auth", "login"] => self.login(req),
             ["api", "auth", "me"] => {

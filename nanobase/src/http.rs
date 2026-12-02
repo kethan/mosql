@@ -91,6 +91,43 @@ impl ApiError {
         body.set("message", Value::str(self.message.clone()));
         Value::Object(body)
     }
+
+    /// The wire form the versioned API uses.
+    ///
+    /// ```json
+    /// { "name": "NotFound", "message": "no such app",
+    ///   "code": 404, "className": "not-found", "errors": {} }
+    /// ```
+    ///
+    /// It is the shape the configuration errors already use, so a client has
+    /// one error contract and not two. `name` is for a human, `className` is
+    /// the machine-readable form, and `code` is the status itself.
+    pub fn to_wire(&self) -> Value {
+        let (name, class_name) = wire_name(self.status);
+        let mut body = mosql::Object::new();
+        body.set("name", Value::str(name));
+        body.set("message", Value::str(self.message.clone()));
+        body.set("code", Value::Int(i64::from(self.status)));
+        body.set("className", Value::str(class_name));
+        body.set("errors", Value::Object(mosql::Object::new()));
+        Value::Object(body)
+    }
+}
+
+/// The name and the class name a status is reported under.
+fn wire_name(status: u16) -> (&'static str, &'static str) {
+    match status {
+        400 => ("BadRequest", "bad-request"),
+        401 => ("NotAuthenticated", "not-authenticated"),
+        403 => ("Forbidden", "forbidden"),
+        404 => ("NotFound", "not-found"),
+        405 => ("MethodNotAllowed", "method-not-allowed"),
+        409 => ("Conflict", "conflict"),
+        422 => ("Unprocessable", "unprocessable"),
+        429 => ("TooManyRequests", "too-many-requests"),
+        503 => ("Unavailable", "service-unavailable"),
+        _ => ("GeneralError", "general"),
+    }
 }
 
 impl std::fmt::Display for ApiError {
