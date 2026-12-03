@@ -2453,8 +2453,7 @@ fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
     let enabled = opt_bool(o, "enabled", true);
     if enabled {
         for field in email_provider_required(&provider) {
-            if o
-                .get(field)
+            if o.get(field)
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .is_empty()

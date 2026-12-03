@@ -148,7 +148,11 @@ fn the_cache_keeps_one_applications_configuration_out_of_anothers() {
 
     let first = config_of(&api, &one, &token);
     let second = config_of(&api, &two, &token);
-    assert_eq!(service.cached_config_count(), 2, "each app has its own entry");
+    assert_eq!(
+        service.cached_config_count(),
+        2,
+        "each app has its own entry"
+    );
 
     // A miss for one app does not answer for the other.
     service.clear_config_cache();
@@ -262,5 +266,8 @@ fn a_revision_older_than_the_one_in_force_is_not_served() {
     cache.put("app", newer);
     assert_eq!(cache.len(), 1, "one entry per application");
     assert!(cache.get("app", "rev-1").is_none(), "the old entry is gone");
-    assert!(cache.get("app", "rev-2").is_some(), "the new entry is there");
+    assert!(
+        cache.get("app", "rev-2").is_some(),
+        "the new entry is there"
+    );
 }

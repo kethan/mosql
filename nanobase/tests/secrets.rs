@@ -89,7 +89,9 @@ fn a_reference_is_not_a_secret_the_document_carries() {
     let value = mosql::parse_json(doc).expect("JSON");
     let file = AppDoc::read_value(&value).expect("the file reads");
     assert!(
-        !file.secret_paths().contains(&"config.database.url".to_string()),
+        !file
+            .secret_paths()
+            .contains(&"config.database.url".to_string()),
         "the file carries no secret: {:?}",
         file.secret_paths()
     );
@@ -207,9 +209,12 @@ fn the_api_resolves_a_reference_from_its_source() {
     );
 
     // And the platform holds the value: the owner may ask for it.
-    let response = api.handle(
-        request("GET", "/api/apps/rows?includeSecrets=true", "", &token),
-    );
+    let response = api.handle(request(
+        "GET",
+        "/api/apps/rows?includeSecrets=true",
+        "",
+        &token,
+    ));
     assert_eq!(response.status, 200);
     let app = body_of(&response);
     assert_eq!(
