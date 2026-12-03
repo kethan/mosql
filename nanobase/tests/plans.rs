@@ -482,6 +482,54 @@ fn a_plan_holds_no_secret() {
     );
 }
 
+/// A secret the application already holds is not a change, so a plan
+/// may say it again — and the plan still holds no secret.
+#[cfg(feature = "native")]
+#[test]
+fn a_plan_holds_no_secret_the_application_already_has() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // The application is given credentials of its own.
+    let credentials = obj(&[(
+        "database",
+        obj(&[
+            ("type", Value::str("postgres")),
+            ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+            ("token", Value::str("s3cret")),
+        ]),
+    )]);
+    let response = api.handle(
+        request("PUT", "/api/v1/management/config", &app, &token).with_json(credentials.clone()),
+    );
+    assert_eq!(response.status, 200, "the configuration was applied");
+
+    // A plan that says the same thing changes nothing, so it is kept.
+    let response = api.handle(
+        request("POST", "/api/v1/management/config-plans", &app, &token).with_json(credentials),
+    );
+    assert_eq!(response.status, 201, "the plan was made: {response:?}");
+    let id = body_of(&response)
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("an id")
+        .to_string();
+
+    // And the plan that is kept holds no secret: neither the password
+    // nor the token is in it, and it was read back from the store.
+    let response = api.handle(request(
+        "GET",
+        &format!("/api/v1/management/config-plans/{id}"),
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let raw = String::from_utf8(response.body.clone()).unwrap();
+    assert!(!raw.contains("hunter2"), "the password is not in the plan");
+    assert!(!raw.contains("s3cret"), "the token is not in the plan");
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn a_plan_may_point_at_a_secret() {

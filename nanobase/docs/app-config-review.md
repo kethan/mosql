@@ -200,6 +200,33 @@ The key carries the revision rather than the checksum because the
 revision is the thing that changes: two configurations may have the
 same checksum, and only one of them is in force.
 
+**The change plan is an artefact of its own.** `POST
+/api/v1/management/config/plan` answers and forgets: it is the
+ephemeral answer, and it writes nothing down. The kept plan
+(`POST /api/v1/management/config-plans`) is a proposal written down so
+that somebody can look at it, argue about it, and apply it later — so
+it is a row in the platform's own store, beside the revisions and
+apart from them.
+
+Three things follow from a plan being *kept*, and they are the whole
+design:
+
+- The plan holds the configuration **as the world sees it**. A
+  resolved secret is never in it, and a reference stays the reference
+  it is: the reference is resolved when the plan is applied, not
+  before.
+- A proposal that would **change** a secret cannot be written down:
+  the platform refuses it with `422` and names the field, because a
+  plan that cannot be applied without a secret it does not hold is
+  not a plan. A secret the application already holds is not a change
+  — it stays where it is, and the plan does not carry it.
+- The plan holds the **checksum of the configuration it was made
+  against**. A plan whose configuration has moved on says `stale`, and
+  a stale plan is refused rather than applied to a configuration
+  nobody looked at. The plan, the revision and the application are
+  written down together, so the three never disagree about what
+  happened.
+
 ### 2.6 The tests that hold it to this
 
 | file | what it holds |
@@ -212,6 +239,7 @@ same checksum, and only one of them is in force.
 | `nanobase/tests/provider_config.rs` | The typed provider validation: the provider that decides what its block may say, and the refusal of a field that belongs to a provider that was not chosen. |
 | `nanobase/tests/secrets.rs` | The secret references: the resolution from an approved source, the refusal of a pointer with nothing behind it, the redaction that keeps the pointer, and the wiring of the source into the API. |
 | `nanobase/tests/config_cache.rs` | The cache: the miss that reads the platform again, the stale entry that is not served, the isolation between two applications, the apply that replaces it, the failed write that leaves it alone, and the key that carries the revision. |
+| `nanobase/tests/plans.rs` | The kept plan: the plan that changes nothing, the list of them, the isolation between two applications, the apply that records the plan and the revision together, the plan that has gone stale and is not applied, the refusal of a proposal that would change a secret, the plan that holds no secret even when the application already has one, and the reference a plan keeps. |
 | `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because there is no `jsonschema` crate to reach for. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
 
 The generated suite is the interesting one. It does not enumerate the
