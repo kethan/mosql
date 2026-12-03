@@ -503,5 +503,5 @@ fn set_in(object: &mut Object, path: &[&str], value: Value) {
     let Value::Object(inner) = slot else {
         return;
     };
-    set_in(inner, &parents[1..], value);
+    set_in(inner, &path[1..], value);
 }
