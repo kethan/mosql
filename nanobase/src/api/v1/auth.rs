@@ -78,7 +78,7 @@ fn signup(api: &Api, req: &Request) -> Result<Response, ApiError> {
         .service
         .create_app_user(&app, &email, &password)
         .map_err(|e| ApiError::internal(format!("the user cannot be made: {e}")))?;
-    Ok(session_value(api, &app, &user))
+    session_value(api, &app, &user)
 }
 
 /// A token for a user who has signed in.
@@ -115,7 +115,7 @@ fn login(api: &Api, req: &Request) -> Result<Response, ApiError> {
             "the email or the password is not right",
         ));
     }
-    Ok(session_value(api, &app, &user))
+    session_value(api, &app, &user)
 }
 
 /// The token is thrown away by the client.
