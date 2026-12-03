@@ -38,8 +38,8 @@ reaches the network four ways, none of which is `reqwest`:
 | Rustls | a TLS stack, in the native variants only | `mosql-native-postgres`, `mosql-native-mysql` |
 
 And where the host signs the request itself — SigV4 for S3, in
-`worker/js/index.js`, with Web Crypto for the HMAC — the credentials
-never reach the engine at all.
+`worker/js/index.js`, with Web Crypto for the HMAC, and now in Rust too
+in `nanobase/src/s3.rs` — the credentials never reach the engine at all.
 
 So the honest column heading is **"Core (curl / host)"**, not "Core
 (reqwest / Fetch)". The word "Plugin" in that document mostly means
