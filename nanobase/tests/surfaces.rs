@@ -347,6 +347,25 @@ fn a_secret_the_caller_cannot_see_stays() {
     );
     assert_eq!(response.status, 200, "the configuration was applied");
 
+    // The platform holds it, even though the world does not see it.
+    let response = api.handle(authed(
+        "GET",
+        &format!("/api/apps/{app}?includeSecrets=true"),
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let held = body_of(&response);
+    let held_database = held
+        .get("doc")
+        .and_then(|d| d.get("config"))
+        .and_then(|c| c.get("database"))
+        .expect("the database");
+    assert_eq!(
+        held_database.get("token").and_then(|v| v.as_str()),
+        Some("s3cret"),
+        "the token is held after the first apply: {held:?}"
+    );
+
     // The world does not see the secret, nor the password in the URL.
     let response = api.handle(for_app("GET", "/api/v1/management/config", &app, &token));
     assert_eq!(response.status, 200);
