@@ -264,7 +264,7 @@ fn some_of_the_columns_of_a_collection_are_changed() {
     let response = api.handle(
         request("PATCH", "/api/v1/management/collections/notes", &token).with_json(obj(&[(
             "columns",
-            obj(&[("done", obj(&[("type", Value::str("boolean"))])])]),
+            obj(&[("done", obj(&[("type", Value::str("boolean"))]))]),
         )])),
     );
     assert_eq!(response.status, 200, "the column was added: {response:?}");

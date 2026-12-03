@@ -1956,7 +1956,11 @@ mod port_tests {
 
     #[test]
     fn the_port_comes_from_the_flag_then_the_environment() {
-        let parsed = parse_args(&[String::from("--port"), String::from("9000")], &["port"], &[]);
+        let parsed = parse_args(
+            &[String::from("--port"), String::from("9000")],
+            &["port"],
+            &[],
+        );
         // The flag wins over the environment.
         assert_eq!(port_of(&parsed, Some("9001")), Ok(9000));
         // With no flag, the environment says it.
@@ -1968,10 +1972,17 @@ mod port_tests {
 
     #[test]
     fn a_port_that_is_not_a_port_is_refused() {
-        let parsed = parse_args(&[String::from("--port"), String::from("zero")], &["port"], &[]);
+        let parsed = parse_args(
+            &[String::from("--port"), String::from("zero")],
+            &["port"],
+            &[],
+        );
         assert!(port_of(&parsed, None).is_err(), "the flag is refused");
         let parsed = parse_args(&[], &["port"], &[]);
-        assert!(port_of(&parsed, Some("zero")).is_err(), "the environment is refused");
+        assert!(
+            port_of(&parsed, Some("zero")).is_err(),
+            "the environment is refused"
+        );
         // And a port of zero is refused: it means "any free one", and a
         // server that answers where nobody knows is not reachable.
         let parsed = parse_args(&[String::from("--port"), String::from("0")], &["port"], &[]);

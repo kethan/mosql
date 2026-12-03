@@ -162,6 +162,9 @@ mod tests {
         // And the hash never leaves in the public shape.
         let public = user.to_public_value();
         assert!(public.get("password").is_none(), "the hash is not public");
-        assert_eq!(public.get("email").and_then(Value::as_str), Some("ada@example.com"));
+        assert_eq!(
+            public.get("email").and_then(Value::as_str),
+            Some("ada@example.com")
+        );
     }
 }

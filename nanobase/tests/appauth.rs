@@ -129,11 +129,16 @@ fn app_id(service: &Service, name: &str) -> String {
 
 /// A user of an application, and the token they were given.
 fn signup(api: &Api, app: &str, email: &str, password: &str) -> (String, String) {
-    let response = api.handle(request("POST", "/api/v1/auth/signup", app, None).with_json(obj(&[
-        ("email", Value::str(email)),
-        ("password", Value::str(password)),
-    ])));
-    assert_eq!(response.status, 200, "the sign-up was accepted: {response:?}");
+    let response = api.handle(
+        request("POST", "/api/v1/auth/signup", app, None).with_json(obj(&[
+            ("email", Value::str(email)),
+            ("password", Value::str(password)),
+        ])),
+    );
+    assert_eq!(
+        response.status, 200,
+        "the sign-up was accepted: {response:?}"
+    );
     let body = body_of(&response);
     let token = body
         .get("token")
@@ -161,7 +166,10 @@ fn a_sign_up_makes_a_user_and_gives_a_token() {
             ("password", Value::str("correct horse battery")),
         ])),
     );
-    assert_eq!(response.status, 200, "the sign-up was accepted: {response:?}");
+    assert_eq!(
+        response.status, 200,
+        "the sign-up was accepted: {response:?}"
+    );
     let body = body_of(&response);
     let token = body.get("token").and_then(|v| v.as_str()).expect("a token");
     assert!(!token.is_empty(), "the token is not empty");
@@ -192,8 +200,14 @@ fn a_sign_in_gives_a_token_and_a_wrong_password_does_not() {
             ("password", Value::str("correct horse battery")),
         ])),
     );
-    assert_eq!(response.status, 200, "the sign-in was accepted: {response:?}");
-    assert!(body_of(&response).get("token").is_some(), "there is a token");
+    assert_eq!(
+        response.status, 200,
+        "the sign-in was accepted: {response:?}"
+    );
+    assert!(
+        body_of(&response).get("token").is_some(),
+        "there is a token"
+    );
 
     // The wrong password is refused — and so is an address that is not
     // there, in the same words. A stranger must not learn which
@@ -270,10 +284,9 @@ fn a_token_of_an_application_is_refused_by_the_platform() {
 
     // The platform's own surfaces are not the application's to give.
     for path in ["/api/apps", "/api/v1/platform/apps"] {
-        let response = api.handle(Request::new("GET", path).with_header(
-            "authorization",
-            &format!("Bearer {token}"),
-        ));
+        let response = api.handle(
+            Request::new("GET", path).with_header("authorization", &format!("Bearer {token}")),
+        );
         assert!(
             response.status == 401 || response.status == 403,
             "the platform refuses it: {path} answered {response:?}"
@@ -282,7 +295,12 @@ fn a_token_of_an_application_is_refused_by_the_platform() {
 
     // And the management surface, which is about the application
     // itself, refuses it too.
-    let response = api.handle(request("GET", "/api/v1/management/config", &app, Some(&token)));
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/management/config",
+        &app,
+        Some(&token),
+    ));
     assert_eq!(response.status, 401, "the management surface refuses it");
 }
 
@@ -297,8 +315,16 @@ fn the_users_are_not_readable_through_the_row_api() {
     // The collection the users live in is internal: it is not one of the
     // application's collections, and the row routes refuse it — for the
     // owner as much as for anybody else.
-    let response = api.handle(request("GET", "/api/v1/_nanobase_users", &app, Some(&owner)));
-    assert_eq!(response.status, 404, "the collection is not there: {response:?}");
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/_nanobase_users",
+        &app,
+        Some(&owner),
+    ));
+    assert_eq!(
+        response.status, 404,
+        "the collection is not there: {response:?}"
+    );
 
     // And for the application's own user, who is not the owner either.
     let (_, user_token) = signup(&api, &app, "grace@example.com", "correct horse battery");
@@ -308,7 +334,10 @@ fn the_users_are_not_readable_through_the_row_api() {
         &app,
         Some(&user_token),
     ));
-    assert_eq!(response.status, 404, "the collection is not there: {response:?}");
+    assert_eq!(
+        response.status, 404,
+        "the collection is not there: {response:?}"
+    );
 }
 
 #[test]
@@ -356,9 +385,10 @@ fn the_users_are_judged_by_the_applications_own_rules() {
     assert_eq!(response.status, 200, "the rules are in force: {response:?}");
 
     // The owner may read the rows: the owner wrote the rules.
-    let response = api.handle(request("POST", "/api/v1/todos", &app, Some(&owner)).with_json(obj(&[
-        ("title", Value::str("a row")),
-    ])));
+    let response = api.handle(
+        request("POST", "/api/v1/todos", &app, Some(&owner))
+            .with_json(obj(&[("title", Value::str("a row"))])),
+    );
     assert_eq!(response.status, 201, "the row went in: {response:?}");
 
     // The application's own user may read them too — the rule says so.

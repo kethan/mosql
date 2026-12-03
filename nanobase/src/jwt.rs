@@ -133,14 +133,7 @@ pub struct AppClaims {
 
 impl AppClaims {
     /// Claims for a user who has just signed in to an application.
-    pub fn new(
-        app: &str,
-        user_id: &str,
-        email: &str,
-        role: &str,
-        now: i64,
-        ttl_secs: i64,
-    ) -> Self {
+    pub fn new(app: &str, user_id: &str, email: &str, role: &str, now: i64, ttl_secs: i64) -> Self {
         AppClaims {
             sub: user_id.to_string(),
             email: email.to_string(),
@@ -212,12 +205,7 @@ pub fn encode_app(claims: &AppClaims, secret: &[u8]) -> String {
 /// Every failure is the same error to the caller: "not authenticated".
 /// Which check failed is not information to give someone presenting a
 /// forged token.
-pub fn decode_app(
-    token: &str,
-    secret: &[u8],
-    app: &str,
-    now: i64,
-) -> Result<AppClaims> {
+pub fn decode_app(token: &str, secret: &[u8], app: &str, now: i64) -> Result<AppClaims> {
     let unauthenticated = || Error::unauthorized("Not authenticated");
 
     let mut parts = token.split('.');

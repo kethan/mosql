@@ -208,7 +208,9 @@ impl Principal {
                 crate::acl::Caller::Admin
             }
             Principal::Key { key, .. } => crate::acl::Caller::User { id: key.id.clone() },
-            Principal::AppUser { user, .. } => crate::acl::Caller::User { id: user.id.clone() },
+            Principal::AppUser { user, .. } => crate::acl::Caller::User {
+                id: user.id.clone(),
+            },
         }
     }
 
@@ -648,8 +650,8 @@ impl Api {
             .unwrap_or(app)
             .to_string();
         let signing = self.service.auth_secret(&id).map_err(|_| invalid())?;
-        let claims = jwt::decode_app(secret, signing.as_bytes(), &id, now_secs())
-            .map_err(|_| invalid())?;
+        let claims =
+            jwt::decode_app(secret, signing.as_bytes(), &id, now_secs()).map_err(|_| invalid())?;
         let user = self
             .service
             .find_app_user_by_id(&id, &claims.sub)

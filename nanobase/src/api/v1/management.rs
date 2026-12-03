@@ -176,7 +176,8 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 "GET" => {
                     principal.require(apikey::SCOPE_ROWS_READ, "read the collections")?;
                     let schema = schema_of(api, &app)?;
-                    let Some((_, definition)) = schema.iter().find(|(n, _)| n.as_str() == *name) else {
+                    let Some((_, definition)) = schema.iter().find(|(n, _)| n.as_str() == *name)
+                    else {
                         return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
                     };
                     let mut body = Object::new();
@@ -366,8 +367,8 @@ fn apply_config(
     let before = config_of(api, app)?;
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &body);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
-        .map_err(|e| invalid_document(&e))?;
+    let parsed =
+        AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);
@@ -1037,8 +1038,8 @@ fn apply_plan(api: &Api, app: &str, id: &str, principal: &Principal) -> Result<R
     }
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &plan.config);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
-        .map_err(|e| invalid_document(&e))?;
+    let parsed =
+        AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);
@@ -1195,8 +1196,8 @@ fn rollback_config(
         .map(|parsed| parsed.secret_paths())
         .unwrap_or_default();
     let doc = with_config(doc, &revision.config);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
-        .map_err(|e| invalid_document(&e))?;
+    let parsed =
+        AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);
