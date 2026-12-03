@@ -213,13 +213,24 @@ fn a_reserved_name_is_not_a_collection() {
     let api = api();
     let token = token(&api);
     let app = make_app(&api, &token, "todos");
-    for name in ["auth", "storage"] {
-        let response = api.handle(for_app("GET", &format!("/api/v1/{name}"), &app, &token));
-        assert_eq!(response.status, 404, "{name} is not a collection");
-    }
+    let response = api.handle(for_app("GET", "/api/v1/auth", &app, &token));
+    assert_eq!(response.status, 404, "auth is not a collection");
     // `health` is a route of its own, so it answers as one.
     let response = api.handle(for_app("GET", "/api/v1/health", &app, &token));
     assert_eq!(response.status, 200);
+    // And so is `storage`: the app's files. This platform was not given
+    // a storage service, so the route says so rather than pretending
+    // the app has no files.
+    let response = api.handle(for_app("GET", "/api/v1/storage", &app, &token));
+    assert_eq!(response.status, 500);
+    let body = body_of(&response);
+    assert!(
+        body.get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .contains("storage"),
+        "{body:?}"
+    );
 }
 
 // ------------------------------------------------------------ the envelope ---

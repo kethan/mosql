@@ -46,7 +46,11 @@ use uflite::Params;
 pub const APP_HEADER: &str = "x-nanobase-app";
 
 /// The names the platform keeps for itself. A collection may not have one.
-const RESERVED: [&str; 3] = ["auth", "storage", "health"];
+///
+/// `storage` is not here: it is the app's files, which is a route of
+/// its own. A collection may still not be *called* `storage` — that is
+/// refused in the document, where the names are kept.
+const RESERVED: [&str; 2] = ["auth", "health"];
 
 /// The most rows a list may return.
 const MAX_LIMIT: u64 = 100;
