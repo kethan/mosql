@@ -295,6 +295,8 @@ to one app, it may be limited to what it may do, and it may expire:
 | --- | --- |
 | `rows:read` | read the rows of an app |
 | `rows:write` | write the rows of an app |
+| `files:read` | read the files of an app |
+| `files:write` | upload and remove the files of an app |
 | `apps:read` | read the apps |
 | `apps:write` | create, change and remove apps |
 | `admin` | everything, including making more keys |

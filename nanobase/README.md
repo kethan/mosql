@@ -70,7 +70,7 @@ makes a key for the thing that needs one, and the key can be limited:
 | --- | --- |
 | a **name** | so the key can be found in a list six months later |
 | its **app** | a key belongs to one app: it may only touch that app, and may only see that app in a list |
-| a **scope** | `rows:read`, `rows:write`, `apps:read`, `apps:write`, `admin` |
+| a **scope** | `rows:read`, `rows:write`, `files:read`, `files:write`, `apps:read`, `apps:write`, `admin` |
 | an **expiry** | the key stops working on its own |
 
 ```
@@ -419,6 +419,20 @@ name — and the collection by the path:
 | `GET /api/v1/{collection}/{id}` | one row |
 | `PATCH /api/v1/{collection}/{id}` | change the fields given |
 | `DELETE /api/v1/{collection}/{id}` | take the row out |
+
+And the app's **files**, which are not rows:
+
+| route | what it does |
+|---|---|
+| `GET /api/v1/storage` | the files — `?prefix=…&limit=…&cursor=…` |
+| `POST /api/v1/storage` | a new file — `?key=…&contentType=…`, the bytes in the body |
+| `GET /api/v1/storage/{key}` | one file — `?download=1` for a signed URL instead |
+| `DELETE /api/v1/storage/{key}` | the file, removed |
+
+The key is the rest of the path, so a file may live in a folder. A
+bucket is not written to by the platform: the answer is a signed URL
+the client uploads to. Reading and writing files are two scopes of their
+own — `files:read` and `files:write`.
 
 Two shapes are fixed, so a client may rely on them. A list is
 `{"total": 42, "limit": 20, "skip": 0, "data": []}`, where `total` counts

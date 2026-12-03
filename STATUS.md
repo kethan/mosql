@@ -29,7 +29,7 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, and 10 for the JSON layer's own contract |
 | `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 110 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
-| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 521 (full) · 226 (serverless) |
+| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 538 (full) · 226 (serverless) |
 | `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 171, plus the official client **22/22** |
 | `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
@@ -335,7 +335,7 @@ in four ways:
 | limit | what it does |
 | --- | --- |
 | a **name** | so the key can be found in a list six months later |
-| **scopes** | `apps:read`, `apps:write`, `rows:read`, `rows:write`, `admin` — a key that may only read rows may not read the app list, and says so with `403` |
+| **scopes** | `apps:read`, `apps:write`, `rows:read`, `rows:write`, `files:read`, `files:write`, `admin` — a key that may only read rows may not read the app list, and says so with `403` |
 | its **app** | a key belongs to one app: it sees that app only, and lists that app only |
 | an **expiry** | a date after which the key is refused with `401 EXPIRED_KEY` |
 
@@ -614,7 +614,7 @@ One table per area, one row per feature, and the state of each:
 | feature | state | what it is |
 | --- | --- | --- |
 | A key belongs to an app | **here** | The key lives in the app's own database, and the platform keeps a directory that says which app it is for — without the secret |
-| Scopes | **here** | `rows:read`, `rows:write`, `apps:read`, `apps:write`, `admin` |
+| Scopes | **here** | `rows:read`, `rows:write`, `files:read`, `files:write`, `apps:read`, `apps:write`, `admin` |
 | An expiry | **here** | `--expires-in 30d` |
 | A key's own version | **here** | Changing what a key may do is one write; the set of keys is a separate version, and neither moves the other |
 | A key's preview | **here** | The first few characters, so a key can be recognised in a list |
@@ -635,7 +635,7 @@ One table per area, one row per feature, and the state of each:
 | Secrets | **partial** | The console never sees a secret; it says which fields hold one and leaves them alone unless they are typed |
 | Editing the schema | **missing** | The document is the schema; the console shows it and does not change it |
 | Signing in as an app's user | **planned** | With the app's own sign-in |
-| Uploading a file | **missing** | The storage is configured and the service is behind it; nothing serves or receives a file, because no route reaches the storage service |
+| Uploading a file | **partial** | The API receives a file and hands back a signed URL; the console has no page for it yet |
 
 ### The command line
 
@@ -653,8 +653,10 @@ One table per area, one row per feature, and the state of each:
 
 | feature | state | what it is |
 | --- | --- | --- |
-| The storage configuration | **partial** | Local and S3 are stored and checked — the bucket, the region, the keys, the path style — and the configuration now makes a live storage service: `nanobase::s3::storage_service` builds it, the local disk or the bucket. What is still missing is the route: the platform serves no file and receives no upload |
-| A signed URL for a file | **partial** | The service signs them — a presigned PUT and a presigned GET, with SigV4 — and the configuration reaches it; no route hands one out |
+| The storage configuration | **here** | Local and S3 are stored and checked — the bucket, the region, the keys, the path style — and the configuration makes a live storage service: `nanobase::storage::storage_service` builds it, the local disk or the bucket, and the platform hands it out per app |
+| A signed URL for a file | **here** | The service signs them — a presigned PUT and a presigned GET, with SigV4 — and `/api/v1/storage` hands them out |
+| The files route | **here** | `GET` and `POST /api/v1/storage`, `GET` and `DELETE /api/v1/storage/{key}` — the same shapes whichever backend is behind them, the disk and the bucket alike |
+| The bytes of a file | **partial** | The metadata, the grant and the upload are there; the platform does not stream the bytes itself — a local download URL and a presigned one are what it gives |
 
 ### Events, hooks and extensions
 
@@ -880,7 +882,7 @@ fires in the process but is sent nowhere.
 | A `ureq`-backed transport in `mosql-core` | reserved | The same reason. The `transport-curl` transport covers the same ground without a registry dependency of its own, and `transport-worker` covers a Worker. |
 | A `LICENSE` file at the repository root | missing | `license = "ISC"` matches `package.json`, and `include = ["LICENSE*"]` is already in place for it. |
 | **A Redis session cache** | **open** | `config.auth.redis` is a `{ enabled, url }` field and nothing else: there is no client, no RESP encoder and no cache behind it. The only cache in the tree is `worker/src/cache.rs`, over Cloudflare KV, and it is Worker-only. A shared session cache for more than one process is the thing this is for. |
-| **The object store, reachable** | **partial** | The client is here: `nanobase::s3::S3Client` implements the trait's four calls, with SigV4 written in Rust and checked against Amazon's own test vectors, over the platform's HTTP seam — no SDK, no TLS stack. `storage_service` turns an app's `config.storage` into a live service, so the configuration is no longer validated and ignored. What is missing is the **route**: nothing reaches the storage service, so no file is served and no upload is received. That is the file track, not the S3 one. |
+| **The object store, reachable** | **here** | The client is here: `nanobase::s3::S3Client` implements the trait's four calls, with SigV4 written in Rust and checked against Amazon's own test vectors, over the platform's HTTP seam — no SDK, no TLS stack. `storage_service` turns an app's `config.storage` into a live service, and `/api/v1/storage` is the route that reaches it: the files are listed, one is read, one is uploaded and one is removed, with `files:read` and `files:write` to say who may. |
 | **A mail that leaves the process** | **partial** | `Mailer` has three implementations now: stderr, a `Vec` in a test, and the Resend transport — one JSON document over HTTPS, no SDK. It is behind the `mail` feature, and it wants a key and the address the mail comes from. SMTP is still not here. |
 | **Scheduled jobs and cron** | **open** | `Event` (`Created`, `Updated`, `Patched`, `Removed`) fires in the process, and there is no queue, no worker, no retry and no scheduler. `STATUS.md` says it plainly: *nothing happens without a request*. |
 | **Webhooks on a change** | **open** | The events fire and are not sent anywhere. The `hmac` and `sha2` primitives a signed webhook needs are already here — for the API keys — so the signing half is not the work; the dispatch and the retry policy are. |
@@ -896,7 +898,7 @@ fires in the process but is sent nowhere.
 | `mosql` | `rust/verify.sh` — fmt, clippy, the tests, **289 builder fixtures and 153 memory fixtures regenerated** against the JavaScript, a `no_std` build and a publish dry-run |
 | `uflite` | `uflite/verify.sh` |
 | `schemaless` | `schemaless/verify.sh` |
-| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **521 tests**: `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
+| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **538 tests**: `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/storage.rs` covers the files route — the listing, the one file, the upload, the removal, the scopes, and the two real backends behind it: the disk that takes the bytes and the bucket that signs them; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |

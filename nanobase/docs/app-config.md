@@ -325,8 +325,28 @@ socket.
 The storage configuration is not only checked: it is *used*. The platform
 turns it into a live storage service — the local disk for a `local`
 configuration, and the bucket for an `s3` one, with every request to it
-signed with SigV4. What is not there yet is the route: no route reaches
-the storage service, so no file is served and no upload is received.
+signed with SigV4 — and the route reaches it:
+
+```
+GET    /api/v1/storage             the app's files
+POST   /api/v1/storage             a new file
+GET    /api/v1/storage/{key}       one file
+DELETE /api/v1/storage/{key}       the file, removed
+```
+
+The key is the rest of the path, so a file may live in a folder. The
+bytes of an upload are the body of the request and the key is in the
+query string (`?key=holiday/beach.jpg`), so a file that is not text
+survives the trip. A bucket is not written to by the platform — the
+answer is a signed URL the client uploads to — and the disk takes the
+bytes as they are.
+
+A relative `local.basePath` is resolved against the app's own directory,
+beside its database, so two apps never share a directory.
+
+Reading and writing files are two scopes of their own — `files:read` and
+`files:write` — because a file may be a person's document and the rows
+may not be.
 
 ### 4.4 `config.email` ◐
 

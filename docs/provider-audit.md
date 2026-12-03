@@ -259,8 +259,10 @@ still not built.**
 JavaScript host; it is now in Rust too (`nanobase/src/s3.rs`), with the
 `S3Client` implementation on top of it, checked against Amazon's own
 test vectors. `config.storage.s3` is real for `nanobase`: the
-configuration makes a service, and the service signs every request it
-makes. What is left of this row is the route, which is the file track.
+configuration makes a service, the service signs every request it makes,
+and `/api/v1/storage` is the route that reaches it — the files are
+listed, one is read, one is uploaded and one is removed, with
+`files:read` and `files:write` to say who may.
 
 **Expensive — TCP/TLS.** Every "Plugin (tokio-postgres)" row is a
 TLS stack, a connection pool, an async runtime, and a wire protocol.

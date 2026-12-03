@@ -72,6 +72,13 @@ And the signing unlocks **nine** storage providers at once: R2, B2,
 Tigris, Supabase Storage, S3, DigitalOcean Spaces, Wasabi, MinIO,
 Garage. They are the same protocol with different endpoints.
 
+The route is there too: `/api/v1/storage` lists the app's files, reads
+one, takes an upload and removes one, and the shapes are the same
+whichever backend is behind them — the disk, or a bucket with every
+request signed. Reading and writing files are two scopes of their own,
+`files:read` and `files:write`, because a file may be a person's
+document and the rows may not be.
+
 ## 3. The five ideas, ranked by leverage per line of code
 
 ### Idea A — one `Signer` trait, nine providers
@@ -262,7 +269,7 @@ problem, and it is the one genuinely *new* thing in the directory.
 
 | # | idea | state |
 |---|---|---|
-| 1 | **SigV4 + one `S3Client`.** ~270 lines, unlocks nine providers, and makes `config.storage.s3` real. | **done** — the Rust signer, the `S3Client` and the wiring are written and tested against the AWS vectors; the route is not |
+| 1 | **SigV4 + one `S3Client`.** ~270 lines, unlocks nine providers, and makes `config.storage.s3` real. | **done** — the Rust signer, the `S3Client`, the wiring and the route (`/api/v1/storage`) are written and tested against the AWS vectors |
 | 2 | **The `Dispatcher` trait over `Event`.** ~150 lines plus the queue, unlocks webhooks, jobs and cron — and the retry policy, which is the part worth having. | **not started** — the cheapest thing left |
 | 3 | **Redis over HTTP.** ~100 lines, unlocks three KV providers, makes `config.auth.redis` real. | **not started** — the Worker has a TCP Redis client instead |
 | 4 | **The shared `host` crate** with `Op` and a capability model — but only once 1–3 have shown what it should contain. Doing it first would be designing an abstraction from three examples instead of the whole tree's worth. | **not started** — and the Worker bus has grown capabilities faster than it has been generalised |
