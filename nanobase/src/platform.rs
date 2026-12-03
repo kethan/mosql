@@ -550,7 +550,12 @@ impl Platform {
         );
         o.set(
             "revisions",
-            Value::Array(self.revisions.iter().map(ConfigRevision::to_value).collect()),
+            Value::Array(
+                self.revisions
+                    .iter()
+                    .map(ConfigRevision::to_value)
+                    .collect(),
+            ),
         );
         o.set(
             "keyIndex",
@@ -1175,12 +1180,7 @@ impl Platform {
     /// The revision is stamped with the time and given an id of its own.
     /// It holds the configuration as the world sees it: the secrets are
     /// not in it, and the application's own document keeps them.
-    pub fn record_revision(
-        &mut self,
-        app: &str,
-        draft: RevisionDraft,
-        now: i64,
-    ) -> ConfigRevision {
+    pub fn record_revision(&mut self, app: &str, draft: RevisionDraft, now: i64) -> ConfigRevision {
         let revision = ConfigRevision {
             id: new_revision_id(),
             app: app.to_string(),

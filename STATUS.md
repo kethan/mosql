@@ -29,7 +29,7 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, and 10 for the JSON layer's own contract |
 | `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 110 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
-| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 558 (full) · 226 (serverless) |
+| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 570 (full) · 226 (serverless) |
 | `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 171, plus the official client **22/22** |
 | `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
@@ -311,6 +311,53 @@ above the rules — the owner wrote them — and so is a credential with the
 | `uflite/src/acl.rs` | the evaluator both editions share |
 | `nanobase/tests/acl.rs` | 6 tests: hidden rows, unmatched rules, the owner, refused writes, ownership, an open app |
 
+### The history of a configuration
+
+Every apply is recorded, and the record is written **with** the
+application — the change and the revision that describes it are one
+write, so the history and the application can never disagree about what
+is in force. A store that refuses the write leaves the application
+exactly as it was: the change is taken back and the revision is
+removed, and the answer says the apply failed. A half-applied
+configuration is not a state this platform is in.
+
+| route | what it does |
+| --- | --- |
+| `POST /api/v1/management/config/plan` | what an apply would change — the paths, the values as the world sees them, and the services it would touch. It writes nothing down |
+| `POST /api/v1/management/config/apply` | makes the change and records it |
+| `PUT /api/v1/management/config` | the same apply |
+| `POST /api/v1/management/config/rollback` | applies an earlier revision again |
+| `GET /api/v1/management/config-versions` | the history, newest first |
+| `GET /api/v1/management/config-versions/{id}` | one revision |
+
+**A revision holds no secret.** It holds the configuration as the world
+sees it — redacted, the way every other answer is — and the *paths*
+that held a secret: `config.database.token`, `config.database.url`. The
+value was never written down, so it cannot leak and it cannot be
+restored. The secret stays in the application's own document, where it
+was.
+
+**A rollback does not take the credentials away.** Laying an old
+revision over the application keeps the secrets the application still
+has: the rollback changes the configuration, not the credentials. The
+secrets the revision held and the application no longer has are named
+in `missingSecrets` — the paths the caller has to give again, said
+plainly rather than lost quietly. The rollback is a revision of its
+own, so the history is never erased.
+
+**One application's history is never another's.** A revision belongs to
+the application it was made for, and the platform keeps the last
+`REVISION_LIMIT` of each application's own history.
+
+| file | what it is |
+| --- | --- |
+| `nanobase/src/platform.rs` | the revision: the id, the app, the time, the author, the version, the checksum, the summary, the status, the configuration and the secret paths |
+| `nanobase/src/store.rs` | the `revisions` table in the native store, written with the platform and read back with it |
+| `nanobase/src/store_serverless.rs` | the serverless store keeps the whole platform in one row, and the revisions with it |
+| `nanobase/src/service.rs` | the atomic apply: the application and the revision, or neither |
+| `nanobase/src/api/v1/management.rs` | the plan, the apply, the rollback and the history |
+| `nanobase/tests/revisions.rs` | 11 tests: the apply that is recorded, the configuration in force, the plan, the refusal, the redaction, the rollback, the secrets a rollback keeps, the secrets a rollback cannot restore, the revision that is not there, the app that cannot see another's history, and the failed write |
+
 ### API keys
 
 A **session token** is a person. An **API key** is a program. Until now
@@ -569,6 +616,10 @@ One table per area, one row per feature, and the state of each:
 | Read an app | **here** | `app show`, `GET /api/apps/{id}` — by id or by name, and the answer carries the app's human-readable name |
 | Change an app | **here** | `PUT` replaces the document, `PATCH` changes part of it, and a change that does not touch a secret does not wipe it |
 | Change an app's configuration | **here** | `PUT /api/v1/management/config` — the configuration is laid over the app's own: the sections the caller names are theirs, the sections they do not name stay, and the secrets the platform holds stay too, because the world is never shown them and a caller cannot send back what it was not given |
+| The history of a configuration | **here** | Every apply is recorded as a revision — the id, the app, the time, the author, the version, the checksum, the summary, the status, the configuration and the *paths* that held a secret, never the secret itself. `GET /api/v1/management/config-versions` reads it back, one app's history and never another's |
+| A change plan | **here** | `POST /api/v1/management/config/plan` — what an apply would change, the values as the world sees them, and the services it would touch. It writes nothing down, and a configuration that does not pass is refused with the reason |
+| An atomic apply | **here** | The application and the revision are written together: a store that refuses the write leaves the application exactly as it was, and the answer says the apply failed. A half-applied configuration is not a state this platform is in |
+| A rollback | **here** | `POST /api/v1/management/config/rollback` — an earlier revision is applied again, and the rollback is a revision of its own, so the history is never erased. The secrets the application still has stay; the ones it no longer has cannot come back, and the answer names them in `missingSecrets` |
 | Export an app | **here** | Redacted by default; `--with-secrets`, or `?includeSecrets=true` for the owner |
 | Rename an app | **here** | |
 | Remove an app | **here** | The app's id has to be confirmed, and its keys go with it |
@@ -872,7 +923,7 @@ fires in the process but is sent nowhere.
 | --- | --- | --- |
 | **A clone's own signing secret** | **open** | The clone's document is the source's document, so the clone keeps the source's signing secret, its provider credentials and its storage keys — and a session token for the source works on the clone. The database token *is* treated differently (a clone that does not share the database does not inherit it). Whether a clone that does not share the source's database should get a secret of its own is a question about what a clone is for; it is not answered here, and nothing about it is silent: `STATUS.md` says what happens today. |
 | **A clone that fails half way** | **partial** | A copy that fails is undone: the rows it wrote are removed and the clone is removed from the platform. A *crash* in the middle is not: the rollback is not a transaction across the two stores, so a clone can survive a crash and be left half made. |
-| **The management surface, in full** | **next** | The surface is there — the application, its configuration, its collections, its keys, its methods — and it answers the platform's own questions about one app. What is missing is the editing: the collection editor, the method editor, the export, the usage, and the revisions the configuration's history needs |
+| **The management surface, in full** | **next** | The surface is there — the application, its configuration, its collections, its keys, its methods — and it answers the platform's own questions about one app. The configuration's history is there too: the revisions, the change plan, the atomic apply and the rollback. What is missing is the editing: the collection editor, the method editor, the export and the usage |
 | **An app's own sign-in endpoint** | **next** | The app document has the shape for it (`config.auth.features.emailPassword`) and the console writes it, but the platform still serves only the owner's token. A front end has to borrow the owner's token today. The engine is already written — `better-auth-core` — and it is mounted per app at `/api/v1/auth/*`; what is missing is the profile each app gets: its own secret, its own providers, its own store. |
 | **A publishable key** | **next** | Every key is hashed and shown once, so a browser cannot hold one: a hash cannot be sent. The versioned API needs a second kind — `nbk_pub_…`, in the clear, naming the app, safe to put in a front end — beside the secret key, which stays for programs. |
 | **The result of a change, checked** | **next** | The app's rules are asked about a row as it *is*, not as it will be. A caller who may change their own row may therefore rewrite a field the rules never looked at — `owner`, `role`, anything else on the row. The same rule, asked about the merged row as well, closes it, and the platform's own service layer already has the two halves. |
@@ -901,7 +952,7 @@ fires in the process but is sent nowhere.
 | `mosql` | `rust/verify.sh` — fmt, clippy, the tests, **289 builder fixtures and 153 memory fixtures regenerated** against the JavaScript, a `no_std` build and a publish dry-run |
 | `uflite` | `uflite/verify.sh` |
 | `schemaless` | `schemaless/verify.sh` |
-| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **558 tests**: `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/storage.rs` covers the files route — the listing, the one file, the bytes themselves, the download grant, the upload, the removal, the scopes, the name the platform keeps, and the two real backends behind it: the disk that takes the bytes and the bucket that signs them; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/surfaces.rs` covers the three surfaces — the platform's own globalness, the management one naming its application with the header, the configuration read, written and validated, the collections listed, a key stopped at the edge of its own app, and the old routes answering as the platform's aliases; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
+| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **570 tests**: `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/storage.rs` covers the files route — the listing, the one file, the bytes themselves, the download grant, the upload, the removal, the scopes, the name the platform keeps, and the two real backends behind it: the disk that takes the bytes and the bucket that signs them; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters and the reserved names; `nanobase/tests/surfaces.rs` covers the three surfaces — the platform's own globalness, the management one naming its application with the header, the configuration read, written and validated, the collections listed, a key stopped at the edge of its own app, and the old routes answering as the platform's aliases; `nanobase/tests/revisions.rs` covers the history — the apply that is recorded, the plan that writes nothing down, the configuration that is refused, the secrets that stay out of the revision, the rollback that keeps them, the app that cannot see another's history, and the write that fails and leaves the application as it was; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database |
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |
@@ -945,8 +996,14 @@ The first phase of that plan is **done**: the three surfaces are mounted
 reserves `platform` and `management` so they may not be a collection's
 name, the management surface resolves the header to the application's
 own id and checks the credential against it, and the old `/api/...`
-routes answer as the platform's aliases. The revisions, the change plan,
-the atomic apply and the rollback are the second phase.
+routes answer as the platform's aliases. The second phase is **partly
+done**: the revisions, the change plan, the atomic apply and the
+rollback are here — the revision is written with the application and
+read back with it, a revision holds no secret, and a write that fails
+leaves the application as it was. What is not in it yet is the complete
+configuration schema and the typed provider-specific validation, the
+extended secret resolution, and the revision-keyed configuration
+cache.
 
 Ownership is decided there too, in
 [`nanobase/docs/tenancy.md`](nanobase/docs/tenancy.md): Nanobase is a

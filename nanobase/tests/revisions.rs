@@ -160,8 +160,10 @@ fn an_apply_is_recorded() {
     let app = make_app(&api, &token, "todos");
 
     let response = api.handle(
-        for_app("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert_eq!(response.status, 200, "the configuration was applied");
     let body = body_of(&response);
@@ -200,8 +202,10 @@ fn the_configuration_is_in_force_after_the_apply() {
     let app = make_app(&api, &token, "todos");
 
     let response = api.handle(
-        for_app("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert_eq!(response.status, 200, "the configuration was applied");
 
@@ -225,8 +229,10 @@ fn the_plan_says_what_would_change() {
     let app = make_app(&api, &token, "todos");
 
     let response = api.handle(
-        for_app("POST", "/api/v1/management/config/plan", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("POST", "/api/v1/management/config/plan", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert_eq!(response.status, 200, "the plan was made");
     let body = body_of(&response);
@@ -278,10 +284,7 @@ fn a_plan_of_an_invalid_configuration_is_a_refusal() {
 
     let response = api.handle(
         for_app("POST", "/api/v1/management/config/plan", &app, &token)
-            .with_json(obj(&[(
-                "storage",
-                obj(&[("type", Value::str("ftp"))]),
-            )])),
+            .with_json(obj(&[("storage", obj(&[("type", Value::str("ftp"))]))])),
     );
     assert_eq!(response.status, 422, "the configuration is not valid");
     let body = body_of(&response);
@@ -305,7 +308,10 @@ fn a_plan_never_shows_a_secret() {
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
-                ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+                (
+                    "url",
+                    Value::str("postgres://ada:hunter2@db.example.com/todos"),
+                ),
                 ("token", Value::str("s3cret")),
             ]),
         )])),
@@ -326,8 +332,10 @@ fn a_rollback_restores_an_earlier_configuration() {
 
     // The first configuration.
     let response = api.handle(
-        for_app("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert_eq!(response.status, 200);
     let first = body_of(&response);
@@ -406,7 +414,10 @@ fn a_rollback_keeps_the_secrets() {
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
-                ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+                (
+                    "url",
+                    Value::str("postgres://ada:hunter2@db.example.com/todos"),
+                ),
                 ("token", Value::str("s3cret")),
             ]),
         )])),
@@ -471,7 +482,10 @@ fn a_rollback_says_what_it_cannot_restore() {
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
-                ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+                (
+                    "url",
+                    Value::str("postgres://ada:hunter2@db.example.com/todos"),
+                ),
                 ("token", Value::str("s3cret")),
             ]),
         )])),
@@ -586,8 +600,10 @@ fn a_failed_write_leaves_the_application_alone() {
     // The store says no.
     store.refuse.store(true, Ordering::SeqCst);
     let response = api.handle(
-        for_app("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert!(
         response.status >= 500,

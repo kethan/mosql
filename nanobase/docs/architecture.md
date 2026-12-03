@@ -426,11 +426,11 @@ Every request needs an authorized management principal and
 | `GET` | `/config` | The effective configuration | implemented |
 | `PUT` | `/config` | Apply a configuration | implemented |
 | `POST` | `/config/validate` | Validate without applying | implemented |
-| `POST` | `/config/plan` | Produce a change plan | planned |
-| `POST` | `/config/apply` | Apply a validated configuration | planned |
-| `POST` | `/config/rollback` | Roll back to a revision | planned |
-| `GET` | `/config-versions` | List revisions | planned |
-| `GET` | `/config-versions/:revision` | Read a revision | planned |
+| `POST` | `/config/plan` | Produce a change plan | implemented |
+| `POST` | `/config/apply` | Apply a validated configuration | implemented |
+| `POST` | `/config/rollback` | Roll back to a revision | implemented |
+| `GET` | `/config-versions` | List revisions | implemented |
+| `GET` | `/config-versions/:revision` | Read a revision | implemented |
 | `GET` | `/health` | The application's service health | implemented |
 | `GET` | `/status` | Operational status | implemented |
 | `GET` | `/usage` | The application's usage | planned |
@@ -441,14 +441,29 @@ Configuration operations are transactional: a failed validation or a
 failed apply never leaves an application running with half a
 configuration.
 
-The apply in this phase lays the caller's configuration over the
-application's own: the sections the caller names are theirs, and the
-sections they do not name stay — the database, the rules, the auth
-providers. Within a section they name, the secrets the platform holds
-stay too, because the world never sees them and a caller cannot send
-back what it was not shown. A caller that sends a value of its own is
-taken at its word, and that value is the new one. The change plan, the
-revisions and the rollback arrive with the rest of §8.
+The apply lays the caller's configuration over the application's own: the
+sections the caller names are theirs, and the sections they do not name
+stay — the database, the rules, the auth providers. Within a section they
+name, the secrets the platform holds stay too, because the world never
+sees them and a caller cannot send back what it was not shown. A caller
+that sends a value of its own is taken at its word, and that value is the
+new one; a caller that sends `null` takes the secret away.
+
+**The plan, the apply and the rollback.** `POST /config/plan` answers
+what an apply would change — the paths, the values as the world sees
+them, and the services it would touch — and writes nothing down.
+`POST /config/apply` (and `PUT /config`, which is the same apply) makes
+the change and records it: the application and the revision that
+describes it are written together, so the history and the application
+never disagree about what is in force. `POST /config/rollback` applies
+an earlier revision again — it is a revision of its own, so the history
+is never erased — and `GET /config-versions` reads the history back.
+
+**A revision holds no secret.** It holds the configuration as the world
+sees it, and the *paths* that held a secret, so a rollback can say what
+the application no longer holds and the caller has to give again. The
+secrets themselves stay in the application's own document, and a
+rollback keeps the ones the application still has.
 
 A long operation answers `202 Accepted` with an operation id and a
 resource to poll. It never blocks indefinitely.
@@ -1474,6 +1489,23 @@ invalidation.
 **Acceptance.** A full manifest validates and applies safely; an
 invalid provider configuration and an unknown key are both refused.
 
+**Done, in part.** The revisions, the change planning, the atomic apply
+and the rollback are here:
+
+| What | Where |
+|---|---|
+| the revision itself | `nanobase/src/platform.rs` — the id, the app, the time, the author, the version, the checksum, the summary, the status, the configuration and the secret paths |
+| the history in the store | `nanobase/src/store.rs` — a `revisions` table, written with the platform and read back with it |
+| the atomic apply | `nanobase/src/service.rs` — the application and the revision are written together, and a store that refuses the write leaves the application as it was |
+| the plan, the apply, the rollback and the history | `nanobase/src/api/v1/management.rs` |
+
+What is **not** in it yet: the complete configuration schema and the
+typed provider-specific validation (the configuration is still validated
+as a whole, and a provider's own fields are not checked against the
+provider that was chosen), the extended secret resolution, and the
+revision-keyed configuration cache — the platform store is still the
+source of truth and there is no cache to invalidate.
+
 ### Phase 3 — Application-user authentication
 
 Separate the identities, implement the app-user store, the
@@ -1696,8 +1728,9 @@ Where each decision stands in the tree today.
 | The CORS configuration | implemented | `config.rs`, `middleware.rs` | — |
 | The API limits configuration | refused | `config.rs` (`read_config` refuses the key) | the block, its validation, its enforcement |
 | The secret handling | implemented | `config.rs` | — |
-| Configuration revisions | absent | — | the whole of §8.4 |
-| The atomic apply | absent | — | §8.3 |
+| Configuration revisions | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs` | the typed provider-specific validation |
+| The atomic apply | implemented | `nanobase/src/service.rs` | §8.3's change plan as a separate artefact, and the revision-keyed cache |
+| The change plan | implemented | `nanobase/src/api/v1/management.rs` | the connectivity check as a separate step |
 | The configuration cache | partial | the platform store is the source of truth | the revision-keyed cache and its invalidation |
 | The API-key model | implemented | `apikey.rs`, `keys.rs` | the new service scopes |
 | The error envelope | implemented | `api.rs`, `http.rs` | the provider-error normalization |

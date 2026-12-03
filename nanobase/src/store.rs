@@ -19,8 +19,7 @@ use uflite::error::{Error, Result};
 
 use crate::config::AppDoc;
 use crate::platform::{
-    AppRecord, BoxFuture, ConfigRevision, PasswordCost, PasswordHash, Platform, PlatformStore,
-    User,
+    AppRecord, BoxFuture, ConfigRevision, PasswordCost, PasswordHash, Platform, PlatformStore, User,
 };
 use crate::sqlite::Connection;
 
@@ -137,6 +136,11 @@ impl SqliteStore {
         ] {
             add_column(&conn, "users", column, decl)?;
         }
+        // The revisions table grew a column: the paths that held a
+        // secret. A database made before it has the table without them,
+        // and the column is added here — empty, because a history that
+        // does not say where a secret was is still a history.
+        add_column(&conn, "revisions", "secrets", "TEXT NOT NULL DEFAULT '[]'")?;
         Ok(conn)
     }
 
@@ -408,10 +412,9 @@ impl SqliteStore {
             let config = mosql::parse_json(config).map_err(|e| {
                 Error::internal(format!("revision {id} has an unreadable config: {e}"))
             })?;
-            let secrets = row
-                .get("secrets")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::internal("revisions.secrets is not text"))?;
+            // The column is new, so an old row may not have it, and a
+            // history without the paths is still a history.
+            let secrets = row.get("secrets").and_then(Value::as_str).unwrap_or("[]");
             let secrets = mosql::parse_json(secrets)
                 .ok()
                 .and_then(|value| {

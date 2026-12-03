@@ -103,6 +103,58 @@ fn the_history_of_the_configurations_survives_a_restart() {
     );
 }
 
+#[test]
+fn an_older_revisions_table_is_brought_forward() {
+    // The revisions table grew a column — the paths that held a secret.
+    // A database made before it has the table without them, and it must
+    // still open.
+    let dir = TempDir::new();
+    let path = dir.path().join("platform.db");
+    {
+        let conn = nanobase::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE revisions (
+                id          TEXT PRIMARY KEY,
+                app         TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                author      TEXT NOT NULL,
+                version     INTEGER NOT NULL,
+                checksum    TEXT NOT NULL,
+                summary     TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                config      TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO revisions
+             (id, app, created_at, author, version, checksum, summary, status, config)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &[
+                mosql::Value::str("rev_old"),
+                mosql::Value::str("app-1"),
+                mosql::Value::str("2026-01-01T00:00:00Z"),
+                mosql::Value::str("owner:ada"),
+                mosql::Value::Int(1),
+                mosql::Value::str("abc"),
+                mosql::Value::str("the first one"),
+                mosql::Value::str("applied"),
+                mosql::Value::str("{\"database\":{\"type\":\"sqlite\"}}"),
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::new(path);
+    let back = load(&store);
+    assert_eq!(back.revisions.len(), 1, "the old revision is still there");
+    assert_eq!(back.revisions[0].id, "rev_old");
+    assert!(
+        back.revisions[0].secrets.is_empty(),
+        "it says nothing about the secrets, because it does not know"
+    );
+}
+
 // ------------------------------------------------------------- the file ---
 
 #[test]

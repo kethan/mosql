@@ -1123,19 +1123,11 @@ impl Service {
     /// one application's history is never another's.
     pub fn revisions_of(&self, app: &str) -> Vec<crate::platform::ConfigRevision> {
         let platform = self.inner.platform.lock().expect("not poisoned");
-        platform
-            .revisions_of(app)
-            .into_iter()
-            .cloned()
-            .collect()
+        platform.revisions_of(app).into_iter().cloned().collect()
     }
 
     /// One revision of an application.
-    pub fn find_revision(
-        &self,
-        app: &str,
-        id: &str,
-    ) -> Option<crate::platform::ConfigRevision> {
+    pub fn find_revision(&self, app: &str, id: &str) -> Option<crate::platform::ConfigRevision> {
         let platform = self.inner.platform.lock().expect("not poisoned");
         platform.find_revision(app, id).cloned()
     }

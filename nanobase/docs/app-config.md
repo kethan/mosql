@@ -985,9 +985,68 @@ and writes it back does not lose the password it was never given.
 
 ---
 
-## 11. Worked examples
+## 11. The history of a configuration ✅
 
-### 11.1 A todo app
+Every apply is recorded as a revision. A revision holds:
+
+| field | what it is |
+|---|---|
+| `id` | its own name |
+| `app` | the application it belongs to |
+| `createdAt` | when it was made |
+| `author` | who made it |
+| `version` | the version of the configuration |
+| `checksum` | a digest of the configuration it holds |
+| `summary` | what the change was, in a line |
+| `status` | `applied`, or `rolled-back` |
+| `config` | the configuration as the world sees it |
+| `secrets` | the paths that held a secret |
+
+**A revision holds no secret.** The configuration it holds is redacted
+the way the rest of the world sees it, and `secrets` is a list of
+*paths* — `config.database.token`, `config.database.url` — not values.
+The secret stays in the application's own document, where it was, and
+the path is the only thing remembered about it.
+
+### 11.1 The plan
+
+`POST /api/v1/management/config/plan` answers what an apply would do,
+and writes nothing down. It says whether the configuration is valid, and
+if it is not, why. If it is, it says the paths that would change, the
+values as the world sees them, and the services the change would touch.
+
+### 11.2 The apply
+
+`POST /api/v1/management/config/apply` — and `PUT /config`, which is the
+same apply — makes the change and records it. The application and the
+revision are written together: a store that cannot take them leaves the
+application exactly as it was, and the answer says the apply failed. A
+half-applied configuration is not a state this platform is in.
+
+### 11.3 The rollback
+
+`POST /api/v1/management/config/rollback` applies an earlier revision
+again. It is a revision of its own, so the history is never erased.
+
+The revision holds the configuration as the world sees it, so laying it
+over the application's own keeps the secrets the application still has —
+a rollback does not take the credentials away. The secrets the revision
+held and the application no longer has cannot be restored, because the
+value was never written down. The answer says so, in `missingSecrets`:
+the paths the caller has to give again.
+
+### 11.4 The history
+
+`GET /api/v1/management/config-versions` lists the revisions of the
+selected application, newest first. `GET
+/api/v1/management/config-versions/{id}` reads one of them. One
+application's history is never another's.
+
+---
+
+## 12. Worked examples
+
+### 12.1 A todo app
 
 The smallest useful app: one collection, one rule, nothing hidden.
 
@@ -1029,7 +1088,7 @@ The smallest useful app: one collection, one rule, nothing hidden.
 }
 ```
 
-### 11.2 A multi-tenant app
+### 12.2 A multi-tenant app
 
 Several organisations, each with its own rows, and a field that only the
 owner of a row may see.
@@ -1089,7 +1148,7 @@ Note the `result` in the first rule — a member may change a row of their
 own organisation, and may not move it to another one — and the explicit
 `deny` rule, which is not needed here but shows the shape.
 
-### 11.3 A public read-only app
+### 12.3 A public read-only app
 
 No auth, no rules, one table. The simplest app there is, and the one that
 shows why an app with no rules is open.
@@ -1110,7 +1169,7 @@ shows why an app with no rules is open.
 
 ---
 
-## 12. Writing one
+## 13. Writing one
 
 The rules, in order:
 
@@ -1158,7 +1217,7 @@ and §6 is the part to read before writing them.
 
 ---
 
-## 13. Checking one
+## 14. Checking one
 
 ```console
 $ nanobase validate todos.json

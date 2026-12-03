@@ -500,6 +500,11 @@ The management surface holds one application, the one the header names:
 | `PATCH /api/v1/management/app` | change part of its document |
 | `GET /api/v1/management/config` | its configuration |
 | `PUT /api/v1/management/config` | apply a configuration — what you name changes, what you do not name stays |
+| `POST /api/v1/management/config/plan` | what an apply would change, and what it would touch |
+| `POST /api/v1/management/config/apply` | apply it, and record it |
+| `POST /api/v1/management/config/rollback` | go back to an earlier revision |
+| `GET /api/v1/management/config-versions` | the history, newest first |
+| `GET /api/v1/management/config-versions/{id}` | one revision |
 | `POST /api/v1/management/config/validate` | check a configuration without applying it |
 | `POST /api/v1/management/database/test` | test the database it names |
 | `GET /api/v1/management/collections` | the collections it has |
@@ -523,6 +528,16 @@ the caller's, and the ones it does not name are still there — the
 database, the rules, the providers. The secrets are in the same case:
 the platform never shows them, so a caller cannot send them back, and
 the ones the caller does not change stay.
+
+Every apply is recorded. The application and the revision that
+describes it are written together, so the history and the application
+never disagree about what is in force — and a write that fails leaves
+the application exactly as it was. A revision holds the configuration as
+the world sees it and the *paths* that held a secret, so a rollback can
+say what the caller has to give again; the secrets themselves stay in
+the application's own document, and a rollback keeps the ones the
+application still has. The rollback is a revision of its own: the
+history is never erased.
 
 The routes under `/api` above are the platform's own under their older
 names, and both answer the same way. They stay for the clients that
