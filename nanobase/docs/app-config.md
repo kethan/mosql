@@ -317,10 +317,16 @@ socket.
 | `local.publicUrl` | string | the URL those files are served at |
 | `s3.endpoint` | string | the service: R2, MinIO, B2, or any S3-compatible one |
 | `s3.bucket` | string | the bucket |
-| `s3.region` | string | the region |
+| `s3.region` | string | the region; `us-east-1` when it is not named — the region is part of the signature, so it cannot be left out |
 | `s3.accessKey` | string | **a secret** |
 | `s3.secretKey` | string | **a secret** |
 | `s3.forcePathStyle` | boolean | `true` for MinIO and most self-hosted services |
+
+The storage configuration is not only checked: it is *used*. The platform
+turns it into a live storage service — the local disk for a `local`
+configuration, and the bucket for an `s3` one, with every request to it
+signed with SigV4. What is not there yet is the route: no route reaches
+the storage service, so no file is served and no upload is received.
 
 ### 4.4 `config.email` ◐
 
