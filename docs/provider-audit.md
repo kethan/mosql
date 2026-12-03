@@ -7,7 +7,16 @@ product, not this repository.** Some of it is here. Some of it is here in
 implementation behind it. And a lot of it is nowhere near.
 
 The companion document is [the brainstorm](provider-brainstorm.md), which
-asks what the cheapest useful subset of this would be.
+asks what the cheapest useful subset of this would be, and where each of
+its five ideas now stands.
+
+This is the **second pass**. The first one was written before the native
+stack, before the Resend mailer and before the Worker grew a Redis
+client. Four of its statements were true then and are false now; they
+are marked below as *since changed*, and the rest is what the code still
+says. Where something new has appeared since — the S3 signing, which
+the first pass had simply said was missing — it is called out as
+changed too.
 
 The word "Core" in that document is doing a lot of work. It is used
 twice, for two different things:
@@ -19,13 +28,18 @@ twice, for two different things:
 Both are wrong for this repository, and the second is wrong in a way
 that matters: `reqwest` is not a dependency, and cannot be one without
 giving up the property the whole platform is built on. The repository
-reaches the network three ways, none of which is `reqwest`:
+reaches the network four ways, none of which is `reqwest`:
 
 | how | what | where |
 |---|---|---|
 | `curl` | the system `curl` binary, on `std::process::Command` | `nanobase/src/httpclient.rs`, `mosql-core`'s `transport-curl` |
 | plain `std::net` | `http://` only, no TLS | `nanobase/src/httpclient.rs` |
 | host-provided | a function the caller supplies | `worker/src/fetch.rs`, `mosql-core`'s `transport-worker` |
+| Rustls | a TLS stack, in the native variants only | `mosql-native-postgres`, `mosql-native-mysql` |
+
+And where the host signs the request itself — SigV4 for S3, in
+`worker/js/index.js`, with Web Crypto for the HMAC — the credentials
+never reach the engine at all.
 
 So the honest column heading is **"Core (curl / host)"**, not "Core
 (reqwest / Fetch)". The word "Plugin" in that document mostly means
@@ -35,63 +49,92 @@ crates for this tree.
 
 ## The honest state of each pillar
 
-### 1. Databases — **mostly here, and better than the document says**
+### 1. Databases — **all eight, over two transports**
 
 | what the document lists | what is actually here |
 |---|---|
-| Turso, Neon, PlanetScale, TiDB, D1 | **all five, implemented** — `mosql-core/src/driver/{turso,neon,planetscale,tidb,d1}.rs` |
-| SQLite (local) | **here** — the vendored amalgamation, compiled by `build.rs` |
-| PostgreSQL over TCP | **not here** — the driver speaks SQL over HTTP |
-| MySQL over TCP | **not here** — same |
+| Turso, Neon, PlanetScale, TiDB, D1 | **all five, implemented** — `mosql-core/src/driver/{turso,neon,planetscale,tidb,d1}.rs`, over HTTP |
+| SQLite (local) | **here** — the vendored amalgamation, compiled by `nanobase/build.rs`, and, in the native stack, `rusqlite` in `mosql-native-sqlite` |
+| PostgreSQL over TCP | **here** — *since changed* — `mosql-native-postgres`, on `tokio-postgres` with a `deadpool` pool and Rustls |
+| MySQL over TCP | **here** — *since changed* — `mosql-native-mysql`, on `mysql_async` with Rustls |
 
-The document lists PostgreSQL and MySQL as "Plugin (tokio-postgres)" and
-"Plugin (mysql_async)". Here they are **not plugins at all** — they are
-the *serverless* PostgreSQL and MySQL, reached over HTTP. The wire
-protocol for a plain `postgres://` URL does not exist in this tree, and
-`STATUS.md` says so plainly: *"A socket speaks this platform's protocol,
-not PostgreSQL's wire protocol."*
+The first pass said the wire protocol for a plain `postgres://` URL did
+not exist in this tree. It does now, and deliberately: the drivers are
+in the *variants*, not in the core, so `mosql-native` still has no
+database dependency and `mosql-core` still has none either. The
+statement it quoted from `STATUS.md` — *"A socket speaks this platform's
+protocol, not PostgreSQL's wire protocol"* — is about `mosql-core`, and
+is still true of it.
 
-### 2. KV, cache & in-memory — **a config field and nothing else**
+The document marks PostgreSQL and MySQL as "Plugin (tokio-postgres)" and
+"Plugin (mysql_async)". That instinct was right — a TLS stack, a pool
+and a wire protocol are exactly what they are — and the answer was to
+put them **in a crate of their own** rather than in the core.
 
-`config.auth.redis` exists in `nanobase/src/config.rs`: `{ enabled, url }`.
-That is the whole implementation. There is no Redis client, no RESP
-encoder, no session cache in `nanobase`. The only cache in the tree is
-`worker/src/cache.rs`, over Cloudflare KV, and it is optional and
-Worker-only.
+### 2. KV, cache & in-memory — **two of the eleven, and both Worker-side**
 
-The document lists eleven KV providers. **One** is here, and it is the
-Worker binding.
+| what | here? |
+|---|---|
+| Cloudflare KV | **yes** — `worker/src/cache.rs`, through the host |
+| Redis | **yes** — *since changed* — `worker/src/redis.rs`, a RESP2 client the engine speaks itself, over a socket the host opens |
+| Upstash, Layerbase, meowdis, Fastly KV, Deno KV, Vercel Edge Config, and the rest | **no** — but all but three of them are one HTTP request with a key, and `HttpClient` already has that shape |
 
-### 3. Object & file storage — **the trait is here, the client is not**
+`nanobase/src/config.rs` still has `config.auth.redis` as `{ enabled,
+url }` — validated, and **still nothing behind it**. There is no Redis
+client in `nanobase`, and none in the native stack either: the RESP2
+client is the Worker's, and it is written against the Worker's bus.
+
+### 3. Object & file storage — **the Rust client is still missing; the host signs**
 
 `uflite/src/storage/s3.rs` defines `S3Client` — four calls
-(`HeadObject`, `DeleteObject`, `ListObjectsV2`, `getSignedUrl`) — and
+(`head_object`, `delete_object`, `list_objects`, `presign`) — and
 `uflite/src/storage/local.rs` implements local disk fully, including
 presigned uploads and downloads.
 
 But **no `S3Client` is implemented anywhere**. The only implementation is
-`NoS3Client` (`uflite/src/storage/mod.rs:434`), which refuses. SigV4
-signing does not exist in this tree — `uflite/src/storage/mod.rs` says so
-outright: *"No SigV4 or TLS lives in this crate; a real client brings
-its own."*
+`NoS3Client` (`uflite/src/storage/mod.rs:432`), which refuses.
 
-`nanobase` validates `config.storage.s3` (endpoint, bucket) and then
-**never uses it**: no route reaches the storage service. So the document's
-column — "Core (hmac + sha2)" — describes a SigV4 signer that does not
-exist. `hmac` and `sha2` are here, for the API-key hashes and the
-webhook signatures, not for S3.
+What *has* changed is where the signing happens. `worker/js/index.js`
+implements **SigV4** — `AWS4-HMAC-SHA256`, with the date, the scope and
+the signed headers — and the Worker engine never sees a credential: it
+asks the host for a blob, and the host decides whether that means an R2
+binding or an S3 request it signs itself (`worker/src/config.rs`, the
+`Blobs::S3` variant). So the *missing primitive* is no longer missing;
+what is missing is the **Rust** client, the one `uflite` and `nanobase`
+would use.
 
-### 4. Transactional email — **a trait, and two of the document's rows**
+`nanobase` still validates `config.storage.s3` (endpoint, bucket) and
+then **never uses it**: no route reaches the storage service. So the
+document's column — "Core (hmac + sha2)" — still describes a Rust SigV4
+signer that does not exist. The Rust `hmac` and `sha2` are here, and
+they are used: `sha2` hashes the API keys, `hmac` signs the JWTs. The
+signer that *is* written is JavaScript, and it uses Web Crypto.
 
-`better-auth-core/src/auth.rs` has `pub trait Mailer`, and **two**
-implementations: `ConsoleMailer` (writes to stderr) and `MemoryMailer`
-(records in a `Vec`, for tests).
+### 4. Transactional email — **a trait, and three of the document's rows**
+
+`better-auth-core/src/auth.rs` has `pub trait Mailer`, and **three**
+implementations:
+
+- `ConsoleMailer` — writes to stderr;
+- `MemoryMailer` — records in a `Vec`, for tests;
+- `ResendMailer` — *since changed* — `better-auth-core/src/mail.rs`, behind
+  the `mail` feature: one JSON document over HTTPS, no SDK.
 
 So the document's first row — "Console / Stdout Dev Mailer — Core (0
-deps)" — **is here**, and it is the only one of the twelve. There is no
-SMTP client and no HTTP email client: no `lettre`, no Resend, no Brevo,
-none of the eleven. The trait is the seam, and the only things that fill
-it write to a terminal or a `Vec`.
+deps)" — is here, and it is now joined by a real one. There is still no
+SMTP client and no other HTTP email client: no `lettre`, no Brevo, no
+Postmark, none of the remaining eleven.
+
+**This is the one place the rule below was bent**, and it is worth being
+exact about why. The audit's rule is that a vendor's API must not end
+up in the core. The rule was kept: `Mailer` is still the seam, the
+Resend code is in the *engine* crate rather than in a vendor crate, and
+it is behind a feature that a Worker build does not turn on
+(`better-auth-core`'s `worker` feature does not carry `mail`). But a
+mailer that cannot send mail is not a mailer, and the alternative was a
+`Mailer` that always refused. One vendor, one HTTP request, one
+feature — that is the price of being able to send a verification mail
+at all.
 
 ### 5. Authentication & identity — **the strongest pillar, and the one that matters**
 
@@ -99,16 +142,16 @@ it write to a terminal or a `Vec`.
 |---|---|
 | built-in email/password, username, JWT, API keys, magic links, email OTP, TOTP 2FA, guest | **yes** — `better-auth-core` |
 | OAuth2/OIDC social login | **yes** — **36 presets**, `better-auth-core/src/oauth_presets.rs` |
-| Clerk, WorkOS, Supabase Auth, Auth0, Firebase, Keycloak | **no** — but every one of them is a generic OIDC client, and the tree already has a generic OIDC client and a JWKS verifier |
+| Clerk, WorkOS, Supabase Auth, Auth0, Firebase, Keycloak | **no dedicated preset** — but every one of them is a generic OIDC client, and the tree has a generic OIDC client and a JWKS verifier (`better-auth-core/src/oidc.rs`) |
 
 The document's "Built-In Auth Engine" row is the one it gets most right.
-The `argon2, hmac, sha2` in that row is now literally true — and true for
-a *measured* reason, which the document does not give.
+The `argon2, hmac, sha2` in that row is now literally true — and true
+for a *measured* reason, which the document does not give.
 
 ### 6. Real-time messaging — **nothing**
 
 No SSE, no WebSocket, no pub/sub, no `ntex`, no `tokio::sync::broadcast`.
-`grep` for `websocket`, `EventStream`, `text/event-stream` across the
+`grep` for `websocket`, `EventSource`, `text/event-stream` across the
 whole tree returns **zero hits**.
 
 The document lists "Built-In SSE & WebSockets — Core (ntex / worker)".
@@ -123,21 +166,23 @@ that shape — a host that answers slowly instead of never.
 
 ### 7. Background jobs & cron — **nothing**
 
-`STATUS.md:576` says it: *"Scheduled jobs — **missing** — Nothing happens
-without a request."*
-`STATUS.md:577`: *"Webhooks on a change — **missing** — The events fire in
-the process; they are not sent anywhere."*
-
-There *is* a `Event` enum in `nanobase/src/service.rs` (`Created`,
+There *is* an `Event` enum in `nanobase/src/service.rs` (`Created`,
 `Updated`, `Patched`, `Removed`) and a hook mechanism. That is the
 seam — but there is no queue, no worker, no retry, no scheduler, no
-`/_jobs` collection, no `/_crons`.
+`/_jobs` collection, no `/_crons`. `grep` for `jobs` and `crons` across
+`nanobase/src` returns **zero hits**.
 
-### 8. Webhooks — **the signature exists, the dispatcher does not**
+### 8. Webhooks — **the primitives exist, the dispatcher does not**
 
-`nanobase/src/apikey.rs` and `nanobase/src/httpclient.rs` mention
-webhooks. The `hmac`/`sha2` primitives are here and are exactly what a
-signed webhook needs. But nothing *sends* one: `STATUS.md:577` again.
+Webhooks are mentioned only in prose — in the module docs of
+`nanobase/src/apikey.rs` and `nanobase/src/httpclient.rs`, both of
+which describe a platform that other things could call. There is no
+webhook code in the tree.
+
+The primitives a signed webhook needs *are* here: `nanobase/src/crypto.rs`
+has HMAC-SHA256 and SHA-256, and they sign the JWTs today. But there is
+no webhook signature function and nothing that *sends* one: no
+dispatcher, no retry policy, no queue behind it.
 
 ---
 
@@ -161,22 +206,25 @@ What does not apply:
   Temporal and Svix are not things this platform is trying to be.
 - **"Core (reqwest / Fetch)" contradicts the architecture.** The
   repository's whole reason for existing in this shape is that it has no
-  registry access. `reqwest` would add ~80 crates and a TLS stack.
+  registry access in the core. `reqwest` would add ~80 crates and a TLS
+  stack. (The native variants do carry Rustls — and they are variants,
+  with their own manifests, not the core.)
 - **The rows that are "here" are often here only as a config field.**
-  Redis, S3 storage, and the mailer are all *shapes*. The directory
-  reads as though they were implemented.
+  Redis in `nanobase`, and the S3 storage in `nanobase`, are still
+  *shapes*. The directory reads as though they were implemented.
 
 ## What is worth building, in order
 
 If the document is a wish list, the tree says what is cheap and what is
-not:
+not. What has moved since the first pass is marked.
 
-**Cheap — the seam is already there, and it is the same shape four times.**
-`S3Client`, `Mailer`, `Bus`, and `Transport` are four traits that say
-"the host decides". Every provider in the document that says "Core (reqwest
-/ Fetch)" is really "a trait the host implements". That is *already* how
-`worker/src/bus.rs` does D1, KV and R2: the engine asks, the host
-answers.
+**Cheap — the seam is already there, and it is the same shape four
+times.** `S3Client`, `Mailer` and `HttpTransport` are traits that say
+"the host decides", and `worker::bus::Bus` is the fourth seam — a
+channel to the host rather than a trait, but the same shape. Every
+provider in the document that says "Core (reqwest / Fetch)" is really "a
+trait the host implements". That is *already* how `worker/src/bus.rs`
+does D1, KV, R2, S3 and Redis: the engine asks, the host answers.
 
 Note what `Bus` is: a **single question in flight at a time**, with a
 ticket, and a `Wait` future the engine suspends on. That is a
@@ -189,21 +237,30 @@ So the highest-leverage move is not to add fifty providers. It is to
 **generalise the four existing seams into one**, so that a host
 implementing one trait gets every provider at once. That is exactly the
 shape `worker/src/bus.rs` already has, and exactly the shape
-`mosql-core`'s `Transport` already has.
+`mosql-core`'s `HttpTransport` already has.
 
 **Cheap — the cron/webhook seam, because `Event` already exists.**
 `Event::Created | Updated | Patched | Removed` fires in the process
 today. A dispatcher over it is one trait and one trait implementation
 away, and it unlocks four of the document's rows at once (webhooks,
 Inngest, Trigger.dev, QStash) because they are all "POST this JSON
-somewhere with a retry policy".
+somewhere with a retry policy". **Still the cheapest thing left, and
+still not built.**
+
+**Cheap — the Rust side of the object store.** SigV4 exists now, in the
+Worker's JavaScript host. The same ~120 lines in Rust, plus the
+`S3Client` implementation, would make `config.storage.s3` real for
+`nanobase` and would let the native stack keep blobs somewhere other
+than a directory. The signing is the same in both places; only the
+language differs.
 
 **Expensive — TCP/TLS.** Every "Plugin (tokio-postgres)" row is a
 TLS stack, a connection pool, an async runtime, and a wire protocol.
 That is 1,000+ crates of dependency for a row the document itself marks
-as a plugin. The repository's answer — *do not link a driver at all* —
-is better, and is what `STATUS.md` already says: *"For Postgres and
-MySQL the pragmatic answer is: do not put them in mosql."*
+as a plugin. The answer here is not *do not link a driver at all* — that
+was right while there was no native server, and the native variants have
+since shown that a driver is fine **in its own crate**: `mosql-native`
+has no driver dependency, and the three variants each carry exactly one.
 
 **Not worth it — the vendor list itself.** Clerk, WorkOS, Svix, Ably,
 LiveKit and the rest are each a small amount of HTTP against a service
@@ -217,9 +274,13 @@ marked "Core" that is actually a *vendor* (Resend, Clerk, Svix, Ably)
 would put a vendor's API shape into the core, and the core would grow a
 dependency and a breaking-change surface for each one. The repository
 has been careful about this: the S3 client is a trait, the mailer is a
-trait, the transport is a trait, and the Worker host is a trait. Four
-providers would be "Core (reqwest / Fetch)" and the other forty-six would
-be host implementations of the same four traits.
+trait, the transport is a trait, and the Worker host is a trait.
 
-That is the whole design. The document agrees with it — it just draws the
-line at the wrong place, and calls the vendor list the core.
+The one exception is deliberate and is written down above: **Resend**,
+behind the `mail` feature, in the engine crate, speaking one HTTP
+request. One vendor, one feature, no new dependency, and the trait it
+fills is unchanged — a deployment that wants SMTP implements `Mailer`
+itself and never turns the feature on.
+
+That is the whole design. The document agrees with it — it just draws
+the line at the wrong place, and calls the vendor list the core.

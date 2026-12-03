@@ -1,7 +1,7 @@
 # The provider brainstorm
 
 The directory describes fifty-odd providers across eight pillars. The
-tree has five seams. The interesting question is not "which providers
+tree has five shapes. The interesting question is not "which providers
 should we add" — it is "what is the smallest set of *shapes* that makes
 the providers free".
 
@@ -10,6 +10,12 @@ each row of that directory against the code.
 
 Because most of that directory is not fifty providers. It is about
 **five protocols** wearing fifty different URL formats.
+
+This is the **second pass**. It was written before the native stack,
+before the Resend mailer, and before the Worker grew a Redis client and
+an S3 path. Section 6 says where each of the five ideas stands now: none
+of them is finished, two of them are half built, and the one that used
+to be the cheapest is still the cheapest.
 
 ---
 
@@ -30,8 +36,8 @@ shape**, and the TCP shape is the expensive one.
 
 So the useful question is not "which of the fifty do we build". It is
 **"which of the four HTTP shapes are we missing, and what would each one
-unlock?"** — and the answer turns out to be that we already have three of
-the four, and the fourth is one function.
+unlock?"** — and the answer turns out to be that we have all four, and
+the fourth took a signing function rather than a provider.
 
 ## 2. What we already have, counted properly
 
@@ -40,24 +46,31 @@ the four, and the fourth is one function.
 | HTTP request → JSON reply | `nanobase::httpclient::HttpClient` | `PlainHttpClient`, `CurlHttpClient` |
 | HTTP request → JSON reply, async | `nanobase::httpclient::AsyncHttpClient` | the Worker path |
 | HTTP request → rows | `mosql_core::driver::HttpTransport` | `CurlTransport`, `HostTransport` |
-| HTTP request → signed request | — | **missing** |
+| HTTP request → signed request | — | **in the Worker's host**: SigV4 in `worker/js/index.js`; still missing in Rust |
 | KV get/put/list | `worker::bus::Bus` (Worker only) | Cloudflare KV |
 | object store | `uflite::storage::S3Client` | **none** (`NoS3Client` refuses) |
-| mail | `better_auth_core::auth::Mailer` | `ConsoleMailer`, `MemoryMailer` |
+| mail | `better_auth_core::auth::Mailer` | `ConsoleMailer`, `MemoryMailer`, `ResendMailer` |
+| a socket the engine speaks to itself | — (`worker/src/redis.rs`) | Redis, over RESP2, on a socket the host opens |
 
-Six traits. Four of them already say "the host decides". The tree is
-already shaped like the answer.
+Five traits, a bus, a socket client and a signer that lives in the
+host. Three of the traits say "the host decides" outright —
+`AsyncHttpClient`, `S3Client` and `Mailer` — and `HttpTransport` has a
+host variant beside its curl one. The tree is already shaped like the
+answer.
 
-**The single missing primitive is SigV4.** Not a provider — a signing
-function. `hmac` and `sha2` are already dependencies of `nanobase` (they
-arrived with the RustCrypto change), so the *crypto* is there; what is
-missing is the ~120 lines that turn a request into a signed one. And it
-unlocks **eight** storage providers at once: R2, B2, Tigris, Supabase
-Storage, S3, DigitalOcean Spaces, Wasabi, MinIO, Garage. They are the
-same protocol with different endpoints. That is the single
-highest-leverage missing thing in the entire directory.
+**The missing primitive is SigV4 in Rust.** The first pass said SigV4
+was missing entirely. It is not any more: `worker/js/index.js` signs
+S3 requests with `AWS4-HMAC-SHA256`, and the Worker engine never sees a
+credential — the host signs and the host holds the key. What is still
+missing is the same ~120 lines in Rust, where `uflite` and `nanobase`
+would use them. The *crypto* is already here: `hmac` and `sha2` are
+dependencies of `nanobase`.
 
-## 3. The four ideas, ranked by leverage per line of code
+And the signing unlocks **eight** storage providers at once: R2, B2,
+Tigris, Supabase Storage, S3, DigitalOcean Spaces, Wasabi, MinIO,
+Garage. They are the same protocol with different endpoints.
+
+## 3. The five ideas, ranked by leverage per line of code
 
 ### Idea A — one `Signer` trait, eight providers
 
@@ -78,6 +91,10 @@ plus tests against the AWS test vectors.
 *Unlocks:* eight storage providers, and turns `config.storage.s3` from a
 validated-and-ignored field into a working feature.
 
+*Where it stands:* the signing is written, in JavaScript, for the
+Worker's host. The Rust half — the `Signer` trait, the `S3Client`, and
+`config.storage.s3` becoming real — is not written.
+
 ### Idea B — the `Bus` generalised out of the Worker
 
 `worker/src/bus.rs` is a beautiful thing: the engine asks, the host
@@ -85,9 +102,11 @@ answers, and the engine does not know or care whether the answer came
 from D1, KV or R2. It is one question in flight at a time, which is
 exactly right for a Worker.
 
-But it is Worker-only, and it is three hard-coded operations
+But it is Worker-only, and it is a fixed set of hard-coded operations
 (`query`, `cacheGet`/`cachePut`/`cacheDelete`/`cacheList`,
-`blobGet`/`blobPut`/`blobDelete`/`blobList`).
+`blobGet`/`blobPut`/`blobDelete`/`blobList`, and the socket operations
+`socketConnect`/`socketWrite`/`socketRead` that the Redis client rides
+on).
 
 Generalise it into a shared `host` crate with a **capability** model:
 
@@ -109,6 +128,13 @@ how they execute an `Op`.
 *Unlocks:* every HTTP provider on the list, at once, without touching
 the core.
 
+*Where it stands:* not done, and the reason has changed. The native
+stack is now a *host* of its own — `mosql-native` asks a `Database` for
+one operation and gets rows back — but it is a different shape from the
+Worker's bus: it is a trait with one method, not a message bus with a
+capability model. The two have not been unified, and the bus has grown
+capabilities (S3, Redis) faster than it has been generalised.
+
 ### Idea C — `Event` → a dispatcher, and the retry queue that follows
 
 `nanobase/src/service.rs` has `Event { Created, Updated, Patched, Removed }`
@@ -125,7 +151,8 @@ pub trait Dispatcher: Send + Sync {
 
 with a queue behind it that retries. Then:
 
-- **webhooks** — HMAC-signed POST (the `hmac`/`sha2` are already there)
+- **webhooks** — HMAC-signed POST (the `hmac`/`sha2` are already there —
+  they sign the JWTs today)
 - **jobs** — the same dispatcher, called by a scheduler instead of by a change
 - **cron** — the same queue, with a different trigger
 - **QStash / Inngest / Trigger.dev** — *the same dispatcher*, with a different URL
@@ -139,6 +166,9 @@ HMAC signer. `SELECT … FOR UPDATE SKIP LOCKED` is the right claim
 primitive and SQLite does not have it, so the queue would need a
 SQLite-safe fallback — atomic `UPDATE … WHERE state = 'ready'` — which
 is worth doing once, carefully.
+
+*Where it stands:* not built. This is now the cheapest thing left on the
+list, and the only one of the five ideas with no piece of it in the tree.
 
 ### Idea D — Redis, but as an HTTP provider first
 
@@ -159,26 +189,38 @@ behind it.
 *Cost:* ~100 lines. *Unlocks:* three KV providers, and makes an existing
 config field real.
 
+*Where it stands:* half of it, in the other direction. The Worker has a
+**Redis client** — `worker/src/redis.rs` — but it is the TCP shape, not
+the HTTP one: the engine speaks RESP itself over a socket the host
+opens. That is a fourth protocol shape rather than a third HTTP one, and
+it does not touch `config.auth.redis`, which is still a validated field
+with nothing behind it.
+
 ## 4. What the directory gets wrong, and why the tree is right
 
 **"Core (reqwest / Fetch)".** `reqwest` is 80 crates and a TLS stack.
-The tree reaches the network through `curl` (a binary every server has)
-and through a host-supplied function. That is not a compromise — it is
-the reason the platform builds for a Worker, where a TLS stack is a
+The tree reaches the network through `curl` (a binary every server has),
+through a host-supplied function, and — in the native variants only —
+through Rustls. That is not a compromise; in a Worker, a TLS stack is a
 liability. Every provider on the list is reachable through the
 `HttpClient` trait without `reqwest`.
 
-**"Plugin (tokio-postgres)" and "Plugin (mysql_async)".** The tree's
-answer is better: *do not link a driver at all*. The SQL is generated;
-the connection is the caller's problem. `STATUS.md` says it: *"For
-Postgres and MySQL the pragmatic answer is: do not put them in mosql."*
-A plugin that pulls in an async runtime to send one query is a bad
-trade.
+**"Plugin (tokio-postgres)" and "Plugin (mysql_async)".** The first pass
+said the answer was *do not link a driver at all*. That was right while
+there was no native server, and it was right for the **core**: the core
+still has no driver dependency. The native stack changed the answer for
+the *variants*: a driver in a crate of its own, with its own manifest,
+its own lock file and its own tests, is not a dependency of the core —
+it is a dependency of the thing that exists to hold a driver. So
+PostgreSQL and MySQL are here, and `mosql-native` still knows nothing
+about databases.
 
 **The vendor list itself.** Fifty providers means fifty opinions about
 fifty APIs, forever. The directory is asking the core to carry that.
 The tree's answer — a trait, and let the host fill it — is the one that
-survives.
+survives. The one exception, Resend, is written down in the audit: one
+vendor, one feature, one HTTP request, and the `Mailer` trait it fills
+is unchanged.
 
 ## 5. The one that is not about providers at all
 
@@ -201,22 +243,18 @@ this statement" and wrong for "keep this connection open". A stream
 wants the other shape. That is a design problem, not a dependency
 problem, and it is the one genuinely *new* thing in the directory.
 
-## 6. What I would do, in order
+*Where it stands:* still nothing. `grep` for `text/event-stream`,
+`EventSource` and `websocket` across the tree returns zero hits.
 
-1. **SigV4 + one `S3Client`.** ~270 lines, unlocks eight providers, and
-   makes `config.storage.s3` real.
-2. **The `Dispatcher` trait over `Event`.** ~150 lines plus the queue,
-   unlocks webhooks, jobs and cron — and the retry policy, which is the
-   part worth having.
-3. **Redis over HTTP.** ~100 lines, unlocks three KV providers, makes
-   `config.auth.redis` real.
-4. **The shared `host` crate** with `Op` and a capability model — but
-   only once 1–3 have shown what it should contain. Doing it first
-   would be designing an abstraction from three examples instead of
-   six.
-5. **SSE**, because it is genuinely new and genuinely needs a new
-   primitive — and it is the one thing on the list that no crate can
-   provide for us.
+## 6. What I would do, in order — and where each one stands
+
+| # | idea | state |
+|---|---|---|
+| 1 | **SigV4 + one `S3Client`.** ~270 lines, unlocks eight providers, and makes `config.storage.s3` real. | **half done** — SigV4 is written in the Worker's JavaScript host; the Rust signer, the `S3Client` and `config.storage.s3` are not |
+| 2 | **The `Dispatcher` trait over `Event`.** ~150 lines plus the queue, unlocks webhooks, jobs and cron — and the retry policy, which is the part worth having. | **not started** — the cheapest thing left |
+| 3 | **Redis over HTTP.** ~100 lines, unlocks three KV providers, makes `config.auth.redis` real. | **not started** — the Worker has a TCP Redis client instead |
+| 4 | **The shared `host` crate** with `Op` and a capability model — but only once 1–3 have shown what it should contain. Doing it first would be designing an abstraction from three examples instead of the whole tree's worth. | **not started** — and the Worker bus has grown capabilities faster than it has been generalised |
+| 5 | **SSE**, because it is genuinely new and genuinely needs a new primitive — and it is the one thing on the list that no crate can provide for us. | **not started** |
 
 Everything else on the list — the vendors, the TCP protocols, the
 runtime bindings that are not Workers — is either a host's job or
@@ -224,10 +262,12 @@ somebody else's product.
 
 ## 7. The question I would ask before starting
 
-Which of the five seams is the *host* actually going to fill?
+Which of the five ideas is the *host* actually going to fill?
 
-Today: `worker` fills D1/KV/R2; `curl` fills HTTPS; `std::net` fills
-plain HTTP. If the answer is "a host that runs on a normal server", then
-ideas 1–3 are the work. If the answer is "a host that runs on many
-different clouds", then idea 4 is the work, and it comes first — but
-only after there are enough examples to know what `Op` should be.
+Today: `worker` fills D1, KV, R2, S3 and a Redis socket; `curl` fills
+HTTPS; `std::net` fills plain HTTP; the native variants fill their own
+database directly, with the driver in the variant. If the answer is "a
+host that runs on a normal server", then ideas 1–3 are the work. If the
+answer is "a host that runs on many different clouds", then idea 4 is
+the work, and it comes first — but only after there are enough
+examples to know what `Op` should be.
