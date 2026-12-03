@@ -7,11 +7,15 @@ name: format
 # `rustfmt` over the crates and commits what it changed, which is the
 # same thing a developer with a toolchain would do locally.
 #
-# It is dispatched by hand and it is not part of the pull request's
-# checks: the gate that matters is `nanobase/verify.sh`, which runs
-# `cargo fmt --check` itself.
+# It runs on a push to the branch, and it is not part of the pull
+# request's checks: the gate that matters is `nanobase/verify.sh`, which
+# runs `cargo fmt --check` itself. The commit it makes is made with the
+# workflow's own token, which GitHub does not let trigger a workflow
+# again, so it cannot run in circles.
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - arena/18598231-mosql
 
 permissions:
   contents: write
