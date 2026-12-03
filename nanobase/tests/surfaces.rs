@@ -340,7 +340,10 @@ fn a_secret_the_caller_cannot_see_stays() {
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
-                ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+                (
+                    "url",
+                    Value::str("postgres://ada:hunter2@db.example.com/todos"),
+                ),
                 ("token", Value::str("s3cret")),
             ]),
         )])),

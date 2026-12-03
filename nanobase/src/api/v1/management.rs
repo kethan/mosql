@@ -442,7 +442,9 @@ fn effective_config(current: &Value, wanted: &Value, secrets: &HeldSecrets) -> V
         if parts.len() < 2 {
             continue;
         }
-        let Some(section) = parts.first() else { continue };
+        let Some(section) = parts.first() else {
+            continue;
+        };
         // A section the caller did not name is not at stake: it is
         // still the one the platform has.
         if new.get(section).is_none() {
