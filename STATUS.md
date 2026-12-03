@@ -925,3 +925,19 @@ HTTP seam. The one primitive that was missing is not a provider — it was
 and that the `hmac` and `sha2` already in this tree can do. It is now
 written in Rust as well (`nanobase/src/s3.rs`), against Amazon's own
 test vectors, and the nine stores are one endpoint away.
+
+### The architecture contract
+
+The target shape of the platform, and the map from it to this tree, are
+in [`nanobase/docs/architecture.md`](nanobase/docs/architecture.md):
+three API surfaces — the platform's, the management one, and the flat
+runtime one — with `X-Nanobase-App` choosing the application; ten
+service areas with an explicit configuration contract each; the
+validation and revision lifecycle; the single binary and the single
+shared Worker; and the phases, with what is implemented and what is not
+in one table.
+
+Ownership is decided there too, in
+[`nanobase/docs/tenancy.md`](nanobase/docs/tenancy.md): Nanobase is a
+language-independent backend service, organizations own the
+applications, and teams come later.

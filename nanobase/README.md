@@ -4,7 +4,8 @@ A PocketBase-style backend platform that runs on your own database.
 
 One binary. It keeps a platform database of **apps**, and each app brings its
 own database, auth providers, storage bucket and permission rules. The runtime
-API is per-app: `/api/v1/apps/{appId}`.
+API is per-app and flat: `/api/v1/{collection}`, with the app named by the
+`x-nanobase-app` header rather than in the path.
 
 **A small, pinned dependency set.** JSON, the query builder, the in-memory
 engine and permission evaluation come from [`mosql`](../rust) and
@@ -638,6 +639,15 @@ to read before running, so the page is served over HTTP rather than from
 the disk.
 
 ## Develop
+
+The documents that say what this is and what it is becoming:
+
+| Document | What it holds |
+|---|---|
+| [docs/app-config.md](docs/app-config.md) | The application document, field by field |
+| [docs/app-config-review.md](docs/app-config-review.md) | The review of that document, and the gaps in it |
+| [docs/architecture.md](docs/architecture.md) | The target architecture and the implementation contract — the three API surfaces, the service configurations, the phases, and what is implemented today |
+| [docs/tenancy.md](docs/tenancy.md) | Organizations, teams and the ownership model |
 
 ```
 ./verify.sh            fmt, clippy, tests, serverless edition, publish dry-run, size budget
