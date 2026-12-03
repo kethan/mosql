@@ -457,7 +457,8 @@ fn the_region_defaults_when_the_configuration_does_not_name_one() {
     let storage = storage_service_with_clock(&config, stub.clone(), Fixed(1_440_938_160))
         .expect("the service is made");
     block_on(storage.get(&Value::str("a.jpg"))).expect("the object is there");
-    let authorization = header(&stub.last(), "authorization").expect("the request is signed");
+    let request = stub.last();
+    let authorization = header(&request, "authorization").expect("the request is signed");
     assert!(
         authorization.contains("/us-east-1/s3/aws4_request"),
         "{authorization}"
@@ -468,8 +469,10 @@ fn the_region_defaults_when_the_configuration_does_not_name_one() {
 fn a_key_that_is_nowhere_says_where_to_look() {
     let mut config = s3_config();
     config.s3.as_mut().expect("the bucket is there").access_key = None;
-    let error =
-        storage_service(&config, Arc::new(Stub::new(vec![]))).expect_err("the key is missing");
+    let error = match storage_service(&config, Arc::new(Stub::new(vec![]))) {
+        Ok(_) => panic!("the key is missing, so there is no service"),
+        Err(error) => error,
+    };
     let message = error.to_string();
     assert!(message.contains("config.storage.s3.accessKey"), "{message}");
     assert!(message.contains("SECRET_S3_ACCESS_KEY"), "{message}");
