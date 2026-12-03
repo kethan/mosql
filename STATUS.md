@@ -770,6 +770,9 @@ One table per area, one row per feature, and the state of each:
 | The owner's account | **here** | `nanobase init`, `nanobase login`, `POST /api/auth/login`, `GET /api/auth/me` — PBKDF2 hashing, a signed session token |
 | A program instead of a person | **here** | An API key: a token with scopes, an app, an expiry and a preview |
 | Two kinds of caller | **here** | A person holds a session token; a program holds a key. The owner may do everything; a key may only touch its own app |
+| An application's own people | **here** | `POST /api/v1/auth/signup`, `/login`, `/me`, `/logout` — the identities live in the application's own database, or in the one its configuration names for them, in a collection the row routes refuse. The password is hashed with Argon2id and the hash never leaves |
+| The application's own token | **here** | A separate token type: signed with the application's own secret, naming the application that issued it, with an audience and a type of its own. Another application refuses it, and so does the platform |
+| An application's own user and the rules | **here** | The user is a `user` to that application's rules, with their own id: `{{user}}` in a rule is them, and the rules decide what they may do |
 | Secrets in answers and exports | **here** | Redacted, with the list of the paths that hold one; the owner may ask for them with `?includeSecrets=true`, and a key may not |
 | Secrets from the environment | **here** | `SECRET_DATA_DB_URL` and the rest fill a document in on import |
 | CORS | **here** | A platform policy and a per-app policy: the origins, the credentials and the preflight's lifetime |

@@ -1762,12 +1762,12 @@ Where each decision stands in the tree today.
 | `X-Nanobase-App` selection | implemented | `api/v1.rs` (`APP_HEADER`) | — |
 | Platform data separate from app data | implemented | `platform.rs`, `store.rs`, `store_serverless.rs` | — |
 | An isolated context per app | implemented | `db/factory.rs`, the per-app `AppDb` | the storage, cache, job and webhook namespaces of §3.4, once those services exist |
-| Platform JWT and app JWT distinct | half | `jwt.rs` (HS256, platform only) | the app-user identity, store, claims and validation |
+| Platform JWT and app JWT distinct | implemented | `jwt.rs` (HS256, two token types), `appauth.rs`, `api/v1/auth.rs` | the one-time password half and the provider logins |
 | Stateless access tokens | implemented | `jwt.rs` | — |
 | HTTP/HTTPS first | implemented | `db/http.rs`, `s3.rs`, `httpclient.rs` | — |
 | The manifest versioned and strictly validated | implemented | `config.rs` | `configVersion` migrations |
 | The database configuration | implemented | `config.rs`, `db/factory.rs` | — |
-| The authentication configuration | implemented | `config.rs` | the app-user half, the OTP half, the token block |
+| The authentication configuration | implemented | `config.rs` | the OTP half and the token block |
 | The storage configuration | implemented | `config.rs`, `storage.rs`, `s3.rs` | the upload size and content-type policies |
 | The email configuration | stored only | `config.rs` (`Option<Value>`) | a validated block, an adapter, an API route, the tests |
 | The SMS configuration | absent | — | everything |

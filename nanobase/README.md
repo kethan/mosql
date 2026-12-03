@@ -428,6 +428,26 @@ name — and the collection by the path:
 `platform` and `management` are the platform's own names, so they may not
 be a collection's name either.
 
+And the **application's own people**, which are the application's
+business and not the platform's:
+
+| route | what it does |
+|---|---|
+| `POST /api/v1/auth/signup` | make a user — `{"email": "…", "password": "…"}`, and a token |
+| `POST /api/v1/auth/login` | sign in — `{"email": "…", "password": "…"}`, and a token |
+| `GET /api/v1/auth/me` | who the token belongs to |
+| `POST /api/v1/auth/logout` | the token is thrown away |
+
+The token they get is the application's own: it is signed with the
+application's secret and it names the application that issued it, so
+another application refuses it and so does the platform. The identities
+live in the application's own database — or in the one its configuration
+names for them — in a collection the row routes refuse, exactly as they
+refuse the API keys.
+
+An application's own user is a `user` to that application's rules: the
+rules decide what they may do, and nothing else does.
+
 And the app's **files**, which are not rows:
 
 | route | what it does |

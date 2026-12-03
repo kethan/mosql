@@ -86,10 +86,6 @@ fn app_without_auth(name: &str) -> AppDoc {
     AppDoc::empty(name)
 }
 
-fn api_with(docs: Vec<AppDoc>) -> Api {
-    Api::new(service_with(docs))
-}
-
 /// The owner's token: the platform's own credential.
 fn owner_token(api: &Api) -> String {
     let response = api.handle(Request::new("POST", "/api/auth/login").with_json(obj(&[
@@ -303,8 +299,16 @@ fn the_users_are_not_readable_through_the_row_api() {
     // owner as much as for anybody else.
     let response = api.handle(request("GET", "/api/v1/_nanobase_users", &app, Some(&owner)));
     assert_eq!(response.status, 404, "the collection is not there: {response:?}");
-    let response = api.handle(request("GET", "/api/v1/_nanobase_users", &app, None));
-    assert_eq!(response.status, 404, "the collection is not there");
+
+    // And for the application's own user, who is not the owner either.
+    let (_, user_token) = signup(&api, &app, "grace@example.com", "correct horse battery");
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/_nanobase_users",
+        &app,
+        Some(&user_token),
+    ));
+    assert_eq!(response.status, 404, "the collection is not there: {response:?}");
 }
 
 #[test]

@@ -245,6 +245,29 @@ value and a table name, and all three want the same characters.
 **An app with no auth is legitimate.** ✅ A public read-only API has no
 auth, and must not be forced to configure a secret.
 
+**An app with auth has its own people.** ✅ `features.emailPassword`
+opens the sign-up and the sign-in, and the people who come in are the
+application's own:
+
+| route | what it does |
+|---|---|
+| `POST /api/v1/auth/signup` | `{"email": "…", "password": "…"}` — a user, and a token |
+| `POST /api/v1/auth/login` | `{"email": "…", "password": "…"}` — a token |
+| `GET /api/v1/auth/me` | who the token belongs to |
+| `POST /api/v1/auth/logout` | the token is thrown away |
+
+The token is the application's own: it is signed with the application's
+`secret`, it names the application that issued it, and it says what it
+is. Another application refuses it and so does the platform — which is
+what a separate token type is for. The identities live in the
+application's own database, or in the one `config.auth.database` names
+for them, in a collection the row routes refuse: the only way in is
+through the authentication routes.
+
+An application's own user is a `user` to that application's rules, with
+their own id: `{{user}}` in a rule is them, and the rules decide what
+they may do.
+
 ### 4.2 `config.database` ✅
 
 ```json
