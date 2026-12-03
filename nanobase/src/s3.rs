@@ -206,12 +206,7 @@ impl SigV4 {
         let query = canonical_query_pairs(&params);
         let canonical = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
-            request.method,
-            request.uri,
-            query,
-            headers,
-            signed,
-            "UNSIGNED-PAYLOAD"
+            request.method, request.uri, query, headers, signed, "UNSIGNED-PAYLOAD"
         );
         let string_to_sign = format!(
             "AWS4-HMAC-SHA256\n{}\n{}\n{}",
@@ -730,7 +725,9 @@ impl<C: HttpClient> uflite::storage::S3Client for S3Client<C> {
         let path = self.object_path(bucket, key);
         let response = self.send("HEAD", &base, &path, &[], Vec::new(), None)?;
         if response.status == 404 {
-            return Err(Error::not_found(format!("the object store has no object at {key}")));
+            return Err(Error::not_found(format!(
+                "the object store has no object at {key}"
+            )));
         }
         if response.status >= 400 {
             return Err(self.failure(&response, "the request"));
@@ -906,12 +903,14 @@ fn unescape_xml(text: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             other => {
-                let code = if let Some(digits) = other.strip_prefix("#x").or(other.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(digits, 16).ok()
-                } else {
-                    other.strip_prefix('#').and_then(|digits| digits.parse::<u32>().ok())
-                };
+                let code =
+                    if let Some(digits) = other.strip_prefix("#x").or(other.strip_prefix("#X")) {
+                        u32::from_str_radix(digits, 16).ok()
+                    } else {
+                        other
+                            .strip_prefix('#')
+                            .and_then(|digits| digits.parse::<u32>().ok())
+                    };
                 code.and_then(char::from_u32)
             }
         };

@@ -10,10 +10,10 @@
 //! The fixture is fetched by `scripts/sigv4-fixtures.py`; the test
 //! reads the file the script wrote and never the network.
 
+use nanobase::crypto::sha256;
 use nanobase::s3::{
     amz_date, canonical_headers, canonical_query, encode_path, query_pairs, SigV4, Signable,
 };
-use nanobase::crypto::sha256;
 
 /// The suite, as the script wrote it.
 fn fixture() -> mosql::Value {
@@ -23,10 +23,7 @@ fn fixture() -> mosql::Value {
 }
 
 fn text(value: &mosql::Value, key: &str) -> String {
-    value
-        .get(key)
-        .map(|v| v.to_js_string())
-        .unwrap_or_default()
+    value.get(key).map(|v| v.to_js_string()).unwrap_or_default()
 }
 
 /// A request, as the suite writes it.
@@ -104,7 +101,9 @@ fn without_content_length(canonical: &str) -> String {
 #[test]
 fn every_case_signs_as_amazon_expects() {
     let document = fixture();
-    let credential = document.get("credential").expect("the credential is in the fixture");
+    let credential = document
+        .get("credential")
+        .expect("the credential is in the fixture");
     let access_key_id = text(credential, "accessKeyId");
     let secret_access_key = text(credential, "secretAccessKey");
     let region = text(credential, "region");
@@ -164,7 +163,10 @@ fn every_case_signs_as_amazon_expects() {
 fn the_query_is_encoded_and_sorted() {
     assert_eq!(canonical_query(""), "");
     assert_eq!(canonical_query("b=2&a=1"), "a=1&b=2");
-    assert_eq!(canonical_query("Param1=value2&Param1=value1"), "Param1=value1&Param1=value2");
+    assert_eq!(
+        canonical_query("Param1=value2&Param1=value1"),
+        "Param1=value1&Param1=value2"
+    );
     // A name that is repeated keeps every value.
     assert_eq!(canonical_query("a=2&a=1"), "a=1&a=2");
     // Everything that is not unreserved is percent-encoded.
@@ -219,7 +221,10 @@ fn the_length_of_the_body_is_not_signed() {
 fn an_instant_is_written_two_ways() {
     // 2015-08-30T12:36:00Z
     assert_eq!(amz_date(1_440_938_160), "20150830T123600Z");
-    assert_eq!(nanobase::s3::iso_utc(1_440_938_160), "2015-08-30T12:36:00.000Z");
+    assert_eq!(
+        nanobase::s3::iso_utc(1_440_938_160),
+        "2015-08-30T12:36:00.000Z"
+    );
 }
 
 #[test]
@@ -242,5 +247,7 @@ fn a_presigned_url_carries_the_signature_in_its_query() {
     assert!(presigned
         .query
         .contains("X-Amz-Credential=AKIDEXAMPLE%2F20150830%2Fus-east-1%2Fs3%2Faws4_request"));
-    assert!(presigned.query.ends_with(&format!("X-Amz-Signature={}", presigned.signature)));
+    assert!(presigned
+        .query
+        .ends_with(&format!("X-Amz-Signature={}", presigned.signature)));
 }
