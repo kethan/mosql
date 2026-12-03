@@ -191,11 +191,15 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                     principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
                     replace_collection(api, req, &app, &principal, name)
                 }
+                "PATCH" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
+                    patch_collection(api, req, &app, &principal, name)
+                }
                 "DELETE" => {
                     principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
                     remove_collection(api, req, &app, &principal, name)
                 }
-                _ => Err(method_not_allowed("GET, PUT, DELETE")),
+                _ => Err(method_not_allowed("GET, PUT, PATCH, DELETE")),
             }
         }
         ["keys"] => {
@@ -362,13 +366,8 @@ fn apply_config(
     let before = config_of(api, app)?;
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &body);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
-        ApiError::new(
-            422,
-            "INVALID_DOCUMENT",
-            format!("the document is not valid: {e}"),
-        )
-    })?;
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
+        .map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);
@@ -398,7 +397,7 @@ fn apply_config(
 /// rules decide whether the change is any good: a name the platform
 /// keeps, a column that is a field the platform writes, a type that is
 /// not a type — each is refused by the same check that refuses them in
-/// a file.
+/// a file, and the refusal names the field.
 ///
 /// The change is recorded as a revision, the way a change to the
 /// configuration is.
@@ -417,14 +416,15 @@ fn create_collection(
         .ok_or_else(|| ApiError::invalid_request("name is required"))?
         .to_string();
     let columns = body.get("columns").cloned().unwrap_or(Value::Null);
-    let mut schema = schema_value(api, app)?;
-    if schema.get(&name).is_some() {
+    let before = schema_value(api, app)?;
+    if before.get(&name).is_some() {
         return Err(ApiError::new(
             409,
             "COLLECTION_EXISTS",
             format!("there is already a collection called {name:?}"),
         ));
     }
+    let mut schema = before.clone();
     let mut entry = Object::new();
     entry.set("columns", columns);
     schema.set(name.clone(), Value::Object(entry));
@@ -432,7 +432,8 @@ fn create_collection(
         api,
         app,
         principal,
-        schema,
+        &before,
+        &schema,
         &format!("added the collection {name}"),
     )
 }
@@ -447,10 +448,11 @@ fn replace_collection(
 ) -> Result<Response, ApiError> {
     let body = req.json()?;
     let columns = body.get("columns").cloned().unwrap_or(Value::Null);
-    let mut schema = schema_value(api, app)?;
-    if schema.get(name).is_none() {
+    let before = schema_value(api, app)?;
+    if before.get(name).is_none() {
         return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
     }
+    let mut schema = before.clone();
     let mut entry = Object::new();
     entry.set("columns", columns);
     schema.set(name.to_string(), Value::Object(entry));
@@ -458,7 +460,48 @@ fn replace_collection(
         api,
         app,
         principal,
-        schema,
+        &before,
+        &schema,
+        &format!("changed the columns of {name}"),
+    )
+}
+
+/// The collection editor: some of a collection's columns, changed.
+///
+/// The columns the caller names change; the ones they do not name stay —
+/// the same rule the configuration apply follows.
+fn patch_collection(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+    name: &str,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let columns = body.get("columns").cloned().unwrap_or(Value::Null);
+    let before = schema_value(api, app)?;
+    let Some(existing) = before.get(name).cloned() else {
+        return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
+    };
+    let mut merged = match existing.get("columns").and_then(|c| c.as_object()) {
+        Some(object) => object.clone(),
+        None => Object::new(),
+    };
+    if let Some(given) = columns.as_object() {
+        for (column, definition) in given.iter() {
+            merged.set(column.clone(), definition.clone());
+        }
+    }
+    let mut entry = Object::new();
+    entry.set("columns", Value::Object(merged));
+    let mut schema = before.clone();
+    schema.set(name.to_string(), Value::Object(entry));
+    apply_schema(
+        api,
+        app,
+        principal,
+        &before,
+        &schema,
         &format!("changed the columns of {name}"),
     )
 }
@@ -468,6 +511,9 @@ fn replace_collection(
 /// The rows go with it: a collection that is not declared and rows that
 /// are still there is a state nobody asked for. The removal says how
 /// many rows went, so it does not happen by accident.
+///
+/// The document is read and checked first: a change that does not pass
+/// takes nothing away.
 fn remove_collection(
     api: &Api,
     req: &Request,
@@ -486,25 +532,30 @@ fn remove_collection(
             "say what you are removing: {{\"confirm\": {name:?}}}"
         )));
     }
-    let mut schema = schema_value(api, app)?;
+    let before = schema_value(api, app)?;
+    let mut schema = before.clone();
     if schema.remove(name).is_none() {
         return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
     }
+    // The document is checked before anything is taken away: a change
+    // that does not pass takes nothing.
+    let parsed = document_with_schema(api, app, &schema)?;
     let removed = api
         .service()
         .remove_rows(app, name, &Value::Object(Object::new()))
         .map_err(db_error)?;
-    let mut out = Object::new();
-    out.set("removed", Value::Bool(true));
-    out.set("name", Value::str(name));
-    out.set("rows", Value::Int(removed as i64));
-    apply_schema(
+    let mut out = apply_parsed_schema(
         api,
         app,
         principal,
-        schema,
+        parsed,
+        &before,
+        &schema,
         &format!("removed the collection {name}"),
     )?;
+    out.set("removed", Value::Bool(true));
+    out.set("name", Value::str(name));
+    out.set("rows", Value::Int(removed as i64));
     Ok(json(200, &Value::Object(out)))
 }
 
@@ -518,6 +569,35 @@ fn schema_value(api: &Api, app: &str) -> Result<Object, ApiError> {
     }
 }
 
+/// The document with a new schema in it, read and checked.
+///
+/// The document's own rules decide whether the change is any good, and
+/// the refusal says which rule and names the field.
+fn document_with_schema(api: &Api, app: &str, schema: &Object) -> Result<AppDoc, ApiError> {
+    let doc = document_with(api, app)?;
+    let mut doc = match doc {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    };
+    doc.set("schema", Value::Object(schema.clone()));
+    let value = Value::Object(doc);
+    AppDoc::from_value_with_secrets(&value, api.secrets()).map_err(|e| invalid_document(&e))
+}
+
+/// The refusal of a document that does not pass.
+///
+/// The fields that are wrong, path by path: the refusal names the
+/// field, so the person who wrote it does not have to guess which one.
+fn invalid_document(e: &ConfigError) -> ApiError {
+    let errors = e.to_wire().get("errors").cloned().unwrap_or(Value::Null);
+    ApiError::with_errors(
+        422,
+        "INVALID_DOCUMENT",
+        format!("the document is not valid: {e}"),
+        errors,
+    )
+}
+
 /// The apply of a new schema, recorded as a revision.
 ///
 /// The configuration is not touched: the schema is the application's
@@ -526,41 +606,46 @@ fn apply_schema(
     api: &Api,
     app: &str,
     principal: &Principal,
-    schema: Object,
+    before: &Object,
+    after: &Object,
     summary: &str,
 ) -> Result<Response, ApiError> {
-    let doc = document_with(api, app)?;
-    let mut doc = match doc {
-        Value::Object(object) => object,
-        _ => Object::new(),
-    };
-    doc.set("schema", Value::Object(schema));
-    let value = Value::Object(doc);
-    // The document's own rules decide whether the change is any good,
-    // and the refusal says which rule: a name the platform keeps, a
-    // field the platform writes, a type that is not a type.
-    let parsed = match AppDoc::from_value_with_secrets(&value, api.secrets()) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            let mut body = match e.to_wire() {
-                Value::Object(object) => object,
-                _ => Object::new(),
-            };
-            body.set("valid", Value::Bool(false));
-            return Ok(json(422, &Value::Object(body)));
-        }
-    };
-    let before = config_of(api, app)?;
-    let after = redacted_config_of(&parsed);
-    let changes = changes_between(&before, &after);
+    let parsed = document_with_schema(api, app, after)?;
+    let out = apply_parsed_schema(api, app, principal, parsed, before, after, summary)?;
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The apply of a schema that has been read and checked.
+///
+/// The revision records the change, the way a change to the configuration
+/// is recorded, and the answer says what changed in the schema itself:
+/// which collection, and which column of it.
+fn apply_parsed_schema(
+    api: &Api,
+    app: &str,
+    principal: &Principal,
+    parsed: AppDoc,
+    before: &Object,
+    after: &Object,
+    summary: &str,
+) -> Result<Object, ApiError> {
+    let mut changes = Vec::new();
+    diff_values(
+        &Value::Object(before.clone()),
+        &Value::Object(after.clone()),
+        "schema",
+        &mut changes,
+    );
+    let config = redacted_config_of(&parsed);
+    let checksum = crate::config::checksum_of(&config);
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: summary.to_string(),
         status: "applied".to_string(),
-        config: after,
+        config,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
-        checksum: crate::config::checksum_of(&after),
+        checksum,
     };
     let (_, revision) = api
         .service()
@@ -570,7 +655,7 @@ fn apply_schema(
     out.set("revision", revision_summary_value(&revision));
     out.set("changes", Value::Array(changes));
     out.set("summary", Value::str(summary));
-    Ok(json(200, &Value::Object(out)))
+    Ok(out)
 }
 
 /// The change plan: what an apply would change, and what it would touch.
@@ -952,13 +1037,8 @@ fn apply_plan(api: &Api, app: &str, id: &str, principal: &Principal) -> Result<R
     }
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &plan.config);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
-        ApiError::new(
-            422,
-            "INVALID_DOCUMENT",
-            format!("the document is not valid: {e}"),
-        )
-    })?;
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
+        .map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);
@@ -1115,13 +1195,8 @@ fn rollback_config(
         .map(|parsed| parsed.secret_paths())
         .unwrap_or_default();
     let doc = with_config(doc, &revision.config);
-    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
-        ApiError::new(
-            422,
-            "INVALID_DOCUMENT",
-            format!("the document is not valid: {e}"),
-        )
-    })?;
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets())
+        .map_err(|e| invalid_document(&e))?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
     let checksum = crate::config::checksum_of(&after);

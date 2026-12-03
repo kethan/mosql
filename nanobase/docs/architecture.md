@@ -491,12 +491,18 @@ resource to poll. It never blocks indefinitely.
 | `POST` | `/database/test` | Test the configured database | implemented |
 | `GET` | `/collections` | List the collections | implemented |
 | `GET` | `/collections/:name` | One collection's schema | implemented |
-| `POST` | `/collections` | Create a collection | planned |
-| `PATCH` | `/collections/:name` | Update a collection | planned |
-| `DELETE` | `/collections/:name` | Delete a collection | planned |
+| `POST` | `/collections` | Create a collection | implemented |
+| `PUT` | `/collections/:name` | Replace a collection's columns | implemented |
+| `PATCH` | `/collections/:name` | Change some of a collection's columns | implemented |
+| `DELETE` | `/collections/:name` | Delete a collection, and its rows | implemented |
 
 Schema changes use the same validation and migration safeguards as
-manifest changes.
+manifest changes: the document's own rules decide whether the change is
+any good — a name the platform keeps, a column that is a field the
+platform writes, a type that is not a type — and the refusal names the
+field. A change is recorded as a revision, the way a change to the
+configuration is, and a collection that is removed takes its rows with
+it and says how many rows went.
 
 **API keys**
 

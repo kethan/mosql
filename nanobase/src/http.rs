@@ -45,6 +45,12 @@ pub struct ApiError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// The fields that are wrong, path by path.
+    ///
+    /// The wire form has an `errors` object whatever happens, so a
+    /// client has one error contract and not two. It is empty for an
+    /// error that has no field to point at.
+    pub errors: Option<Value>,
 }
 
 impl ApiError {
@@ -53,6 +59,26 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            errors: None,
+        }
+    }
+
+    /// The error, with the fields that are wrong.
+    ///
+    /// The path of each field and what is wrong with it — the shape the
+    /// configuration errors use, so a client reads one contract and a
+    /// form can point at the field.
+    pub fn with_errors(
+        status: u16,
+        code: &'static str,
+        message: impl Into<String>,
+        errors: Value,
+    ) -> Self {
+        ApiError {
+            status,
+            code,
+            message: message.into(),
+            errors: Some(errors),
         }
     }
 
@@ -118,7 +144,11 @@ impl ApiError {
         body.set("message", Value::str(self.message.clone()));
         body.set("code", Value::Int(i64::from(self.status)));
         body.set("className", Value::str(class_name));
-        body.set("errors", Value::Object(mosql::Object::new()));
+        let errors = match &self.errors {
+            Some(errors) => errors.clone(),
+            None => Value::Object(mosql::Object::new()),
+        };
+        body.set("errors", errors);
         Value::Object(body)
     }
 }

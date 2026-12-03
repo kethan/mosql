@@ -253,6 +253,31 @@ fn the_columns_of_a_collection_are_replaced() {
 }
 
 #[test]
+fn some_of_the_columns_of_a_collection_are_changed() {
+    let api = api();
+    let token = token(&api);
+    api.handle(
+        request("POST", "/api/v1/management/collections", &token)
+            .with_json(collection_body("notes")),
+    );
+
+    let response = api.handle(
+        request("PATCH", "/api/v1/management/collections/notes", &token).with_json(obj(&[(
+            "columns",
+            obj(&[("done", obj(&[("type", Value::str("boolean"))])])]),
+        )])),
+    );
+    assert_eq!(response.status, 200, "the column was added: {response:?}");
+
+    let response = api.handle(request("GET", "/api/v1/management/collections/notes", &token));
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    let columns = body.get("columns").expect("the columns");
+    assert!(columns.get("title").is_some(), "the old column is still there");
+    assert!(columns.get("done").is_some(), "and the new one: {columns:?}");
+}
+
+#[test]
 fn a_collection_is_removed_with_its_rows() {
     let api = api();
     let token = token(&api);

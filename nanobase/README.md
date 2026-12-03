@@ -534,7 +534,11 @@ The management surface holds one application, the one the header names:
 | `POST /api/v1/management/config/check` | whether it is valid, and whether the services it touches answer |
 | `POST /api/v1/management/database/test` | test the database it names |
 | `GET /api/v1/management/collections` | the collections it has |
+| `POST /api/v1/management/collections` | declare one |
 | `GET /api/v1/management/collections/{name}` | one collection's schema |
+| `PUT /api/v1/management/collections/{name}` | replace its columns |
+| `PATCH /api/v1/management/collections/{name}` | change some of its columns |
+| `DELETE /api/v1/management/collections/{name}` | remove it, and its rows |
 | `GET /api/v1/management/keys` | its keys |
 | `POST /api/v1/management/keys` | make one |
 | `GET /api/v1/management/keys/{id}` | one key |
@@ -564,6 +568,23 @@ say what the caller has to give again; the secrets themselves stay in
 the application's own document, and a rollback keeps the ones the
 application still has. The rollback is a revision of its own: the
 history is never erased.
+
+A collection is declared, not written by hand. The editor takes the
+columns and puts them in the application's own document, and the
+document's rules decide whether the change is any good: a name the
+platform keeps, a column that is a field the platform writes, a type
+that is not a type — each is refused by the same check that refuses
+them in a file, and the refusal names the field. The change is
+recorded as a revision, the way a change to the configuration is. A
+collection that is removed takes its rows with it, and the answer says
+how many rows went — so it does not happen by accident:
+
+```bash
+curl -X POST http://localhost:8090/api/v1/management/collections \
+  -H 'x-nanobase-app: todos' -H 'authorization: Bearer …' \
+  -H 'content-type: application/json' \
+  -d '{"name":"notes","columns":{"title":{"type":"text"}}}'
+```
 
 The routes under `/api` above are the platform's own under their older
 names, and both answer the same way. They stay for the clients that
