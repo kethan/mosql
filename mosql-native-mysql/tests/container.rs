@@ -61,7 +61,9 @@ fn token_of(response: &better_auth_core::http::Response) -> Option<String> {
 
 /// The engine, over a database at `url`, with the tables made.
 fn engine(runtime: &tokio::runtime::Runtime, url: &str) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
-    let database = match runtime.block_on(MySql::connect(url, 4)) {
+    // The pool is made here and the connections are made when they are
+    // asked for, so there is nothing to wait for.
+    let database = match MySql::connect(url, 4) {
         Ok(database) => database,
         Err(error) => {
             eprintln!("the database could not be opened: {error}");
