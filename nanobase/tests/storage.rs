@@ -181,8 +181,8 @@ fn platform_with(resolver: StorageResolver) -> (Api, String, String) {
 }
 
 /// A platform with one app, and a stub storage service for it.
-fn platform(stub: Arc<Stub>) -> (Api, String, String) {
-    let stub2 = Arc::clone(&stub);
+fn platform(stub: &Arc<Stub>) -> (Api, String, String) {
+    let stub2 = Arc::clone(stub);
     platform_with(Arc::new(move |_record: &nanobase::platform::AppRecord| {
         let storage: Arc<dyn AppStorage> = stub2.clone();
         Ok(storage)
@@ -278,7 +278,7 @@ fn info(key: &str, size: i64) -> ObjectInfo {
 #[test]
 fn the_files_of_an_app_are_listed() {
     let stub = Arc::new(Stub::new(vec![info("holiday/beach.jpg", 1234)]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app("GET", "/api/v1/storage", &app, &token));
     assert_eq!(response.status, 200);
@@ -307,7 +307,7 @@ fn a_prefix_narrows_the_listing() {
         info("holiday/beach.jpg", 1),
         info("work/report.pdf", 2),
     ]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app(
         "GET",
@@ -328,7 +328,7 @@ fn a_prefix_narrows_the_listing() {
 #[test]
 fn one_file_is_read() {
     let stub = Arc::new(Stub::new(vec![info("holiday/beach.jpg", 1234)]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app(
         "GET",
@@ -354,7 +354,7 @@ fn one_file_is_read() {
 #[test]
 fn a_file_that_is_not_there_is_not_found() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app("GET", "/api/v1/storage/missing.jpg", &app, &token));
     assert_eq!(response.status, 404);
@@ -363,7 +363,7 @@ fn a_file_that_is_not_there_is_not_found() {
 #[test]
 fn the_bytes_are_fetched_with_a_grant() {
     let stub = Arc::new(Stub::new(vec![info("holiday/beach.jpg", 1234)]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app(
         "GET",
@@ -385,7 +385,7 @@ fn the_bytes_are_fetched_with_a_grant() {
 #[test]
 fn a_file_is_uploaded() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let mut request = for_app(
         "POST",
@@ -422,7 +422,7 @@ fn a_file_is_uploaded() {
 #[test]
 fn a_file_without_a_key_is_refused() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app("POST", "/api/v1/storage", &app, &token));
     assert_eq!(response.status, 400);
@@ -439,7 +439,7 @@ fn a_file_without_a_key_is_refused() {
 #[test]
 fn a_file_is_removed() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app(
         "DELETE",
@@ -461,7 +461,7 @@ fn a_file_is_removed() {
 #[test]
 fn the_app_must_be_named() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, _app) = platform(stub);
+    let (api, token, _app) = platform(&stub);
 
     let response = api.handle(authed("GET", "/api/v1/storage", &token));
     assert_eq!(response.status, 400);
@@ -470,7 +470,7 @@ fn the_app_must_be_named() {
 #[test]
 fn a_key_that_may_not_read_the_files_is_refused() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
     let secret = make_key(&api, &token, "rows", &["rows:read"], &app);
 
     let response = api.handle(with_key("GET", "/api/v1/storage", &app, &secret));
@@ -480,7 +480,7 @@ fn a_key_that_may_not_read_the_files_is_refused() {
 #[test]
 fn a_key_that_may_not_write_the_files_is_refused() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
     let secret = make_key(&api, &token, "readers", &["files:read"], &app);
 
     let response = api.handle(with_key("POST", "/api/v1/storage?key=a.txt", &app, &secret));
@@ -490,7 +490,7 @@ fn a_key_that_may_not_write_the_files_is_refused() {
 #[test]
 fn a_key_that_may_read_the_files_may_read_them() {
     let stub = Arc::new(Stub::new(vec![info("a.jpg", 1)]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
     let secret = make_key(&api, &token, "readers", &["files:read"], &app);
 
     let response = api.handle(with_key("GET", "/api/v1/storage", &app, &secret));
@@ -500,7 +500,7 @@ fn a_key_that_may_read_the_files_may_read_them() {
 #[test]
 fn the_files_of_another_app_are_not_there() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
     let other = make_app(&api, &token, "other");
     let secret = make_key(&api, &token, "mine", &["files:read"], &app);
 
@@ -511,7 +511,7 @@ fn the_files_of_another_app_are_not_there() {
 #[test]
 fn the_method_must_be_one_the_route_has() {
     let stub = Arc::new(Stub::new(vec![]));
-    let (api, token, app) = platform(stub);
+    let (api, token, app) = platform(&stub);
 
     let response = api.handle(for_app("PUT", "/api/v1/storage", &app, &token));
     assert_eq!(response.status, 405);

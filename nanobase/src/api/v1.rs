@@ -397,9 +397,10 @@ fn file_query_of(req: &Request) -> StorageQuery {
 /// The origin of the request goes with them, so that a link the disk
 /// hands out points at this platform and not at nothing.
 fn file_params_of(req: &Request) -> Params {
-    let mut params = Params::default();
-    params.base_url = Some(origin_of(req));
-    params
+    Params {
+        base_url: Some(origin_of(req)),
+        ..Default::default()
+    }
 }
 
 /// The origin this request came to.
