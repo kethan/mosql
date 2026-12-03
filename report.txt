@@ -1,46 +1,46 @@
 == clippy
 [1m[92m    Updating[0m crates.io index
 [1m[92m Downloading[0m crates ...
-[1m[92m  Downloaded[0m aes-gcm v0.11.1
-[1m[92m  Downloaded[0m aead v0.6.1
-[1m[92m  Downloaded[0m base64ct v1.8.3
-[1m[92m  Downloaded[0m argon2 v0.6.0
-[1m[92m  Downloaded[0m aes v0.9.4
-[1m[92m  Downloaded[0m blake2 v0.11.0
-[1m[92m  Downloaded[0m pbkdf2 v0.13.0
-[1m[92m  Downloaded[0m password-hash v0.6.1
-[1m[92m  Downloaded[0m block-buffer v0.12.1
+[1m[92m  Downloaded[0m equivalent v1.0.3
+[1m[92m  Downloaded[0m ctutils v0.4.8
 [1m[92m  Downloaded[0m cpufeatures v0.3.1
-[1m[92m  Downloaded[0m cpubits v0.1.1
-[1m[92m  Downloaded[0m polyval v0.7.3
-[1m[92m  Downloaded[0m inout v0.2.6
 [1m[92m  Downloaded[0m cipher v0.5.2
-[1m[92m  Downloaded[0m cmov v0.5.4
-[1m[92m  Downloaded[0m ghash v0.6.0
-[1m[92m  Downloaded[0m itoa v1.0.19
 [1m[92m  Downloaded[0m crypto-common v0.2.2
+[1m[92m  Downloaded[0m cfg-if v1.0.5
+[1m[92m  Downloaded[0m ghash v0.6.0
+[1m[92m  Downloaded[0m base64ct v1.8.3
+[1m[92m  Downloaded[0m cpubits v0.1.1
+[1m[92m  Downloaded[0m cmov v0.5.4
+[1m[92m  Downloaded[0m block-buffer v0.12.1
+[1m[92m  Downloaded[0m inout v0.2.6
+[1m[92m  Downloaded[0m argon2 v0.6.0
+[1m[92m  Downloaded[0m digest v0.11.3
+[1m[92m  Downloaded[0m aead v0.6.1
+[1m[92m  Downloaded[0m ctr v0.10.1
 [1m[92m  Downloaded[0m foldhash v0.2.0
+[1m[92m  Downloaded[0m scrypt v0.12.0
+[1m[92m  Downloaded[0m password-hash v0.6.1
+[1m[92m  Downloaded[0m universal-hash v0.6.1
+[1m[92m  Downloaded[0m itoa v1.0.19
+[1m[92m  Downloaded[0m blake2 v0.11.0
+[1m[92m  Downloaded[0m zmij v1.0.23
+[1m[92m  Downloaded[0m phc v0.6.1
+[1m[92m  Downloaded[0m polyval v0.7.3
+[1m[92m  Downloaded[0m sha2 v0.11.3
+[1m[92m  Downloaded[0m hmac v0.13.0
+[1m[92m  Downloaded[0m hybrid-array v0.4.15
+[1m[92m  Downloaded[0m pbkdf2 v0.13.0
+[1m[92m  Downloaded[0m salsa20 v0.11.0
 [1m[92m  Downloaded[0m httparse v1.10.1
 [1m[92m  Downloaded[0m serde_core v1.0.229
-[1m[92m  Downloaded[0m digest v0.11.3
 [1m[92m  Downloaded[0m memchr v2.8.3
-[1m[92m  Downloaded[0m equivalent v1.0.3
-[1m[92m  Downloaded[0m hmac v0.13.0
-[1m[92m  Downloaded[0m universal-hash v0.6.1
 [1m[92m  Downloaded[0m serde v1.0.229
-[1m[92m  Downloaded[0m ctutils v0.4.8
-[1m[92m  Downloaded[0m hybrid-array v0.4.15
-[1m[92m  Downloaded[0m zmij v1.0.23
-[1m[92m  Downloaded[0m typenum v1.20.1
-[1m[92m  Downloaded[0m ctr v0.10.1
+[1m[92m  Downloaded[0m aes v0.9.4
 [1m[92m  Downloaded[0m indexmap v2.14.2
+[1m[92m  Downloaded[0m typenum v1.20.1
+[1m[92m  Downloaded[0m aes-gcm v0.11.1
 [1m[92m  Downloaded[0m serde_json v1.0.154
-[1m[92m  Downloaded[0m phc v0.6.1
-[1m[92m  Downloaded[0m sha2 v0.11.3
 [1m[92m  Downloaded[0m hashbrown v0.17.2
-[1m[92m  Downloaded[0m cfg-if v1.0.5
-[1m[92m  Downloaded[0m scrypt v0.12.0
-[1m[92m  Downloaded[0m salsa20 v0.11.0
 [1m[92m    Checking[0m typenum v1.20.1
 [1m[92m    Checking[0m cmov v0.5.4
 [1m[92m    Checking[0m cpufeatures v0.3.1
@@ -48,20 +48,20 @@
 [1m[92m   Compiling[0m zmij v1.0.23
 [1m[92m    Checking[0m ctutils v0.4.8
 [1m[92m    Checking[0m hashbrown v0.17.2
+[1m[92m    Checking[0m hybrid-array v0.4.15
 [1m[92m    Checking[0m equivalent v1.0.3
 [1m[92m   Compiling[0m serde_json v1.0.154
 [1m[92m   Compiling[0m serde v1.0.229
 [1m[92m    Checking[0m indexmap v2.14.2
-[1m[92m    Checking[0m cpubits v0.1.1
 [1m[92m    Checking[0m itoa v1.0.19
-[1m[92m    Checking[0m hybrid-array v0.4.15
+[1m[92m    Checking[0m cpubits v0.1.1
 [1m[92m    Checking[0m foldhash v0.2.0
-[1m[92m    Checking[0m memchr v2.8.3
-[1m[92m    Checking[0m cfg-if v1.0.5
-[1m[92m   Compiling[0m httparse v1.10.1
 [1m[92m    Checking[0m crypto-common v0.2.2
 [1m[92m    Checking[0m block-buffer v0.12.1
 [1m[92m    Checking[0m inout v0.2.6
+[1m[92m    Checking[0m memchr v2.8.3
+[1m[92m    Checking[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m httparse v1.10.1
 [1m[92m    Checking[0m base64ct v1.8.3
 [1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
 [1m[92m    Checking[0m digest v0.11.3
@@ -70,20 +70,20 @@
 [1m[92m    Checking[0m polyval v0.7.3
 [1m[92m    Checking[0m sha2 v0.11.3
 [1m[92m    Checking[0m hmac v0.13.0
-[1m[92m    Checking[0m pbkdf2 v0.13.0
-[1m[92m    Checking[0m ghash v0.6.0
-[1m[92m    Checking[0m aes v0.9.4
 [1m[92m    Checking[0m salsa20 v0.11.0
+[1m[92m    Checking[0m aes v0.9.4
 [1m[92m    Checking[0m ctr v0.10.1
+[1m[92m    Checking[0m ghash v0.6.0
 [1m[92m    Checking[0m blake2 v0.11.0
-[1m[92m    Checking[0m mosql v0.1.0 (/home/runner/work/mosql/mosql/rust)
+[1m[92m    Checking[0m pbkdf2 v0.13.0
 [1m[92m    Checking[0m aead v0.6.1
+[1m[92m    Checking[0m scrypt v0.12.0
 [1m[92m    Checking[0m argon2 v0.6.0
 [1m[92m    Checking[0m aes-gcm v0.11.1
-[1m[92m    Checking[0m scrypt v0.12.0
+[1m[92m    Checking[0m mosql v0.1.0 (/home/runner/work/mosql/mosql/rust)
 [1m[92m    Checking[0m mosql-core v0.1.0 (/home/runner/work/mosql/mosql/mosql-core)
 [1m[92m    Checking[0m uflite v0.1.0 (/home/runner/work/mosql/mosql/uflite)
-[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 20.00s
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 34.82s
 clippy: 0
 == tests
 [1m[92m   Compiling[0m typenum v1.20.1
@@ -94,41 +94,41 @@ clippy: 0
 [1m[92m   Compiling[0m hashbrown v0.17.2
 [1m[92m   Compiling[0m ctutils v0.4.8
 [1m[92m   Compiling[0m zmij v1.0.23
-[1m[92m   Compiling[0m cpubits v0.1.1
 [1m[92m   Compiling[0m indexmap v2.14.2
 [1m[92m   Compiling[0m memchr v2.8.3
 [1m[92m   Compiling[0m hybrid-array v0.4.15
-[1m[92m   Compiling[0m foldhash v0.2.0
 [1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m cpubits v0.1.1
 [1m[92m   Compiling[0m itoa v1.0.19
-[1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
 [1m[92m   Compiling[0m crypto-common v0.2.2
 [1m[92m   Compiling[0m block-buffer v0.12.1
 [1m[92m   Compiling[0m inout v0.2.6
+[1m[92m   Compiling[0m foldhash v0.2.0
+[1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
 [1m[92m   Compiling[0m base64ct v1.8.3
 [1m[92m   Compiling[0m httparse v1.10.1
 [1m[92m   Compiling[0m digest v0.11.3
 [1m[92m   Compiling[0m cipher v0.5.2
-[1m[92m   Compiling[0m serde v1.0.229
 [1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m serde v1.0.229
 [1m[92m   Compiling[0m universal-hash v0.6.1
 [1m[92m   Compiling[0m polyval v0.7.3
 [1m[92m   Compiling[0m hmac v0.13.0
 [1m[92m   Compiling[0m sha2 v0.11.3
 [1m[92m   Compiling[0m ghash v0.6.0
-[1m[92m   Compiling[0m aes v0.9.4
 [1m[92m   Compiling[0m pbkdf2 v0.13.0
 [1m[92m   Compiling[0m ctr v0.10.1
+[1m[92m   Compiling[0m aes v0.9.4
 [1m[92m   Compiling[0m salsa20 v0.11.0
 [1m[92m   Compiling[0m blake2 v0.11.0
 [1m[92m   Compiling[0m aead v0.6.1
-[1m[92m   Compiling[0m aes-gcm v0.11.1
 [1m[92m   Compiling[0m argon2 v0.6.0
 [1m[92m   Compiling[0m mosql v0.1.0 (/home/runner/work/mosql/mosql/rust)
+[1m[92m   Compiling[0m aes-gcm v0.11.1
 [1m[92m   Compiling[0m scrypt v0.12.0
 [1m[92m   Compiling[0m uflite v0.1.0 (/home/runner/work/mosql/mosql/uflite)
 [1m[92m   Compiling[0m mosql-core v0.1.0 (/home/runner/work/mosql/mosql/mosql-core)
-[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 23.54s
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 25.59s
 [1m[92m     Running[0m unittests src/lib.rs (target/debug/build/nanobase/1874c9fa6bc22b55/out/nanobase-1874c9fa6bc22b55)
 
 running 101 tests
@@ -142,22 +142,22 @@ test acl::tests::an_app_with_no_rules_lets_everybody_in ... ok
 test acl::tests::the_owner_is_above_the_rules ... ok
 test apikey::tests::a_key_expires_on_its_own ... ok
 test apikey::tests::a_key_is_shaped_like_a_key ... ok
-test apikey::tests::a_key_never_stores_itself ... ok
 test apikey::tests::a_key_survives_the_round_trip ... ok
+test apikey::tests::a_key_never_stores_itself ... ok
 test apikey::tests::a_key_with_no_scopes_may_do_nothing ... ok
 test apikey::tests::a_key_without_an_expiry_never_expires ... ok
 test apikey::tests::a_key_verifies_only_itself ... ok
+test apikey::tests::an_unknown_scope_is_caught ... ok
 test apikey::tests::an_admin_key_may_do_everything ... ok
 test apikey::tests::a_revoked_key_may_do_nothing ... ok
-test apikey::tests::an_unknown_scope_is_caught ... ok
 test apikey::tests::scopes_are_exact ... ok
 test apikey::tests::the_preview_shows_only_the_beginning ... ok
-test cli::tests::a_catalog_token_goes_where_the_provider_expects_it ... ok
 test cli::tests::a_named_cloud_says_where_the_token_goes ... ok
-test clone::tests::a_clone_of_a_serverless_app_has_no_database_yet ... ok
+test cli::tests::a_catalog_token_goes_where_the_provider_expects_it ... ok
 test clone::tests::a_clone_may_be_given_a_database ... ok
 test clone::tests::a_clone_that_shares_keeps_the_database_exactly ... ok
 test clone::tests::a_clone_without_rows_gets_its_own_database ... ok
+test clone::tests::a_clone_of_a_serverless_app_has_no_database_yet ... ok
 test clone::tests::a_shared_clone_cannot_also_have_its_own ... ok
 test clone::tests::an_embedded_source_copies_its_rows_into_its_own_file ... ok
 test clone::tests::copying_the_rows_into_the_source_is_refused ... ok
@@ -171,39 +171,39 @@ test crypto::tests::hmac_known_answer ... ok
 test crypto::tests::scrypt_speed ... ignored
 test crypto::tests::sha256_known_answers ... ok
 test crypto::tests::sha256_streams_identically ... ok
-test crypto::tests::scrypt_matches_rfc ... ok
 test db::factory::tests::a_provider_url_needs_a_client_that_can_do_tls ... ok
 test db::factory::tests::a_token_goes_where_the_provider_expects_it ... ok
+test crypto::tests::scrypt_matches_rfc ... ok
 test db::factory::tests::a_token_is_written_the_way_a_url_wants_it ... ok
 test db::factory::tests::a_url_that_already_has_credentials_keeps_them ... ok
 test db::factory::tests::memory_needs_no_url ... ok
-test db::provider::tests::a_filter_is_the_matcher_over_the_rows ... ok
-test db::provider::tests::a_provider_url_is_one_this_adapter_speaks ... ok
 test db::provider::tests::a_mysql_table_has_an_indexable_identifier ... ok
-test db::provider::tests::a_row_goes_in_as_a_json_document ... ok
+test db::provider::tests::a_provider_url_is_one_this_adapter_speaks ... ok
+test db::provider::tests::a_filter_is_the_matcher_over_the_rows ... ok
 test db::provider::tests::a_url_says_which_provider_it_is ... ok
+test db::provider::tests::a_row_goes_in_as_a_json_document ... ok
 test db::provider::tests::rows_come_back_as_documents ... ok
 test db::tests::a_reply_survives_the_round_trip ... ok
 test db::provider::tests::the_collections_are_the_tables_the_database_has ... ok
 test db::tests::a_request_survives_the_round_trip ... ok
 test db::tests::every_operation_has_a_name ... ok
 test http::tests::bearer_and_bodies ... ok
-test http::tests::a_binary_body_arrives_unchanged ... ok
-test http::tests::oversized_body_refused_before_reading ... ok
-test http::tests::query_and_form_decoding ... ok
 test http::tests::malformed_request_answered_400 ... ok
+test http::tests::a_binary_body_arrives_unchanged ... ok
+test http::tests::query_and_form_decoding ... ok
 test http::tests::server_answers_and_keeps_alive ... ok
 test http::tests::status_text_known ... ok
 test keys::tests::a_key_survives_the_round_trip_through_a_row ... ok
 test keys::tests::the_public_row_has_no_hash ... ok
 test middleware::tests::a_closed_policy_allows_nothing ... ok
+test http::tests::oversized_body_refused_before_reading ... ok
 test middleware::tests::a_preflight_from_an_unknown_origin_says_nothing ... ok
 test middleware::tests::a_request_without_an_origin_is_left_alone ... ok
 test middleware::tests::a_wildcard_with_credentials_echoes_the_origin ... ok
 test middleware::tests::an_allowed_origin_gets_the_header ... ok
-test middleware::tests::a_preflight_names_the_methods ... ok
 test middleware::tests::an_unknown_origin_gets_no_header ... ok
 test middleware::tests::the_rate_limit_counts_and_then_refuses ... ok
+test middleware::tests::a_preflight_names_the_methods ... ok
 test service::tests::a_change_is_stored ... ok
 test service::tests::a_created_event_fires_after_the_change ... ok
 test service::tests::a_custom_method_can_be_called ... ok
@@ -212,13 +212,12 @@ test service::tests::hooks_run_around_the_call ... ok
 test service::tests::no_event_fires_when_the_change_fails ... ok
 test service::tests::updated_patched_and_removed_each_have_their_own_event ... ok
 test store::tests::a_bad_statement_is_an_internal_error ... ok
-test crypto::tests::scrypt_matches_node ... ok
-test store::tests::a_text_column_coerces_a_bound_integer ... ok
 test store::tests::a_row_reads_back_what_was_written ... ok
-test store::tests::an_integer_column_keeps_an_integer ... ok
+test store::tests::a_text_column_coerces_a_bound_integer ... ok
 test store::tests::a_transaction_rolls_back_on_failure ... ok
-test store::tests::binding_the_wrong_number_of_parameters_is_an_error ... ok
+test store::tests::an_integer_column_keeps_an_integer ... ok
 test store::tests::app_names_are_unique_ignoring_case ... ok
+test store::tests::binding_the_wrong_number_of_parameters_is_an_error ... ok
 test store::tests::each_column_type_reads_back_as_its_own_value ... ok
 test store::tests::json_is_stored_as_text ... ok
 test store::tests::schema_creates_four_tables ... ok
@@ -231,10 +230,11 @@ test wire::tests::a_value_without_a_scheme_is_the_token ... ok
 test wire::tests::other_headers_are_read_and_ignored ... ok
 test wire::tests::the_end_of_the_connection_is_the_end_of_the_frames ... ok
 test wire::tests::the_scheme_is_matched_without_care ... ok
+test crypto::tests::scrypt_matches_node ... ok
 test middleware::tests::the_rate_limit_lets_a_window_expire ... ok
 test crypto::tests::pbkdf2_known_answer ... ok
 
-test result: ok. 100 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 100 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.61s
 
 [1m[92m     Running[0m unittests src/main.rs (target/debug/build/nanobase/5803ecab618b035c/out/nanobase-5803ecab618b035c)
 
@@ -250,14 +250,14 @@ test a_result_says_what_the_row_may_become ... ok
 test a_field_the_rules_close_is_closed ... ok
 test a_check_may_use_the_mongo_operators ... ok
 test a_rule_refuses_a_write ... ok
-test a_rule_without_a_match_hides_everything ... ok
 test an_app_with_no_rules_is_untouched ... ok
+test a_rule_without_a_match_hides_everything ... ok
 test a_rule_says_whose_rows_may_be_changed ... ok
-test the_owner_is_above_the_rules ... ok
 test an_app_without_a_schema_is_schemaless ... ok
+test the_owner_is_above_the_rules ... ok
 test the_strictest_rule_about_a_field_wins ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 [1m[92m     Running[0m tests/api.rs (target/debug/build/nanobase/9ee3a560f910b9e3/out/api-9ee3a560f910b9e3)
 
@@ -266,20 +266,20 @@ test a_change_over_http_fires_the_event ... ok
 test a_full_document_can_be_posted ... ok
 test a_name_that_is_taken_is_a_conflict ... ok
 test a_custom_method_is_listed_and_called ... ok
+test a_removal_needs_the_id_to_confirm ... ok
 test a_wrong_password_is_refused ... ok
 test a_patch_changes_part_of_the_document ... ok
-test a_removal_needs_the_id_to_confirm ... ok
 test an_app_can_be_found_by_name ... ok
 test an_unknown_route_is_a_404 ... ok
 test health_is_open ... ok
-test the_apps_need_a_token ... ok
 test an_unknown_method_is_an_error ... ok
 test an_app_is_created_listed_shown_and_removed ... ok
+test the_apps_need_a_token ... ok
 test login_gives_a_token_and_the_user ... ok
-test the_events_are_listed ... ok
 test the_token_identifies_the_owner ... ok
+test the_events_are_listed ... ok
 
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 
 [1m[92m     Running[0m tests/api_v1.rs (target/debug/build/nanobase/010ddac74cb93c40/out/api_v1-010ddac74cb93c40)
 
@@ -292,19 +292,19 @@ test a_named_filter_filters ... ok
 test a_number_in_a_filter_is_a_number ... ok
 test a_reserved_name_is_not_a_collection ... ok
 test a_page_is_a_page ... ok
-test a_row_is_changed ... ok
 test a_row_is_created ... ok
+test a_row_is_changed ... ok
 test a_row_is_removed ... ok
 test a_row_that_is_not_there_is_a_404 ... ok
-test an_app_may_be_named_by_its_name_or_its_id ... ok
 test health_is_open ... ok
 test an_app_that_is_not_there_is_a_404 ... ok
+test an_app_may_be_named_by_its_name_or_its_id ... ok
 test an_operator_the_api_does_not_offer_is_a_400 ... ok
 test one_row_is_read ... ok
-test the_app_header_is_required ... ok
 test the_limit_is_bounded ... ok
+test the_app_header_is_required ... ok
 
-test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
 
 [1m[92m     Running[0m tests/apikeys.rs (target/debug/build/nanobase/ddd8885bb9ed7c87/out/apikeys-ddd8885bb9ed7c87)
 
@@ -313,9 +313,9 @@ test a_key_is_shown_once_and_never_again ... ok
 test a_key_from_an_older_platform_is_moved_into_its_app ... ok
 test a_key_from_an_older_platform_with_no_app_waits ... ok
 test a_key_belongs_to_one_app ... ok
+test a_key_may_be_removed ... ok
 test a_key_may_be_made_and_used ... ok
 test a_key_limited_to_one_app_sees_only_that_app ... ok
-test a_key_may_be_removed ... ok
 test a_key_may_come_in_the_key_header ... ok
 test a_key_may_not_make_keys_for_another_app ... ok
 test a_key_may_not_make_more_keys ... ok
@@ -326,37 +326,37 @@ test a_key_that_cannot_be_moved_is_not_lost ... ok
 test a_key_with_no_scopes_may_do_nothing ... ok
 test a_key_with_the_right_scope_may_do_the_thing ... ok
 test a_revoked_key_stops_working ... ok
-test an_expired_key_stops_working ... ok
 test an_unknown_scope_is_refused ... ok
+test an_expired_key_stops_working ... ok
 test removing_an_app_takes_its_keys_with_it ... ok
-test the_keys_of_an_app_are_not_a_collection_of_the_app ... ok
 test the_owner_may_still_use_a_session_token ... ok
+test the_keys_of_an_app_are_not_a_collection_of_the_app ... ok
 
-test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
 [1m[92m     Running[0m tests/apps.rs (target/debug/build/nanobase/32bfc9323ce920e1/out/apps-32bfc9323ce920e1)
 
 running 26 tests
+test an_app_is_created_with_an_id_and_a_timestamp ... ok
 test an_app_is_found_by_id_and_by_name ... ok
 test a_bad_name_creates_no_app ... ok
 test a_name_can_be_reused_after_the_app_is_deleted ... ok
-test an_app_is_created_with_an_id_and_a_timestamp ... ok
 test an_invalid_document_creates_no_app ... ok
 test an_id_wins_over_a_matching_name ... ok
-test app_names_are_sorted_for_listing ... ok
 test an_apps_data_directory_is_its_own ... ok
-test cloning_cannot_collide_with_an_existing_name ... ok
-test cloning_copies_the_document_as_written ... ok
-test cloning_copies_the_shape_but_not_the_rows ... ok
+test app_names_are_sorted_for_listing ... ok
 test apps_survive_a_save_and_load ... ok
-test deleting_requires_the_id_as_confirmation ... ok
+test cloning_copies_the_document_as_written ... ok
+test cloning_cannot_collide_with_an_existing_name ... ok
+test cloning_copies_the_shape_but_not_the_rows ... ok
 test deleting_an_unknown_app_is_a_404 ... ok
-test names_are_compared_case_insensitively ... ok
+test deleting_requires_the_id_as_confirmation ... ok
 test importing_through_the_store_overlays_secrets ... ok
+test names_are_compared_case_insensitively ... ok
 test renaming_an_unknown_app_is_a_404 ... ok
+test renaming_keeps_the_id ... ok
 test renaming_onto_another_apps_name_is_refused ... ok
 test renaming_to_an_invalid_name_is_refused ... ok
-test renaming_keeps_the_id ... ok
 test renaming_to_the_same_name_is_allowed ... ok
 test replacing_an_app_keeps_its_id_and_creation_time ... ok
 test replacing_with_an_invalid_document_is_refused ... ok
@@ -364,7 +364,7 @@ test replacing_with_someone_elses_name_is_refused ... ok
 test two_apps_cannot_share_a_name ... ok
 test two_apps_get_different_ids ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 [1m[92m     Running[0m tests/config.rs (target/debug/build/nanobase/5e142ef277c8d3af/out/config-5e142ef277c8d3af)
 
@@ -379,32 +379,32 @@ test a_document_with_only_a_name_is_an_app ... ok
 test a_generated_secret_is_a_secret_the_document_admits_to ... ok
 test a_file_that_lies_is_refused_even_when_the_environment_supplies_one ... ok
 test a_secret_from_the_environment_does_not_make_the_file_a_liar ... ok
+test a_provider_without_credentials_is_reported_not_refused ... ok
 test a_not_null_column_must_be_present ... ok
 test a_remote_database_needs_a_url ... ok
-test a_provider_without_credentials_is_reported_not_refused ... ok
+test a_short_secret_is_rejected ... ok
 test a_version_below_the_first_shape_is_refused ... ok
 test a_version_that_is_not_a_number_is_refused ... ok
-test a_short_secret_is_rejected ... ok
 test an_empty_app_is_valid ... ok
-test auth_secret_is_checked_only_when_auth_is_on ... ok
 test an_empty_app_can_be_shaped_by_hand ... ok
-test column_types_accept_what_their_engine_would ... ok
+test auth_secret_is_checked_only_when_auth_is_on ... ok
 test auth_settings_are_read ... ok
+test column_types_accept_what_their_engine_would ... ok
 test config_error_is_a_std_error ... ok
 test autoincrement_outside_a_primary_key_is_rejected ... ok
 test column_types_have_aliases ... ok
-test credentials_from_the_environment_complete_a_provider ... ok
 test data_for_an_undeclared_collection_is_allowed_but_reported ... ok
+test credentials_from_the_environment_complete_a_provider ... ok
 test data_must_fit_the_declared_schema ... ok
-test data_types_are_checked_strictly ... ok
 test issue_paths_are_stable ... ok
+test data_types_are_checked_strictly ... ok
 test every_problem_is_reported_at_once ... ok
 test load_accepts_a_document_whose_secrets_come_from_the_environment ... ok
 test not_json_is_one_issue ... ok
 test meta_app_and_config_are_read ... ok
 test load_reports_problems_from_both_stages ... ok
-test database_providers_map_to_engines ... ok
 test null_is_allowed_where_a_value_would_not_be ... ok
+test database_providers_map_to_engines ... ok
 test parse_collects_structural_problems ... ok
 test provider_variable_names_are_uppercased ... ok
 test redaction_removes_the_mail_credentials ... ok
@@ -412,18 +412,18 @@ test redacting_leaves_the_original_alone ... ok
 test redaction_removes_every_secret ... ok
 test pretty_output_escapes_strings_like_the_compact_one ... ok
 test s3_keys_may_come_from_the_environment ... ok
-test round_trip_survives_the_pretty_printer ... ok
 test s3_storage_needs_a_bucket ... ok
 test schema_columns_keep_their_flags ... ok
 test secrets_only_come_from_the_secret_prefix ... ok
+test round_trip_survives_the_pretty_printer ... ok
 test the_autoincrement_key_may_be_omitted ... ok
 test the_environment_does_not_override_the_file ... ok
-test the_environment_can_supply_the_app_database ... ok
 test the_environment_fills_an_absent_secret ... ok
-test the_document_round_trips ... ok
+test the_environment_can_supply_the_app_database ... ok
 test the_error_envelope_is_the_contracts ... ok
 test the_error_is_displayable ... ok
 test the_mail_key_is_a_secret_too ... ok
+test the_document_round_trips ... ok
 test the_spec_document_is_valid ... ok
 test two_primary_keys_are_rejected ... ok
 
@@ -432,12 +432,12 @@ test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 [1m[92m     Running[0m tests/config_matrix.rs (target/debug/build/nanobase/0c4fc4ab0c35c763/out/config_matrix-0c4fc4ab0c35c763)
 
 running 24 tests
-test a_case_has_a_name ... ok
 test a_clone_is_the_same_app_under_another_name ... ok
-test a_rule_judges_the_row ... ok
+test a_case_has_a_name ... ok
 test a_response_is_always_json ... ok
-test a_row_comes_back_as_it_went_in ... ok
+test a_rule_judges_the_row ... ok
 test an_unknown_key_is_refused ... ok
+test a_row_comes_back_as_it_went_in ... ok
 test every_row_is_a_valid_document ... ok
 test no_rules_means_open ... ok
 test a_document_survives_a_round_trip ... ok
@@ -457,25 +457,25 @@ test validity_is_a_fixed_point ... ok
 test every_seeded_array_is_pairwise_covering ... ok
 test the_matrix_passes ... ok
 
-test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
 
 [1m[92m     Running[0m tests/console.rs (target/debug/build/nanobase/24914dc87eeedc55/out/console-24914dc87eeedc55)
 
 running 24 tests
 test a_204_says_no_content ... ok
-test a_client_over_the_limit_is_told_to_wait ... ok
 test a_closed_policy_allows_nothing ... ok
-test a_preflight_is_answered ... ok
+test a_client_over_the_limit_is_told_to_wait ... ok
 test a_database_can_be_tested ... ok
-test an_allowed_origin_is_allowed ... ok
+test a_preflight_is_answered ... ok
 test a_database_that_does_not_answer_is_reported ... ok
-test a_session_never_carries_the_password_hash ... ok
+test an_allowed_origin_is_allowed ... ok
 test a_search_and_a_page_together ... ok
+test a_session_never_carries_the_password_hash ... ok
+test an_error_carries_the_security_headers_too ... ok
 test an_app_may_open_its_own_api ... ok
 test an_unknown_origin_is_not_allowed ... ok
-test an_error_carries_the_security_headers_too ... ok
-test an_unknown_engine_is_refused_before_anything_is_opened ... ok
 test every_answer_carries_the_security_headers ... ok
+test an_unknown_engine_is_refused_before_anything_is_opened ... ok
 test the_console_answers_nothing_else ... ok
 test the_console_has_an_api_keys_page ... ok
 test the_console_has_its_own_content_policy ... ok
@@ -483,74 +483,74 @@ test the_console_is_served_at_the_root ... ok
 test the_console_marks_the_page_that_is_open ... ok
 test the_console_serves_its_assets ... ok
 test asking_who_you_are_does_not_tell_everyone_the_hash ... ok
-test the_apps_are_paged ... ok
 test the_limit_is_per_client ... ok
 test the_apps_are_searched_by_name ... ok
+test the_apps_are_paged ... ok
 
 test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 [1m[92m     Running[0m tests/crypto.rs (target/debug/build/nanobase/f701861ed34b4e4a/out/crypto-f701861ed34b4e4a)
 
 running 23 tests
+test aes_256_gcm_refuses_a_changed_ciphertext ... ok
 test aes_256_gcm_matches_the_spec_test_case ... ok
 test aes_256_gcm_refuses_the_wrong_label ... ok
-test aes_256_gcm_refuses_a_changed_ciphertext ... ok
 test aes_256_gcm_round_trips ... ok
 test base64url_decode_accepts_padding_and_rejects_junk ... ok
 test base64url_known_values ... ok
 test base64url_round_trips_random_bytes ... ok
-test argon2id_matches_the_reference_vector ... ok
-test ct_eq_compares_contents_and_lengths ... ok
 test base64url_uses_the_url_safe_alphabet ... ok
+test ct_eq_compares_contents_and_lengths ... ok
 test hmac_hashes_a_key_longer_than_its_block ... ok
 test hmac_parts_matches_the_single_slice_form ... ok
 test hmac_rfc_4231_vectors ... ok
 test pbkdf2_produces_the_requested_length_across_blocks ... ok
+test argon2id_matches_the_reference_vector ... ok
 test random_bytes_do_not_repeat ... ok
 test random_bytes_returns_the_requested_length ... ok
 test random_ids_are_unique_and_shaped ... ok
-test sha256_fips_180_4_vectors ... ok
-test sha256_streaming_matches_one_shot_at_every_boundary ... ok
-test sha256_takes_many_small_updates ... ok
-test argon2id_depends_on_the_password_and_the_salt ... ok
 test argon2id_cost_changes_the_hash ... ok
+test sha256_fips_180_4_vectors ... ok
+test sha256_takes_many_small_updates ... ok
 test pbkdf2_rfc_7914_vectors ... ok
+test sha256_streaming_matches_one_shot_at_every_boundary ... ok
+test argon2id_depends_on_the_password_and_the_salt ... ok
 
-test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 [1m[92m     Running[0m tests/db.rs (target/debug/build/nanobase/07d83afb6da4cad3/out/db-07d83afb6da4cad3)
 
 running 6 tests
-test a_request_survives_the_wire ... ok
-test an_engine_that_is_not_there_is_an_error_not_a_panic ... ok
 test the_memory_engine_behaves ... ok
-test the_http_engine_behaves ... ok
+test an_engine_that_is_not_there_is_an_error_not_a_panic ... ok
+test a_request_survives_the_wire ... ok
 test the_tcp_engine_behaves ... ok
 test the_sqlite_engine_behaves ... ok
+test the_http_engine_behaves ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 [1m[92m     Running[0m tests/db_wire.rs (target/debug/build/nanobase/2c0b46bc8e1e1b21/out/db_wire-2c0b46bc8e1e1b21)
 
 running 10 tests
-test a_request_without_the_token_is_refused ... ok
-test no_token_does_not_either ... ok
 test the_header_line_is_read_as_a_header ... ok
 test a_request_after_the_header_still_works ... ok
+test a_request_without_the_token_is_refused ... ok
+test no_token_does_not_either ... ok
+test the_token_may_be_sent_the_other_way_round ... ok
 test the_right_token_gets_in ... ok
 test the_rows_go_through_the_guarded_socket ... ok
-test the_http_database_wants_a_token_too ... ok
 test the_wrong_token_does_not ... ok
-test the_token_may_be_sent_the_other_way_round ... ok
 test the_wrong_token_is_refused ... ok
+test the_http_database_wants_a_token_too ... ok
 
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 [1m[92m     Running[0m tests/engines.rs (target/debug/build/nanobase/2b55434c8d2097fa/out/engines-2b55434c8d2097fa)
 
 running 10 tests
-test a_clone_that_shares_the_database_says_so ... ok
 test a_connection_test_asks_the_database ... ok
+test a_clone_that_shares_the_database_says_so ... ok
 test a_clone_of_an_app_in_a_serverless_database_has_no_database_of_its_own ... ok
 test a_clone_whose_copy_fails_leaves_nothing_behind ... ok
 test a_database_that_cannot_be_reached_fails_the_test ... ok
@@ -566,41 +566,41 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 17 tests
 test a_golden_app_clones ... ok
-test a_collection_with_no_rows_is_an_empty_list ... ok
 test a_limit_above_the_cap_is_refused ... ok
+test a_collection_with_no_rows_is_an_empty_list ... ok
 test a_number_is_not_a_string ... ok
-test a_list_is_the_envelope ... ok
-test a_unique_column_holds ... ok
 test an_unknown_key_is_an_error_at_every_level ... ok
 test an_unknown_route_is_a_404 ... ok
+test a_list_is_the_envelope ... ok
+test a_unique_column_holds ... ok
 test the_golden_cases_are_judged_as_written ... ok
-test the_columns_are_kept_when_a_row_is_written ... ok
-test a_golden_app_is_created ... ok
 test the_golden_set_is_not_all_the_same ... ok
 test the_health_check_is_open ... ok
-test the_golden_cases_survive_a_round_trip ... ok
-test the_platform_keeps_the_document_it_was_given ... ok
+test the_columns_are_kept_when_a_row_is_written ... ok
 test the_platform_works_without_an_app ... ok
+test a_golden_app_is_created ... ok
+test the_platform_keeps_the_document_it_was_given ... ok
 test the_rows_a_document_carries_are_written ... ok
+test the_golden_cases_survive_a_round_trip ... ok
 
 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 [1m[92m     Running[0m tests/jwt.rs (target/debug/build/nanobase/c706bba5822d0ede/out/jwt-c706bba5822d0ede)
 
 running 13 tests
-test a_tampered_payload_is_refused ... ok
-test a_longer_key_still_verifies ... ok
 test a_token_has_three_base64url_parts ... ok
+test a_tampered_payload_is_refused ... ok
 test a_token_from_another_issuer_is_refused ... ok
+test a_longer_key_still_verifies ... ok
 test a_token_round_trips ... ok
-test alg_none_is_refused ... ok
 test a_token_with_a_different_algorithm_is_refused ... ok
-test claims_carry_issued_and_expiry ... ok
 test a_wrong_secret_is_refused ... ok
-test the_claims_are_readable_but_not_writable ... ok
+test alg_none_is_refused ... ok
 test an_expired_token_is_refused ... ok
+test claims_carry_issued_and_expiry ... ok
 test malformed_tokens_are_refused ... ok
 test the_header_names_the_algorithm_and_type ... ok
+test the_claims_are_readable_but_not_writable ... ok
 
 test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -609,34 +609,34 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 running 14 tests
 test a_preview_that_is_not_there_finds_nothing ... ok
 test an_app_with_no_keys_has_no_version ... ok
-test a_key_is_found_when_another_key_has_the_same_preview ... ok
-test a_change_that_changes_nothing_does_not_move_the_version ... ok
 test a_wrong_secret_with_a_known_preview_is_refused ... ok
+test a_change_that_changes_nothing_does_not_move_the_version ... ok
+test a_key_is_found_when_another_key_has_the_same_preview ... ok
 test changing_a_key_moves_the_key_version ... ok
 test changing_a_key_does_not_move_the_directory_version ... ok
-test removing_a_key_moves_the_directory_version ... ok
-test revoking_a_key_moves_the_key_version ... ok
-test two_keys_may_share_a_preview ... ok
-test cutting_a_key_scopes_moves_the_key_version ... ok
 test making_a_key_moves_the_directory_version ... ok
+test cutting_a_key_scopes_moves_the_key_version ... ok
+test two_keys_may_share_a_preview ... ok
 test using_a_key_does_not_move_the_version ... ok
 test the_version_is_in_the_answer_about_a_key ... ok
+test removing_a_key_moves_the_directory_version ... ok
+test revoking_a_key_moves_the_key_version ... ok
 
 test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 [1m[92m     Running[0m tests/platform.rs (target/debug/build/nanobase/52fec73c5bdba12f/out/platform-52fec73c5bdba12f)
 
 running 32 tests
-test a_bad_email_or_password_creates_nothing ... ok
-test a_half_written_platform_file_is_an_error ... ok
 test a_corrupt_platform_file_is_an_error_not_a_silent_reset ... ok
+test a_half_written_platform_file_is_an_error ... ok
+test a_bad_email_or_password_creates_nothing ... ok
 test a_missing_platform_file_is_an_empty_platform ... ok
 test a_hash_round_trips_through_the_platform_file ... ok
-test a_platform_with_no_users_needs_setup ... ok
-test a_password_hash_verifies_its_own_password ... ok
 test a_pbkdf2_hash_still_verifies ... ok
-test an_empty_platform_refuses_every_login ... ok
+test a_password_hash_verifies_its_own_password ... ok
+test a_platform_with_no_users_needs_setup ... ok
 test a_session_token_round_trips ... ok
+test an_empty_platform_refuses_every_login ... ok
 test email_is_checked_for_shape ... ok
 test email_is_normalised ... ok
 test email_length_is_bounded ... ok
@@ -648,9 +648,9 @@ test login_is_case_insensitive_in_the_email ... ok
 test login_with_a_wrong_password_fails ... ok
 test password_length_is_enforced ... ok
 test login_with_the_right_credentials_works ... ok
+test login_with_an_unknown_email_fails_the_same_way ... ok
 test the_memory_store_round_trips ... ok
 test the_owner_gets_an_id_and_a_timestamp ... ok
-test login_with_an_unknown_email_fails_the_same_way ... ok
 test the_signing_key_is_not_reused_across_platforms ... ok
 test the_hash_records_its_iteration_count ... ok
 test the_store_creates_its_directory ... ok
@@ -660,7 +660,7 @@ test there_is_exactly_one_owner ... ok
 test two_hashes_of_the_same_password_differ ... ok
 test a_new_password_is_hashed_with_argon2id ... ok
 
-test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
 
 [1m[92m     Running[0m tests/providers.rs (target/debug/build/nanobase/1a15642601d3b5a2/out/providers-1a15642601d3b5a2)
 
@@ -668,11 +668,11 @@ running 9 tests
 test a_clone_may_be_given_its_own_cloud ... ok
 test a_cloud_that_disagrees_with_the_engine_is_refused ... ok
 test a_cloud_that_is_not_a_cloud_is_refused ... ok
-test a_document_may_name_the_cloud ... ok
 test a_console_url_may_name_the_cloud ... ok
+test a_document_may_name_the_cloud ... ok
 test the_cloud_says_which_engine_it_is ... ok
-test the_named_cloud_is_the_one_that_is_used ... ok
 test the_names_people_use_are_accepted ... ok
+test the_named_cloud_is_the_one_that_is_used ... ok
 test the_cloud_survives_an_export ... ok
 
 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -680,15 +680,15 @@ test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 [1m[92m     Running[0m tests/redaction.rs (target/debug/build/nanobase/ba27667fbd8937d6/out/redaction-ba27667fbd8937d6)
 
 running 7 tests
-test one_app_does_not_carry_the_secrets ... ok
 test a_save_that_does_not_touch_a_secret_keeps_it ... ok
-test the_answer_says_which_fields_hold_a_secret ... ok
+test one_app_does_not_carry_the_secrets ... ok
 test a_program_may_not_ask_for_the_secrets ... ok
+test the_answer_says_which_fields_hold_a_secret ... ok
 test the_app_list_does_not_carry_the_secrets ... ok
 test the_export_of_an_app_is_redacted ... ok
 test the_owner_may_ask_for_the_secrets ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 [1m[92m     Running[0m tests/rows.rs (target/debug/build/nanobase/e4b2138dd67f7477/out/rows-e4b2138dd67f7477)
 
@@ -702,17 +702,17 @@ test a_row_is_changed_and_taken_out ... ok
 test the_collections_are_listed ... ok
 test the_service_reaches_the_same_rows ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 [1m[92m     Running[0m tests/s3.rs (target/debug/build/nanobase/aaafa167c8fdef85/out/s3-aaafa167c8fdef85)
 
 running 16 tests
 test a_key_that_is_nowhere_says_where_to_look ... ok
-test a_key_is_deleted_by_its_own_url ... ok
 test a_key_is_escaped_on_the_way_out ... ok
+test a_key_is_deleted_by_its_own_url ... ok
 test a_listing_is_read_out_of_the_xml ... ok
-test a_missing_object_is_not_there ... ok
 test a_presigned_download_is_a_get ... ok
+test a_missing_object_is_not_there ... ok
 test a_presigned_upload_is_a_url_with_the_signature_in_it ... ok
 test a_local_configuration_makes_the_same_service_over_the_disk ... ok
 test a_refusal_is_refused ... ok
@@ -720,9 +720,9 @@ test an_endpoint_without_the_path_style_puts_the_bucket_in_the_host ... ok
 test an_object_is_asked_for_by_its_head ... ok
 test deleting_a_key_that_is_not_there_is_not_a_failure ... ok
 test the_configuration_makes_a_service_that_signs_its_requests ... ok
-test the_request_carries_the_signature_and_the_hash ... ok
 test the_region_defaults_when_the_configuration_does_not_name_one ... ok
 test without_an_endpoint_the_bucket_is_the_host ... ok
+test the_request_carries_the_signature_and_the_hash ... ok
 
 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -736,13 +736,13 @@ test a_field_the_platform_keeps_is_refused ... ok
 test a_field_rule_object_has_read_and_write_and_nothing_else ... ok
 test a_default_has_to_fit_its_column ... ok
 test every_keyword_is_one_the_validator_knows ... ok
-test every_document_in_the_specification_validates ... ok
-test a_rule_has_exactly_the_seven_keys ... ok
-test the_fields_block_must_not_be_empty ... ok
-test the_reserved_names_are_refused_in_the_document ... ok
 test a_check_may_use_the_twelve_operators_and_no_others ... ok
-test the_schema_is_well_formed ... ok
+test every_document_in_the_specification_validates ... ok
+test the_fields_block_must_not_be_empty ... ok
+test a_rule_has_exactly_the_seven_keys ... ok
 test the_runtime_agrees_with_the_schema_about_unknown_keys ... ok
+test the_reserved_names_are_refused_in_the_document ... ok
+test the_schema_is_well_formed ... ok
 test the_specifications_fields_example_validates ... ok
 test the_field_role_words_are_the_five ... ok
 test the_platform_and_the_schema_agree ... ok
@@ -771,9 +771,9 @@ running 8 tests
 test an_instant_is_written_two_ways ... ok
 test a_header_that_appears_twice_has_its_values_joined ... ok
 test a_value_that_spans_two_lines_is_joined_with_a_comma ... ok
-test a_presigned_url_carries_the_signature_in_its_query ... ok
 test the_headers_are_trimmed_and_sorted ... ok
 test the_length_of_the_body_is_not_signed ... ok
+test a_presigned_url_carries_the_signature_in_its_query ... ok
 test the_query_is_encoded_and_sorted ... ok
 test every_case_signs_as_amazon_expects ... ok
 
@@ -783,21 +783,21 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 14 tests
 test a_file_that_is_not_a_database_is_reported_not_panicked ... ok
-test a_corrupt_json_file_is_reported_and_left_in_place ... ok
 test a_fresh_store_creates_a_sqlite_file_in_a_new_directory ... ok
+test a_corrupt_json_file_is_reported_and_left_in_place ... ok
 test a_document_round_trips_byte_for_byte ... ok
 test a_change_is_visible_after_reload ... ok
 test a_json_file_never_overwrites_a_database_in_use ... ok
 test a_json_platform_is_imported_once_and_the_file_retired ... ok
-test a_second_store_on_the_same_file_sees_the_saved_state ... ok
-test a_saved_platform_loads_back_identically ... ok
-test the_root_is_the_database_s_directory ... ok
-test apps_are_listed_by_name_regardless_of_creation_order ... ok
 test a_token_issued_before_saving_still_verifies_after_loading ... ok
+test a_second_store_on_the_same_file_sees_the_saved_state ... ok
+test the_root_is_the_database_s_directory ... ok
+test a_saved_platform_loads_back_identically ... ok
+test apps_are_listed_by_name_regardless_of_creation_order ... ok
 test without_a_json_file_nothing_is_migrated ... ok
 test saving_twice_does_not_duplicate_anything ... ok
 
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
 [1m[92m     Running[0m tests/templates.rs (target/debug/build/nanobase/1ec39662f1cdc789/out/templates-1ec39662f1cdc789)
 
@@ -805,8 +805,8 @@ running 12 tests
 test a_template_is_an_object ... ok
 test a_template_holds_no_secret_values ... ok
 test a_template_that_holds_secrets_says_so ... ok
-test every_template_has_an_addressable_name ... ok
 test every_template_is_a_valid_document ... ok
+test every_template_has_an_addressable_name ... ok
 test every_template_says_what_it_is_for ... ok
 test the_gallery_is_not_empty ... ok
 test the_gallery_is_written_down ... ok
@@ -820,49 +820,49 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 tests: 0
 == the serverless edition
 [1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
-[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.30s
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.47s
 [1m[92m     Running[0m unittests src/lib.rs (target/debug/build/nanobase/ecc11f97004ace0c/out/nanobase-ecc11f97004ace0c)
 
 running 68 tests
 test acl::tests::a_bad_policy_is_reported_rather_than_ignored ... ok
+test acl::tests::a_deny_beats_an_allow ... ok
 test acl::tests::a_check_looks_at_the_row ... ok
 test acl::tests::a_list_is_filtered_row_by_row ... ok
-test acl::tests::a_deny_beats_an_allow ... ok
-test acl::tests::a_rule_grants_one_role ... ok
 test acl::tests::a_wildcard_grants_every_role ... ok
+test acl::tests::a_rule_grants_one_role ... ok
 test acl::tests::an_app_with_no_rules_lets_everybody_in ... ok
 test acl::tests::the_owner_is_above_the_rules ... ok
 test apikey::tests::a_key_expires_on_its_own ... ok
 test apikey::tests::a_key_is_shaped_like_a_key ... ok
+test apikey::tests::a_key_survives_the_round_trip ... ok
 test apikey::tests::a_key_never_stores_itself ... ok
 test apikey::tests::a_key_with_no_scopes_may_do_nothing ... ok
 test apikey::tests::a_key_without_an_expiry_never_expires ... ok
-test apikey::tests::a_key_survives_the_round_trip ... ok
 test apikey::tests::a_key_verifies_only_itself ... ok
-test apikey::tests::a_revoked_key_may_do_nothing ... ok
 test apikey::tests::an_admin_key_may_do_everything ... ok
+test apikey::tests::a_revoked_key_may_do_nothing ... ok
 test apikey::tests::an_unknown_scope_is_caught ... ok
 test apikey::tests::scopes_are_exact ... ok
-test cli::tests::a_catalog_token_goes_where_the_provider_expects_it ... ok
 test apikey::tests::the_preview_shows_only_the_beginning ... ok
+test cli::tests::a_catalog_token_goes_where_the_provider_expects_it ... ok
 test cli::tests::a_named_cloud_says_where_the_token_goes ... ok
-test clone::tests::a_clone_may_be_given_a_database ... ok
 test clone::tests::a_clone_of_a_serverless_app_has_no_database_yet ... ok
+test clone::tests::a_clone_may_be_given_a_database ... ok
 test clone::tests::a_clone_that_shares_keeps_the_database_exactly ... ok
-test clone::tests::a_clone_without_rows_gets_its_own_database ... ok
 test clone::tests::a_shared_clone_cannot_also_have_its_own ... ok
 test clone::tests::an_embedded_source_copies_its_rows_into_its_own_file ... ok
+test clone::tests::a_clone_without_rows_gets_its_own_database ... ok
 test clone::tests::copying_the_rows_into_the_source_is_refused ... ok
 test clone::tests::copying_the_rows_needs_a_destination ... ok
 test clone::tests::the_names_on_the_wire_round_trip ... ok
 test crypto::tests::hmac_known_answer ... ok
+test crypto::tests::scrypt_matches_rfc ... ok
 test crypto::tests::scrypt_speed ... ignored
 test crypto::tests::sha256_known_answers ... ok
 test crypto::tests::sha256_streams_identically ... ok
-test crypto::tests::scrypt_matches_rfc ... ok
 test db::factory::tests::a_provider_url_needs_a_client_that_can_do_tls ... ok
-test db::factory::tests::a_token_goes_where_the_provider_expects_it ... ok
 test db::factory::tests::a_token_is_written_the_way_a_url_wants_it ... ok
+test db::factory::tests::a_token_goes_where_the_provider_expects_it ... ok
 test db::factory::tests::a_url_that_already_has_credentials_keeps_them ... ok
 test db::factory::tests::memory_needs_no_url ... ok
 test db::provider::tests::a_mysql_table_has_an_indexable_identifier ... ok
@@ -871,29 +871,29 @@ test db::provider::tests::a_provider_url_is_one_this_adapter_speaks ... ok
 test db::provider::tests::a_url_says_which_provider_it_is ... ok
 test db::provider::tests::a_row_goes_in_as_a_json_document ... ok
 test db::provider::tests::the_collections_are_the_tables_the_database_has ... ok
+test db::provider::tests::rows_come_back_as_documents ... ok
 test keys::tests::a_key_survives_the_round_trip_through_a_row ... ok
 test keys::tests::the_public_row_has_no_hash ... ok
-test db::provider::tests::rows_come_back_as_documents ... ok
 test service::tests::a_change_is_stored ... ok
 test service::tests::a_created_event_fires_after_the_change ... ok
 test service::tests::a_custom_method_can_be_called ... ok
 test service::tests::a_hook_for_every_method_fires_for_every_method ... ok
 test service::tests::hooks_run_around_the_call ... ok
 test service::tests::no_event_fires_when_the_change_fails ... ok
-test service::tests::updated_patched_and_removed_each_have_their_own_event ... ok
 test wire::tests::a_bare_request_is_one_line ... ok
-test wire::tests::a_json_line_is_not_mistaken_for_a_header ... ok
 test wire::tests::a_frame_round_trips ... ok
+test wire::tests::a_json_line_is_not_mistaken_for_a_header ... ok
 test wire::tests::a_token_comes_in_a_header_line ... ok
+test service::tests::updated_patched_and_removed_each_have_their_own_event ... ok
 test wire::tests::a_token_is_accepted_only_when_it_matches ... ok
-test wire::tests::other_headers_are_read_and_ignored ... ok
 test wire::tests::a_value_without_a_scheme_is_the_token ... ok
+test wire::tests::other_headers_are_read_and_ignored ... ok
 test wire::tests::the_end_of_the_connection_is_the_end_of_the_frames ... ok
 test wire::tests::the_scheme_is_matched_without_care ... ok
 test crypto::tests::scrypt_matches_node ... ok
 test crypto::tests::pbkdf2_known_answer ... ok
 
-test result: ok. 67 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 67 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.61s
 
 [1m[92m     Running[0m unittests src/bin/serverless.rs (target/debug/build/nanobase/0773caac028538a5/out/nanobase_serverless-0773caac028538a5)
 
@@ -934,47 +934,47 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 [1m[92m     Running[0m tests/config.rs (target/debug/build/nanobase/eafb7eb99794df17/out/config-eafb7eb99794df17)
 
 running 57 tests
-test a_document_may_say_which_shape_it_is ... ok
 test a_document_that_admits_its_secret_is_accepted ... ok
-test a_document_from_a_newer_platform_is_refused ... ok
+test a_document_may_say_which_shape_it_is ... ok
 test a_document_that_carries_a_secret_and_denies_it_is_refused ... ok
+test a_document_from_a_newer_platform_is_refused ... ok
 test a_document_that_does_not_say_it_carries_no_secrets ... ok
 test a_document_that_is_not_an_object_is_rejected ... ok
 test a_document_with_only_a_name_is_an_app ... ok
 test a_file_that_lies_is_refused_even_when_the_environment_supplies_one ... ok
 test a_generated_secret_is_a_secret_the_document_admits_to ... ok
 test a_secret_from_the_environment_does_not_make_the_file_a_liar ... ok
-test a_remote_database_needs_a_url ... ok
 test a_provider_without_credentials_is_reported_not_refused ... ok
 test a_not_null_column_must_be_present ... ok
+test a_remote_database_needs_a_url ... ok
+test a_short_secret_is_rejected ... ok
 test a_version_below_the_first_shape_is_refused ... ok
 test a_version_that_is_not_a_number_is_refused ... ok
-test a_short_secret_is_rejected ... ok
-test an_empty_app_can_be_shaped_by_hand ... ok
 test an_empty_app_is_valid ... ok
-test auth_settings_are_read ... ok
+test an_empty_app_can_be_shaped_by_hand ... ok
 test auth_secret_is_checked_only_when_auth_is_on ... ok
+test auth_settings_are_read ... ok
 test column_types_accept_what_their_engine_would ... ok
-test autoincrement_outside_a_primary_key_is_rejected ... ok
 test config_error_is_a_std_error ... ok
+test autoincrement_outside_a_primary_key_is_rejected ... ok
 test column_types_have_aliases ... ok
-test data_for_an_undeclared_collection_is_allowed_but_reported ... ok
 test credentials_from_the_environment_complete_a_provider ... ok
-test data_must_fit_the_declared_schema ... ok
-test issue_paths_are_stable ... ok
+test data_for_an_undeclared_collection_is_allowed_but_reported ... ok
 test data_types_are_checked_strictly ... ok
-test every_problem_is_reported_at_once ... ok
-test load_reports_problems_from_both_stages ... ok
-test load_accepts_a_document_whose_secrets_come_from_the_environment ... ok
-test not_json_is_one_issue ... ok
-test meta_app_and_config_are_read ... ok
-test null_is_allowed_where_a_value_would_not_be ... ok
+test data_must_fit_the_declared_schema ... ok
 test database_providers_map_to_engines ... ok
+test issue_paths_are_stable ... ok
+test every_problem_is_reported_at_once ... ok
+test load_accepts_a_document_whose_secrets_come_from_the_environment ... ok
+test load_reports_problems_from_both_stages ... ok
+test meta_app_and_config_are_read ... ok
+test not_json_is_one_issue ... ok
 test parse_collects_structural_problems ... ok
+test null_is_allowed_where_a_value_would_not_be ... ok
+test pretty_output_escapes_strings_like_the_compact_one ... ok
 test provider_variable_names_are_uppercased ... ok
 test redaction_removes_the_mail_credentials ... ok
 test redacting_leaves_the_original_alone ... ok
-test pretty_output_escapes_strings_like_the_compact_one ... ok
 test redaction_removes_every_secret ... ok
 test round_trip_survives_the_pretty_printer ... ok
 test s3_keys_may_come_from_the_environment ... ok
@@ -983,9 +983,9 @@ test schema_columns_keep_their_flags ... ok
 test secrets_only_come_from_the_secret_prefix ... ok
 test the_autoincrement_key_may_be_omitted ... ok
 test the_environment_does_not_override_the_file ... ok
-test the_document_round_trips ... ok
-test the_environment_fills_an_absent_secret ... ok
 test the_environment_can_supply_the_app_database ... ok
+test the_environment_fills_an_absent_secret ... ok
+test the_document_round_trips ... ok
 test the_error_envelope_is_the_contracts ... ok
 test the_error_is_displayable ... ok
 test the_mail_key_is_a_secret_too ... ok
@@ -1026,14 +1026,14 @@ test argon2id_matches_the_reference_vector ... ok
 test random_bytes_do_not_repeat ... ok
 test random_bytes_returns_the_requested_length ... ok
 test random_ids_are_unique_and_shaped ... ok
-test sha256_fips_180_4_vectors ... ok
 test argon2id_cost_changes_the_hash ... ok
-test pbkdf2_rfc_7914_vectors ... ok
+test sha256_fips_180_4_vectors ... ok
 test sha256_takes_many_small_updates ... ok
 test sha256_streaming_matches_one_shot_at_every_boundary ... ok
 test argon2id_depends_on_the_password_and_the_salt ... ok
+test pbkdf2_rfc_7914_vectors ... ok
 
-test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
 [1m[92m     Running[0m tests/db.rs (target/debug/build/nanobase/9a49e7d1882acf72/out/db-9a49e7d1882acf72)
 
@@ -1050,13 +1050,13 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 [1m[92m     Running[0m tests/engines.rs (target/debug/build/nanobase/9d22f45f3b73b2c7/out/engines-9d22f45f3b73b2c7)
 
 running 9 tests
-test a_connection_test_asks_the_database ... ok
-test a_clone_that_shares_the_database_says_so ... ok
 test a_clone_of_an_app_in_a_serverless_database_has_no_database_of_its_own ... ok
-test a_clone_whose_copy_fails_leaves_nothing_behind ... ok
-test a_database_that_cannot_be_reached_fails_the_test ... ok
-test copying_the_rows_of_a_serverless_app_needs_a_destination ... ok
+test a_clone_that_shares_the_database_says_so ... ok
+test a_connection_test_asks_the_database ... ok
 test a_serverless_engine_stores_the_row_as_a_document ... ok
+test a_database_that_cannot_be_reached_fails_the_test ... ok
+test a_clone_whose_copy_fails_leaves_nothing_behind ... ok
+test copying_the_rows_of_a_serverless_app_needs_a_destination ... ok
 test the_memory_engine_and_the_postgres_engine_agree ... ok
 test the_platform_catalog_lives_in_a_serverless_postgres ... ok
 
@@ -1071,15 +1071,15 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 [1m[92m     Running[0m tests/jwt.rs (target/debug/build/nanobase/6f23545855f36eba/out/jwt-6f23545855f36eba)
 
 running 13 tests
-test a_token_has_three_base64url_parts ... ok
 test a_tampered_payload_is_refused ... ok
 test a_token_from_another_issuer_is_refused ... ok
 test a_longer_key_still_verifies ... ok
+test a_token_has_three_base64url_parts ... ok
 test a_token_round_trips ... ok
-test a_wrong_secret_is_refused ... ok
 test a_token_with_a_different_algorithm_is_refused ... ok
-test claims_carry_issued_and_expiry ... ok
+test a_wrong_secret_is_refused ... ok
 test alg_none_is_refused ... ok
+test claims_carry_issued_and_expiry ... ok
 test malformed_tokens_are_refused ... ok
 test the_header_names_the_algorithm_and_type ... ok
 test the_claims_are_readable_but_not_writable ... ok
@@ -1103,14 +1103,14 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 9 tests
 test a_clone_may_be_given_its_own_cloud ... ok
-test a_cloud_that_disagrees_with_the_engine_is_refused ... ok
 test a_cloud_that_is_not_a_cloud_is_refused ... ok
+test a_cloud_that_disagrees_with_the_engine_is_refused ... ok
 test a_console_url_may_name_the_cloud ... ok
 test a_document_may_name_the_cloud ... ok
 test the_cloud_says_which_engine_it_is ... ok
 test the_named_cloud_is_the_one_that_is_used ... ok
-test the_names_people_use_are_accepted ... ok
 test the_cloud_survives_an_export ... ok
+test the_names_people_use_are_accepted ... ok
 
 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -1129,22 +1129,22 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 [1m[92m     Running[0m tests/s3.rs (target/debug/build/nanobase/a7af6566a1b8fa79/out/s3-a7af6566a1b8fa79)
 
 running 16 tests
-test a_key_that_is_nowhere_says_where_to_look ... ok
-test a_key_is_deleted_by_its_own_url ... ok
 test a_key_is_escaped_on_the_way_out ... ok
+test a_key_is_deleted_by_its_own_url ... ok
+test a_key_that_is_nowhere_says_where_to_look ... ok
 test a_listing_is_read_out_of_the_xml ... ok
 test a_missing_object_is_not_there ... ok
 test a_local_configuration_makes_the_same_service_over_the_disk ... ok
-test a_presigned_upload_is_a_url_with_the_signature_in_it ... ok
 test a_presigned_download_is_a_get ... ok
+test a_presigned_upload_is_a_url_with_the_signature_in_it ... ok
 test a_refusal_is_refused ... ok
 test an_endpoint_without_the_path_style_puts_the_bucket_in_the_host ... ok
 test an_object_is_asked_for_by_its_head ... ok
 test deleting_a_key_that_is_not_there_is_not_a_failure ... ok
-test the_configuration_makes_a_service_that_signs_its_requests ... ok
-test the_request_carries_the_signature_and_the_hash ... ok
-test without_an_endpoint_the_bucket_is_the_host ... ok
 test the_region_defaults_when_the_configuration_does_not_name_one ... ok
+test the_request_carries_the_signature_and_the_hash ... ok
+test the_configuration_makes_a_service_that_signs_its_requests ... ok
+test without_an_endpoint_the_bucket_is_the_host ... ok
 
 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -1154,17 +1154,17 @@ running 17 tests
 test a_check_may_name_any_field ... ok
 test a_field_rule_may_be_a_check ... ok
 test a_field_rule_object_that_says_nothing_is_refused ... ok
-test a_field_the_platform_keeps_is_refused ... ok
 test a_field_rule_object_has_read_and_write_and_nothing_else ... ok
 test a_default_has_to_fit_its_column ... ok
+test a_field_the_platform_keeps_is_refused ... ok
 test every_keyword_is_one_the_validator_knows ... ok
 test every_document_in_the_specification_validates ... ok
+test a_check_may_use_the_twelve_operators_and_no_others ... ok
 test the_fields_block_must_not_be_empty ... ok
 test a_rule_has_exactly_the_seven_keys ... ok
-test a_check_may_use_the_twelve_operators_and_no_others ... ok
 test the_reserved_names_are_refused_in_the_document ... ok
-test the_runtime_agrees_with_the_schema_about_unknown_keys ... ok
 test the_schema_is_well_formed ... ok
+test the_runtime_agrees_with_the_schema_about_unknown_keys ... ok
 test the_specifications_fields_example_validates ... ok
 test the_field_role_words_are_the_five ... ok
 test the_platform_and_the_schema_agree ... ok
@@ -1181,10 +1181,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 5 tests
 test an_empty_database_holds_an_empty_platform ... ok
-test the_state_is_one_row ... ok
 test a_platform_survives_a_round_trip ... ok
-test saving_twice_does_not_duplicate_anything ... ok
 test an_app_survives_a_round_trip ... ok
+test saving_twice_does_not_duplicate_anything ... ok
+test the_state_is_one_row ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
@@ -1195,9 +1195,9 @@ test a_header_that_appears_twice_has_its_values_joined ... ok
 test an_instant_is_written_two_ways ... ok
 test a_value_that_spans_two_lines_is_joined_with_a_comma ... ok
 test a_presigned_url_carries_the_signature_in_its_query ... ok
-test the_headers_are_trimmed_and_sorted ... ok
 test the_length_of_the_body_is_not_signed ... ok
 test the_query_is_encoded_and_sorted ... ok
+test the_headers_are_trimmed_and_sorted ... ok
 test every_case_signs_as_amazon_expects ... ok
 
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
