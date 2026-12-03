@@ -68,7 +68,7 @@
             "local",
             "remote"
           ],
-          "description": "local \u2014 this machine holds it. remote \u2014 the rows are in a hosted service."
+          "description": "local — this machine holds it. remote — the rows are in a hosted service."
         },
         "description": {
           "type": "string",
@@ -120,7 +120,46 @@
           "type": "object",
           "description": "The outside identity providers, by name: google, github, apple, discord, microsoft, and the rest the authentication engine knows.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+            "enum": [
+              "apple",
+              "atlassian",
+              "cloudflare",
+              "cognito",
+              "discord",
+              "dropbox",
+              "facebook",
+              "figma",
+              "github",
+              "gitlab",
+              "google",
+              "huggingface",
+              "kakao",
+              "kick",
+              "line",
+              "linear",
+              "linkedin",
+              "microsoft",
+              "naver",
+              "notion",
+              "paybin",
+              "paypal",
+              "polar",
+              "railway",
+              "reddit",
+              "roblox",
+              "salesforce",
+              "slack",
+              "spotify",
+              "tiktok",
+              "twitch",
+              "twitter",
+              "vercel",
+              "vk",
+              "wechat",
+              "zoom"
+            ],
+            "description": "The identity providers the authentication engine knows. A name it does not know is a provider that is enabled and never signs anybody in."
           },
           "additionalProperties": {
             "$ref": "#/$defs/provider"
@@ -205,7 +244,57 @@
           "type": "string",
           "description": "The credential, when it is not in the URL. A secret."
         }
-      }
+      },
+      "description": "Where the rows are. A field the engine does not have is refused: a credential for a local file is a credential nobody asked for.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "memory"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "url"
+                  ]
+                },
+                {
+                  "required": [
+                    "token"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sqlite"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "token"
+              ]
+            }
+          }
+        }
+      ]
     },
     "storage": {
       "type": "object",
@@ -258,14 +347,76 @@
             }
           }
         }
-      }
+      },
+      "description": "Where the files go. The provider's own fields live under their own block, and a block that is not the selected provider's is refused.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "local"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "s3"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "s3"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "local"
+              ]
+            }
+          }
+        }
+      ]
     },
     "email": {
       "type": "object",
+      "description": "The mail service. The provider decides which fields the block has: a field of another provider is refused, because a Twilio account number in a Resend configuration is a credential nobody can use.",
+      "required": [
+        "provider"
+      ],
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "provider": {
+          "enum": [
+            "smtp",
+            "resend",
+            "postmark",
+            "sendgrid",
+            "mailgun",
+            "ses",
+            "brevo"
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "replyTo": {
+          "type": "string"
         },
         "host": {
           "type": "string"
@@ -274,9 +425,6 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535
-        },
-        "from": {
-          "type": "string"
         },
         "user": {
           "type": "string"
@@ -291,8 +439,507 @@
         },
         "secure": {
           "type": "boolean"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "smtp"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "apiKey"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from",
+                    "host"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "resend"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "postmark"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "sendgrid"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "brevo"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "mailgun"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "region"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from",
+                    "domain"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "ses"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "user"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "secure"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                }
+              ]
+            },
+            "allOf": [
+              {
+                "if": {
+                  "not": {
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "then": {
+                  "required": [
+                    "from",
+                    "region"
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
     },
     "acl": {
       "type": "object",

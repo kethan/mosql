@@ -39,13 +39,101 @@ pub const NANOBASE_VERSION: &str = "1.0.0";
 /// than not loading it.
 pub const CONFIG_VERSION: i64 = 1;
 
-/// The fields of the free-form `config.email` block that hold a secret.
+/// The fields of the `config.email` block that hold a secret.
 ///
-/// The block itself is stored as it is written — the platform does not
-/// read it — but these two fields are named as secrets in the
-/// specification, and so they are redacted, named, and held to the
-/// `meta.includesSecrets` promise like any other.
+/// The block is read now — it names the provider it talks to — and
+/// these two fields are the ones that carry a credential: the API key
+/// of the HTTP providers and the password of SMTP. They are redacted,
+/// named, and held to the `meta.includesSecrets` promise like any other.
 pub const EMAIL_SECRET_FIELDS: [&str; 2] = ["apiKey", "password"];
+
+/// The identity providers the authentication engine knows.
+///
+/// The list is the one the engine ships its presets for. A document
+/// that names a provider the engine does not have is a provider that is
+/// enabled and never signs anybody in — a typo that looks like a
+/// configuration — so the name is refused rather than stored.
+///
+/// The engine and this list must agree: `better-auth-core` checks its
+/// own presets against this constant, so a provider added there
+/// without being added here fails the build rather than the user.
+pub const AUTH_PROVIDERS: [&str; 36] = [
+    "apple",
+    "atlassian",
+    "cloudflare",
+    "cognito",
+    "discord",
+    "dropbox",
+    "facebook",
+    "figma",
+    "github",
+    "gitlab",
+    "google",
+    "huggingface",
+    "kakao",
+    "kick",
+    "line",
+    "linear",
+    "linkedin",
+    "microsoft",
+    "naver",
+    "notion",
+    "paybin",
+    "paypal",
+    "polar",
+    "railway",
+    "reddit",
+    "roblox",
+    "salesforce",
+    "slack",
+    "spotify",
+    "tiktok",
+    "twitch",
+    "twitter",
+    "vercel",
+    "vk",
+    "wechat",
+    "zoom",
+];
+
+/// The mail providers the platform knows how to name.
+///
+/// Each has its own fields, and a field that belongs to another
+/// provider is refused: the point of naming a provider is that the
+/// configuration is that provider's, not a bag of keys the platform
+/// hopes to make sense of.
+pub const EMAIL_PROVIDERS: [&str; 7] = [
+    "smtp", "resend", "postmark", "sendgrid", "mailgun", "ses", "brevo",
+];
+
+/// The fields each mail provider has of its own.
+///
+/// The keys every provider has — `enabled`, `provider`, `from`,
+/// `replyTo` — are not here: they are the provider's own in the sense
+/// that they mean the same thing to all of them.
+pub fn email_provider_fields(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "smtp" => &["host", "port", "user", "password", "secure"],
+        "resend" | "postmark" | "sendgrid" | "brevo" => &["apiKey"],
+        "mailgun" => &["apiKey", "domain"],
+        "ses" => &["apiKey", "region"],
+        _ => &[],
+    }
+}
+
+/// The fields a mail provider cannot do without.
+///
+/// The API key is not among them: it usually comes from the
+/// environment (`SECRET_EMAIL_API_KEY`), and a document that leaves it
+/// out is a document that is complete once the environment has spoken.
+pub fn email_provider_required(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "smtp" => &["host"],
+        "mailgun" => &["domain"],
+        "ses" => &["region"],
+        _ => &[],
+    }
+}
 
 /// One thing wrong with a document, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +492,27 @@ impl DbKind {
             DbKind::Mysql => "mysql",
             DbKind::D1 => "d1",
         }
+    }
+
+    /// Whether this engine has somewhere to point.
+    ///
+    /// An in-process database has nowhere to point, and a database that
+    /// does not exist yet has nowhere to point *either* — the URL is
+    /// what makes it exist. A local file has one, and it is the path
+    /// beside the app.
+    pub fn takes_url(self) -> bool {
+        !matches!(self, DbKind::None | DbKind::Memory)
+    }
+
+    /// Whether this engine has a credential.
+    ///
+    /// A local file and an in-process database do not: there is nobody
+    /// to authenticate to. The engines that speak over a network do.
+    pub fn takes_token(self) -> bool {
+        matches!(
+            self,
+            DbKind::Libsql | DbKind::D1 | DbKind::Postgres | DbKind::Mysql
+        )
     }
 
     /// Every accepted spelling, for error messages.
@@ -1913,7 +2022,7 @@ fn read_config(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppConfig {
     // is there but says nothing is a different thing, and is refused.
     c.database = read_database(o.get("database"), "config.database", issues, false);
     c.storage = read_storage(o.get("storage"), issues);
-    c.email = o.get("email").cloned().filter(|e| !e.is_null());
+    c.email = read_email(o.get("email"), issues);
     c.acl = read_acl(o.get("acl"), issues);
     c.cors = read_cors(o.get("cors"), issues);
     c
@@ -1955,6 +2064,18 @@ fn read_auth(v: Option<&Value>, issues: &mut Vec<Issue>) -> AuthConfig {
         match p.as_object() {
             Some(providers) => {
                 for (name, provider) in providers.iter() {
+                    // A name the engine does not know is a provider that
+                    // is enabled and never signs anybody in. The typo is
+                    // the mistake; the name is where it is caught.
+                    if !AUTH_PROVIDERS.contains(&name.as_str()) {
+                        issues.push(Issue::new(
+                            format!("config.auth.providers.{name}"),
+                            format!(
+                                "{name:?} is not an identity provider this platform knows; expected one of {}",
+                                AUTH_PROVIDERS.join(", ")
+                            ),
+                        ));
+                    }
                     a.providers.insert(
                         name.clone(),
                         read_provider(provider, &format!("config.auth.providers.{name}"), issues),
@@ -2041,12 +2162,17 @@ fn read_database(
     // that was not understood is already a problem of its own.
     let mut type_given = false;
     let mut type_understood = false;
+    // Whether the engine is known at all — a provider that names one
+    // says which engine it is, so the engine is known even when the
+    // type was not written down.
+    let mut kind_known = false;
     match opt_str(o, "type") {
         Some(t) => {
             type_given = true;
             match DbKind::parse(t) {
                 Some((kind, _)) => {
                     type_understood = true;
+                    kind_known = true;
                     d.kind = kind;
                     d.raw_type = t.to_string();
                 }
@@ -2063,6 +2189,7 @@ fn read_database(
             Some(p) => {
                 d.kind = p.kind();
                 d.raw_type = p.kind().as_str().to_string();
+                kind_known = true;
             }
             None => issues.push(Issue::new(format!("{path}.type"), "is required")),
         },
@@ -2086,6 +2213,24 @@ fn read_database(
             ));
         }
     }
+    // A field the engine does not have is refused. A credential for a
+    // local file is a credential nobody asked for, and a URL for an
+    // in-process database is a place the rows are not: the provider's
+    // own fields are the provider's, and no others'.
+    if kind_known {
+        if d.url.is_some() && !d.kind.takes_url() {
+            issues.push(Issue::new(
+                format!("{path}.url"),
+                format!("is not a field the {} engine has", d.kind.as_str()),
+            ));
+        }
+        if d.token.is_some() && !d.kind.takes_token() {
+            issues.push(Issue::new(
+                format!("{path}.token"),
+                format!("is not a field the {} engine has", d.kind.as_str()),
+            ));
+        }
+    }
     d
 }
 
@@ -2099,9 +2244,16 @@ fn read_storage(v: Option<&Value>, issues: &mut Vec<Issue>) -> StorageConfig {
         return s;
     };
     unknown_keys(o, "config.storage", &["type", "local", "s3"], issues);
+    // Whether the type was understood: a block is only refused when the
+    // storage it belongs to is known, because otherwise the type itself
+    // is the mistake and naming two would say nothing new.
+    let mut kind_understood = false;
     match opt_str(o, "type") {
         Some(t) => match StorageKind::parse(t) {
-            Some(kind) => s.kind = kind,
+            Some(kind) => {
+                s.kind = kind;
+                kind_understood = true;
+            }
             None => issues.push(Issue::new(
                 "config.storage.type",
                 format!("unknown storage type {t:?}; expected \"local\" or \"s3\""),
@@ -2115,7 +2267,114 @@ fn read_storage(v: Option<&Value>, issues: &mut Vec<Issue>) -> StorageConfig {
     if let Some(x) = o.get("s3").filter(|x| !x.is_null()) {
         s.s3 = Some(read_s3(x, issues));
     }
+    // A block that is not the selected provider's is refused: the
+    // provider's own fields live under their own block, and a document
+    // that carries two of them is asking for two storages at once.
+    if kind_understood {
+        match s.kind {
+            StorageKind::Local => {
+                if o.get("s3").filter(|x| !x.is_null()).is_some() {
+                    issues.push(Issue::new(
+                        "config.storage.s3",
+                        "is not the storage this app uses; the storage type is \"local\"",
+                    ));
+                }
+                // And the block that is not the app's is not the app's:
+                // the exported document carries one block, the one the
+                // type names.
+                s.s3 = None;
+            }
+            StorageKind::S3 => {
+                if o.get("local").filter(|x| !x.is_null()).is_some() {
+                    issues.push(Issue::new(
+                        "config.storage.local",
+                        "is not the storage this app uses; the storage type is \"s3\"",
+                    ));
+                }
+                s.local = None;
+            }
+        }
+    }
     s
+}
+
+/// The mail block, read against the provider it names.
+///
+/// The block is typed now: it names the provider it talks to, and the
+/// fields it has are that provider's. A field of another provider is
+/// refused — a Twilio account number in a Resend configuration is a
+/// secret nobody can use, and a document that carries one has said
+/// something it does not mean.
+///
+/// The block is kept as it was written, so the export is lossless; what
+/// is added is the reading of it.
+fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
+    let Some(x) = v.filter(|x| !x.is_null()) else {
+        return None;
+    };
+    let Some(o) = x.as_object() else {
+        issues.push(Issue::new("config.email", "must be an object"));
+        return Some(x.clone());
+    };
+    // The provider, which decides what the block may say.
+    let provider = match opt_str(o, "provider") {
+        Some(p) => {
+            let name = p.to_ascii_lowercase();
+            if EMAIL_PROVIDERS.contains(&name.as_str()) {
+                name
+            } else {
+                issues.push(Issue::new(
+                    "config.email.provider",
+                    format!(
+                        "unknown mail provider {p:?}; expected one of {}",
+                        EMAIL_PROVIDERS.join(", ")
+                    ),
+                ));
+                // The rest of the block is still read, so that one run
+                // says everything that is wrong with it.
+                "smtp".to_string()
+            }
+        }
+        None => {
+            issues.push(Issue::new(
+                "config.email.provider",
+                "is required; the provider decides which fields the block has",
+            ));
+            "smtp".to_string()
+        }
+    };
+    let own = email_provider_fields(&provider);
+    // The keys every provider has.
+    for key in o.keys() {
+        let common = matches!(key.as_str(), "enabled" | "provider" | "from" | "replyTo");
+        if !common && !own.contains(&key.as_str()) {
+            issues.push(Issue::new(
+                format!("config.email.{key}"),
+                format!("is not a field the {provider} provider has"),
+            ));
+        }
+    }
+    // The fields the provider cannot do without. The API key is not
+    // among them: it comes from the environment, and a document that
+    // leaves it out is complete once the environment has spoken.
+    let enabled = opt_bool(o, "enabled", true);
+    if enabled {
+        for field in email_provider_required(&provider) {
+            if o.get(*field).and_then(Value::as_str).unwrap_or("").is_empty() {
+                issues.push(Issue::new(
+                    format!("config.email.{field}"),
+                    format!("is required for the {provider} provider"),
+                ));
+            }
+        }
+        if o.get("from").and_then(Value::as_str).unwrap_or("").is_empty() {
+            issues.push(Issue::new(
+                "config.email.from",
+                "is required when email is enabled",
+            ));
+        }
+    }
+    Some(x.clone())
 }
 
 fn read_local(v: &Value, issues: &mut Vec<Issue>) -> LocalStorage {
@@ -2786,18 +3045,44 @@ impl AppDoc {
             }
         }
 
+        // The mail block is filled in according to the provider it
+        // names: the HTTP providers have an API key and SMTP has a
+        // password, and the environment supplies the one the provider
+        // actually uses.
         if let Some(Value::Object(email)) = doc.config.email.as_mut() {
-            if email
-                .get("apiKey")
+            let provider = email
+                .get("provider")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .is_empty()
+                .to_ascii_lowercase();
+            let own = email_provider_fields(&provider);
+            if own.contains(&"apiKey")
+                && email
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
             {
                 if let Some(key) = secrets
                     .get("SECRET_EMAIL_API_KEY")
                     .filter(|s| !s.is_empty())
                 {
                     email.set("apiKey", Value::str(key));
+                    filled = true;
+                }
+            }
+            if own.contains(&"password")
+                && email
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                if let Some(password) = secrets
+                    .get("SECRET_EMAIL_PASSWORD")
+                    .filter(|s| !s.is_empty())
+                {
+                    email.set("password", Value::str(password));
                     filled = true;
                 }
             }

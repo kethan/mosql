@@ -814,11 +814,12 @@ fn a_document_that_admits_its_secret_is_accepted() {
 
 #[test]
 fn the_mail_key_is_a_secret_too() {
-    // The mail block is free-form, but two of its fields are named as
-    // secrets, and a secret is a secret whichever block it is in.
+    // The mail block names its provider, and two of the fields a
+    // provider has are named as secrets: a secret is a secret whichever
+    // block it is in.
     let doc = r#"{
   "app": { "name": "meta-case" },
-  "config": { "email": { "enabled": true, "host": "smtp.example.com", "apiKey": "mail-key" } }
+  "config": { "email": { "enabled": true, "provider": "resend", "from": "a@b.c", "apiKey": "mail-key" } }
 }"#;
     let found = problems(doc);
     assert!(
@@ -835,22 +836,37 @@ fn the_mail_key_is_a_secret_too() {
 
 #[test]
 fn redaction_removes_the_mail_credentials() {
+    // The API key belongs to the HTTP providers and the password to
+    // SMTP, so the two are two documents — and both are taken out.
     let doc = r#"{
   "meta": { "includesSecrets": true },
   "app": { "name": "meta-case" },
   "config": { "email": {
-    "enabled": true, "host": "smtp.example.com", "from": "hello@example.com",
-    "apiKey": "mail-key", "password": "mail-password"
+    "enabled": true, "provider": "resend", "from": "hello@example.com",
+    "apiKey": "mail-key"
   } }
 }"#;
     let d = AppDoc::parse(doc).expect("parses");
     let redacted = d.to_json_pretty_redacted();
     assert!(!redacted.contains("mail-key"), "the mail key leaked");
+    // The rest of the block survives: it is not a secret.
+    assert!(redacted.contains("hello@example.com"));
+    assert!(redacted.contains("resend"));
+
+    let doc = r#"{
+  "meta": { "includesSecrets": true },
+  "app": { "name": "meta-case" },
+  "config": { "email": {
+    "enabled": true, "provider": "smtp", "host": "smtp.example.com",
+    "from": "hello@example.com", "password": "mail-password"
+  } }
+}"#;
+    let d = AppDoc::parse(doc).expect("parses");
+    let redacted = d.to_json_pretty_redacted();
     assert!(
         !redacted.contains("mail-password"),
         "the mail password leaked"
     );
-    // The rest of the block survives: it is not a secret.
     assert!(redacted.contains("smtp.example.com"));
     assert!(redacted.contains("hello@example.com"));
 }

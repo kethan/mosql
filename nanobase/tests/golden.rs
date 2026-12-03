@@ -58,7 +58,7 @@ fn cases() -> Vec<Case> {
                   "type": "local",
                   "local": { "basePath": "./data/files", "publicUrl": "http://localhost:3000/files" }
                 },
-                "email": { "enabled": true, "host": "smtp.example.com", "port": 587, "from": "a@b.c" },
+                "email": { "enabled": true, "provider": "smtp", "host": "smtp.example.com", "port": 587, "from": "a@b.c" },
                 "acl": {
                   "enabled": true,
                   "rules": [

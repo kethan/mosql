@@ -651,7 +651,7 @@ fn collect_keywords(node: &Value, out: &mut Vec<String>) {
 }
 
 /// The keywords the schema is allowed to use.
-const KEYWORDS: [&str; 30] = [
+const KEYWORDS: [&str; 34] = [
     "$schema",
     "$id",
     "$ref",
@@ -682,4 +682,8 @@ const KEYWORDS: [&str; 30] = [
     "pattern",
     "allOf",
     "anyOf",
+    "not",
+    "if",
+    "then",
+    "else",
 ];

@@ -216,16 +216,18 @@ fn document_named(row: &[String], tag: &str) -> String {
 
     // email
     //
-    // The block is free-form JSON, and the platform stores it as it is
-    // written. Two of its fields are secrets, and the promise in
-    // `meta.includesSecrets` is about those as much as about any other.
+    // The block names the provider it talks to, and the fields it has
+    // are that provider's: SMTP has a host and a password, the HTTP
+    // providers have an API key. Two of the fields are secrets, and the
+    // promise in `meta.includesSecrets` is about those as much as about
+    // any other.
     match email.as_str() {
         "none" => {}
         "smtp" => text.push_str(
-            "    \"email\": { \"enabled\": true, \"host\": \"smtp.example.com\", \"port\": 587, \"from\": \"hello@example.com\", \"secure\": false },\n",
+            "    \"email\": { \"enabled\": true, \"provider\": \"smtp\", \"host\": \"smtp.example.com\", \"port\": 587, \"from\": \"hello@example.com\", \"secure\": false },\n",
         ),
         _ => text.push_str(
-            "    \"email\": { \"enabled\": true, \"host\": \"smtp.example.com\", \"port\": 587, \"from\": \"hello@example.com\", \"apiKey\": \"mail-key\", \"secure\": false },\n",
+            "    \"email\": { \"enabled\": true, \"provider\": \"resend\", \"from\": \"hello@example.com\", \"apiKey\": \"mail-key\" },\n",
         ),
     }
 
