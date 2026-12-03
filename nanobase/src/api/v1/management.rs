@@ -312,6 +312,7 @@ fn apply_config(
     })?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
+    let checksum = checksum_of(&after);
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: summary_of(&changes),
@@ -319,7 +320,7 @@ fn apply_config(
         config: after,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
-        checksum: checksum_of(&after),
+        checksum,
     };
     let (record, revision) = api
         .service()
@@ -411,6 +412,7 @@ fn rollback_config(
     })?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
+    let checksum = checksum_of(&after);
     // The secrets the revision held and the application no longer has.
     // The history keeps the paths and not the values, so these cannot be
     // restored — and the answer says so rather than losing them quietly.
@@ -427,7 +429,7 @@ fn rollback_config(
         config: after,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
-        checksum: checksum_of(&after),
+        checksum,
     };
     let (record, revision) = api
         .service()
@@ -460,7 +462,7 @@ fn revision_value(api: &Api, app: &str, id: &str) -> Result<Value, ApiError> {
         .service()
         .find_revision(app, id)
         .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such revision"))?;
-    let mut out = match revision_summary_value(revision) {
+    let mut out = match revision_summary_value(&revision) {
         Value::Object(object) => object,
         _ => Object::new(),
     };
