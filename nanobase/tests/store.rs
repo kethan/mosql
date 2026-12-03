@@ -11,7 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use nanobase::platform::{
-    create_owner_with, now_secs, ConfigRevision, FileStore, Platform, PlatformStore, RevisionDraft,
+    create_owner_with, now_secs, ConfigPlan, ConfigPlanDraft, ConfigRevision, FileStore, Platform,
+    PlatformStore, RevisionDraft,
 };
 use nanobase::AppDoc;
 use nanobase::SqliteStore;
@@ -152,6 +153,65 @@ fn an_older_revisions_table_is_brought_forward() {
     assert!(
         back.revisions[0].secrets.is_empty(),
         "it says nothing about the secrets, because it does not know"
+    );
+}
+
+// -------------------------------------------------------------- the plans ---
+
+#[test]
+fn the_change_plans_survive_a_restart() {
+    // A plan is part of the platform's state, so it is written with
+    // it and read back with it.
+    let dir = TempDir::new();
+    let store = SqliteStore::new(dir.path().join("platform.db"));
+    let mut p = signed_up();
+    let app = p.create_app(AppDoc::empty("notes"), NOW).unwrap();
+    let app_id = app.id.clone();
+    p.record_plan(
+        &app_id,
+        ConfigPlanDraft {
+            author: "owner:ada".to_string(),
+            summary: "the database changed".to_string(),
+            services: vec!["database".to_string()],
+            changes: mosql::parse_json(
+                r#"[{"path":"config.database.type","from":"sqlite","to":"postgres"}]"#,
+            )
+            .unwrap(),
+            base_checksum: "base".to_string(),
+            target_checksum: "target".to_string(),
+            config: mosql::parse_json(r#"{"database":{"type":"postgres"}}"#).unwrap(),
+            secrets: vec!["config.database.token".to_string()],
+        },
+        NOW,
+    );
+    save(&store, &p);
+
+    let back = load(&store);
+    assert_eq!(back.plans.len(), 1, "the plan is there");
+    let plan: &ConfigPlan = &back.plans[0];
+    assert_eq!(plan.app, app_id, "it belongs to the app");
+    assert_eq!(plan.status, "pending");
+    assert_eq!(plan.summary, "the database changed");
+    assert_eq!(plan.services, vec!["database".to_string()]);
+    assert_eq!(plan.base_checksum, "base");
+    assert_eq!(plan.target_checksum, "target");
+    assert_eq!(plan.secrets, vec!["config.database.token"]);
+    assert_eq!(plan.revision, None, "it has not been applied");
+    assert_eq!(
+        plan.config.get("database").and_then(|d| d.get("type")),
+        Some(&mosql::Value::str("postgres")),
+        "the configuration it proposes came back: {:?}",
+        plan.config
+    );
+    assert_eq!(
+        plan.changes
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|change| change.get("path"))
+            .and_then(|v| v.as_str()),
+        Some("config.database.type"),
+        "the changes came back: {:?}",
+        plan.changes
     );
 }
 

@@ -9,7 +9,8 @@
 //! it, and a key made for one application may not touch another.
 
 use super::*;
-use crate::platform::{ConfigRevision, RevisionDraft};
+use crate::config::{ConfigError, Issue};
+use crate::platform::{ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft};
 
 /// The routes under `/api/v1/management`.
 pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
@@ -71,6 +72,40 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 return Err(method_not_allowed("POST"));
             }
             rollback_config(api, req, &app, &principal)
+        }
+        // The change plan that is kept: a proposal written down, so
+        // that it can be looked at, argued about, and applied later.
+        ["config-plans"] => {
+            let (app, principal) = selected(api, req)?;
+            match req.method.as_str() {
+                "GET" => {
+                    principal.require(apikey::SCOPE_APPS_READ, "read the configuration")?;
+                    Ok(json(200, &plans_value(api, &app)?))
+                }
+                "POST" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+                    create_plan(api, req, &app, &principal)
+                }
+                _ => Err(method_not_allowed("GET, POST")),
+            }
+        }
+        ["config-plans", id] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_READ, "read the configuration")?;
+            if req.method != "GET" {
+                return Err(method_not_allowed("GET"));
+            }
+            Ok(json(200, &plan_value(api, &app, id)?))
+        }
+        // The apply of a plan: the change the plan holds, made and
+        // recorded, and the plan itself said to have been applied.
+        ["config-plans", id, "apply"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            apply_plan(api, &app, id, &principal)
         }
         // The history: what has been applied, and what it changed.
         ["config-versions"] => {
@@ -349,7 +384,7 @@ fn plan_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError
             out.set("valid", Value::Bool(true));
             out.set("issues", Value::Array(Vec::new()));
             out.set("changes", Value::Array(changes.clone()));
-            out.set("services", services_of(&changes));
+            out.set("services", services_value(&changes));
             out.set("summary", Value::str(summary_of(&changes)));
             Ok(json(200, &Value::Object(out)))
         }
@@ -367,6 +402,263 @@ fn plan_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError
             Ok(json(422, &Value::Object(body)))
         }
     }
+}
+
+/// The change plan, written down.
+///
+/// A plan is a proposal: what an apply would change, kept so that it
+/// can be looked at, argued about, and applied later. It holds the
+/// configuration as the world sees it — a secret is never in it — and
+/// a reference to a secret stays the reference it is.
+///
+/// The plan changes nothing: the application is exactly as it was, and
+/// the history has not moved.
+fn create_plan(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let before = config_of(api, app)?;
+    let doc = document_with(api, app)?;
+    // What the application holds now, so that a proposal which
+    // changes a secret can be told from one which does not.
+    let current = doc.get("config").cloned().unwrap_or(Value::Null);
+    // The proposal, laid over the application's own.
+    let merged = with_config(doc, &body);
+    // The proposal is checked the way an apply would check it.
+    let parsed = match AppDoc::from_value_with_secrets(&merged, api.secrets()) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            // The plan of a configuration that does not pass is a
+            // refusal, and it says why.
+            let wire = e.to_wire();
+            let mut body = match wire {
+                Value::Object(object) => object,
+                _ => Object::new(),
+            };
+            body.set("valid", Value::Bool(false));
+            body.set("changes", Value::Array(Vec::new()));
+            body.set("services", Value::Array(Vec::new()));
+            return Ok(json(422, &Value::Object(body)));
+        }
+    };
+    // A plan holds no secret, so a proposal that carries one of its
+    // own cannot be written down.
+    if let Some(error) = secret_in_proposal(&merged, &current) {
+        return Ok(json(422, &error.to_wire()));
+    }
+    // What the change would do, and the configuration it proposes.
+    let changes = changes_between(&before, &redacted_config_of(&parsed));
+    let proposal = proposal_of(&merged);
+    let draft = ConfigPlanDraft {
+        author: author_of(principal),
+        summary: summary_of(&changes),
+        services: services_of(&changes),
+        changes: Value::Array(changes),
+        base_checksum: crate::config::checksum_of(&before),
+        target_checksum: crate::config::checksum_of(&proposal),
+        config: proposal,
+        secrets: parsed.secret_paths(),
+    };
+    let plan = api
+        .service()
+        .record_plan(app, draft)
+        .map_err(|e| platform_error("platform", e))?;
+    Ok(json(201, &plan_summary_value(&plan, false)))
+}
+
+/// The change plans of an application, newest first.
+fn plans_value(api: &Api, app: &str) -> Result<Value, ApiError> {
+    let checksum = config_checksum(api, app)?;
+    let plans: Vec<Value> = api
+        .service()
+        .plans_of(app)
+        .iter()
+        .map(|plan| plan_summary_value(plan, is_stale(plan, &checksum)))
+        .collect();
+    let mut out = Object::new();
+    out.set("plans", Value::Array(plans));
+    Ok(Value::Object(out))
+}
+
+/// One change plan, with the configuration it proposes.
+fn plan_value(api: &Api, app: &str, id: &str) -> Result<Value, ApiError> {
+    let plan = api
+        .service()
+        .find_plan(app, id)
+        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such plan"))?;
+    let checksum = config_checksum(api, app)?;
+    let mut out = match plan_summary_value(&plan, is_stale(&plan, &checksum)) {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    };
+    out.set("config", plan.config.clone());
+    Ok(Value::Object(out))
+}
+
+/// The apply of a plan.
+///
+/// The proposal the plan holds is laid over the application's own, the
+/// way the caller's own proposal would have been, and the result is
+/// recorded as a revision of its own: the application, the revision and
+/// the plan are written down together.
+fn apply_plan(
+    api: &Api,
+    app: &str,
+    id: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let plan = api
+        .service()
+        .find_plan(app, id)
+        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such plan"))?;
+    if plan.status == "applied" {
+        return Err(ApiError::new(
+            409,
+            "CONFLICT",
+            "the plan has already been applied",
+        ));
+    }
+    // The plan was made against a configuration that must still be in
+    // force: a plan about a configuration that is no longer there is
+    // not a plan anybody may apply.
+    let before = config_of(api, app)?;
+    if crate::config::checksum_of(&before) != plan.base_checksum {
+        return Err(ApiError::new(
+            409,
+            "CONFLICT",
+            "the configuration has changed since the plan was made: make a new plan",
+        ));
+    }
+    let doc = document_with(api, app)?;
+    let doc = with_config(doc, &plan.config);
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
+        ApiError::new(
+            422,
+            "INVALID_DOCUMENT",
+            format!("the document is not valid: {e}"),
+        )
+    })?;
+    let after = redacted_config_of(&parsed);
+    let changes = changes_between(&before, &after);
+    let checksum = crate::config::checksum_of(&after);
+    let draft = RevisionDraft {
+        author: author_of(principal),
+        summary: plan.summary.clone(),
+        status: "applied".to_string(),
+        config: after,
+        secrets: parsed.secret_paths(),
+        version: parsed.meta.config_version.unwrap_or(1),
+        checksum,
+    };
+    let (record, revision) = api
+        .service()
+        .apply_config_with_plan(app, parsed, draft, Some(&plan.id))
+        .map_err(|e| platform_error("platform", e))?;
+    let mut out = Object::new();
+    out.set("plan", plan_value(api, app, &plan.id)?);
+    out.set("revision", revision_summary_value(&revision));
+    out.set("changes", Value::Array(changes));
+    out.set("app", record);
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The configuration a proposal makes, as the world sees it.
+///
+/// The proposal is read without resolving it: a reference to a secret
+/// stays the reference it is, because a reference names a secret and
+/// is not one. The plan is laid over the application's own when it is
+/// applied, and the reference is resolved then.
+fn proposal_of(merged: &Value) -> Value {
+    match AppDoc::read_value(merged) {
+        Ok(parsed) => parsed
+            .redacted_value()
+            .get("config")
+            .cloned()
+            .unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
+/// The secret a proposal cannot be written down with.
+///
+/// A plan holds the configuration as the world sees it: a secret is
+/// never in it. A proposal that carries a secret of its own — a
+/// password, a token, a URL with a password in it — therefore cannot
+/// become a plan, and the answer says which field it was. A secret the
+/// application already holds is not a change: it stays where it is,
+/// and the plan does not carry it.
+fn secret_in_proposal(merged: &Value, current: &Value) -> Option<ConfigError> {
+    let parsed = AppDoc::read_value(merged).ok()?;
+    let merged_config = merged.get("config").cloned().unwrap_or(Value::Null);
+    let mut issues = Vec::new();
+    for path in parsed.secret_paths() {
+        let Some(relative) = path.strip_prefix("config.") else {
+            continue;
+        };
+        let parts: Vec<&str> = relative.split('.').collect();
+        if get_at(&merged_config, &parts) == get_at(current, &parts) {
+            continue;
+        }
+        issues.push(Issue::new(
+            path,
+            "a plan holds no secret: give the secret by reference (${SECRET_NAME}), \
+             or apply the configuration directly",
+        ));
+    }
+    if issues.is_empty() {
+        None
+    } else {
+        Some(ConfigError::new(issues))
+    }
+}
+
+/// A plan, without the configuration it proposes.
+fn plan_summary_value(plan: &ConfigPlan, stale: bool) -> Value {
+    let mut o = Object::new();
+    o.set("id", Value::str(plan.id.clone()));
+    o.set("app", Value::str(plan.app.clone()));
+    o.set("createdAt", Value::str(plan.created_at.clone()));
+    o.set("author", Value::str(plan.author.clone()));
+    o.set("status", Value::str(plan.status.clone()));
+    o.set("stale", Value::Bool(stale));
+    o.set("summary", Value::str(plan.summary.clone()));
+    o.set(
+        "services",
+        Value::Array(plan.services.iter().map(Value::str).collect()),
+    );
+    o.set("changes", plan.changes.clone());
+    o.set("baseChecksum", Value::str(plan.base_checksum.clone()));
+    o.set("targetChecksum", Value::str(plan.target_checksum.clone()));
+    o.set(
+        "secrets",
+        Value::Array(plan.secrets.iter().map(Value::str).collect()),
+    );
+    o.set(
+        "revision",
+        match &plan.revision {
+            Some(revision) => Value::str(revision.clone()),
+            None => Value::Null,
+        },
+    );
+    Value::Object(o)
+}
+
+/// Whether a plan has gone stale.
+///
+/// A plan is made against a configuration, and it can only be applied
+/// while that configuration is in force. When the configuration in
+/// force has moved on, the plan is about something that is no longer
+/// there, and it says so.
+fn is_stale(plan: &ConfigPlan, checksum: &str) -> bool {
+    plan.status == "pending" && plan.base_checksum != checksum
+}
+
+/// A checksum of the configuration in force.
+fn config_checksum(api: &Api, app: &str) -> Result<String, ApiError> {
+    Ok(crate::config::checksum_of(&config_of(api, app)?))
 }
 
 /// Roll back to an earlier revision.
@@ -551,7 +843,7 @@ fn change_value(path: &str, from: &Value, to: &Value) -> Value {
 }
 
 /// The services a set of changes touches.
-fn services_of(changes: &[Value]) -> Value {
+fn services_of(changes: &[Value]) -> Vec<String> {
     let mut services: Vec<String> = Vec::new();
     for change in changes {
         let Some(path) = change.get("path").and_then(|v| v.as_str()) else {
@@ -572,7 +864,12 @@ fn services_of(changes: &[Value]) -> Value {
             services.push(service.to_string());
         }
     }
-    Value::Array(services.into_iter().map(Value::str).collect())
+    services
+}
+
+/// The services a set of changes touches, as the answer holds them.
+fn services_value(changes: &[Value]) -> Value {
+    Value::Array(services_of(changes).into_iter().map(Value::str).collect())
 }
 
 /// What the change was, in words.

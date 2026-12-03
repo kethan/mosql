@@ -1111,7 +1111,77 @@ application's history is never another's.
 
 ---
 
-## 12. The configuration cache ✅
+## 12. The change plan that is kept ✅
+
+`POST /api/v1/management/config/plan` answers and forgets. A plan that
+is **kept** is a proposal: it says what an apply would change, it is
+written down, somebody else can look at it, and it is applied later or
+not at all.
+
+| route | what it does |
+|---|---|
+| `POST /api/v1/management/config-plans` | make a plan out of a proposed configuration |
+| `GET /api/v1/management/config-plans` | the plans of the selected application, newest first |
+| `GET /api/v1/management/config-plans/{id}` | one plan, with the configuration it proposes |
+| `POST /api/v1/management/config-plans/{id}/apply` | apply the plan, and record it |
+
+A plan holds:
+
+| field | what it is |
+|---|---|
+| `id` | its own name |
+| `app` | the application it belongs to |
+| `createdAt` | when it was made |
+| `author` | who made it |
+| `status` | `pending`, or `applied` |
+| `stale` | whether the configuration it was made against is still in force |
+| `summary` | what it would change, in a line |
+| `services` | the services it would touch |
+| `changes` | the paths it would change, and what they would change from and to |
+| `baseChecksum` | a digest of the configuration that was in force when it was made |
+| `targetChecksum` | a digest of the configuration it proposes |
+| `config` | the configuration it proposes, as the world sees it |
+| `secrets` | the paths that hold a secret in it |
+| `revision` | the revision the apply made, once it has been applied |
+
+**A plan holds no secret.** The configuration it holds is redacted the
+way the rest of the world sees it, and `secrets` is a list of *paths* —
+`config.database.token`, `config.database.url` — not values. A
+proposal that carries a secret of its own cannot be written down at
+all: the platform refuses it with `422` and names the field, because a
+plan that cannot be applied without a secret it does not hold is not a
+plan. Give the secret by reference (`${SECRET_NAME}`) instead: the
+plan keeps the reference — a name, not a secret — and the reference is
+resolved when the plan is applied.
+
+**`changes` says what would happen; `config` says what is proposed.**
+The changes are the paths that would change and the values as the
+world sees them — the same answer `POST /config/plan` gives, and the
+same answer the apply of the plan gives. The configuration is the
+proposal itself: it is what the plan lays over the application's own
+when it is applied, and a reference to a secret stays the reference it
+is, because it is resolved at that moment and not before.
+
+**A plan that has gone stale is not applied.** A plan is made against
+the configuration that is in force at the time. When the configuration
+in force has moved on, the plan is about something that is no longer
+there: it says `stale`, and applying it is refused with `409`.
+
+**The apply of a plan is an apply.** The proposal is laid over the
+application's own, the way the caller's own proposal would have been,
+and the result is recorded as a revision of its own: the application,
+the revision and the plan are written down together, so they never
+disagree about what happened. The plan then says `applied` and names
+the revision it made. A plan is applied once: applying it again is
+refused with `409`.
+
+One application's plans are never another's: the plan is the
+application's own, and the header that names the application names the
+plans too.
+
+---
+
+## 13. The configuration cache ✅
 
 The platform store stays the source of truth. The cache is a copy of
 what the store last said, and it is never the authority.
@@ -1151,7 +1221,7 @@ shared carries nothing that has to be kept.
 
 ---
 
-## 13. Worked examples
+## 14. Worked examples
 
 ### 13.1 A todo app
 
@@ -1276,7 +1346,7 @@ shows why an app with no rules is open.
 
 ---
 
-## 14. Writing one
+## 15. Writing one
 
 The rules, in order:
 
@@ -1324,7 +1394,7 @@ and §6 is the part to read before writing them.
 
 ---
 
-## 15. Checking one
+## 16. Checking one
 
 ```console
 $ nanobase validate todos.json

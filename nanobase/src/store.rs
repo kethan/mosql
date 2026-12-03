@@ -1,8 +1,9 @@
 //! The platform's own data, in SQLite.
 //!
-//! Five tables: `meta` for the signing key, `users` for accounts, `apps` for
+//! Six tables: `meta` for the signing key, `users` for accounts, `apps` for
 //! the app list, `revisions` for the history of the configurations that have
-//! been applied, and `api_keys` for the credentials a program holds. An app's
+//! been applied, `plans` for the change plans that have been made, and
+//! `api_keys` for the credentials a program holds. An app's
 //! *configuration* is stored as one JSON document
 //! rather than exploded into columns, because the platform never queries inside
 //! it — it hands the whole document to whoever serves the app. The things that
@@ -19,7 +20,8 @@ use uflite::error::{Error, Result};
 
 use crate::config::AppDoc;
 use crate::platform::{
-    AppRecord, BoxFuture, ConfigRevision, PasswordCost, PasswordHash, Platform, PlatformStore, User,
+    AppRecord, BoxFuture, ConfigPlan, ConfigRevision, PasswordCost, PasswordHash, Platform,
+    PlatformStore, User,
 };
 use crate::sqlite::Connection;
 
@@ -65,6 +67,22 @@ CREATE TABLE IF NOT EXISTS revisions (
     secrets     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS plans (
+    id            TEXT PRIMARY KEY,
+    app           TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    author        TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    summary       TEXT NOT NULL,
+    services      TEXT NOT NULL,
+    changes       TEXT NOT NULL,
+    base_checksum TEXT NOT NULL,
+    target_checksum TEXT NOT NULL,
+    config        TEXT NOT NULL,
+    secrets       TEXT NOT NULL,
+    revision      TEXT
+);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id           TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
@@ -97,6 +115,32 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Resul
         }
     }
     conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+}
+
+/// A JSON value out of a row, read back.
+///
+/// The value is written as text, because the store never looks inside
+/// it: the plan is handed to whoever asks for it, whole.
+fn json_value(row: &crate::sqlite::Row, column: &str, id: &str) -> Result<Value> {
+    let text = row
+        .get(column)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::internal(format!("plans.{column} for {id} is not text")))?;
+    mosql::parse_json(text)
+        .map_err(|e| Error::internal(format!("plan {id} has an unreadable {column}: {e}")))
+}
+
+/// A list of names out of a row, read back.
+fn json_list(row: &crate::sqlite::Row, column: &str, id: &str) -> Result<Vec<String>> {
+    let value = json_value(row, column, id)?;
+    Ok(value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 impl SqliteStore {
@@ -439,7 +483,88 @@ impl SqliteStore {
             });
         }
 
+        // The change plans that have been made.
+        Self::load_plans(conn, &mut platform)?;
+
         Ok(platform)
+    }
+
+    /// The change plans that have been made, read back.
+    ///
+    /// A plan holds the configuration as the world sees it: no secret
+    /// is in it.
+    fn load_plans(conn: &Connection, platform: &mut Platform) -> Result<()> {
+        for row in conn.query(
+            "SELECT id, app, created_at, author, status, summary, services, changes,
+             base_checksum, target_checksum, config, secrets, revision
+             FROM plans ORDER BY created_at, id",
+            &[],
+        )? {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.id is not text"))?
+                .to_string();
+            let app = row
+                .get("app")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.app is not text"))?
+                .to_string();
+            let created_at = row
+                .get("created_at")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.created_at is not text"))?
+                .to_string();
+            let author = row
+                .get("author")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.author is not text"))?
+                .to_string();
+            let status = row
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.status is not text"))?
+                .to_string();
+            let summary = row
+                .get("summary")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.summary is not text"))?
+                .to_string();
+            let services = json_list(&row, "services", &id)?;
+            let changes = json_value(&row, "changes", &id)?;
+            let base_checksum = row
+                .get("base_checksum")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.base_checksum is not text"))?
+                .to_string();
+            let target_checksum = row
+                .get("target_checksum")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("plans.target_checksum is not text"))?
+                .to_string();
+            let config = json_value(&row, "config", &id)?;
+            let secrets = json_list(&row, "secrets", &id)?;
+            let revision = row
+                .get("revision")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            platform.plans.push(ConfigPlan {
+                id,
+                app,
+                created_at,
+                author,
+                status,
+                summary,
+                services,
+                changes,
+                base_checksum,
+                target_checksum,
+                config,
+                secrets,
+                revision,
+            });
+        }
+        Ok(())
     }
 
     fn save_now(&self, conn: &Connection, platform: &Platform) -> Result<()> {
@@ -450,7 +575,7 @@ impl SqliteStore {
             // makes that safe: a crash leaves the previous state intact.
             conn.execute_batch(
                 "DELETE FROM meta; DELETE FROM users; DELETE FROM apps; DELETE FROM api_keys;
-                 DELETE FROM revisions;",
+                 DELETE FROM revisions; DELETE FROM plans;",
             )?;
 
             conn.execute(
@@ -532,6 +657,39 @@ impl SqliteStore {
                 )?;
             }
 
+            // The change plans that have been made. A plan holds the
+            // configuration as the world sees it: no secret is in it.
+            for plan in &platform.plans {
+                conn.execute(
+                    "INSERT INTO plans
+                     (id, app, created_at, author, status, summary, services, changes,
+                      base_checksum, target_checksum, config, secrets, revision)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    &[
+                        Value::str(plan.id.clone()),
+                        Value::str(plan.app.clone()),
+                        Value::str(plan.created_at.clone()),
+                        Value::str(plan.author.clone()),
+                        Value::str(plan.status.clone()),
+                        Value::str(plan.summary.clone()),
+                        Value::str(mosql::to_json(&Value::Array(
+                            plan.services.iter().map(Value::str).collect(),
+                        ))),
+                        Value::str(mosql::to_json(&plan.changes)),
+                        Value::str(plan.base_checksum.clone()),
+                        Value::str(plan.target_checksum.clone()),
+                        Value::str(mosql::to_json(&plan.config)),
+                        Value::str(mosql::to_json(&Value::Array(
+                            plan.secrets.iter().map(Value::str).collect(),
+                        ))),
+                        match &plan.revision {
+                            Some(revision) => Value::str(revision.clone()),
+                            None => Value::Null,
+                        },
+                    ],
+                )?;
+            }
+
             // Where each app's keys are. The directory holds a preview
             // and a row id — nothing that can be used as a key.
             conn.execute(
@@ -592,7 +750,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_creates_four_tables() {
+    fn schema_creates_six_tables() {
         let conn = Connection::open_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         let tables: Vec<String> = conn
@@ -606,7 +764,7 @@ mod tests {
             .collect();
         assert_eq!(
             tables,
-            vec!["api_keys", "apps", "meta", "revisions", "users"]
+            vec!["api_keys", "apps", "meta", "plans", "revisions", "users"]
         );
     }
 

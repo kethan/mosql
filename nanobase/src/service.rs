@@ -1147,6 +1147,23 @@ impl Service {
         doc: AppDoc,
         draft: crate::platform::RevisionDraft,
     ) -> Result<(Value, crate::platform::ConfigRevision)> {
+        self.apply_config_with_plan(key, doc, draft, None)
+    }
+
+    /// The apply, and the plan it came from.
+    ///
+    /// A plan that is applied is applied with the rest: the
+    /// application, the revision that records the change and the plan
+    /// that asked for it are written down together, so the plan and
+    /// the history never disagree about what happened. A store that
+    /// refuses the write takes all three back.
+    pub fn apply_config_with_plan(
+        &self,
+        key: &str,
+        doc: AppDoc,
+        draft: crate::platform::RevisionDraft,
+        plan: Option<&str>,
+    ) -> Result<(Value, crate::platform::ConfigRevision)> {
         let ctx = self.context("apply_config", Some(key));
         self.run_before(&ctx);
         let now = crate::platform::now_secs();
@@ -1161,6 +1178,9 @@ impl Service {
             let before = platform.find_app(key).cloned();
             platform.replace_app(key, doc)?;
             let revision = platform.record_revision(&app_id, draft, now);
+            if let Some(plan_id) = plan {
+                platform.mark_plan_applied(&app_id, plan_id, &revision.id);
+            }
             let value = record_value(
                 platform
                     .find_app(key)
@@ -1173,6 +1193,10 @@ impl Service {
                     let _ = platform.restore_app(key, before);
                 }
                 platform.revisions.retain(|r| r.id != revision.id);
+                // The plan was not applied either: it is pending again.
+                if let Some(plan_id) = plan {
+                    platform.reset_plan(&app_id, plan_id);
+                }
                 // The write failed, so the configuration in force is
                 // the one that was there before: the cache is put back
                 // the way it was.
@@ -1224,6 +1248,47 @@ impl Service {
     pub fn find_revision(&self, app: &str, id: &str) -> Option<crate::platform::ConfigRevision> {
         let platform = self.inner.platform.lock().expect("not poisoned");
         platform.find_revision(app, id).cloned()
+    }
+
+    /// Write a change plan down.
+    ///
+    /// The plan is a proposal: the platform keeps it, and the
+    /// application is not touched by it. A store that cannot take the
+    /// plan leaves the platform as it was, and no plan is recorded.
+    pub fn record_plan(
+        &self,
+        app: &str,
+        draft: crate::platform::ConfigPlanDraft,
+    ) -> Result<crate::platform::ConfigPlan> {
+        let mut platform = self.inner.platform.lock().expect("not poisoned");
+        let app_id = platform
+            .find_app(app)
+            .ok_or_else(|| Error::not_found(format!("no app for {app:?}")))?
+            .id
+            .clone();
+        let plan = platform.record_plan(&app_id, draft, crate::platform::now_secs());
+        if let Err(e) = block_on(self.inner.store.save(&platform)) {
+            // The store did not take it: the plan goes away with the
+            // write, so a plan that was not kept is not a plan.
+            platform.plans.retain(|p| p.id != plan.id);
+            return Err(e);
+        }
+        Ok(plan)
+    }
+
+    /// The change plans of an application, newest first.
+    ///
+    /// The plans are the application's own: one application's plans
+    /// are never another's.
+    pub fn plans_of(&self, app: &str) -> Vec<crate::platform::ConfigPlan> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        platform.plans_of(app).into_iter().cloned().collect()
+    }
+
+    /// One change plan of an application.
+    pub fn find_plan(&self, app: &str, id: &str) -> Option<crate::platform::ConfigPlan> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        platform.find_plan(app, id).cloned()
     }
 
     /// Change part of an app's document. Fires [`Event::Patched`].

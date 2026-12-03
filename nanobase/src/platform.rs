@@ -330,6 +330,12 @@ pub struct Platform {
     /// one, so the history is never rewritten — it only grows, and it is
     /// trimmed at the end.
     pub revisions: Vec<ConfigRevision>,
+    /// The change plans that have been made and not yet applied.
+    ///
+    /// A plan is a proposal: what an apply would change, written down
+    /// so that it can be looked at, argued about, and applied later. It
+    /// is kept beside the history, and it is trimmed the same way.
+    pub plans: Vec<ConfigPlan>,
 }
 
 /// How many revisions of one application are kept.
@@ -339,6 +345,14 @@ pub struct Platform {
 /// something that worked; the rest is noise, and the noise is what makes
 /// a platform file big.
 pub const REVISION_LIMIT: usize = 20;
+
+/// How many change plans of one application are kept.
+///
+/// A plan is a proposal, and a proposal that was not applied is only
+/// interesting for as long as it could still be applied. Twenty is the
+/// same limit as the history, and for the same reason: the platform
+/// file is not an archive.
+pub const PLAN_LIMIT: usize = 20;
 
 /// One applied configuration, as the platform remembers it.
 ///
@@ -442,11 +456,157 @@ impl ConfigRevision {
     }
 }
 
+/// One change plan, as the platform remembers it.
+///
+/// A plan says what an apply would change, and it is kept so that the
+/// change can be looked at, argued about, and applied later. It holds
+/// the configuration **as the world sees it**: a secret is never in it,
+/// and a reference to a secret stays the reference it is — a pointer
+/// names a secret, it is not one.
+///
+/// The plan also holds the checksum of the configuration it was made
+/// against. That is how a plan knows it has gone stale: the
+/// configuration in force has moved on, and the plan is about a
+/// configuration that is no longer there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigPlan {
+    /// The plan's own id.
+    pub id: String,
+    /// The application it belongs to.
+    pub app: String,
+    /// When it was made.
+    pub created_at: String,
+    /// Who made it: the owner's id, a key's id, or `unknown`.
+    pub author: String,
+    /// How it stands: `pending` or `applied`.
+    pub status: String,
+    /// What it would change, in words.
+    pub summary: String,
+    /// The services it would touch.
+    pub services: Vec<String>,
+    /// The paths it would change, and what they would change from and to.
+    pub changes: Value,
+    /// A checksum of the configuration that was in force when it was made.
+    pub base_checksum: String,
+    /// A checksum of the configuration it proposes.
+    pub target_checksum: String,
+    /// The configuration it proposes, as the world sees it.
+    pub config: Value,
+    /// The paths that hold a secret in it.
+    pub secrets: Vec<String>,
+    /// The revision the apply made, once it has been applied.
+    pub revision: Option<String>,
+}
+
+/// What a plan wants recorded.
+#[derive(Debug, Clone)]
+pub struct ConfigPlanDraft {
+    /// Who made it.
+    pub author: String,
+    /// What it would change, in words.
+    pub summary: String,
+    /// The services it would touch.
+    pub services: Vec<String>,
+    /// The paths it would change, and what they would change from and to.
+    pub changes: Value,
+    /// A checksum of the configuration that was in force when it was made.
+    pub base_checksum: String,
+    /// A checksum of the configuration it proposes.
+    pub target_checksum: String,
+    /// The configuration it proposes, as the world sees it.
+    pub config: Value,
+    /// The paths that hold a secret in it.
+    pub secrets: Vec<String>,
+}
+
+impl ConfigPlan {
+    /// The plan as the platform writes it down.
+    pub fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("id", Value::str(self.id.clone()));
+        o.set("app", Value::str(self.app.clone()));
+        o.set("createdAt", Value::str(self.created_at.clone()));
+        o.set("author", Value::str(self.author.clone()));
+        o.set("status", Value::str(self.status.clone()));
+        o.set("summary", Value::str(self.summary.clone()));
+        o.set(
+            "services",
+            Value::Array(self.services.iter().map(Value::str).collect()),
+        );
+        o.set("changes", self.changes.clone());
+        o.set("baseChecksum", Value::str(self.base_checksum.clone()));
+        o.set("targetChecksum", Value::str(self.target_checksum.clone()));
+        o.set("config", self.config.clone());
+        o.set(
+            "secrets",
+            Value::Array(self.secrets.iter().map(Value::str).collect()),
+        );
+        o.set(
+            "revision",
+            match &self.revision {
+                Some(id) => Value::str(id.clone()),
+                None => Value::Null,
+            },
+        );
+        Value::Object(o)
+    }
+
+    /// A plan that has been written down and read back.
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        Some(ConfigPlan {
+            id: o.get("id")?.as_str()?.to_string(),
+            app: o.get("app")?.as_str()?.to_string(),
+            created_at: o.get("createdAt")?.as_str()?.to_string(),
+            author: o.get("author")?.as_str()?.to_string(),
+            status: o.get("status")?.as_str()?.to_string(),
+            summary: o.get("summary")?.as_str()?.to_string(),
+            services: o
+                .get("services")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            changes: o.get("changes").cloned().unwrap_or(Value::Null),
+            base_checksum: o.get("baseChecksum")?.as_str()?.to_string(),
+            target_checksum: o.get("targetChecksum")?.as_str()?.to_string(),
+            config: o.get("config")?.clone(),
+            secrets: o
+                .get("secrets")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            revision: o
+                .get("revision")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+}
+
 /// A new revision id: `rev_` and 24 hex characters.
 fn new_revision_id() -> String {
     let bytes = random_bytes(12);
     let mut s = String::with_capacity(28);
     s.push_str("rev_");
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// A new plan id: `plan_` and 24 hex characters.
+fn new_plan_id() -> String {
+    let bytes = random_bytes(12);
+    let mut s = String::with_capacity(29);
+    s.push_str("plan_");
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
     }
@@ -558,6 +718,10 @@ impl Platform {
             ),
         );
         o.set(
+            "plans",
+            Value::Array(self.plans.iter().map(ConfigPlan::to_value).collect()),
+        );
+        o.set(
             "keyIndex",
             Value::Array(self.key_index.iter().map(KeyDirectory::to_value).collect()),
         );
@@ -627,6 +791,17 @@ impl Platform {
                 })?);
             }
         }
+        // The change plans that have been made. A platform written
+        // before this had none, and that is not an error: it has no
+        // plan yet.
+        let mut plans = Vec::new();
+        if let Some(Value::Array(list)) = o.get("plans") {
+            for item in list {
+                plans.push(ConfigPlan::from_value(item).ok_or_else(|| {
+                    Error::internal("platform file has a change plan that cannot be read")
+                })?);
+            }
+        }
         Ok(Platform {
             jwt_secret,
             users,
@@ -634,6 +809,7 @@ impl Platform {
             key_index,
             legacy_keys,
             revisions,
+            plans,
         })
     }
 
@@ -1253,6 +1429,96 @@ impl Platform {
     /// belongs to the app it was made for, and to no other.
     pub fn find_revision(&self, app: &str, id: &str) -> Option<&ConfigRevision> {
         self.revisions.iter().find(|r| r.app == app && r.id == id)
+    }
+
+    // ------------------------------------------------------------- plans ---
+
+    /// Write a change plan down.
+    ///
+    /// The plan is stamped with the time and given an id of its own.
+    /// It holds the configuration as the world sees it: a secret is
+    /// not in it, and a reference stays the reference it is.
+    pub fn record_plan(&mut self, app: &str, draft: ConfigPlanDraft, now: i64) -> ConfigPlan {
+        let plan = ConfigPlan {
+            id: new_plan_id(),
+            app: app.to_string(),
+            created_at: iso8601(now),
+            author: draft.author,
+            status: "pending".to_string(),
+            summary: draft.summary,
+            services: draft.services,
+            changes: draft.changes,
+            base_checksum: draft.base_checksum,
+            target_checksum: draft.target_checksum,
+            config: draft.config,
+            secrets: draft.secrets,
+            revision: None,
+        };
+        self.plans.push(plan.clone());
+        self.trim_plans(app);
+        plan
+    }
+
+    /// Keep the plans of one application to its limit.
+    ///
+    /// The oldest go first, as they do in the history: the newest are
+    /// the ones anybody is looking at.
+    fn trim_plans(&mut self, app: &str) {
+        let count = self.plans.iter().filter(|p| p.app == app).count();
+        if count <= PLAN_LIMIT {
+            return;
+        }
+        let mut drop = count - PLAN_LIMIT;
+        self.plans.retain(|plan| {
+            if drop > 0 && plan.app == app {
+                drop -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// The plans of one application, newest first.
+    pub fn plans_of(&self, app: &str) -> Vec<&ConfigPlan> {
+        let mut found: Vec<&ConfigPlan> = self.plans.iter().filter(|p| p.app == app).collect();
+        found.reverse();
+        found
+    }
+
+    /// One plan of one application.
+    ///
+    /// The application's own id is part of the question: a plan
+    /// belongs to the app it was made for, and to no other.
+    pub fn find_plan(&self, app: &str, id: &str) -> Option<&ConfigPlan> {
+        self.plans.iter().find(|p| p.app == app && p.id == id)
+    }
+
+    /// Say that a plan has been applied, and by which revision.
+    ///
+    /// The plan and the revision are written down together, so the
+    /// plan and the history never disagree about what happened.
+    pub fn mark_plan_applied(&mut self, app: &str, id: &str, revision: &str) -> bool {
+        let Some(plan) = self
+            .plans
+            .iter_mut()
+            .find(|p| p.app == app && p.id == id)
+        else {
+            return false;
+        };
+        plan.status = "applied".to_string();
+        plan.revision = Some(revision.to_string());
+        true
+    }
+
+    /// Take a plan back to being pending.
+    ///
+    /// A write that failed leaves the plan as it was: it was not
+    /// applied, and saying so would be a lie.
+    pub fn reset_plan(&mut self, app: &str, id: &str) {
+        if let Some(plan) = self.plans.iter_mut().find(|p| p.app == app && p.id == id) {
+            plan.status = "pending".to_string();
+            plan.revision = None;
+        }
     }
 
     // ------------------------------------------------------------- keys ---

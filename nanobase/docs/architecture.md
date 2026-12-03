@@ -431,6 +431,10 @@ Every request needs an authorized management principal and
 | `POST` | `/config/rollback` | Roll back to a revision | implemented |
 | `GET` | `/config-versions` | List revisions | implemented |
 | `GET` | `/config-versions/:revision` | Read a revision | implemented |
+| `POST` | `/config-plans` | Keep a change plan | implemented |
+| `GET` | `/config-plans` | List the kept change plans | implemented |
+| `GET` | `/config-plans/:plan` | Read a kept change plan | implemented |
+| `POST` | `/config-plans/:plan/apply` | Apply a kept change plan | implemented |
 | `GET` | `/health` | The application's service health | implemented |
 | `GET` | `/status` | Operational status | implemented |
 | `GET` | `/usage` | The application's usage | planned |
@@ -458,6 +462,16 @@ describes it are written together, so the history and the application
 never disagree about what is in force. `POST /config/rollback` applies
 an earlier revision again — it is a revision of its own, so the history
 is never erased — and `GET /config-versions` reads the history back.
+
+**The plan that is kept.** A plan may also be an artefact of its own:
+`POST /config-plans` writes one down, `GET /config-plans` lists them
+and `GET /config-plans/:plan` reads one back, and
+`POST /config-plans/:plan/apply` applies it. The plan holds the
+configuration as the world sees it and the paths that hold a secret,
+never a secret value, and it holds the checksum of the configuration it
+was made against: a plan whose configuration has moved on is stale, and
+a stale plan is not applied. The application, the revision and the
+plan are written down together.
 
 **A revision holds no secret.** It holds the configuration as the world
 sees it, and the *paths* that held a secret, so a rollback can say what
@@ -1185,6 +1199,15 @@ A failure never leaves a half-updated running application. Where a
 provider can only be checked by a live request, syntax validation and
 connectivity testing are reported separately.
 
+**The change plan is an artefact of its own.** Step 3 writes a plan
+down, not just an answer: the plan holds the configuration as the world
+sees it, the paths that hold a secret, and the checksum of the
+configuration it was made against. Step 5 is answered by that checksum:
+a plan whose configuration is no longer in force is stale, and a stale
+plan is refused rather than applied to a configuration nobody looked
+at. The plan, the revision and the application are persisted together,
+so the three never disagree about what happened.
+
 ### 8.4 Revisions
 
 A revision records the application id, the revision id, the
@@ -1506,13 +1529,12 @@ references and the revision-keyed cache are here:
 | the history in the store | `nanobase/src/store.rs` — a `revisions` table, written with the platform and read back with it |
 | the atomic apply | `nanobase/src/service.rs` — the application and the revision are written together, and a store that refuses the write leaves the application as it was |
 | the plan, the apply, the rollback and the history | `nanobase/src/api/v1/management.rs` |
+| the change plan as an artefact | `nanobase/src/platform.rs`, `nanobase/src/store.rs`, `nanobase/src/service.rs`, `nanobase/src/api/v1/management.rs` — the plan is written down, it holds no secret, it holds the checksum of the configuration it was made against, and a stale plan is refused |
 | the typed provider validation | `nanobase/src/config.rs` — an unknown provider is refused, a field of a provider that was not chosen is refused, and the storage, database and mail blocks are checked against the provider they name |
 | the secret references | `nanobase/src/config.rs`, `nanobase/src/api.rs` — a document may point at a secret with `${SECRET_NAME}`; the pointer is resolved from an approved source, a pointer with no value behind it is refused before the apply, and the redaction keeps the pointer |
 | the revision-keyed cache | `nanobase/src/cache.rs`, `nanobase/src/service.rs` — one entry per application and revision; a miss reads the platform, and an apply replaces what was kept |
 
-What is **not** in it yet: the change plan of §8.3 as an artefact of
-its own — the plan is answered by the route and is not written down —
-and the connectivity check as a step of its own.
+What is **not** in it yet: the connectivity check as a step of its own.
 
 ### Phase 3 — Application-user authentication
 
@@ -1712,7 +1734,7 @@ Where each decision stands in the tree today.
 | One native binary, server and CLI | implemented | `nanobase/src/cli.rs`, `nanobase/src/main.rs`, `nanobase/src/bin/serverless.rs` | — |
 | Two editions, one command line | implemented | the `native` and `serverless` features | — |
 | One shared Worker for every app | not started | `worker/` is the authentication engine | the application-serving entry point, the dynamic app resolution, the shared-binding partitioning |
-| Three API surfaces | implemented | `/api/v1/platform`, `/api/v1/management`, `/api/v1` | the configuration revisions, the change plan, the atomic apply and the rollback — the rest of the management surface |
+| Three API surfaces | implemented | `/api/v1/platform`, `/api/v1/management`, `/api/v1` | the rest of the management surface — the collection editor, the method editor, the export and the usage |
 | Flat runtime routes | implemented | `nanobase/src/api/v1.rs` | `PUT /api/v1/:collection/:id` |
 | The compatibility aliases | implemented | `nanobase/src/api.rs` | — |
 | `X-Nanobase-App` selection | implemented | `api/v1.rs` (`APP_HEADER`) | — |
@@ -1737,8 +1759,9 @@ Where each decision stands in the tree today.
 | The API limits configuration | refused | `config.rs` (`read_config` refuses the key) | the block, its validation, its enforcement |
 | The secret handling | implemented | `config.rs` | — |
 | Configuration revisions | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs` | — |
-| The atomic apply | implemented | `nanobase/src/service.rs` | §8.3's change plan as a separate artefact |
+| The atomic apply | implemented | `nanobase/src/service.rs` | — |
 | The change plan | implemented | `nanobase/src/api/v1/management.rs` | the connectivity check as a separate step |
+| The change plan as an artefact | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs`, `nanobase/src/service.rs` | — |
 | The configuration cache | implemented | `nanobase/src/cache.rs`, `nanobase/src/service.rs` | the shared cache of §8.5, once there is a second process to share it with |
 | The typed provider validation | implemented | `nanobase/src/config.rs` | the providers that have no adapter yet |
 | The secret references | implemented | `nanobase/src/config.rs`, `nanobase/src/api.rs` | the sources beyond the environment |
