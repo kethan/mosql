@@ -303,7 +303,7 @@ fn apply_config(
     let before = config_of(api, app)?;
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &body);
-    let parsed = AppDoc::from_value(&doc).map_err(|e| {
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
         ApiError::new(
             422,
             "INVALID_DOCUMENT",
@@ -344,7 +344,7 @@ fn plan_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &body);
     let mut out = Object::new();
-    match AppDoc::from_value(&doc) {
+    match AppDoc::from_value_with_secrets(&doc, api.secrets()) {
         Ok(parsed) => {
             let after = redacted_config_of(&parsed);
             let changes = changes_between(&before, &after);
@@ -403,7 +403,7 @@ fn rollback_config(
         .map(|parsed| parsed.secret_paths())
         .unwrap_or_default();
     let doc = with_config(doc, &revision.config);
-    let parsed = AppDoc::from_value(&doc).map_err(|e| {
+    let parsed = AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| {
         ApiError::new(
             422,
             "INVALID_DOCUMENT",
@@ -619,7 +619,7 @@ fn validate_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiE
     let doc = with_config(doc, &body);
     // The same checks the apply would make, so that a configuration
     // this route calls valid is one the platform will take.
-    match AppDoc::from_value(&doc) {
+    match AppDoc::from_value_with_secrets(&doc, api.secrets()) {
         Ok(parsed) => match parsed.validate() {
             Ok(()) => {
                 let mut out = Object::new();

@@ -298,7 +298,10 @@ fn cmd_serve(rest: &[String]) -> u8 {
 
     let api = Arc::new(
         Api::with_options(Arc::clone(&service), options)
-            .with_db_tester(db_tester(&parsed, &catalog)),
+            .with_db_tester(db_tester(&parsed, &catalog))
+            // A document may point at a secret instead of carrying it,
+            // and the environment is where the pointer is followed.
+            .with_secrets(Secrets::from_env()),
     );
     let addr = format!("{host}:{port}");
     let socket = match addr.parse::<std::net::SocketAddr>() {

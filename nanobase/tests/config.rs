@@ -421,14 +421,18 @@ fn database_providers_map_to_engines() {
         ("memory", DbKind::Memory),
     ] {
         let text = with(|s| {
-            s.replace(
-                r#""database": { "type": "sqlite" }"#,
-                &format!(r#""database": {{ "type": "{raw}", "url": "x" }}"#),
-            )
-            .replace(
-                r#""facebook": { "enabled": true }"#,
-                r#""facebook": { "enabled": false }"#,
-            )
+            // An in-process database has nowhere to point, so it is
+            // named without a URL.
+            let database = if kind == DbKind::Memory {
+                format!(r#""database": {{ "type": "{raw}" }}"#)
+            } else {
+                format!(r#""database": {{ "type": "{raw}", "url": "x" }}"#)
+            };
+            s.replace(r#""database": { "type": "sqlite" }"#, &database)
+                .replace(
+                    r#""facebook": { "enabled": true }"#,
+                    r#""facebook": { "enabled": false }"#,
+                )
         });
         let d = AppDoc::parse(&text).unwrap();
         assert_eq!(d.config.database.kind, kind, "{raw}");

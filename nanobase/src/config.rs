@@ -968,9 +968,35 @@ impl AppDoc {
     /// valid is not useful, and reporting the two kinds of problem separately
     /// makes a user fix them one run at a time.
     pub fn from_value(v: &Value) -> Result<Self, ConfigError> {
+        Self::from_value_with_secrets(v, &Secrets::default())
+    }
+
+    /// The same, with the references resolved from a source.
+    ///
+    /// A document may point at a secret instead of carrying it, and
+    /// this is where the pointer is followed: the source is the only
+    /// place a value may come from, and a reference the source does not
+    /// hold is refused with its path rather than stored and failed at
+    /// the first request.
+    ///
+    /// The promise in `meta.includesSecrets` is held to the *file*, and
+    /// the file is read before the references are resolved: a document
+    /// that points at a secret does not carry one, and a document that
+    /// says it carries none is not lying.
+    pub fn from_value_with_secrets(v: &Value, secrets: &Secrets) -> Result<Self, ConfigError> {
         let mut issues = Vec::new();
-        let doc = Self::read(v, &mut issues);
-        doc.check_secret_promise(&mut issues);
+        // The file, for the promise. The reader's own problems are
+        // reported below, from the resolved document.
+        let mut ignored = Vec::new();
+        let file_doc = Self::read(v, &mut ignored);
+        let mut promise = Vec::new();
+        file_doc.check_secret_promise(&mut promise);
+        issues.extend(promise);
+        // The references, and what they resolve to.
+        let (resolved, reference_issues) = resolve_references(v, secrets);
+        issues.extend(reference_issues);
+        let doc = Self::read(&resolved, &mut issues);
+        let doc = doc.overlay(secrets);
         doc.check(&mut issues);
         if issues.is_empty() {
             Ok(doc)
@@ -1017,18 +1043,7 @@ impl AppDoc {
     pub fn load(input: &str, secrets: &Secrets) -> Result<Self, ConfigError> {
         let v = mosql::parse_json(input)
             .map_err(|e| ConfigError::one("$", format!("not valid JSON: {e}")))?;
-        let mut issues = Vec::new();
-        let doc = Self::read(&v, &mut issues);
-        // The promise is about the file, so it is held to the file:
-        // before the environment fills anything in.
-        doc.check_secret_promise(&mut issues);
-        let doc = doc.overlay(secrets);
-        doc.check(&mut issues);
-        if issues.is_empty() {
-            Ok(doc)
-        } else {
-            Err(ConfigError::new(issues))
-        }
+        Self::from_value_with_secrets(&v, secrets)
     }
 
     /// Check a document that was built in code rather than read from a file.
@@ -1039,6 +1054,11 @@ impl AppDoc {
         let mut issues = Vec::new();
         self.check_secret_promise(&mut issues);
         self.check(&mut issues);
+        // The references: a document that points at a secret that is
+        // not set cannot work, and it is told so here rather than at
+        // the first request that needs it.
+        let (_, reference_issues) = resolve_references(&self.to_value(), &Secrets::default());
+        issues.extend(reference_issues);
         if issues.is_empty() {
             Ok(())
         } else {
@@ -1097,30 +1117,50 @@ impl AppDoc {
     /// secret too, and [`Config::redact_urls`] takes that one away.
     pub fn redact(&mut self) {
         self.meta.includes_secrets = false;
-        self.config.auth.secret = None;
+        // A reference is a pointer to a secret, not the secret: an
+        // export that keeps the pointer is still a document somebody
+        // can use, and one that keeps an empty credential is not.
+        if !self
+            .config
+            .auth
+            .secret
+            .as_deref()
+            .is_some_and(is_reference)
+        {
+            self.config.auth.secret = None;
+        }
         for p in self.config.auth.providers.values_mut() {
-            p.client_secret = None;
+            if !p.client_secret.as_deref().is_some_and(is_reference) {
+                p.client_secret = None;
+            }
         }
         if let Some(db) = &mut self.config.auth.database {
-            db.token = None;
+            if !db.token.as_deref().is_some_and(is_reference) {
+                db.token = None;
+            }
         }
         // The app's own database: the token is the password of the
         // connection, and it is the one secret most likely to be in the
         // document, because it is the one an operator typed.
-        self.config.database.token = None;
-        if let Some(s3) = &mut self.config.storage.s3 {
-            s3.access_key = None;
-            s3.secret_key = None;
+        if !self.config.database.token.as_deref().is_some_and(is_reference) {
+            self.config.database.token = None;
         }
-        // The mail block is free-form JSON, but two of its fields are
-        // named in the specification as secrets, and a free-form block
-        // is not a place to keep one by accident.
+        if let Some(s3) = &mut self.config.storage.s3 {
+            if !s3.access_key.as_deref().is_some_and(is_reference) {
+                s3.access_key = None;
+            }
+            if !s3.secret_key.as_deref().is_some_and(is_reference) {
+                s3.secret_key = None;
+            }
+        }
+        // The mail block names its provider, and two of the fields a
+        // provider has are named as secrets.
         if let Some(Value::Object(email)) = &mut self.config.email {
             for field in EMAIL_SECRET_FIELDS {
                 if email
                     .get(field)
                     .and_then(Value::as_str)
-                    .is_some_and(|v| !v.is_empty())
+                    .is_some_and(|v| !v.is_empty() && !is_reference(v))
                 {
                     email.remove(field);
                 }
@@ -1170,45 +1210,64 @@ impl AppDoc {
     /// be told "there is a token here" without being told the token.
     pub fn secret_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();
-        if self.config.database.token.is_some() {
+        // A reference names a secret without carrying it, so it is not
+        // one: the list says where a *value* is, and a document that
+        // only points at one carries nothing.
+        if self
+            .config
+            .database
+            .token
+            .as_deref()
+            .is_some_and(|v| !is_reference(v))
+        {
             paths.push("config.database.token".to_string());
         }
         if has_credentials(self.config.database.url.as_deref()) {
             paths.push("config.database.url".to_string());
         }
         if let Some(db) = &self.config.auth.database {
-            if db.token.is_some() {
+            if db.token.as_deref().is_some_and(|v| !is_reference(v)) {
                 paths.push("config.auth.database.token".to_string());
             }
             if has_credentials(db.url.as_deref()) {
                 paths.push("config.auth.database.url".to_string());
             }
         }
-        if self.config.auth.secret.is_some() {
+        if self
+            .config
+            .auth
+            .secret
+            .as_deref()
+            .is_some_and(|v| !is_reference(v))
+        {
             paths.push("config.auth.secret".to_string());
         }
         for (name, provider) in &self.config.auth.providers {
-            if provider.client_secret.is_some() {
+            if provider
+                .client_secret
+                .as_deref()
+                .is_some_and(|v| !is_reference(v))
+            {
                 paths.push(format!("config.auth.providers.{name}.clientSecret"));
             }
         }
         if let Some(s3) = &self.config.storage.s3 {
-            if s3.access_key.is_some() {
+            if s3.access_key.as_deref().is_some_and(|v| !is_reference(v)) {
                 paths.push("config.storage.s3.accessKey".to_string());
             }
-            if s3.secret_key.is_some() {
+            if s3.secret_key.as_deref().is_some_and(|v| !is_reference(v)) {
                 paths.push("config.storage.s3.secretKey".to_string());
             }
         }
-        // The mail block is free-form, but the specification names two
-        // of its fields as secrets, and a secret is a secret whichever
-        // block it is written in.
+        // The mail block names its provider, and two of the fields a
+        // provider has are named as secrets: a secret is a secret
+        // whichever block it is written in.
         if let Some(Value::Object(email)) = &self.config.email {
             for field in EMAIL_SECRET_FIELDS {
                 if email
                     .get(field)
                     .and_then(Value::as_str)
-                    .is_some_and(|v| !v.is_empty())
+                    .is_some_and(|v| !v.is_empty() && !is_reference(v))
                 {
                     paths.push(format!("config.email.{field}"));
                 }
@@ -2360,7 +2419,7 @@ fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
     let enabled = opt_bool(o, "enabled", true);
     if enabled {
         for field in email_provider_required(&provider) {
-            if o.get(*field).and_then(Value::as_str).unwrap_or("").is_empty() {
+            if o.get(field).and_then(Value::as_str).unwrap_or("").is_empty() {
                 issues.push(Issue::new(
                     format!("config.email.{field}"),
                     format!("is required for the {provider} provider"),
@@ -2897,6 +2956,107 @@ fn read_data(v: Option<&Value>, issues: &mut Vec<Issue>) -> Data {
 // So a document may leave a secret out and have it supplied by the
 // environment. `SECRET_*` is the only prefix honoured, which keeps an
 // unrelated variable from silently configuring a platform.
+//
+// A document may also *point* at a secret instead of carrying it: the
+// reference `${SECRET_EMAIL_API_KEY}` says which secret is meant without
+// saying what it is. A reference is not a value — it is a pointer to one —
+// so it is not redacted, it does not break the promise in
+// `meta.includesSecrets`, and it survives an export as a reference rather
+// than as an empty credential that looks operational.
+
+/// The name of a secret, if this text is a reference to one.
+///
+/// The form is `${SECRET_NAME}`: the name of a variable in an approved
+/// secret source. Only `SECRET_*` names are references, because that is
+/// the only prefix the source holds.
+pub fn secret_reference(text: &str) -> Option<&str> {
+    let name = text.strip_prefix("${")?.strip_suffix("}")?;
+    if !name.starts_with("SECRET_") || name.len() <= "SECRET_".len() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether this text looks like a reference, whatever it names.
+///
+/// `${something}` is a pointer somebody meant to be a secret, and a
+/// pointer to nothing is a configuration that cannot work.
+fn looks_like_reference(text: &str) -> bool {
+    text.starts_with("${") && text.ends_with('}')
+}
+
+/// Whether this text is a reference to a secret.
+fn is_reference(text: &str) -> bool {
+    secret_reference(text).is_some()
+}
+
+/// The secret references in a document's configuration, resolved.
+///
+/// Every string of the form `${SECRET_NAME}` in the `config` block is
+/// replaced with the value the source holds for it. A reference the
+/// source does not hold is reported, with its path: a configuration
+/// that points at a secret that is not there is a configuration that
+/// cannot work, and saying so is better than storing the pointer and
+/// failing later.
+///
+/// The configuration is the only part of the document that is walked: a
+/// row may hold a `${...}` of its own, and that is the row's business.
+pub fn resolve_references(value: &Value, secrets: &Secrets) -> (Value, Vec<Issue>) {
+    let mut issues = Vec::new();
+    let mut out = value.clone();
+    let Some(config) = value.get("config") else {
+        return (out, issues);
+    };
+    let resolved = resolve_in(config, "config", secrets, &mut issues);
+    if let Value::Object(o) = &mut out {
+        o.set("config", resolved);
+    }
+    (out, issues)
+}
+
+/// The references in one value, resolved.
+fn resolve_in(value: &Value, path: &str, secrets: &Secrets, issues: &mut Vec<Issue>) -> Value {
+    match value {
+        Value::Str(text) => match secret_reference(text) {
+            Some(name) => match secrets.get(name) {
+                Some(secret) => Value::str(secret),
+                None => {
+                    issues.push(Issue::new(
+                        path,
+                        format!("refers to {name}, which is not set"),
+                    ));
+                    value.clone()
+                }
+            },
+            None => {
+                if looks_like_reference(text) {
+                    issues.push(Issue::new(
+                        path,
+                        "is not a secret reference; a reference looks like ${SECRET_NAME}",
+                    ));
+                }
+                value.clone()
+            }
+        },
+        Value::Object(object) => {
+            let mut out = Object::new();
+            for (key, child) in object.iter() {
+                let child_path = format!("{path}.{key}");
+                out.set(key.clone(), resolve_in(child, &child_path, secrets, issues));
+            }
+            Value::Object(out)
+        }
+        Value::Array(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for (index, child) in list.iter().enumerate() {
+                let child_path = format!("{path}[{index}]");
+                out.push(resolve_in(child, &child_path, secrets, issues));
+            }
+            Value::Array(out)
+        }
+        other => other.clone(),
+    }
+}
 
 /// Secrets supplied outside the document, normally the environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

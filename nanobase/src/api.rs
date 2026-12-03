@@ -51,7 +51,7 @@ use std::sync::Arc;
 use mosql::{Object, Value};
 
 use crate::apikey::{self, ApiKey};
-use crate::config::{AppDoc, DatabaseConfig};
+use crate::config::{AppDoc, DatabaseConfig, Secrets};
 use crate::http::{ApiError, Request, Response};
 use crate::jwt;
 use crate::middleware::{self, CorsPolicy, HttpOptions};
@@ -137,6 +137,13 @@ pub struct Api {
     service: Arc<Service>,
     options: HttpOptions,
     db_tester: Option<DbTester>,
+    /// Where a document's secret references are resolved from.
+    ///
+    /// A document may point at a secret instead of carrying it, and the
+    /// pointer is followed here: the source is the only place a value
+    /// may come from. It is empty unless the platform is given one,
+    /// and a reference is then refused rather than stored.
+    secrets: Secrets,
     /// When the platform was last re-read from the store, so that a key
     /// which is not known does not make the server read its state on
     /// every request.
@@ -149,6 +156,7 @@ impl Api {
             service,
             options: HttpOptions::default_closed(),
             db_tester: None,
+            secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -165,8 +173,24 @@ impl Api {
             service,
             options,
             db_tester: None,
+            secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// An API whose documents may point at secrets.
+    ///
+    /// The source is the environment by default, and it is the only
+    /// place a secret may come from: a reference is resolved from it,
+    /// and a reference it does not hold is refused.
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    /// The source a document's secret references are resolved from.
+    pub fn secrets(&self) -> &Secrets {
+        &self.secrets
     }
 
     /// The service the API is over.
@@ -1058,7 +1082,7 @@ impl Api {
         // A bare `{"name": "todos"}` is the common case; a full document is
         // accepted too.
         let doc = if body.get("app").is_some() || body.get("config").is_some() {
-            AppDoc::from_value(&body).map_err(|e| {
+            AppDoc::from_value_with_secrets(&body, &self.secrets).map_err(|e| {
                 ApiError::new(
                     422,
                     "INVALID_DOCUMENT",
@@ -1130,7 +1154,7 @@ impl Api {
 
     fn update_app(&self, req: &Request, key: &str) -> Result<Response, ApiError> {
         let body = req.json()?;
-        let doc = AppDoc::from_value(&body).map_err(|e| {
+        let doc = AppDoc::from_value_with_secrets(&body, &self.secrets).map_err(|e| {
             ApiError::new(
                 422,
                 "INVALID_DOCUMENT",
