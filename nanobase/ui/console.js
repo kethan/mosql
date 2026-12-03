@@ -255,6 +255,8 @@
   var SCOPES = [
     ["rows:read", "Read the rows of an app"],
     ["rows:write", "Write the rows of an app"],
+    ["files:read", "Read the files of an app"],
+    ["files:write", "Upload and remove the files of an app"],
     ["apps:read", "Read the apps"],
     ["apps:write", "Create, change and remove apps"],
     ["admin", "Everything, including making more keys"],

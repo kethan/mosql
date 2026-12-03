@@ -56,6 +56,9 @@ pub mod store;
 // owner's choice, and a serverless deployment is one of the choices.
 #[cfg(feature = "curl")]
 pub mod store_serverless;
+// An app's files: the disk, or a bucket, behind one seam.
+#[cfg(any(feature = "native", feature = "serverless"))]
+pub mod storage;
 pub mod wire;
 
 pub use acl::Caller;
@@ -92,6 +95,8 @@ pub use platform::{
 };
 #[cfg(any(feature = "native", feature = "serverless"))]
 pub use service::{CustomMethod, Event, EventContext, Hook, Hooks, Listener, Phase, Service};
+#[cfg(any(feature = "native", feature = "serverless"))]
+pub use storage::{AppStorage, StorageResolver};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{Connection, Row, Statement};
 #[cfg(feature = "sqlite")]

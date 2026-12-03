@@ -32,6 +32,13 @@
 //! * `POST   /api/apps/{id}/db/test` — try a database configuration.
 //! * `GET    /api/events` — the events a change fires.
 //!
+//! And, under the versioned API, the app's files:
+//!
+//! * `GET    /api/v1/storage` — the app's files.
+//! * `POST   /api/v1/storage` — a new file.
+//! * `GET    /api/v1/storage/{key}` — one file.
+//! * `DELETE /api/v1/storage/{key}` — the file, removed.
+//!
 //! Every app operation goes through the service, so a change made over HTTP
 //! fires the same events as one made from the command line, and reaches the
 //! same hooks.

@@ -51,15 +51,25 @@ pub const SCOPE_APPS_WRITE: &str = "apps:write";
 pub const SCOPE_ROWS_READ: &str = "rows:read";
 /// Write the rows of an app.
 pub const SCOPE_ROWS_WRITE: &str = "rows:write";
+/// Read the files of an app.
+///
+/// Files are not rows. A credential that may read every row of an app
+/// does not thereby get to read every file in it: a file may be a
+/// person's document, and the rows may not be.
+pub const SCOPE_FILES_READ: &str = "files:read";
+/// Write the files of an app: upload them, and remove them.
+pub const SCOPE_FILES_WRITE: &str = "files:write";
 /// Everything, including creating and removing API keys.
 pub const SCOPE_ADMIN: &str = "admin";
 
 /// Every scope there is.
-pub const SCOPES: [&str; 5] = [
+pub const SCOPES: [&str; 7] = [
     SCOPE_APPS_READ,
     SCOPE_APPS_WRITE,
     SCOPE_ROWS_READ,
     SCOPE_ROWS_WRITE,
+    SCOPE_FILES_READ,
+    SCOPE_FILES_WRITE,
     SCOPE_ADMIN,
 ];
 

@@ -29,6 +29,7 @@ use crate::clone::{CloneRequest, CloneSummary};
 use crate::config::AppDoc;
 use crate::db::AppDb;
 use crate::platform::{AppRecord, Platform, PlatformStore};
+use crate::storage::{AppStorage, StorageResolver};
 
 /// Refuse the collection an app's keys live in.
 ///
@@ -219,6 +220,8 @@ struct Inner {
     methods: Mutex<BTreeMap<String, CustomMethod>>,
     /// How an app's rows are reached.
     dbs: Mutex<Option<DbResolver>>,
+    /// How an app's files are reached.
+    storage: Mutex<Option<StorageResolver>>,
     /// Whether the keys of an older platform have been moved yet.
     migrated: AtomicBool,
 }
@@ -244,6 +247,7 @@ impl Service {
                 hooks: Mutex::new(Hooks::new()),
                 methods: Mutex::new(BTreeMap::new()),
                 dbs: Mutex::new(None),
+                storage: Mutex::new(None),
                 migrated: AtomicBool::new(false),
             }),
         })
@@ -257,6 +261,17 @@ impl Service {
     /// Say how an app's rows are reached.
     pub fn with_dbs(self, resolver: DbResolver) -> Self {
         *self.inner.dbs.lock().expect("not poisoned") = Some(resolver);
+        self
+    }
+
+    /// Say how an app's files are reached.
+    ///
+    /// The same seam the rows go through: the service does not know
+    /// where an app's files live — the disk, or a bucket — and the host
+    /// does. Without one, the storage routes answer that there is no
+    /// storage, rather than pretending an app has no files.
+    pub fn with_storage(self, resolver: StorageResolver) -> Self {
+        *self.inner.storage.lock().expect("not poisoned") = Some(resolver);
         self
     }
 
@@ -1120,6 +1135,22 @@ impl Service {
             .expect("not poisoned")
             .clone()
             .ok_or_else(|| Error::internal("no database resolver is configured"))?;
+        resolver(&record)
+    }
+
+    /// Where an app's files live.
+    ///
+    /// The service an app's configuration asks for: the disk, or a
+    /// bucket with every request to it signed.
+    pub fn storage(&self, app: &str) -> Result<Arc<dyn AppStorage>> {
+        let record = self.app_record(app)?;
+        let resolver = self
+            .inner
+            .storage
+            .lock()
+            .expect("not poisoned")
+            .clone()
+            .ok_or_else(|| Error::internal("no storage resolver is configured"))?;
         resolver(&record)
     }
 

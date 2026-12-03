@@ -231,7 +231,11 @@ fn cmd_serve(rest: &[String]) -> u8 {
         Err(code) => return code,
     };
     let service = match Service::new("apps", catalog.store()) {
-        Ok(service) => Arc::new(service.with_dbs(db_resolver(&parsed, &catalog))),
+        Ok(service) => Arc::new(
+            service
+                .with_dbs(db_resolver(&parsed, &catalog))
+                .with_storage(storage_resolver(&parsed, &catalog)),
+        ),
         Err(e) => {
             eprintln!("nanobase serve: {e}");
             return 1;
@@ -1596,7 +1600,10 @@ fn service_or_exit(parsed: &Parsed) -> Option<Service> {
         }
     };
     match Service::new("apps", catalog.store()) {
-        Ok(svc) => Some(svc.with_dbs(db_resolver(parsed, &catalog))),
+        Ok(svc) => Some(
+            svc.with_dbs(db_resolver(parsed, &catalog))
+                .with_storage(storage_resolver(parsed, &catalog)),
+        ),
         Err(e) => {
             eprintln!("nanobase: {e}");
             None
@@ -1616,6 +1623,15 @@ struct DbSettings {
 /// The open database handles, one per app: the settings that opened it
 /// and the handle itself.
 type OpenApps = Mutex<BTreeMap<String, (DbSettings, Arc<dyn AppDb>)>>;
+
+/// The open storage services, one per app.
+type OpenStorages = Mutex<BTreeMap<String, OpenStorage>>;
+
+/// One app's storage service, and the configuration it was made from.
+struct OpenStorage {
+    config: crate::config::StorageConfig,
+    storage: Arc<dyn crate::storage::AppStorage>,
+}
 
 /// How an app's rows are reached.
 ///
@@ -1647,6 +1663,64 @@ fn db_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::service::DbResolve
         open.insert(record.id.clone(), (settings, db.clone()));
         Ok(db)
     })
+}
+
+/// How an app's files are reached.
+///
+/// The app's document says where they are: a directory on this machine,
+/// or a bucket on an S3-compatible service. The service is made from
+/// that, and kept, so a request does not make a new one every time.
+///
+/// The requests go out over `curl`, which is the only transport in this
+/// build that speaks `https://` — and a bucket is nearly always over
+/// TLS.
+fn storage_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::service::StorageResolver {
+    let root = catalog.root().unwrap_or_else(|| PathBuf::from("."));
+    let open: OpenStorages = Mutex::new(BTreeMap::new());
+    Arc::new(move |record: &crate::platform::AppRecord| {
+        let config = files_beside_the_app(&record.doc.config.storage, &root, &record.id);
+        let mut open = open.lock().expect("not poisoned");
+        if let Some(known) = open.get(&record.id) {
+            if known.config == config {
+                return Ok(known.storage.clone());
+            }
+        }
+        let storage = crate::storage::storage_service(&config, crate::CurlHttpClient)?;
+        open.insert(
+            record.id.clone(),
+            OpenStorage {
+                config,
+                storage: storage.clone(),
+            },
+        );
+        Ok(storage)
+    })
+}
+
+/// An app's storage configuration, with the local directory where the
+/// app's files belong.
+///
+/// A relative `basePath` is resolved against the app's own directory,
+/// beside its database: two apps never share a directory, and an app's
+/// files travel with the app. An absolute path is taken as it is.
+fn files_beside_the_app(
+    config: &crate::config::StorageConfig,
+    root: &std::path::Path,
+    id: &str,
+) -> crate::config::StorageConfig {
+    let mut config = config.clone();
+    if let Some(local) = config.local.as_mut() {
+        let path = std::path::PathBuf::from(&local.base_path);
+        if !path.is_absolute() {
+            local.base_path = root
+                .join("apps")
+                .join(id)
+                .join(path)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    config
 }
 
 /// The API client, when the command is pointed at a running platform.

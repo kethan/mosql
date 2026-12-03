@@ -24,8 +24,23 @@
 //!   rules, before the page is cut;
 //! * an error is `{ "name": "NotFound", "message": "...",
 //!   "code": 404, "className": "not-found", "errors": {} }`.
+//!
+//! The app's **files** are under `/api/v1/storage`, and they are not rows:
+//!
+//! ```text
+//! GET    /api/v1/storage             the app's files
+//! POST   /api/v1/storage             a new file
+//! GET    /api/v1/storage/{key}       one file
+//! DELETE /api/v1/storage/{key}       the file, removed
+//! ```
+//!
+//! Their list is a cursor and not an offset — a bucket hands out a
+//! continuation token and not a count — so it is
+//! `{ "data": [...], "nextCursor": null }` and not the row envelope.
 
 use super::*;
+use uflite::storage::StorageQuery;
+use uflite::Params;
 
 /// The header that names the app.
 pub const APP_HEADER: &str = "x-nanobase-app";
@@ -55,6 +70,9 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
     match rest {
         [] => Err(ApiError::not_found("NOT_FOUND", "no such route")),
         ["health"] => Ok(health()),
+        // The app's files. The name is the platform's, so it is a route
+        // and not a collection.
+        ["storage", more @ ..] => files(api, req, more),
         [name] if RESERVED.contains(name) => Err(ApiError::not_found(
             "NOT_FOUND",
             format!("{name} is not a collection"),
@@ -229,6 +247,198 @@ fn remove(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, Ap
         .remove_rows_as(&caller, &app, name, &id_filter(id))
         .map_err(db_error)?;
     Ok(json(200, &row))
+}
+
+// ---------------------------------------------------------------------------
+// The app's files
+// ---------------------------------------------------------------------------
+
+/// The routes for an app's files.
+///
+/// ```text
+/// GET    /api/v1/storage             the app's files
+/// POST   /api/v1/storage             a new file
+/// GET    /api/v1/storage/{key}       one file
+/// DELETE /api/v1/storage/{key}       the file, removed
+/// ```
+///
+/// The key is the rest of the path, so a file may live in a folder:
+/// `holiday/beach.jpg` is one key and not two. The bytes of an upload
+/// are the body of the request and the key is in the query string, so
+/// a file that is not text survives the trip.
+///
+/// The list is a cursor and not an offset — a bucket hands out a
+/// continuation token and not a count — so the answer is
+/// `{ "data": [...], "nextCursor": null }` and not the row envelope.
+fn files(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
+    match rest {
+        [] => match req.method.as_str() {
+            "GET" => list_files(api, req),
+            "POST" => create_file(api, req),
+            _ => Err(method_not_allowed("GET, POST")),
+        },
+        [first, more @ ..] => {
+            let mut key = (*first).to_string();
+            for part in more {
+                key.push('/');
+                key.push_str(part);
+            }
+            match req.method.as_str() {
+                "GET" => show_file(api, req, &key),
+                "DELETE" => remove_file(api, req, &key),
+                _ => Err(method_not_allowed("GET, DELETE")),
+            }
+        }
+    }
+}
+
+/// The app's files.
+fn list_files(api: &Api, req: &Request) -> Result<Response, ApiError> {
+    let app = app_of(api, req)?;
+    let principal = api.authenticate(req)?;
+    api.require_app_access(&principal, &app)?;
+    principal.require(apikey::SCOPE_FILES_READ, "read the files")?;
+    let storage = api.service.storage(&app).map_err(storage_error)?;
+    let page = storage
+        .find(&file_query_of(req))
+        .map_err(storage_error)?;
+    Ok(json(200, &crate::storage::page_value(&page)))
+}
+
+/// A new file.
+///
+/// The bytes are the body of the request; the key and the type are in
+/// the query string. A bucket is not written to here — the answer is a
+/// signed URL the client uploads to — and the disk takes the bytes now.
+fn create_file(api: &Api, req: &Request) -> Result<Response, ApiError> {
+    let app = app_of(api, req)?;
+    let principal = api.authenticate(req)?;
+    api.require_app_access(&principal, &app)?;
+    principal.require(apikey::SCOPE_FILES_WRITE, "write the files")?;
+    let key = req
+        .query_param("key")
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| ApiError::invalid_request("key is required"))?
+        .to_string();
+    let content_type = req
+        .query_param("contentType")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let request_type = req.content_type().trim();
+            (!request_type.is_empty()).then(|| request_type.to_string())
+        });
+    let storage = api.service.storage(&app).map_err(storage_error)?;
+    let created = storage
+        .create(
+            &key,
+            &req.body,
+            content_type.as_deref(),
+            &file_params_of(req),
+        )
+        .map_err(storage_error)?;
+    Ok(json(201, &created.to_value()))
+}
+
+/// One file: its metadata, or — with `?download=1` — a grant to fetch
+/// its bytes.
+fn show_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> {
+    let app = app_of(api, req)?;
+    let principal = api.authenticate(req)?;
+    api.require_app_access(&principal, &app)?;
+    principal.require(apikey::SCOPE_FILES_READ, "read the files")?;
+    let storage = api.service.storage(&app).map_err(storage_error)?;
+    if wants_download(req) {
+        let grant = storage
+            .presign_download(key, &file_params_of(req))
+            .map_err(storage_error)?;
+        return Ok(json(200, &crate::storage::presigned_value(&grant)));
+    }
+    let info = storage.head(key).map_err(storage_error)?;
+    Ok(json(200, &crate::storage::object_value(&info)))
+}
+
+/// The file, removed.
+fn remove_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> {
+    let app = app_of(api, req)?;
+    let principal = api.authenticate(req)?;
+    api.require_app_access(&principal, &app)?;
+    principal.require(apikey::SCOPE_FILES_WRITE, "write the files")?;
+    let storage = api.service.storage(&app).map_err(storage_error)?;
+    storage.remove(key).map_err(storage_error)?;
+    let mut body = Object::new();
+    body.set("key", Value::str(key));
+    body.set("deleted", Value::Bool(true));
+    Ok(json(200, &Value::Object(body)))
+}
+
+/// The page of files the caller asked for: a prefix, a limit and a
+/// cursor.
+///
+/// The limit is the storage service's own — a hundred by default, and a
+/// thousand at the most — and not the row limit of the collections.
+fn file_query_of(req: &Request) -> StorageQuery {
+    let mut query = Object::new();
+    for (key, value) in &req.query {
+        match key.as_str() {
+            "prefix" => query.set("prefix", Value::str(value)),
+            "cursor" => query.set("cursor", Value::str(value)),
+            "limit" | "$limit" => query.set("limit", Value::str(value)),
+            _ => {}
+        }
+    }
+    StorageQuery::from_value(&Value::Object(query))
+}
+
+/// The parameters the storage service is given.
+///
+/// The origin of the request goes with them, so that a link the disk
+/// hands out points at this platform and not at nothing.
+fn file_params_of(req: &Request) -> Params {
+    let mut params = Params::default();
+    params.base_url = Some(origin_of(req));
+    params
+}
+
+/// The origin this request came to.
+///
+/// A host behind a proxy says what it is in `x-forwarded-proto`; with
+/// no such header the request is taken to be plain HTTP.
+fn origin_of(req: &Request) -> String {
+    let scheme = req
+        .header("x-forwarded-proto")
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("http");
+    let host = req.header("host").unwrap_or("localhost").trim();
+    format!("{scheme}://{host}")
+}
+
+/// Does the caller ask for the bytes rather than the metadata?
+fn wants_download(req: &Request) -> bool {
+    matches!(
+        req.query_param("download"),
+        Some(value) if value.eq_ignore_ascii_case("true") || value == "1"
+    )
+}
+
+/// A storage failure, as the API answers it.
+///
+/// The status comes from the error itself, so a key that is not there
+/// is a 404 and not a failure of the platform.
+fn storage_error(e: uflite::error::Error) -> ApiError {
+    let message = format!("storage: {e}");
+    match e.status() {
+        400 => ApiError::bad_request("INVALID_REQUEST", message),
+        403 => ApiError::forbidden("YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS", message),
+        404 => ApiError::not_found("NOT_FOUND", message),
+        409 => ApiError::new(409, "CONFLICT", message),
+        413 => ApiError::new(413, "TOO_LARGE", message),
+        _ => ApiError::internal(message),
+    }
 }
 
 /// `$limit` — how many rows a list may return.
