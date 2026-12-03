@@ -152,35 +152,51 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
         }
         ["collections"] => {
             let (app, principal) = selected(api, req)?;
-            principal.require(apikey::SCOPE_ROWS_READ, "read the collections")?;
-            if req.method != "GET" {
-                return Err(method_not_allowed("GET"));
+            match req.method.as_str() {
+                "GET" => {
+                    principal.require(apikey::SCOPE_ROWS_READ, "read the collections")?;
+                    let names: Vec<Value> = schema_of(api, &app)?
+                        .iter()
+                        .map(|(name, _)| Value::str(name))
+                        .collect();
+                    let mut body = Object::new();
+                    body.set("collections", Value::Array(names));
+                    Ok(json(200, &Value::Object(body)))
+                }
+                "POST" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
+                    create_collection(api, req, &app, &principal)
+                }
+                _ => Err(method_not_allowed("GET, POST")),
             }
-            let names: Vec<Value> = schema_of(api, &app)?
-                .iter()
-                .map(|(name, _)| Value::str(name))
-                .collect();
-            let mut body = Object::new();
-            body.set("collections", Value::Array(names));
-            Ok(json(200, &Value::Object(body)))
         }
         ["collections", name] => {
             let (app, principal) = selected(api, req)?;
-            principal.require(apikey::SCOPE_ROWS_READ, "read the collections")?;
-            if req.method != "GET" {
-                return Err(method_not_allowed("GET"));
+            match req.method.as_str() {
+                "GET" => {
+                    principal.require(apikey::SCOPE_ROWS_READ, "read the collections")?;
+                    let schema = schema_of(api, &app)?;
+                    let Some((_, definition)) = schema.iter().find(|(n, _)| n.as_str() == *name) else {
+                        return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
+                    };
+                    let mut body = Object::new();
+                    body.set("name", Value::str(*name));
+                    body.set(
+                        "columns",
+                        definition.get("columns").cloned().unwrap_or(Value::Null),
+                    );
+                    Ok(json(200, &Value::Object(body)))
+                }
+                "PUT" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
+                    replace_collection(api, req, &app, &principal, name)
+                }
+                "DELETE" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the collections")?;
+                    remove_collection(api, req, &app, &principal, name)
+                }
+                _ => Err(method_not_allowed("GET, PUT, DELETE")),
             }
-            let schema = schema_of(api, &app)?;
-            let Some((_, definition)) = schema.iter().find(|(n, _)| n.as_str() == *name) else {
-                return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
-            };
-            let mut body = Object::new();
-            body.set("name", Value::str(*name));
-            body.set(
-                "columns",
-                definition.get("columns").cloned().unwrap_or(Value::Null),
-            );
-            Ok(json(200, &Value::Object(body)))
         }
         ["keys"] => {
             let (app, principal) = selected(api, req)?;
@@ -373,6 +389,187 @@ fn apply_config(
     out.set("revision", revision_summary_value(&revision));
     out.set("changes", Value::Array(changes));
     out.set("app", record);
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The collection editor: a collection the application declares.
+///
+/// The editor changes the application's document, and the document's own
+/// rules decide whether the change is any good: a name the platform
+/// keeps, a column that is a field the platform writes, a type that is
+/// not a type — each is refused by the same check that refuses them in
+/// a file.
+///
+/// The change is recorded as a revision, the way a change to the
+/// configuration is.
+fn create_collection(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::invalid_request("name is required"))?
+        .to_string();
+    let columns = body.get("columns").cloned().unwrap_or(Value::Null);
+    let mut schema = schema_value(api, app)?;
+    if schema.get(&name).is_some() {
+        return Err(ApiError::new(
+            409,
+            "COLLECTION_EXISTS",
+            format!("there is already a collection called {name:?}"),
+        ));
+    }
+    let mut entry = Object::new();
+    entry.set("columns", columns);
+    schema.set(name.clone(), Value::Object(entry));
+    apply_schema(
+        api,
+        app,
+        principal,
+        schema,
+        &format!("added the collection {name}"),
+    )
+}
+
+/// The collection editor: the columns of a collection, replaced.
+fn replace_collection(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+    name: &str,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let columns = body.get("columns").cloned().unwrap_or(Value::Null);
+    let mut schema = schema_value(api, app)?;
+    if schema.get(name).is_none() {
+        return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
+    }
+    let mut entry = Object::new();
+    entry.set("columns", columns);
+    schema.set(name.to_string(), Value::Object(entry));
+    apply_schema(
+        api,
+        app,
+        principal,
+        schema,
+        &format!("changed the columns of {name}"),
+    )
+}
+
+/// The collection editor: a collection, removed.
+///
+/// The rows go with it: a collection that is not declared and rows that
+/// are still there is a state nobody asked for. The removal says how
+/// many rows went, so it does not happen by accident.
+fn remove_collection(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+    name: &str,
+) -> Result<Response, ApiError> {
+    let body = req.json().unwrap_or(Value::Null);
+    let confirm = body
+        .get("confirm")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if confirm != name {
+        return Err(ApiError::invalid_request(format!(
+            "say what you are removing: {{\"confirm\": {name:?}}}"
+        )));
+    }
+    let mut schema = schema_value(api, app)?;
+    if schema.remove(name).is_none() {
+        return Err(ApiError::not_found("NOT_FOUND", "no such collection"));
+    }
+    let removed = api
+        .service()
+        .remove_rows(app, name, &Value::Object(Object::new()))
+        .map_err(db_error)?;
+    let mut out = Object::new();
+    out.set("removed", Value::Bool(true));
+    out.set("name", Value::str(name));
+    out.set("rows", Value::Int(removed as i64));
+    apply_schema(
+        api,
+        app,
+        principal,
+        schema,
+        &format!("removed the collection {name}"),
+    )?;
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The application's schema, as the document holds it.
+fn schema_value(api: &Api, app: &str) -> Result<Object, ApiError> {
+    let doc = document_with(api, app)?;
+    let schema = doc.get("schema").cloned().unwrap_or(Value::Null);
+    match schema {
+        Value::Object(object) => Ok(object),
+        _ => Ok(Object::new()),
+    }
+}
+
+/// The apply of a new schema, recorded as a revision.
+///
+/// The configuration is not touched: the schema is the application's
+/// own, and the revision says what changed.
+fn apply_schema(
+    api: &Api,
+    app: &str,
+    principal: &Principal,
+    schema: Object,
+    summary: &str,
+) -> Result<Response, ApiError> {
+    let doc = document_with(api, app)?;
+    let mut doc = match doc {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    };
+    doc.set("schema", Value::Object(schema));
+    let value = Value::Object(doc);
+    // The document's own rules decide whether the change is any good,
+    // and the refusal says which rule: a name the platform keeps, a
+    // field the platform writes, a type that is not a type.
+    let parsed = match AppDoc::from_value_with_secrets(&value, api.secrets()) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let mut body = match e.to_wire() {
+                Value::Object(object) => object,
+                _ => Object::new(),
+            };
+            body.set("valid", Value::Bool(false));
+            return Ok(json(422, &Value::Object(body)));
+        }
+    };
+    let before = config_of(api, app)?;
+    let after = redacted_config_of(&parsed);
+    let changes = changes_between(&before, &after);
+    let draft = RevisionDraft {
+        author: author_of(principal),
+        summary: summary.to_string(),
+        status: "applied".to_string(),
+        config: after,
+        secrets: parsed.secret_paths(),
+        version: parsed.meta.config_version.unwrap_or(1),
+        checksum: crate::config::checksum_of(&after),
+    };
+    let (_, revision) = api
+        .service()
+        .apply_document(app, parsed, draft)
+        .map_err(|e| platform_error("platform", e))?;
+    let mut out = Object::new();
+    out.set("revision", revision_summary_value(&revision));
+    out.set("changes", Value::Array(changes));
+    out.set("summary", Value::str(summary));
     Ok(json(200, &Value::Object(out)))
 }
 

@@ -1277,6 +1277,22 @@ impl Service {
         self.apply_config_with_plan(key, doc, draft, None)
     }
 
+    /// The apply of a whole document: the configuration, the schema and
+    /// the data, changed together.
+    ///
+    /// The same apply the configuration uses — the document is replaced
+    /// and the revision that records the change is written with it — and
+    /// the same guard: a store that refuses the write takes the
+    /// application back to what it was.
+    pub fn apply_document(
+        &self,
+        key: &str,
+        doc: AppDoc,
+        draft: crate::platform::RevisionDraft,
+    ) -> Result<(Value, crate::platform::ConfigRevision)> {
+        self.apply_config_with_plan(key, doc, draft, None)
+    }
+
     /// The apply, and the plan it came from.
     ///
     /// A plan that is applied is applied with the rest: the
