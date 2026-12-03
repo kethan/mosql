@@ -191,7 +191,9 @@ fn the_api_resolves_a_reference_from_its_source() {
         mosql::to_json(&body_of(&response))
     );
 
-    // The configuration in force is the resolved one.
+    // The configuration in force is the resolved one: the pointer is
+    // gone, and what is left of it is the database it names — the
+    // password in the URL is a secret, and the world does not see it.
     let response = api.handle(request("GET", "/api/v1/management/config", "rows", &token));
     assert_eq!(response.status, 200);
     let config = body_of(&response);
@@ -200,8 +202,24 @@ fn the_api_resolves_a_reference_from_its_source() {
             .get("database")
             .and_then(|d| d.get("url"))
             .and_then(|u| u.as_str()),
-        Some("postgres://user:pw@host/db"),
+        Some("postgres://host/db"),
         "the value is in force: {config:?}"
+    );
+
+    // And the platform holds the value: the owner may ask for it.
+    let response = api.handle(
+        request("GET", "/api/apps/rows?includeSecrets=true", "", &token),
+    );
+    assert_eq!(response.status, 200);
+    let app = body_of(&response);
+    assert_eq!(
+        app.get("doc")
+            .and_then(|d| d.get("config"))
+            .and_then(|c| c.get("database"))
+            .and_then(|d| d.get("url"))
+            .and_then(|u| u.as_str()),
+        Some("postgres://user:pw@host/db"),
+        "the platform holds the value: {app:?}"
     );
 }
 
