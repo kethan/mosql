@@ -34,8 +34,12 @@ use std::collections::BTreeMap;
 
 use mosql::{Object, Value};
 use uflite::error::{Error, Result};
-use uflite::storage::{HeadObject, ListResult, PresignCommand, S3Options};
+use uflite::storage::{
+    HeadObject, ListResult, LocalStorage, PresignCommand, S3Options, S3Storage as S3Service,
+    Storage, StorageKind as ServiceKind,
+};
 
+use crate::config::{StorageConfig, StorageKind};
 use crate::crypto::{hmac_sha256, sha256};
 use crate::httpclient::{HttpClient, HttpRequest, HttpResponse};
 
@@ -853,6 +857,133 @@ impl<C: HttpClient> uflite::storage::S3Client for S3Client<C> {
         };
         let presigned = signer.presign(&signable, expires_in);
         Ok(format!("{base}{path}?{}", presigned.query))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The storage service
+// ---------------------------------------------------------------------------
+
+/// The region a bucket is addressed in when the configuration does not say.
+///
+/// The region is part of the credential scope — the string the signature
+/// is made over — so it cannot be left out. `us-east-1` is the one AWS
+/// defaults to, and the one every S3-compatible service accepts when it
+/// does not care which region it is.
+pub const DEFAULT_REGION: &str = "us-east-1";
+
+/// The storage service an app's configuration asks for.
+///
+/// The configuration is checked when the app is imported: the bucket, the
+/// endpoint, the keys. A checked configuration is not yet a service —
+/// something has to answer the calls. This is that something: the options
+/// the service takes, and the client that signs the requests, over the
+/// platform's own HTTP seam.
+///
+/// A local configuration gets the same service with the disk behind it; an
+/// S3 configuration gets the bucket, and every request to it carries a
+/// SigV4 signature.
+///
+/// The keys are usually not in the document: they come from the
+/// environment (`SECRET_S3_ACCESS_KEY`, `SECRET_S3_SECRET_KEY`), which the
+/// document's overlay has already put in place by the time this is
+/// called.
+pub fn storage_service<C: HttpClient>(
+    config: &StorageConfig,
+    http: C,
+) -> Result<Storage<S3Client<C>>> {
+    storage_service_with_clock(config, http, SystemClock)
+}
+
+/// The same service, with a clock of the caller's choosing.
+///
+/// The signature carries the instant it was made, so a test that wants a
+/// known signature needs a known time.
+pub fn storage_service_with_clock<C: HttpClient, K: Clock + 'static>(
+    config: &StorageConfig,
+    http: C,
+    clock: K,
+) -> Result<Storage<S3Client<C>>> {
+    let kind = ServiceKind::from_value(&options_of(config)?)?;
+    match kind {
+        ServiceKind::Local(o) => Ok(Storage::Local(LocalStorage::new(o)?)),
+        ServiceKind::S3(o) => {
+            // The service names the bucket and the client signs for it,
+            // so the two share one set of options.
+            let client = S3Client::with_clock(o.clone(), http, clock);
+            Ok(Storage::S3(S3Service::new(client, o)))
+        }
+    }
+}
+
+/// The storage options of a configuration, in the shape the service takes.
+///
+/// The service speaks the shape the JavaScript one does — `bucket`,
+/// `region`, `accessKeyId`, `secretAccessKey` — so the options are built
+/// here rather than read twice in two shapes.
+fn options_of(config: &StorageConfig) -> Result<Value> {
+    let mut options = Object::new();
+    match config.kind {
+        StorageKind::Local => {
+            let local = config.local.clone().unwrap_or_default();
+            options.set("type", Value::str("local"));
+            options.set("basePath", Value::str(local.base_path));
+            options.set("publicUrl", Value::str(local.public_url));
+        }
+        StorageKind::S3 => {
+            let s3 = config.s3.as_ref().ok_or_else(|| {
+                Error::bad_request(
+                    "config.storage.s3 is required when the storage type is \"s3\"",
+                )
+            })?;
+            options.set("type", Value::str("s3"));
+            options.set("bucket", Value::str(required(&s3.bucket, "bucket", "")?));
+            options.set(
+                "region",
+                Value::str(
+                    s3.region
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or(DEFAULT_REGION),
+                ),
+            );
+            options.set(
+                "accessKeyId",
+                Value::str(required(&s3.access_key, "accessKey", "SECRET_S3_ACCESS_KEY")?),
+            );
+            options.set(
+                "secretAccessKey",
+                Value::str(required(&s3.secret_key, "secretKey", "SECRET_S3_SECRET_KEY")?),
+            );
+            if let Some(endpoint) = s3
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                options.set("endpoint", Value::str(endpoint));
+            }
+            options.set("forcePathStyle", Value::Bool(s3.force_path_style));
+        }
+    }
+    Ok(Value::Object(options))
+}
+
+/// A field of the configuration that the service cannot do without.
+///
+/// The keys are usually not in the document — they come from the
+/// environment — so the message says where else to look.
+fn required(value: &Option<String>, name: &str, secret: &str) -> Result<String> {
+    match value.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => Ok(v.to_string()),
+        _ => {
+            let mut message = format!("config.storage.s3.{name} is required");
+            if !secret.is_empty() {
+                message.push_str(&format!("; {secret} may supply it"));
+            }
+            Err(Error::bad_request(message))
+        }
     }
 }
 

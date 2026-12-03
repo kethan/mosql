@@ -15,9 +15,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use mosql::Value;
+use nanobase::config::{LocalStorage, S3Storage, StorageConfig, StorageKind};
 use nanobase::http::ApiError;
 use nanobase::httpclient::{ApiResult, HttpClient, HttpRequest, HttpResponse};
-use nanobase::s3::{Clock, S3Client as NativeS3Client};
+use nanobase::s3::{
+    storage_service, storage_service_with_clock, Clock, S3Client as NativeS3Client,
+};
 use uflite::db::block_on;
 use uflite::storage::{PresignCommand, S3Client, S3Options};
 
@@ -372,4 +376,101 @@ fn a_key_is_escaped_on_the_way_out() {
         stub.last().url,
         "https://s3.example.com/photos/holiday/beach%201.jpg"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The configuration
+// ---------------------------------------------------------------------------
+
+/// The configuration of an app whose files live in a bucket.
+fn s3_config() -> StorageConfig {
+    let mut config = StorageConfig::default();
+    config.kind = StorageKind::S3;
+    config.s3 = Some(S3Storage {
+        endpoint: Some("https://s3.example.com".to_string()),
+        bucket: Some("photos".to_string()),
+        region: Some("us-east-1".to_string()),
+        access_key: Some("AKIDEXAMPLE".to_string()),
+        secret_key: Some("secret".to_string()),
+        force_path_style: true,
+    });
+    config
+}
+
+#[test]
+fn the_configuration_makes_a_service_that_signs_its_requests() {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
+        status: 200,
+        body: Vec::new(),
+        headers: vec![("content-length".to_string(), "12".to_string())],
+    }]));
+    let storage = storage_service_with_clock(&s3_config(), stub.clone(), Fixed(1_440_938_160))
+        .expect("the service is made");
+    assert_eq!(storage.type_name(), "s3");
+
+    let head = block_on(storage.get(&Value::str("holiday/beach.jpg"))).expect("the object is there");
+    assert_eq!(
+        head.get("key").map(|v| v.to_js_string()).as_deref(),
+        Some("holiday/beach.jpg")
+    );
+
+    let request = stub.last();
+    assert_eq!(request.method, "HEAD");
+    assert_eq!(
+        request.url,
+        "https://s3.example.com/photos/holiday/beach.jpg"
+    );
+    let authorization = header(&request, "authorization").expect("the request is signed");
+    assert!(
+        authorization
+            .contains("Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request"),
+        "{authorization}"
+    );
+    assert!(authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+}
+
+#[test]
+fn a_local_configuration_makes_the_same_service_over_the_disk() {
+    let dir = std::env::temp_dir().join(format!("nanobase-storage-{}", std::process::id()));
+    let mut config = StorageConfig::default();
+    config.local = Some(LocalStorage {
+        base_path: dir.to_string_lossy().into_owned(),
+        public_url: "http://localhost:3000/files".to_string(),
+    });
+    let storage =
+        storage_service(&config, Arc::new(Stub::new(vec![]))).expect("the service is made");
+    assert_eq!(storage.type_name(), "local");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_region_defaults_when_the_configuration_does_not_name_one() {
+    let mut config = s3_config();
+    config.s3.as_mut().expect("the bucket is there").region = None;
+
+    // The service is made, and the scope names the default region.
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
+        status: 200,
+        body: Vec::new(),
+        headers: Vec::new(),
+    }]));
+    let storage = storage_service_with_clock(&config, stub.clone(), Fixed(1_440_938_160))
+        .expect("the service is made");
+    block_on(storage.get(&Value::str("a.jpg"))).expect("the object is there");
+    let authorization = header(&stub.last(), "authorization").expect("the request is signed");
+    assert!(
+        authorization.contains("/us-east-1/s3/aws4_request"),
+        "{authorization}"
+    );
+}
+
+#[test]
+fn a_key_that_is_nowhere_says_where_to_look() {
+    let mut config = s3_config();
+    config.s3.as_mut().expect("the bucket is there").access_key = None;
+    let error = storage_service(&config, Arc::new(Stub::new(vec![])))
+        .expect_err("the key is missing");
+    let message = error.to_string();
+    assert!(message.contains("config.storage.s3.accessKey"), "{message}");
+    assert!(message.contains("SECRET_S3_ACCESS_KEY"), "{message}");
 }
