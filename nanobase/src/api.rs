@@ -78,18 +78,66 @@ pub type DbTester = Arc<dyn Fn(&str, &DatabaseConfig) -> Result<Vec<String>, Str
 /// objects.
 pub type StorageTester = Arc<dyn Fn(&str, &StorageConfig) -> Result<usize, String> + Send + Sync>;
 
+/// The credential a caller holds, in the shape a client can read.
+///
+/// The type is what tells a person from a program from an
+/// application's own user, without decoding a token.
+fn credential_value(principal: &Principal) -> Value {
+    let mut c = Object::new();
+    match principal {
+        Principal::Owner { .. } => {
+            c.set("type", Value::str("session"));
+        }
+        Principal::Key { key, .. } => {
+            c.set("type", Value::str("apiKey"));
+            c.set("id", Value::str(key.id.clone()));
+            c.set("name", Value::str(key.name.clone()));
+        }
+        Principal::AppUser { app, user, .. } => {
+            c.set("type", Value::str("appUser"));
+            c.set("app", Value::str(app.clone()));
+            c.set("id", Value::str(user.id.clone()));
+        }
+    }
+    Value::Object(c)
+}
+
 /// Who is asking.
 ///
-/// Two kinds of caller reach the platform: a person, who signed in and
-/// holds a session token, and a program, which was given an API key. The
-/// owner may do everything. An API key may do what its scopes say, and
-/// may only touch the app it was made for.
+/// Three kinds of caller reach the platform: a person, who signed in and
+/// holds a session token; a program, which was given an API key; and a
+/// user of an application, who holds a token that application issued.
+///
+/// The three are kept apart, because the three are not the same thing.
+/// The owner may do everything. A key may do what its scopes say, and
+/// may only touch the app it was made for. An application's own user may
+/// touch that application's rows and files, and nothing else: the
+/// platform's own surfaces are not the application's to give away.
 #[derive(Debug, Clone)]
-pub struct Principal {
-    /// The owner the credential belongs to.
-    pub user: User,
-    /// The API key, when the credential is one.
-    pub key: Option<ApiKey>,
+pub enum Principal {
+    /// The platform owner, with the platform's session token.
+    Owner {
+        /// The owner the credential belongs to.
+        user: User,
+    },
+    /// A program, with an API key.
+    Key {
+        /// The owner the key was made by.
+        user: User,
+        /// The key itself.
+        key: ApiKey,
+    },
+    /// A user of an application, with that application's own token.
+    ///
+    /// The token is not a platform credential. It says which
+    /// application issued it, and the application that issued it is the
+    /// only one that will accept it.
+    AppUser {
+        /// The application the token was issued for.
+        app: String,
+        /// The user, as that application knows them.
+        user: crate::appauth::AppUser,
+    },
 }
 
 impl Principal {
@@ -98,19 +146,51 @@ impl Principal {
     /// The owner may do everything. A key may do what its scopes say:
     /// `admin` is everything, `*` is everything, and an exact scope is
     /// that scope and nothing else.
+    ///
+    /// An application's own user may reach that application's rows and
+    /// its files, and nothing else. The platform's own surfaces — the
+    /// applications, their configuration, their keys — are not the
+    /// application's to give, so a token issued by an application is
+    /// refused there.
     pub fn allows(&self, scope: &str) -> bool {
-        match &self.key {
-            None => true,
-            Some(key) => key.allows(scope),
+        match self {
+            Principal::Owner { .. } => true,
+            Principal::Key { key, .. } => key.allows(scope),
+            Principal::AppUser { .. } => matches!(
+                scope,
+                apikey::SCOPE_ROWS_READ
+                    | apikey::SCOPE_ROWS_WRITE
+                    | apikey::SCOPE_FILES_READ
+                    | apikey::SCOPE_FILES_WRITE
+            ),
         }
     }
 
     /// The app this caller is limited to.
     ///
-    /// A key belongs to exactly one app, so this is always an app for
-    /// a key caller and never an app for a person.
+    /// A key belongs to exactly one app, and so does an application's
+    /// own token, so this is always an app for a key or an app user and
+    /// never an app for the owner.
     pub fn app_limit(&self) -> Option<&str> {
-        self.key.as_ref().map(|key| key.app.as_str())
+        match self {
+            Principal::Owner { .. } => None,
+            Principal::Key { key, .. } => Some(key.app.as_str()),
+            Principal::AppUser { app, .. } => Some(app.as_str()),
+        }
+    }
+
+    /// Is this caller one of an application's own users?
+    pub fn is_app_user(&self) -> bool {
+        matches!(self, Principal::AppUser { .. })
+    }
+
+    /// The user, as the world sees it: never a password, and never a
+    /// hash.
+    pub fn user_value(&self) -> Value {
+        match self {
+            Principal::Owner { user } | Principal::Key { user, .. } => user.to_value(),
+            Principal::AppUser { user, .. } => user.to_public_value(),
+        }
     }
 
     /// The role this caller's requests are judged by.
@@ -119,12 +199,16 @@ impl Principal {
     /// credential with the admin scope: the owner wrote the rules, and
     /// an admin credential is the platform's own root key. Every other
     /// credential is a `user`, and the app's rules decide what it may
-    /// do.
+    /// do — and an application's own user is a `user` of that
+    /// application, with their own id.
     pub fn caller(&self) -> crate::acl::Caller {
-        match &self.key {
-            None => crate::acl::Caller::Owner,
-            Some(key) if key.allows(apikey::SCOPE_ADMIN) => crate::acl::Caller::Admin,
-            Some(key) => crate::acl::Caller::User { id: key.id.clone() },
+        match self {
+            Principal::Owner { .. } => crate::acl::Caller::Owner,
+            Principal::Key { key, .. } if key.allows(apikey::SCOPE_ADMIN) => {
+                crate::acl::Caller::Admin
+            }
+            Principal::Key { key, .. } => crate::acl::Caller::User { id: key.id.clone() },
+            Principal::AppUser { user, .. } => crate::acl::Caller::User { id: user.id.clone() },
         }
     }
 
@@ -454,7 +538,7 @@ impl Api {
                 self.test_database(req, key)
             }
             ["api", "apps", key, "db", collection] => {
-                let principal = self.authenticate(req)?;
+                let principal = self.authenticate_for(key, req)?;
                 self.require_app_access(&principal, key)?;
                 match req.method.as_str() {
                     "GET" => {
@@ -516,7 +600,62 @@ impl Api {
             return self.authenticate_key(secret);
         }
         let user = self.authenticate_token(secret)?;
-        Ok(Principal { user, key: None })
+        Ok(Principal::Owner { user })
+    }
+
+    /// Check a credential for an application, and say who it belongs to.
+    ///
+    /// An application's own token is only an application's own: it is
+    /// signed with that application's secret and it names the
+    /// application that issued it, so another application refuses it
+    /// and so does the platform.
+    fn authenticate_for(&self, app: &str, req: &Request) -> Result<Principal, ApiError> {
+        let secret = req
+            .bearer_token()
+            .or_else(|| req.header("x-nanobase-key"))
+            .ok_or_else(ApiError::unauthorized_plain)?;
+        if apikey::looks_like_a_key(secret) {
+            return self.authenticate_key(secret);
+        }
+        // The platform's own token first: a platform session is not an
+        // application's, and an application's is not the platform's.
+        if let Ok(user) = self.authenticate_token(secret) {
+            return Ok(Principal::Owner { user });
+        }
+        self.authenticate_app_token(app, secret)
+    }
+
+    /// Check an application's own token, and say who it belongs to.
+    ///
+    /// The application is named by its id or by its name, and the token
+    /// names it by its id — so the name is resolved to the id first,
+    /// and the token is checked against that.
+    ///
+    /// The token says who the user is; the application's own database
+    /// says whether they still are. A user who has been removed has a
+    /// token that is still signed and still unexpired, and the row is
+    /// what says they are gone.
+    fn authenticate_app_token(&self, app: &str, secret: &str) -> Result<Principal, ApiError> {
+        let invalid = || ApiError::unauthorized("INVALID_TOKEN", "the token is not valid");
+        let record = self
+            .service
+            .find(app)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        let id = record
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(app)
+            .to_string();
+        let signing = self.service.auth_secret(&id).map_err(|_| invalid())?;
+        let claims = jwt::decode_app(secret, signing.as_bytes(), &id, now_secs())
+            .map_err(|_| invalid())?;
+        let user = self
+            .service
+            .find_app_user_by_id(&id, &claims.sub)
+            .map_err(|e| ApiError::internal(format!("the identities cannot be read: {e}")))?
+            .ok_or_else(invalid)?;
+        Ok(Principal::AppUser { app: id, user })
     }
 
     /// Check a session token and return the owner.
@@ -612,10 +751,7 @@ impl Api {
         // write is at most one a minute: a key used a thousand times a
         // second should not write a thousand times a second.
         self.service.touch_key(&key.app, &key.id, now_secs())?;
-        Ok(Principal {
-            user,
-            key: Some(key),
-        })
+        Ok(Principal::Key { user, key })
     }
 
     /// Require a valid credential; the value is who is asking.
@@ -672,24 +808,8 @@ impl Api {
     fn auth_me(&self, req: &Request) -> Result<Response, ApiError> {
         let principal = self.authenticate(req)?;
         let mut body = Object::new();
-        body.set("user", principal.user.to_value());
-        body.set(
-            "credential",
-            match &principal.key {
-                Some(key) => {
-                    let mut c = Object::new();
-                    c.set("type", Value::str("apiKey"));
-                    c.set("id", Value::str(key.id.clone()));
-                    c.set("name", Value::str(key.name.clone()));
-                    Value::Object(c)
-                }
-                None => {
-                    let mut c = Object::new();
-                    c.set("type", Value::str("session"));
-                    Value::Object(c)
-                }
-            },
-        );
+        body.set("user", principal.user_value());
+        body.set("credential", credential_value(&principal));
         Ok(json(200, &Value::Object(body)))
     }
 
@@ -1094,7 +1214,7 @@ impl Api {
         principal: &Principal,
     ) -> Result<Response, ApiError> {
         let wanted = wants_secrets(req);
-        if wanted && principal.key.is_some() {
+        if wanted && !matches!(principal, Principal::Owner { .. }) {
             return Err(ApiError::forbidden(
                 "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS",
                 "the secrets of an app are for the owner to see",

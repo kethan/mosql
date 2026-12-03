@@ -1013,9 +1013,13 @@ fn redacted_config_of(doc: &AppDoc) -> Value {
 
 /// Who is applying: the owner, or the program holding a key.
 fn author_of(principal: &Principal) -> String {
-    match &principal.key {
-        Some(key) => format!("key:{}", key.id),
-        None => format!("owner:{}", principal.user.id),
+    match principal {
+        Principal::Key { key, .. } => format!("key:{}", key.id),
+        Principal::Owner { user } => format!("owner:{}", user.id),
+        // An application's own user is not the author of a change to
+        // the platform: it may not make one. The name is here anyway,
+        // because the shape is the shape.
+        Principal::AppUser { user, .. } => format!("user:{}", user.id),
     }
 }
 

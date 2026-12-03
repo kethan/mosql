@@ -158,7 +158,10 @@ impl PasswordHash {
         ct_eq(&candidate, &self.hash)
     }
 
-    fn to_value(&self) -> Value {
+    /// The hash as it is stored: the parameters travel with it, so that
+    /// the cost can be raised later without invalidating the passwords
+    /// already issued.
+    pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         match self.cost {
             PasswordCost::Pbkdf2(iterations) => {
@@ -182,7 +185,8 @@ impl PasswordHash {
         Value::Object(o)
     }
 
-    fn from_value(v: &Value) -> Option<Self> {
+    /// The hash out of a stored object.
+    pub fn from_value(v: &Value) -> Option<Self> {
         let o = v.as_object()?;
         let cost = match o.get("alg").and_then(Value::as_str) {
             Some("argon2id") => PasswordCost::Argon2id {

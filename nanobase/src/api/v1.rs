@@ -55,6 +55,7 @@ use super::*;
 use uflite::storage::StorageQuery;
 use uflite::Params;
 
+mod auth;
 mod management;
 mod platform;
 
@@ -100,6 +101,10 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
         // The app's files. The name is the platform's, so it is a route
         // and not a collection.
         ["storage", more @ ..] => files(api, req, more),
+        // The application's own people: signing up, signing in, and who
+        // a token belongs to. The name is reserved, so it is a route and
+        // not a collection.
+        ["auth", more @ ..] => auth::route(api, req, more),
         [name] if RESERVED.contains(name) => Err(ApiError::not_found(
             "NOT_FOUND",
             format!("{name} is not a collection"),
@@ -177,7 +182,7 @@ fn record(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, Ap
 /// A page of rows.
 fn list(api: &Api, req: &Request, name: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_READ, "read rows")?;
     let limit = limit_of(req)?;
@@ -203,7 +208,7 @@ fn list(api: &Api, req: &Request, name: &str) -> Result<Response, ApiError> {
 /// A new row.
 fn create(api: &Api, req: &Request, name: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
     let row = req.json()?;
@@ -227,7 +232,7 @@ fn create(api: &Api, req: &Request, name: &str) -> Result<Response, ApiError> {
 /// One row.
 fn get(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_READ, "read rows")?;
     let row = api
@@ -245,7 +250,7 @@ fn get(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiEr
 /// The fields given, changed.
 fn patch(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
     let changes = req.json()?;
@@ -265,7 +270,7 @@ fn patch(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, Api
 /// because a caller may not set them.
 fn put(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
     let document = document_of(req)?;
@@ -295,7 +300,7 @@ fn document_of(req: &Request) -> Result<Value, ApiError> {
 /// The row, removed.
 fn remove(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
     let caller = principal.caller();
@@ -358,7 +363,7 @@ fn files(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> 
 /// The app's files.
 fn list_files(api: &Api, req: &Request) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_FILES_READ, "read the files")?;
     let storage = api.service.storage(&app).map_err(storage_error)?;
@@ -373,7 +378,7 @@ fn list_files(api: &Api, req: &Request) -> Result<Response, ApiError> {
 /// signed URL the client uploads to — and the disk takes the bytes now.
 fn create_file(api: &Api, req: &Request) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_FILES_WRITE, "write the files")?;
     let key = req
@@ -413,7 +418,7 @@ fn create_file(api: &Api, req: &Request) -> Result<Response, ApiError> {
 /// the client fetches the bytes from the bucket itself.
 fn show_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_FILES_READ, "read the files")?;
     let storage = api.service.storage(&app).map_err(storage_error)?;
@@ -468,7 +473,7 @@ fn raw_file(
 /// The file, removed.
 fn remove_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
-    let principal = api.authenticate(req)?;
+    let principal = api.authenticate_for(&app, req)?;
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_FILES_WRITE, "write the files")?;
     let storage = api.service.storage(&app).map_err(storage_error)?;

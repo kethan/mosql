@@ -24,6 +24,9 @@ pub mod acl;
 #[cfg(feature = "native")]
 pub mod api;
 pub mod apikey;
+/// An application's own users: the record, the collection, and the
+/// rules that keep them out of the runtime API.
+pub mod appauth;
 pub mod cache;
 #[cfg(feature = "native")]
 pub mod console;

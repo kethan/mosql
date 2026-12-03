@@ -25,11 +25,12 @@ use uflite::db::block_on;
 use uflite::error::{Error, Result};
 
 use crate::acl::{Acl, Caller, Direction, Policy};
+use crate::appauth::AppUser;
 use crate::cache::{CachedConfig, ConfigCache};
 use crate::clone::{CloneRequest, CloneSummary};
 use crate::config::AppDoc;
 use crate::db::AppDb;
-use crate::platform::{AppRecord, Platform, PlatformStore};
+use crate::platform::{AppRecord, PasswordHash, Platform, PlatformStore};
 use crate::storage::{AppStorage, StorageResolver};
 
 /// Refuse the collection an app's keys live in.
@@ -39,8 +40,13 @@ use crate::storage::{AppStorage, StorageResolver};
 /// not one of the app's collections. The only way in is through the key
 /// routes, which never show the hash — so a collection called this is
 /// not there, as far as anybody else is concerned.
+///
+/// The application's own users are the same: they live in the
+/// application's database, they are not one of its collections, and the
+/// only way in is through the authentication routes, which never show
+/// the hash either.
 fn refuse_internal(collection: &str) -> Result<()> {
-    if crate::keys::is_internal(collection) {
+    if crate::keys::is_internal(collection) || crate::appauth::is_internal(collection) {
         return Err(Error::not_found("no such collection"));
     }
     Ok(())
@@ -221,6 +227,12 @@ struct Inner {
     methods: Mutex<BTreeMap<String, CustomMethod>>,
     /// How an app's rows are reached.
     dbs: Mutex<Option<DbResolver>>,
+    /// How an app's identities are reached.
+    ///
+    /// The same seam the rows go through, and a separate one: an
+    /// application may keep its people in another database, and the
+    /// resolver is only asked when it does.
+    auth_dbs: Mutex<Option<DbResolver>>,
     /// How an app's files are reached.
     storage: Mutex<Option<StorageResolver>>,
     /// The configurations already read, one per application.
@@ -253,6 +265,7 @@ impl Service {
                 hooks: Mutex::new(Hooks::new()),
                 methods: Mutex::new(BTreeMap::new()),
                 dbs: Mutex::new(None),
+                auth_dbs: Mutex::new(None),
                 storage: Mutex::new(None),
                 config_cache: ConfigCache::new(),
                 migrated: AtomicBool::new(false),
@@ -268,6 +281,17 @@ impl Service {
     /// Say how an app's rows are reached.
     pub fn with_dbs(self, resolver: DbResolver) -> Self {
         *self.inner.dbs.lock().expect("not poisoned") = Some(resolver);
+        self
+    }
+
+    /// Say how an app's identities are reached.
+    ///
+    /// The same seam the rows go through, and a separate one: an
+    /// application may keep its people in another database, and the
+    /// resolver is only asked when it does. Without one, an application
+    /// that names no other database keeps its people in its own.
+    pub fn with_auth_dbs(self, resolver: DbResolver) -> Self {
+        *self.inner.auth_dbs.lock().expect("not poisoned") = Some(resolver);
         self
     }
 
@@ -1279,6 +1303,12 @@ impl Service {
                 .clone();
             // What was there, so a failed write can put it back.
             let before = platform.find_app(key).cloned();
+            // An application that has auth and no secret of its own gets
+            // one here, as it did when it was made: the secret signs the
+            // application's own sessions, and two applications must not
+            // share a key.
+            let mut doc = doc;
+            doc.ensure_secret();
             platform.replace_app(key, doc)?;
             let revision = platform.record_revision(&app_id, draft, now);
             if let Some(plan_id) = plan {
@@ -1508,13 +1538,103 @@ impl Service {
             .ok_or_else(|| Error::not_found(format!("no app named {app}")))
     }
 
+    /// The database an application's identities live in.
+    ///
+    /// The application's own database, unless its configuration names
+    /// another one for its people — a database the application's own
+    /// tables should not hold.
+    pub fn auth_db(&self, app: &str) -> Result<Arc<dyn AppDb>> {
+        let record = self.app_record(app)?;
+        if record.doc.config.auth.database.is_none() {
+            return self.db(app);
+        }
+        let resolver = self
+            .inner
+            .auth_dbs
+            .lock()
+            .expect("not poisoned")
+            .clone()
+            .ok_or_else(|| Error::internal("no identity database resolver is configured"))?;
+        resolver(&record)
+    }
+
+    /// The authentication configuration of an application.
+    ///
+    /// What the application says about its own people: whether a person
+    /// may sign up with an email and a password, which outside
+    /// providers it trusts, and where its identities live.
+    pub fn auth_config(&self, app: &str) -> Result<crate::config::AuthConfig> {
+        Ok(self.app_record(app)?.doc.config.auth.clone())
+    }
+
+    /// The secret an application's own tokens are signed with.
+    ///
+    /// The application's own secret, out of its document. An
+    /// application with no secret has no tokens of its own: there is
+    /// nothing to sign them with, and a key shared with every other
+    /// application is not a key at all.
+    pub fn auth_secret(&self, app: &str) -> Result<String> {
+        let record = self.app_record(app)?;
+        record
+            .doc
+            .config
+            .auth
+            .secret
+            .clone()
+            .ok_or_else(|| Error::internal("the application has no signing secret of its own"))
+    }
+
+    /// The user of an application with this email.
+    ///
+    /// The email is normalized first: two people who type the same
+    /// address with different capitals are one person.
+    pub fn find_app_user(&self, app: &str, email: &str) -> Result<Option<AppUser>> {
+        let db = self.auth_db(app)?;
+        let mut filter = Object::new();
+        filter.set("email", Value::str(crate::appauth::normalize(email)));
+        let row = db.find_one(crate::appauth::COLLECTION, &Value::Object(filter))?;
+        Ok(row.as_ref().and_then(AppUser::from_row))
+    }
+
+    /// The user of an application with this id.
+    pub fn find_app_user_by_id(&self, app: &str, id: &str) -> Result<Option<AppUser>> {
+        let db = self.auth_db(app)?;
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        let row = db.find_one(crate::appauth::COLLECTION, &Value::Object(filter))?;
+        Ok(row.as_ref().and_then(AppUser::from_row))
+    }
+
+    /// A new user of an application.
+    ///
+    /// The password is hashed here and never anywhere else: what is
+    /// stored is the hash, and the hash is the answer to "guess the
+    /// password", so it does not leave the application's database.
+    pub fn create_app_user(&self, app: &str, email: &str, password: &str) -> Result<AppUser> {
+        let db = self.auth_db(app)?;
+        let now = crate::platform::now_secs();
+        let user = AppUser {
+            id: format!("usr_{}", crate::crypto::random_id()),
+            email: crate::appauth::normalize(email),
+            password: PasswordHash::hash(password),
+            role: "user".to_string(),
+            verified: false,
+            created_at: crate::platform::iso8601(now),
+            updated_at: crate::platform::iso8601(now),
+        };
+        let row = db.insert(crate::appauth::COLLECTION, user.to_row())?;
+        // The database may have given the row an id of its own.
+        Ok(AppUser::from_row(&row).unwrap_or(user))
+    }
+
     /// The collections an app has.
     pub fn collections(&self, app: &str) -> Result<Vec<String>> {
         let mut names = self.db(app)?.collections()?;
         // The keys live in a collection of their own, and it is not
         // one of the app's: it is the platform's, and the only way in
-        // is through the key routes.
-        names.retain(|name| !crate::keys::is_internal(name));
+        // is through the key routes. The application's own users live in
+        // one of their own for the same reason.
+        names.retain(|name| !crate::keys::is_internal(name) && !crate::appauth::is_internal(name));
         Ok(names)
     }
 
