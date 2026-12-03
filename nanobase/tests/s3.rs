@@ -106,7 +106,7 @@ fn an_object_is_asked_for_by_its_head() {
             ),
             ("x-amz-meta-colour".to_string(), "blue".to_string()),
         ],
-    }]);
+    }]));
     let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let head =
@@ -277,7 +277,7 @@ fn deleting_a_key_that_is_not_there_is_not_a_failure() {
 
 #[test]
 fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
-    let stub = Arc::new(Stub::new(vec![]);
+    let stub = Arc::new(Stub::new(vec![]));
     let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let url = block_on(client.presign(
@@ -301,7 +301,7 @@ fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
 
 #[test]
 fn a_presigned_download_is_a_get() {
-    let stub = Arc::new(Stub::new(vec![]);
+    let stub = Arc::new(Stub::new(vec![]));
     let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let url = block_on(client.presign(
@@ -326,7 +326,7 @@ fn without_an_endpoint_the_bucket_is_the_host() {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
-    }]);
+    }]));
     let client = NativeS3Client::with_clock(options, stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
@@ -346,7 +346,7 @@ fn an_endpoint_without_the_path_style_puts_the_bucket_in_the_host() {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
-    }]);
+    }]));
     let client = NativeS3Client::with_clock(options, stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
