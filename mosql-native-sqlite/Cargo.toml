@@ -1,0 +1,39 @@
+[package]
+name = "mosql-native-sqlite"
+version = "0.1.0"
+edition = "2021"
+description = "The native engine over SQLite: the common core with the rusqlite driver."
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["auth", "authentication", "sqlite", "native"]
+categories = ["authentication", "database"]
+include = ["src/**", "tests/**", "README.md", "LICENSE*"]
+
+# The common core, and the one driver this variant adds. The core has no
+# database dependency of its own, so the `rusqlite` dependency here is
+# the only one in the tree — and it is here, in the variant, and not in
+# the core.
+[dependencies]
+mosql-native = { version = "0.1", path = "../mosql-native" }
+# The value model the driver speaks, and the three dialects.
+mosql-core = { version = "0.1", path = "../mosql-core" }
+# The engine, and the JSON it keeps its records in.
+better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
+mosql = { version = "0.1", path = "../rust" }
+# The engine, the value model and the driver, in one place: `rusqlite`
+# wraps SQLite itself, and the bundled build compiles the engine from
+# source, so the binary carries no shared library to find.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
+# The runtime's blocking pool: SQLite is a library, and every call into
+# it blocks the thread that makes it.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

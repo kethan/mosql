@@ -1,0 +1,53 @@
+[package]
+name = "mosql-native"
+version = "0.1.0"
+edition = "2021"
+description = "The authentication engine as a native server: one common core, with the database driver chosen by the variant."
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["auth", "authentication", "native", "sqlite", "postgres", "mysql"]
+categories = ["authentication", "web-programming::http-server"]
+# Keep compiled artifacts out of the tarball.
+include = ["src/**", "tests/**", "README.md", "LICENSE*"]
+
+# The engine is built from the repository's own crates: `mosql` for JSON,
+# `better-auth-core` for the routes, the models and the SQL builders,
+# `nanobase` for the HTTP types and the socket server, and `mosql-core` for
+# the value model the drivers speak.
+#
+# What is *not* here is a database driver. The core does not know what a
+# database is: it asks for one through the `Database` trait, and the
+# variant — SQLite, PostgreSQL or MySQL — is the crate that answers. That
+# is what keeps the three variants the same program with a different
+# driver, and it is what keeps a driver's dependency out of the core.
+[dependencies]
+mosql = { version = "0.1", path = "../rust" }
+# The `native` feature of the engine is off on purpose: it carries a local
+# SQLite store of its own, and the database here is the variant's
+# business. The `nanobase` dependency below asks for the socket server and
+# the `curl` transport, and nothing more.
+better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
+nanobase = { version = "0.1", path = "../nanobase", default-features = false, features = ["native"] }
+# The value model the drivers speak, and the three dialects.
+mosql-core = { version = "0.1", path = "../mosql-core" }
+# The runtime the asynchronous drivers need. The core does not use it for
+# anything else: the socket server is the repository's own.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+# The tests drive the core over a real SQLite database, through the same
+# trait a variant uses, so the statements the core writes are checked
+# against a real engine.
+nanobase = { version = "0.1", path = "../nanobase", default-features = false, features = ["sqlite"] }
+
+[lib]
+# The examples in the documentation are shown, not run: the
+# doctests would each want a database of their own.
+doctest = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

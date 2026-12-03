@@ -1,0 +1,40 @@
+[package]
+name = "mosql-native-postgres"
+version = "0.1.0"
+edition = "2021"
+description = "The native engine over PostgreSQL: the common core with the tokio-postgres driver."
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["auth", "authentication", "postgres", "postgresql", "native"]
+categories = ["authentication", "database"]
+include = ["src/**", "tests/**", "README.md", "LICENSE*"]
+
+# The common core, and the one driver this variant adds. The driver is
+# PostgreSQL's: `tokio-postgres` speaks the wire protocol, `deadpool`
+# keeps the connections, and `rustls` carries the TLS. None of them is in
+# the core, and none of them is in the other two variants.
+[dependencies]
+mosql-native = { version = "0.1", path = "../mosql-native" }
+# The value model the driver speaks, and the three dialects.
+mosql-core = { version = "0.1", path = "../mosql-core" }
+# The wire protocol.
+tokio-postgres = "0.7"
+# The pool of connections.
+deadpool-postgres = "0.15"
+# The TLS, with the `ring` provider: the engine links no C library.
+tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+# The engine and the JSON it keeps its records in, for the tests.
+better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
+mosql = { version = "0.1", path = "../rust" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
