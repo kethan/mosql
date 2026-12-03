@@ -70,6 +70,7 @@ mosql-native/
   src/server.rs     the routes, and the blob API
   src/blob.rs       the blob store: files on a disk
   src/config.rs     the environment
+  src/cli.rs        the command line: --check, --migrate, and the rest
   src/lib.rs        run(): make the tables, build the engine, serve
 ```
 
@@ -93,10 +94,13 @@ way they are:
   and eight sign-ups served at once;
 - the PostgreSQL and MySQL suites run it against a PostgreSQL, a MySQL
   and a MariaDB in containers, reached over the wire by the very driver
-  the binary uses.
+  the binary uses. Those suites need Docker; where there is none they
+  say so and stop, rather than failing for a reason that has nothing to
+  do with the code.
 
 `./verify.sh` is the gate: formatting, clippy, the tests, and the
-dependency list.
+dependency list. Each stage can be run on its own — `./verify.sh
+clippy` — so that CI can give each one its own step.
 
 ## Licence
 
