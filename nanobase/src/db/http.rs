@@ -159,6 +159,13 @@ impl AppDb for HttpDb {
         Ok(self.call(&request)?.rows.into_iter().next())
     }
 
+    fn replace(&self, collection: &str, query: &Value, document: &Value) -> Result<Option<Row>> {
+        let mut request = DbRequest::new(crate::db::DbOp::Replace, collection);
+        request.query = query.clone();
+        request.data = document.clone();
+        Ok(self.call(&request)?.rows.into_iter().next())
+    }
+
     fn remove(&self, collection: &str, query: &Value) -> Result<u64> {
         let mut request = DbRequest::new(crate::db::DbOp::Remove, collection);
         request.query = query.clone();

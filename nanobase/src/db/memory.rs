@@ -120,6 +120,35 @@ impl AppDb for MemoryDb {
         Ok(MemoryDb::collection(&mut db, collection).find_one(&Value::Object(filter), None)?)
     }
 
+    fn replace(&self, collection: &str, query: &Value, document: &Value) -> Result<Option<Row>> {
+        let mut db = self.db.lock().expect("not poisoned");
+        let current = MemoryDb::collection(&mut db, collection).find_one(query, None)?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let id = current.get("id").cloned().unwrap_or(Value::Null);
+        // The row keeps its id: a replacement is the same row and not a
+        // new one, so the fields the document does not hold are gone and
+        // the id is not one of them.
+        let mut next = mosql::Object::new();
+        if let Some(object) = document.as_object() {
+            for (name, value) in object.iter() {
+                next.set(name.clone(), value.clone());
+            }
+        }
+        if !id.is_null() {
+            next.set("id", id.clone());
+        }
+        let result =
+            MemoryDb::collection(&mut db, collection).replace_one(query, &Value::Object(next), false)?;
+        if result.matched_count == 0 {
+            return Ok(None);
+        }
+        let mut filter = mosql::Object::new();
+        filter.set("id", id);
+        Ok(MemoryDb::collection(&mut db, collection).find_one(&Value::Object(filter), None)?)
+    }
+
     fn remove(&self, collection: &str, query: &Value) -> Result<u64> {
         let mut db = self.db.lock().expect("not poisoned");
         let result = MemoryDb::collection(&mut db, collection).delete_many(query)?;

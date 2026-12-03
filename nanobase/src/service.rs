@@ -971,6 +971,73 @@ impl Service {
         Ok(())
     }
 
+    /// Refuse a replacement that writes a field the caller may not
+    /// write.
+    ///
+    /// A replacement writes every field it names and takes away every
+    /// field it leaves out, so both are writes: a caller that may not
+    /// write a field may not drop it either.
+    ///
+    /// The rules are asked about the row as it is, because that is the
+    /// row they are about: a rule whose check accepts the row is the
+    /// rule that says which of its fields may be written.
+    ///
+    /// The refusal names the field, so that the caller knows which one
+    /// of the fields it sent is the one it may not set.
+    fn check_replacement_writable(
+        &self,
+        acl: Option<&Acl>,
+        caller: &Caller,
+        collection: &str,
+        before: &Value,
+        document: &Value,
+    ) -> Result<()> {
+        let Some(fields) = before.as_object() else {
+            return Ok(());
+        };
+        let Some(written_fields) = document.as_object() else {
+            return Ok(());
+        };
+        for name in written_fields.keys() {
+            if !Policy::may_use_field(
+                acl,
+                caller,
+                collection,
+                "update",
+                before,
+                name,
+                Direction::Write,
+            ) {
+                return Err(Error::bad_request(format!(
+                    "the app's rules do not allow the field {name:?} to be written"
+                )));
+            }
+        }
+        for name in fields.keys() {
+            if written_fields.get(name).is_some() {
+                continue;
+            }
+            // The platform's own fields are carried over, not dropped.
+            if crate::config::RESERVED_FIELDS.contains(&name) {
+                continue;
+            }
+            if !Policy::may_use_field(
+                acl,
+                caller,
+                collection,
+                "update",
+                before,
+                name,
+                Direction::Write,
+            ) {
+                return Err(Error::bad_request(format!(
+                    "the app's rules do not allow the field {name:?} to be written"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Check a row against the columns the app declares.
     ///
     /// The row being written: the whole row for an insert, the fields
@@ -989,6 +1056,42 @@ impl Service {
             return Ok(());
         };
         let issues = crate::config::check_row(def, collection, row, collection);
+        if issues.is_empty() {
+            return Ok(());
+        }
+        let mut message = String::new();
+        for issue in &issues {
+            if !message.is_empty() {
+                message.push_str("; ");
+            }
+            message.push_str(&issue.to_string());
+        }
+        Err(Error::bad_request(format!(
+            "the row does not fit the columns of {collection:?}: {message}"
+        )))
+    }
+
+    /// Check the row a replacement makes against the columns the app
+    /// declares.
+    ///
+    /// The whole row is checked, and not only the fields the caller
+    /// wrote: a replacement is the row as it will be, so a column that
+    /// is missing from it is missing from the row — and a `notNull`
+    /// column without a default is a column the row must have.
+    ///
+    /// The platform's own fields are the platform's to write, so they
+    /// are not fields the collection has to declare.
+    fn check_replacement_against_the_schema(
+        &self,
+        app: &str,
+        collection: &str,
+        row: &Value,
+    ) -> Result<()> {
+        let record = self.app_record(app)?;
+        let Some(def) = record.doc.schema.get(collection) else {
+            return Ok(());
+        };
+        let issues = crate::config::check_stored_row(def, collection, row, collection);
         if issues.is_empty() {
             return Ok(());
         }
@@ -1571,6 +1674,53 @@ impl Service {
         self.update_row(app, collection, &Value::Object(filter), changes)
     }
 
+    /// Replace a row, as this caller may. Fires [`Event::Updated`].
+    ///
+    /// The document is the row as it will be: the fields it does not
+    /// name are gone. A rule's `check` is judged against the row as it
+    /// is and its `result` against the row as it will be, so a rule
+    /// that says "you may change a row that is not done" is about the
+    /// row's state now and about the row's state after the change.
+    ///
+    /// The row keeps its identity: a replacement is the same row and
+    /// not a new one, so the fields the platform owns — the row's id,
+    /// and the times it was made and changed — are carried over rather
+    /// than taken away.
+    pub fn replace_row_as(
+        &self,
+        caller: &Caller,
+        app: &str,
+        collection: &str,
+        id: &str,
+        document: &Value,
+    ) -> Result<Value> {
+        refuse_internal(collection)?;
+        let query = id_filter(id);
+        let acl = self.policy_for(app, caller)?;
+        let Some(acl) = acl else {
+            return self.replace_row(app, collection, &query, document);
+        };
+        let matching = self.db(app)?.find(collection, &query, None, None)?;
+        let allowed = Policy::filter(Some(&acl), caller, collection, "update", matching);
+        let Some(row) = allowed.first() else {
+            // A row the rules refuse looks like a row that is not
+            // there: the answer must not say which it was.
+            let e = Error::not_found("no row matches the filter");
+            self.report_row_error("db.update", app, collection, &e);
+            return Err(e);
+        };
+        // The row as it will be. A rule's `result` is judged against
+        // this.
+        let after = replaced_row(row, document);
+        if !Policy::allows_write(Some(&acl), caller, collection, "update", row, &after) {
+            return Err(Error::forbidden(
+                "the app's rules do not allow this row to become that",
+            ));
+        }
+        self.check_replacement_writable(Some(&acl), caller, collection, row, document)?;
+        self.write_replacement(app, collection, &query, &after)
+    }
+
     /// Take rows out, as this caller may. Fires [`Event::Removed`].
     pub fn remove_rows_as(
         &self,
@@ -1676,6 +1826,76 @@ impl Service {
         self.run_before(&ctx);
         let db = self.db(app)?;
         let updated = match db.update(collection, query, changes) {
+            Ok(updated) => updated,
+            Err(e) => {
+                self.report_row_error("db.update", app, collection, &e);
+                return Err(e);
+            }
+        };
+        let Some(record) = updated else {
+            let e = Error::not_found("no row matches the filter");
+            self.report_row_error("db.update", app, collection, &e);
+            return Err(e);
+        };
+        let ctx = EventContext {
+            id: record
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            record: Some(record.clone()),
+            ..ctx
+        };
+        self.run_after(&ctx);
+        self.fire(Event::Updated, &ctx);
+        Ok(record)
+    }
+
+    /// Replace the row that matches a filter. Fires [`Event::Updated`].
+    ///
+    /// The document is the row as it will be: the fields it does not
+    /// name are gone, and the fields it names are the row's fields and
+    /// not a change to them. The row keeps its id.
+    ///
+    /// The whole row is checked against the columns the app declares,
+    /// and not only the fields that changed: a replacement is the row
+    /// as it will be, so a column that is missing from it is missing
+    /// from the row.
+    pub fn replace_row(
+        &self,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        document: &Value,
+    ) -> Result<Value> {
+        refuse_internal(collection)?;
+        let current = self.db(app)?.find_one(collection, query)?;
+        let Some(current) = current else {
+            let e = Error::not_found("no row matches the filter");
+            self.report_row_error("db.update", app, collection, &e);
+            return Err(e);
+        };
+        let after = replaced_row(&current, document);
+        self.write_replacement(app, collection, query, &after)
+    }
+
+    /// The write itself: the checks, the change, the hooks and the
+    /// event.
+    ///
+    /// `after` is the row as it will be — the whole of it, so that the
+    /// checks see the row and not the changes to it.
+    fn write_replacement(
+        &self,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        after: &Value,
+    ) -> Result<Value> {
+        self.check_replacement_against_the_schema(app, collection, after)?;
+        self.check_unique(app, collection, after, Some(query))?;
+        let ctx = self.row_context("db.update", app, collection);
+        self.run_before(&ctx);
+        let db = self.db(app)?;
+        let updated = match db.replace(collection, query, after) {
             Ok(updated) => updated,
             Err(e) => {
                 self.report_row_error("db.update", app, collection, &e);
@@ -1842,6 +2062,28 @@ fn record_value_with_secrets(record: &AppRecord) -> Value {
         ),
     );
     Value::Object(o)
+}
+
+/// The row as a replacement makes it.
+///
+/// The document is the row's own fields: the fields it does not name
+/// are gone. The fields the platform owns — the row's id, and the times
+/// it was made and changed — are carried over from the row being
+/// replaced: a caller may not set them, and a caller that leaves them
+/// out is not taking them away.
+fn replaced_row(before: &Value, document: &Value) -> Value {
+    let mut out = Object::new();
+    if let Some(object) = document.as_object() {
+        for (name, value) in object.iter() {
+            out.set(name.clone(), value.clone());
+        }
+    }
+    for name in crate::config::RESERVED_FIELDS {
+        if let Some(value) = before.get(name) {
+            out.set(name, value.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// Merge `changes` into `target`, one level deep for objects.

@@ -427,6 +427,78 @@ fn the_columns_are_kept_when_a_row_is_written() {
     assert_eq!(missing.status, 400);
 }
 
+/// A replacement is the whole row, so the whole row is checked.
+///
+/// The row as it will be — and not the fields that changed — has to fit
+/// the columns the app declares: a `notNull` column the body leaves
+/// out is a column the row will not have, and a field that is not a
+/// column is a field the row may not hold.
+#[test]
+fn a_replacement_is_checked_against_the_columns() {
+    let api = common::platform::api();
+    let token = common::platform::token(&api);
+    let doc = r#"{
+      "app": { "name": "columns" },
+      "config": { "database": { "type": "memory" } },
+      "schema": { "todos": { "columns": {
+        "title": { "type": "text", "notNull": true },
+        "count": { "type": "integer" }
+      } } }
+    }"#;
+    let doc = nanobase::config::AppDoc::parse(doc).expect("the document is valid");
+    let created = api.handle(
+        Request::new("POST", "/api/apps")
+            .with_header("authorization", &format!("Bearer {token}"))
+            .with_json(doc.to_value()),
+    );
+    assert_eq!(created.status, 201);
+
+    let made = api.handle(
+        common::platform::request("POST", "/api/v1/todos", "columns", &token).with_json(
+            common::platform::obj(&[("title", Value::str("one")), ("count", Value::Int(3))]),
+        ),
+    );
+    assert_eq!(made.status, 201);
+    let id = common::platform::body_of(&made)
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("an id")
+        .to_string();
+
+    // A replacement that fits: the row as it will be has both columns.
+    let good = api.handle(
+        common::platform::request("PUT", &format!("/api/v1/todos/{id}"), "columns", &token)
+            .with_json(common::platform::obj(&[
+                ("title", Value::str("two")),
+                ("count", Value::Int(4)),
+            ])),
+    );
+    assert_eq!(
+        good.status,
+        200,
+        "{}",
+        mosql::to_json(&common::platform::body_of(&good))
+    );
+
+    // A replacement that leaves out a `notNull` column: the row would
+    // not have it, and so it is refused.
+    let missing = api.handle(
+        common::platform::request("PUT", &format!("/api/v1/todos/{id}"), "columns", &token)
+            .with_json(common::platform::obj(&[("count", Value::Int(5))])),
+    );
+    assert_eq!(missing.status, 400);
+
+    // A field that is not a column.
+    let unknown = api.handle(
+        common::platform::request("PUT", &format!("/api/v1/todos/{id}"), "columns", &token)
+            .with_json(common::platform::obj(&[
+                ("title", Value::str("three")),
+                ("nope", Value::Int(1)),
+            ])),
+    );
+    assert_eq!(unknown.status, 400);
+}
+
 /// A column that is `unique` is a promise: two rows may not have the
 /// same value in it.
 #[test]

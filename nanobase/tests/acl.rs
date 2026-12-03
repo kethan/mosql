@@ -16,6 +16,9 @@ use mosql::{Object, Value};
 use nanobase::platform::{create_owner_with, now_secs, Platform, PlatformStore};
 use nanobase::{Api, AppDoc, MemoryStore, Request, Response, Service};
 
+/// The header that names the app.
+const APP: &str = "x-nanobase-app";
+
 fn service() -> Arc<Service> {
     let store = Arc::new(MemoryStore::new());
     let mut p = Platform::default();
@@ -488,6 +491,154 @@ fn a_rule_says_whose_rows_may_be_changed() {
         ])),
     );
     assert_eq!(response.status, 404, "the other row is out of reach");
+}
+
+/// A request for one row of an app, over the runtime API.
+fn runtime(method: &str, app: &str, collection: &str, id: &str, token: &str) -> Request {
+    authed(method, &format!("/api/v1/{collection}/{id}"), token).with_header(APP, app)
+}
+
+/// A row, put in as the owner, with its id.
+fn put_row(api: &Api, token: &str, app: &str, collection: &str, row: Value) -> String {
+    let response = api
+        .handle(authed("POST", &format!("/api/apps/{app}/db/{collection}"), token).with_json(row));
+    assert_eq!(response.status, 200, "the row went in");
+    body_of(&response)
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("an id")
+        .to_string()
+}
+
+/// A replacement is judged by the same rules a change is judged by: the
+/// row as it is, and the row as it will be.
+#[test]
+fn a_replacement_is_judged_by_the_result() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"close","permissions":["user:todos:update"],"result":{"done":true}}]"#,
+    );
+    let (_id, key) = make_key(
+        &api,
+        &token,
+        "editor",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+    let id = put_row(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("open")),
+            ("done", Value::Bool(false)),
+        ]),
+    );
+
+    // The row may not stay open: the result says it must be done, and
+    // the row as it will be is judged against it.
+    let refused = api.handle(
+        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+            ("title", Value::str("still open")),
+            ("done", Value::Bool(false)),
+        ])),
+    );
+    assert_eq!(refused.status, 403, "the result was broken");
+
+    // The row may be closed: the result is satisfied.
+    let allowed = api.handle(
+        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+            ("title", Value::str("closed")),
+            ("done", Value::Bool(true)),
+        ])),
+    );
+    assert_eq!(allowed.status, 200, "the result was kept");
+}
+
+/// A field the rules close may not be written, and a replacement that
+/// leaves it out writes it as well: it writes the row without it.
+#[test]
+fn a_replacement_may_not_write_a_closed_field() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"own","permissions":["user:todos:*"],"fields":{"secret":{"write":"never"}}}]"#,
+    );
+    let (_id, key) = make_key(
+        &api,
+        &token,
+        "reader",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+    let id = put_row(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("open")),
+            ("secret", Value::str("hidden")),
+        ]),
+    );
+
+    // Writing the closed field is refused.
+    let refused = api.handle(
+        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+            ("title", Value::str("new")),
+            ("secret", Value::str("x")),
+        ])),
+    );
+    assert_eq!(refused.status, 400, "the closed field was written");
+
+    // And so is taking it away.
+    let refused = api.handle(
+        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[("title", Value::str("new"))])),
+    );
+    assert_eq!(refused.status, 400, "the closed field was taken away");
+}
+
+/// A row the rules refuse looks like a row that is not there.
+#[test]
+fn a_row_out_of_reach_cannot_be_replaced() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(
+        &api,
+        &token,
+        "todos",
+        r#"[{"id":"own","permissions":["user:todos:update"],"check":{"owner":"{{user}}"}}]"#,
+    );
+    let (_id, key) = make_key(
+        &api,
+        &token,
+        "editor",
+        &["apps:read", "rows:read", "rows:write"],
+        &app,
+    );
+    let id = put_row(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("theirs")),
+            ("owner", Value::str("somebody-else")),
+        ]),
+    );
+    let refused = api.handle(
+        runtime("PUT", &app, "todos", &id, &key)
+            .with_json(obj(&[("title", Value::str("mine now"))])),
+    );
+    assert_eq!(refused.status, 404, "the row is out of reach");
 }
 
 #[test]

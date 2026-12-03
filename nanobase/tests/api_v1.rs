@@ -472,6 +472,171 @@ fn a_row_is_changed() {
 }
 
 #[test]
+fn a_row_is_replaced() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("one")),
+            ("done", Value::Bool(false)),
+        ]),
+    );
+
+    let response = api.handle(
+        for_app("PUT", &format!("/api/v1/todos/{id}"), &app, &token)
+            .with_json(obj(&[("title", Value::str("two"))])),
+    );
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    assert_eq!(body.get("title").and_then(|v| v.as_str()), Some("two"));
+    // The field the body did not name is gone: a replacement is the row
+    // as the body says it is, and not the row with the body's fields
+    // laid over it.
+    assert!(body.get("done").is_none(), "{body:?}");
+    // And it is the same row: a replacement is not a new one.
+    assert_eq!(body.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+}
+
+#[test]
+fn a_patch_leaves_the_fields_it_does_not_name() {
+    // The difference between the two, in one place: a patch changes
+    // what it is given and leaves the rest, and a replacement is the
+    // row and not the row with the body's fields laid over it.
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[
+            ("title", Value::str("one")),
+            ("done", Value::Bool(false)),
+        ]),
+    );
+
+    let response = api.handle(
+        for_app("PATCH", &format!("/api/v1/todos/{id}"), &app, &token)
+            .with_json(obj(&[("title", Value::str("two"))])),
+    );
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    assert_eq!(body.get("title").and_then(|v| v.as_str()), Some("two"));
+    assert_eq!(body.get("done").and_then(|v| v.as_bool()), Some(false));
+}
+
+#[test]
+fn a_row_that_is_not_there_cannot_be_replaced() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let response = api.handle(
+        for_app("PUT", "/api/v1/todos/nope", &app, &token)
+            .with_json(obj(&[("title", Value::str("one"))])),
+    );
+    assert_error_shape(&response, 404, "not-found");
+}
+
+#[test]
+fn a_replacement_may_not_set_the_id() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[("title", Value::str("one"))]),
+    );
+    let response = api.handle(
+        for_app("PUT", &format!("/api/v1/todos/{id}"), &app, &token)
+            .with_json(obj(&[("id", Value::str("mine"))])),
+    );
+    assert_error_shape(&response, 400, "bad-request");
+}
+
+#[test]
+fn a_replacement_is_a_document_and_not_anything_else() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[("title", Value::str("one"))]),
+    );
+    let response = api.handle(
+        for_app("PUT", &format!("/api/v1/todos/{id}"), &app, &token)
+            .with_json(Value::Array(vec![Value::str("one")])),
+    );
+    assert_error_shape(&response, 400, "bad-request");
+}
+
+#[test]
+fn a_replacement_needs_the_app_header() {
+    let api = api();
+    let token = token(&api);
+    make_app(&api, &token, "todos");
+    let response = api.handle(
+        authed("PUT", "/api/v1/todos/one", &token)
+            .with_json(obj(&[("title", Value::str("one"))])),
+    );
+    assert_error_shape(&response, 400, "bad-request");
+}
+
+#[test]
+fn a_key_that_may_only_read_may_not_replace_a_row() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "todos",
+        obj(&[("title", Value::str("one"))]),
+    );
+    let (_, secret) = make_key(&api, &token, "reader", &["rows:read"], &app);
+    let request = Request::new("PUT", &format!("/api/v1/todos/{id}"))
+        .with_header("authorization", &format!("Bearer {secret}"))
+        .with_header(APP, &app)
+        .with_json(obj(&[("title", Value::str("two"))]));
+    let response = api.handle(request);
+    assert_error_shape(&response, 403, "forbidden");
+}
+
+#[test]
+fn a_key_made_for_another_app_may_not_replace_a_row() {
+    let api = api();
+    let token = token(&api);
+    let one = make_app(&api, &token, "one");
+    let two = make_app(&api, &token, "two");
+    let id = put(
+        &api,
+        &token,
+        &one,
+        "todos",
+        obj(&[("title", Value::str("one"))]),
+    );
+    let (_, secret) = make_key(&api, &token, "k", &["rows:write"], &one);
+    let request = Request::new("PUT", &format!("/api/v1/todos/{id}"))
+        .with_header("authorization", &format!("Bearer {secret}"))
+        .with_header(APP, &two)
+        .with_json(obj(&[("title", Value::str("two"))]));
+    let response = api.handle(request);
+    assert_error_shape(&response, 403, "forbidden");
+}
+
+#[test]
 fn a_row_is_removed() {
     let api = api();
     let token = token(&api);

@@ -55,8 +55,8 @@ pub type Row = Value;
 /// A collection of rows an app's rows live in.
 ///
 /// The operations are the ones an app's runtime needs: list, find, insert,
-/// update, remove. There is no transaction: an app's engine may be a
-/// serverless database that cannot hold one open.
+/// update, replace, remove. There is no transaction: an app's engine may
+/// be a serverless database that cannot hold one open.
 pub trait AppDb: Send + Sync {
     /// What the engine is called: `memory`, `sqlite`, `http` or `tcp`.
     fn kind(&self) -> &'static str;
@@ -87,6 +87,16 @@ pub trait AppDb: Send + Sync {
 
     /// Change the first row matching a filter.
     fn update(&self, collection: &str, query: &Value, changes: &Value) -> Result<Option<Row>>;
+
+    /// Replace the first row matching a filter with a whole document.
+    ///
+    /// The document is the row as it will be: the fields it does not
+    /// hold are gone, and the fields it holds are the row's own fields
+    /// and not a change to them. The row keeps its id, so a
+    /// replacement is the same row and not a new one.
+    ///
+    /// `None` when no row matches the filter.
+    fn replace(&self, collection: &str, query: &Value, document: &Value) -> Result<Option<Row>>;
 
     /// Remove every row matching a filter; returns how many went.
     fn remove(&self, collection: &str, query: &Value) -> Result<u64>;
@@ -170,6 +180,8 @@ pub enum DbOp {
     Insert,
     /// Change the rows matching a filter.
     Update,
+    /// Replace the rows matching a filter with a whole document.
+    Replace,
     /// Remove the rows matching a filter.
     Remove,
 }
@@ -185,6 +197,7 @@ impl DbOp {
             DbOp::Count => "count",
             DbOp::Insert => "insert",
             DbOp::Update => "update",
+            DbOp::Replace => "replace",
             DbOp::Remove => "remove",
         }
     }
@@ -199,6 +212,7 @@ impl DbOp {
             "count" => DbOp::Count,
             "insert" => DbOp::Insert,
             "update" => DbOp::Update,
+            "replace" => DbOp::Replace,
             "remove" => DbOp::Remove,
             _ => return None,
         })
@@ -436,6 +450,10 @@ impl DbServer {
                 .insert(&collection, data)
                 .map(|row| DbResponse::rows(vec![row])),
             DbOp::Update => db.update(&collection, &query, &data).map(|row| match row {
+                Some(row) => DbResponse::rows(vec![row]),
+                None => DbResponse::default(),
+            }),
+            DbOp::Replace => db.replace(&collection, &query, &data).map(|row| match row {
                 Some(row) => DbResponse::rows(vec![row]),
                 None => DbResponse::default(),
             }),

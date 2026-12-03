@@ -107,6 +107,7 @@ The runtime API is already flat, and the application is chosen by the
 | `GET /api/v1/:collection` | List records | `api/v1.rs` |
 | `POST /api/v1/:collection` | Create a record | `api/v1.rs` |
 | `GET /api/v1/:collection/:id` | Read a record | `api/v1.rs` |
+| `PUT /api/v1/:collection/:id` | Replace a record | `api/v1.rs` |
 | `PATCH /api/v1/:collection/:id` | Update a record | `api/v1.rs` |
 | `DELETE /api/v1/:collection/:id` | Delete a record | `api/v1.rs` |
 | `GET /api/v1/storage` | List objects | `api/v1.rs` |
@@ -114,8 +115,9 @@ The runtime API is already flat, and the application is chosen by the
 | `GET /api/v1/storage/:key` | One object's metadata | `api/v1.rs` |
 | `DELETE /api/v1/storage/:key` | Delete an object | `api/v1.rs` |
 
-The record routes answer `GET`, `PATCH` and `DELETE`. `PUT` is not a
-route today; adding it is a planned change, not a fix.
+The record routes answer `GET`, `PUT`, `PATCH` and `DELETE`. A `PUT` is
+a replacement and not a change: the body is the row, the fields the
+body does not name are gone, and the row keeps its id.
 
 A list is `{ "total": 42, "limit": 20, "skip": 0, "data": [] }`. A page
 is cut by `$limit` and `$skip`, and a named filter uses the ten
@@ -531,7 +533,7 @@ Every request carries `X-Nanobase-App`.
 | `GET` | `/:collection` | List records | implemented |
 | `POST` | `/:collection` | Create a record | implemented |
 | `GET` | `/:collection/:id` | Read a record | implemented |
-| `PUT` | `/:collection/:id` | Replace a record | planned |
+| `PUT` | `/:collection/:id` | Replace a record | implemented |
 | `PATCH` | `/:collection/:id` | Partially update a record | implemented |
 | `DELETE` | `/:collection/:id` | Delete a record | implemented |
 
@@ -1750,7 +1752,7 @@ Where each decision stands in the tree today.
 | Two editions, one command line | implemented | the `native` and `serverless` features | — |
 | One shared Worker for every app | not started | `worker/` is the authentication engine | the application-serving entry point, the dynamic app resolution, the shared-binding partitioning |
 | Three API surfaces | implemented | `/api/v1/platform`, `/api/v1/management`, `/api/v1` | the rest of the management surface — the collection editor, the method editor, the export and the usage |
-| Flat runtime routes | implemented | `nanobase/src/api/v1.rs` | `PUT /api/v1/:collection/:id` |
+| Flat runtime routes | implemented | `nanobase/src/api/v1.rs` | — |
 | The compatibility aliases | implemented | `nanobase/src/api.rs` | — |
 | `X-Nanobase-App` selection | implemented | `api/v1.rs` (`APP_HEADER`) | — |
 | Platform data separate from app data | implemented | `platform.rs`, `store.rs`, `store_serverless.rs` | — |

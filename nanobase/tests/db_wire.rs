@@ -185,3 +185,77 @@ fn the_rows_go_through_the_guarded_socket() {
         Some("write it down")
     );
 }
+
+/// A replacement travels over the wire like every other operation.
+#[test]
+fn a_replacement_goes_through_the_guarded_socket() {
+    let address = guarded_tcp_server();
+    let db = TcpDb::new(address).with_token(TOKEN);
+    let inserted = db
+        .insert(
+            "todos",
+            row(&[
+                ("title", Value::str("one")),
+                ("done", Value::Bool(false)),
+            ]),
+        )
+        .expect("inserted");
+    let id = inserted
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("an id")
+        .to_string();
+    let mut filter = Object::new();
+    filter.set("id", Value::str(id.clone()));
+
+    let replaced = db
+        .replace("todos", &Value::Object(filter), row(&[("title", Value::str("two"))]))
+        .expect("replaced")
+        .expect("a row");
+    assert_eq!(
+        replaced.get("title").and_then(|v| v.as_str()),
+        Some("two")
+    );
+    assert!(
+        replaced.get("done").is_none(),
+        "the field the document did not name is gone"
+    );
+    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+}
+
+/// And over HTTP, which is the same protocol on another transport.
+#[test]
+fn a_replacement_goes_through_the_http_database() {
+    let base = guarded_http_server();
+    let db = HttpDb::new(base, Arc::new(PlainHttpClient)).with_token(TOKEN);
+    let inserted = db
+        .insert(
+            "todos",
+            row(&[
+                ("title", Value::str("one")),
+                ("done", Value::Bool(false)),
+            ]),
+        )
+        .expect("inserted");
+    let id = inserted
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("an id")
+        .to_string();
+    let mut filter = Object::new();
+    filter.set("id", Value::str(id.clone()));
+
+    let replaced = db
+        .replace("todos", &Value::Object(filter), row(&[("title", Value::str("two"))]))
+        .expect("replaced")
+        .expect("a row");
+    assert_eq!(
+        replaced.get("title").and_then(|v| v.as_str()),
+        Some("two")
+    );
+    assert!(
+        replaced.get("done").is_none(),
+        "the field the document did not name is gone"
+    );
+    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+}

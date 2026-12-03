@@ -95,6 +95,26 @@ fn behaves_like_a_database(db: &dyn AppDb) {
     let collections = db.collections().expect("listed");
     assert!(collections.iter().any(|c| c == "todos"), "{collections:?}");
 
+    // A replacement is the row as the document says it is: the fields
+    // the document does not name are gone, and the row keeps its id.
+    let replaced = db
+        .replace(
+            "todos",
+            &row(&[("id", Value::str(id.clone()))]),
+            &row(&[("title", Value::str("replaced"))]),
+        )
+        .expect("replaced")
+        .expect("a row came back");
+    assert_eq!(
+        replaced.get("title").and_then(|v| v.as_str()),
+        Some("replaced")
+    );
+    assert!(
+        replaced.get("done").is_none(),
+        "the field the document did not name is gone"
+    );
+    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+
     // A removal takes the matching rows and only those.
     let removed = db
         .remove("todos", &row(&[("id", Value::str(id.clone()))]))

@@ -867,6 +867,7 @@ x-nanobase-app: todos
 | `GET /api/v1/{collection}` | the rows — `?$limit=…&$skip=…&field=…&field[$op]=…` |
 | `POST /api/v1/{collection}` | put a row in. `201`, with a `Location` |
 | `GET /api/v1/{collection}/{id}` | one row |
+| `PUT /api/v1/{collection}/{id}` | the row, replaced |
 | `PATCH /api/v1/{collection}/{id}` | the fields given, changed |
 | `DELETE /api/v1/{collection}/{id}` | the row, removed |
 | `GET /api/v1/health` | open. `{ok, version, timestamp}` |
@@ -887,8 +888,15 @@ An error is
 > the database gave it, and it is every column. Both are wanted, and
 > both are small.
 >
-> ◐ **`PUT` is not there.** A `PATCH` changes the fields it is given; a
-> `PUT` replaces the row.
+> ◐ **`PUT` replaces the whole row.** A `PATCH` changes the fields it
+> is given and leaves the rest; a `PUT` is the row, and the fields the
+> body does not name are gone. The row keeps its id, and the fields
+> the server owns — the id, and the times the row was made and changed
+> — are carried over, because a caller may not set them. The row as it
+> will be is the row the app's rules are judged against, and it is the
+> row that is checked against the columns the app declares: a
+> `notNull` column the body leaves out is a column the row will not
+> have.
 
 ---
 

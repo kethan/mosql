@@ -22,6 +22,7 @@
 //! GET    /api/v1/todos            a page of rows
 //! POST   /api/v1/todos            a new row
 //! GET    /api/v1/todos/{id}       one row
+//! PUT    /api/v1/todos/{id}       the row, replaced
 //! PATCH  /api/v1/todos/{id}       the fields given, changed
 //! DELETE /api/v1/todos/{id}       the row, removed
 //! ```
@@ -166,9 +167,10 @@ fn collection(api: &Api, req: &Request, name: &str) -> Result<Response, ApiError
 fn record(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
     match req.method.as_str() {
         "GET" => get(api, req, name, id),
+        "PUT" => put(api, req, name, id),
         "PATCH" => patch(api, req, name, id),
         "DELETE" => remove(api, req, name, id),
-        _ => Err(method_not_allowed("GET, PATCH, DELETE")),
+        _ => Err(method_not_allowed("GET, PUT, PATCH, DELETE")),
     }
 }
 
@@ -253,6 +255,38 @@ fn patch(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, Api
         .update_row_as(&principal.caller(), &app, name, &id_filter(id), &changes)
         .map_err(db_error)?;
     Ok(json(200, &updated))
+}
+
+/// The row, replaced.
+///
+/// The body is the row as it will be: the fields it does not name are
+/// gone. The row keeps its id, and the fields the server owns — the
+/// id, and the times the row was made and changed — are carried over,
+/// because a caller may not set them.
+fn put(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiError> {
+    let app = app_of(api, req)?;
+    let principal = api.authenticate(req)?;
+    api.require_app_access(&principal, &app)?;
+    principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
+    let document = document_of(req)?;
+    refuse_server_fields(&document)?;
+    let replaced = api
+        .service
+        .replace_row_as(&principal.caller(), &app, name, id, &document)
+        .map_err(db_error)?;
+    Ok(json(200, &replaced))
+}
+
+/// The body of a request that carries a whole row.
+///
+/// A row is a document: a body that is a list or a bare value is not
+/// one, and saying so is better than storing it as a row.
+fn document_of(req: &Request) -> Result<Value, ApiError> {
+    let body = req.json()?;
+    if !body.is_object() {
+        return Err(ApiError::bad_request("INVALID_REQUEST", "the body must be a document"));
+    }
+    Ok(body)
 }
 
 /// The row, removed.

@@ -203,6 +203,39 @@ impl AppDb for SqliteDb {
         Ok(Some(row))
     }
 
+    fn replace(&self, collection: &str, query: &Value, document: &Value) -> Result<Option<Row>> {
+        let conn = self.conn.lock().expect("not poisoned");
+        SqliteDb::ensure(&conn, collection)?;
+        let current = SqliteDb::find_in(&conn, collection, query, Some(1), None)?
+            .into_iter()
+            .next();
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let id = current
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::internal("a row needs an id"))?
+            .to_string();
+        // The row keeps its id: a replacement is the same row and not a
+        // new one, so the fields the document does not hold are gone and
+        // the id is not one of them.
+        let mut row = mosql::Object::new();
+        if let Some(object) = document.as_object() {
+            for (name, value) in object.iter() {
+                row.set(name.clone(), value.clone());
+            }
+        }
+        row.set("id", Value::str(id.clone()));
+        let row = Value::Object(row);
+        let table = SqliteDb::table(collection);
+        conn.execute(
+            &format!("UPDATE {table} SET data = ? WHERE id = ?"),
+            &[Value::str(mosql::to_json(&row)), Value::str(id)],
+        )?;
+        Ok(Some(row))
+    }
+
     fn remove(&self, collection: &str, query: &Value) -> Result<u64> {
         let conn = self.conn.lock().expect("not poisoned");
         SqliteDb::ensure(&conn, collection)?;

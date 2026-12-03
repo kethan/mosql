@@ -421,6 +421,7 @@ name — and the collection by the path:
 | `GET /api/v1/{collection}` | the rows — `?$limit=…&$skip=…&field=…&field[$op]=…` |
 | `POST /api/v1/{collection}` | put a row in |
 | `GET /api/v1/{collection}/{id}` | one row |
+| `PUT /api/v1/{collection}/{id}` | replace the row — the fields the body does not name are gone |
 | `PATCH /api/v1/{collection}/{id}` | change the fields given |
 | `DELETE /api/v1/{collection}/{id}` | take the row out |
 

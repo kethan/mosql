@@ -411,6 +411,41 @@ impl<T: HttpTransport> AppDb for ProviderDb<T> {
         Ok(Some(row))
     }
 
+    fn replace(&self, collection: &str, query: &Value, document: &Value) -> Result<Option<Row>> {
+        self.ensure(collection)?;
+        let current = self
+            .find_in(collection, query, Some(1), None)?
+            .into_iter()
+            .next();
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let id = current
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::internal("a row needs an id"))?
+            .to_string();
+        // The row keeps its id: a replacement is the same row and not a
+        // new one, so the fields the document does not hold are gone and
+        // the id is not one of them.
+        let mut row = mosql::Object::new();
+        if let Some(object) = document.as_object() {
+            for (name, value) in object.iter() {
+                row.set(name.clone(), value.clone());
+            }
+        }
+        row.set("id", Value::str(id.clone()));
+        let row = Value::Object(row);
+        let table = self.quote(&self.table(collection));
+        let id_column = self.quote("id");
+        let data_column = self.quote("data");
+        self.run_with(
+            &format!("UPDATE {table} SET {data_column} = ? WHERE {id_column} = ?"),
+            &[SqlValue::Text(mosql::to_json(&row)), SqlValue::Text(id)],
+        )?;
+        Ok(Some(row))
+    }
+
     fn remove(&self, collection: &str, query: &Value) -> Result<u64> {
         self.ensure(collection)?;
         let matching = self.find_in(collection, query, None, None)?;

@@ -306,6 +306,14 @@ fn a_clone_whose_copy_fails_leaves_nothing_behind() {
         fn remove(&self, collection: &str, query: &mosql::Value) -> uflite::error::Result<u64> {
             self.inner.remove(collection, query)
         }
+        fn replace(
+            &self,
+            collection: &str,
+            query: &mosql::Value,
+            document: &mosql::Value,
+        ) -> uflite::error::Result<Option<mosql::Value>> {
+            self.inner.replace(collection, query, document)
+        }
     }
 
     let store = nanobase::platform::MemoryStore::default();

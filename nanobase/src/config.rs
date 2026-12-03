@@ -1991,6 +1991,27 @@ pub fn check_row(def: &CollectionDef, name: &str, row: &Value, base: &str) -> Ve
     issues
 }
 
+/// Check a row the platform is writing.
+///
+/// The platform's own fields — the row's id, and the times it was made
+/// and changed — are the platform's to write: a row that carries one of
+/// them is not carrying a field the collection does not have, so the
+/// check does not say so. A field that *is* a column stays: its value is
+/// checked, and its presence counts towards a column that is required.
+pub fn check_stored_row(def: &CollectionDef, name: &str, row: &Value, base: &str) -> Vec<Issue> {
+    let Some(object) = row.as_object() else {
+        return check_row(def, name, row, base);
+    };
+    let mut kept = Object::new();
+    for (field, value) in object.iter() {
+        if RESERVED_FIELDS.contains(&field.as_str()) && !def.columns.contains_key(field) {
+            continue;
+        }
+        kept.set(field.clone(), value.clone());
+    }
+    check_row(def, name, &Value::Object(kept), base)
+}
+
 /// Report every key in `o` that the platform does not know.
 ///
 /// A document is executable policy, so a key that is quietly ignored is a
