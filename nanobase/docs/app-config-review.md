@@ -301,21 +301,27 @@ The schema is deliberately strict in the same places the platform will
 be: `additionalProperties: false` everywhere, so a typo is a schema
 error and not a silently absent field.
 
-**Where they do not agree, and why.** Two blocks are marked ◐ in the
-specification, and the platform does not read them yet:
+**Where they do not agree, and why.** One block is marked ◐ in the
+specification, and the platform does not read it yet:
 
-- `config.email` is free-form JSON in the platform — it is stored and
-  handed back as it is written — while the schema names its fields and
-  refuses the others. The platform knows the two secret fields of that
-  block (§2.4) and nothing else about it.
 - `config.api` is described by the schema and refused by the platform,
   because the limits it names are not the limits the platform applies.
   The refusal is deliberate: a document that says `maxBodyBytes: 1024`
   and is quietly given the platform's own limit is worse than a
   document that is told its limit is not in effect.
 
-Those are the only two, and the second is listed in §6. Everywhere else
-the schema and the reader say the same thing, and the test says so too.
+That is the only one, and it is listed in §6. Everywhere else the
+schema and the reader say the same thing, and the test says so too.
+
+**The mail block was the second one, and it is closed.** `config.email`
+used to be free-form JSON in the platform — stored and handed back as it
+was written — while the schema named its fields and refused the others.
+The platform now reads it: the provider decides which fields the block
+may have, and a field of another provider is refused with its path
+(§2.5). The block is kept as it was written, so the export is
+lossless; what is added is the reading of it. The two secret fields it
+had before (§2.4) are still the platform's, and they are still
+redacted.
 
 ---
 
@@ -357,6 +363,10 @@ the ordinary work of keeping it true:
    `config.api: is not a key this platform knows`. Either the platform
    reads it, or the schema stops describing it — but the two must not
    disagree.
+
+The mail block used to be on that list, and it is not any more: the
+platform reads it now, and the specification says what it may say
+(§2.5, and §4.4 of the specification itself).
 
 Each of them is a small, local change, and each of them is held to the
 same contract: the runtime, the schema, the specification and the tests
