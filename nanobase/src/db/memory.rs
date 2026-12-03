@@ -139,8 +139,11 @@ impl AppDb for MemoryDb {
         if !id.is_null() {
             next.set("id", id.clone());
         }
-        let result =
-            MemoryDb::collection(&mut db, collection).replace_one(query, &Value::Object(next), false)?;
+        let result = MemoryDb::collection(&mut db, collection).replace_one(
+            query,
+            &Value::Object(next),
+            false,
+        )?;
         if result.matched_count == 0 {
             return Ok(None);
         }

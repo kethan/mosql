@@ -481,10 +481,7 @@ fn a_row_is_replaced() {
         &token,
         &app,
         "todos",
-        obj(&[
-            ("title", Value::str("one")),
-            ("done", Value::Bool(false)),
-        ]),
+        obj(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
     );
 
     let response = api.handle(
@@ -515,10 +512,7 @@ fn a_patch_leaves_the_fields_it_does_not_name() {
         &token,
         &app,
         "todos",
-        obj(&[
-            ("title", Value::str("one")),
-            ("done", Value::Bool(false)),
-        ]),
+        obj(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
     );
 
     let response = api.handle(
@@ -587,8 +581,7 @@ fn a_replacement_needs_the_app_header() {
     let token = token(&api);
     make_app(&api, &token, "todos");
     let response = api.handle(
-        authed("PUT", "/api/v1/todos/one", &token)
-            .with_json(obj(&[("title", Value::str("one"))])),
+        authed("PUT", "/api/v1/todos/one", &token).with_json(obj(&[("title", Value::str("one"))])),
     );
     assert_error_shape(&response, 400, "bad-request");
 }

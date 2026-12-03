@@ -534,29 +534,22 @@ fn a_replacement_is_judged_by_the_result() {
         &token,
         &app,
         "todos",
-        obj(&[
-            ("title", Value::str("open")),
-            ("done", Value::Bool(false)),
-        ]),
+        obj(&[("title", Value::str("open")), ("done", Value::Bool(false))]),
     );
 
     // The row may not stay open: the result says it must be done, and
     // the row as it will be is judged against it.
-    let refused = api.handle(
-        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
-            ("title", Value::str("still open")),
-            ("done", Value::Bool(false)),
-        ])),
-    );
+    let refused = api.handle(runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+        ("title", Value::str("still open")),
+        ("done", Value::Bool(false)),
+    ])));
     assert_eq!(refused.status, 403, "the result was broken");
 
     // The row may be closed: the result is satisfied.
-    let allowed = api.handle(
-        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
-            ("title", Value::str("closed")),
-            ("done", Value::Bool(true)),
-        ])),
-    );
+    let allowed = api.handle(runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+        ("title", Value::str("closed")),
+        ("done", Value::Bool(true)),
+    ])));
     assert_eq!(allowed.status, 200, "the result was kept");
 }
 
@@ -591,12 +584,10 @@ fn a_replacement_may_not_write_a_closed_field() {
     );
 
     // Writing the closed field is refused.
-    let refused = api.handle(
-        runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
-            ("title", Value::str("new")),
-            ("secret", Value::str("x")),
-        ])),
-    );
+    let refused = api.handle(runtime("PUT", &app, "todos", &id, &key).with_json(obj(&[
+        ("title", Value::str("new")),
+        ("secret", Value::str("x")),
+    ])));
     assert_eq!(refused.status, 400, "the closed field was written");
 
     // And so is taking it away.

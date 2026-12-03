@@ -113,7 +113,10 @@ fn behaves_like_a_database(db: &dyn AppDb) {
         replaced.get("done").is_none(),
         "the field the document did not name is gone"
     );
-    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+    assert_eq!(
+        replaced.get("id").and_then(|v| v.as_str()),
+        Some(id.as_str())
+    );
 
     // A removal takes the matching rows and only those.
     let removed = db

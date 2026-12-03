@@ -194,10 +194,7 @@ fn a_replacement_goes_through_the_guarded_socket() {
     let inserted = db
         .insert(
             "todos",
-            row(&[
-                ("title", Value::str("one")),
-                ("done", Value::Bool(false)),
-            ]),
+            row(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
         )
         .expect("inserted");
     let id = inserted
@@ -209,18 +206,22 @@ fn a_replacement_goes_through_the_guarded_socket() {
     filter.set("id", Value::str(id.clone()));
 
     let replaced = db
-        .replace("todos", &Value::Object(filter), row(&[("title", Value::str("two"))]))
+        .replace(
+            "todos",
+            &Value::Object(filter),
+            &row(&[("title", Value::str("two"))]),
+        )
         .expect("replaced")
         .expect("a row");
-    assert_eq!(
-        replaced.get("title").and_then(|v| v.as_str()),
-        Some("two")
-    );
+    assert_eq!(replaced.get("title").and_then(|v| v.as_str()), Some("two"));
     assert!(
         replaced.get("done").is_none(),
         "the field the document did not name is gone"
     );
-    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+    assert_eq!(
+        replaced.get("id").and_then(|v| v.as_str()),
+        Some(id.as_str())
+    );
 }
 
 /// And over HTTP, which is the same protocol on another transport.
@@ -231,10 +232,7 @@ fn a_replacement_goes_through_the_http_database() {
     let inserted = db
         .insert(
             "todos",
-            row(&[
-                ("title", Value::str("one")),
-                ("done", Value::Bool(false)),
-            ]),
+            row(&[("title", Value::str("one")), ("done", Value::Bool(false))]),
         )
         .expect("inserted");
     let id = inserted
@@ -246,16 +244,20 @@ fn a_replacement_goes_through_the_http_database() {
     filter.set("id", Value::str(id.clone()));
 
     let replaced = db
-        .replace("todos", &Value::Object(filter), row(&[("title", Value::str("two"))]))
+        .replace(
+            "todos",
+            &Value::Object(filter),
+            &row(&[("title", Value::str("two"))]),
+        )
         .expect("replaced")
         .expect("a row");
-    assert_eq!(
-        replaced.get("title").and_then(|v| v.as_str()),
-        Some("two")
-    );
+    assert_eq!(replaced.get("title").and_then(|v| v.as_str()), Some("two"));
     assert!(
         replaced.get("done").is_none(),
         "the field the document did not name is gone"
     );
-    assert_eq!(replaced.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+    assert_eq!(
+        replaced.get("id").and_then(|v| v.as_str()),
+        Some(id.as_str())
+    );
 }

@@ -284,7 +284,10 @@ fn put(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, ApiEr
 fn document_of(req: &Request) -> Result<Value, ApiError> {
     let body = req.json()?;
     if !body.is_object() {
-        return Err(ApiError::bad_request("INVALID_REQUEST", "the body must be a document"));
+        return Err(ApiError::bad_request(
+            "INVALID_REQUEST",
+            "the body must be a document",
+        ));
     }
     Ok(body)
 }
