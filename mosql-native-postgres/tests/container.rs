@@ -104,9 +104,7 @@ fn a_person_signs_up_and_signs_in() {
     // ---- the sign-up ---------------------------------------------------
     let request =
         Request::new("POST", "/api/auth/sign-up/email").with_json(sign_up_body("ada@example.com"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(
         response.status,
         200,
@@ -128,9 +126,7 @@ fn a_person_signs_up_and_signs_in() {
     // ---- and the sign-in ------------------------------------------------
     let request =
         Request::new("POST", "/api/auth/sign-in/email").with_json(sign_in_body("ada@example.com"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(
         response.status,
         200,
@@ -142,9 +138,7 @@ fn a_person_signs_up_and_signs_in() {
     // ---- and the session is the one the database holds -----------------
     let request = Request::new("GET", "/api/auth/get-session")
         .with_header("Authorization", &format!("Bearer {token}"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(response.status, 200);
     let json = body_of(&response);
     let user = json.get("user").cloned().unwrap_or(Value::Null);

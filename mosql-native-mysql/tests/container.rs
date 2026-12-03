@@ -81,9 +81,7 @@ fn engine(runtime: &tokio::runtime::Runtime, url: &str) -> Option<(Arc<Auth>, Ar
 fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &Arc<SqlStore>) {
     let request =
         Request::new("POST", "/api/auth/sign-up/email").with_json(sign_up_body("ada@example.com"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(
         response.status,
         200,
@@ -104,9 +102,7 @@ fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &A
 
     let request =
         Request::new("POST", "/api/auth/sign-in/email").with_json(sign_in_body("ada@example.com"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(
         response.status,
         200,
@@ -117,9 +113,7 @@ fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &A
 
     let request = Request::new("GET", "/api/auth/get-session")
         .with_header("Authorization", &format!("Bearer {token}"));
-    let response = runtime
-        .block_on(routes::route(auth.clone(), request))
-        .expect("a response");
+    let response = runtime.block_on(routes::route(auth.clone(), request));
     assert_eq!(response.status, 200);
     let json = body_of(&response);
     let user = json.get("user").cloned().unwrap_or(Value::Null);
