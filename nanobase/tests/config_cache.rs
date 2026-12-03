@@ -14,19 +14,20 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use common::platform::{body_of, obj, request, token};
+use common::platform::{body_of, obj, request, service, token};
 use mosql::Value;
 use nanobase::platform::{BoxFuture, Platform, PlatformStore};
 use nanobase::{Api, AppDoc, Request};
 
+/// A request with the owner's token.
+fn authed(method: &str, path: &str, token: &str) -> Request {
+    Request::new(method, path).with_header("authorization", &format!("Bearer {token}"))
+}
+
 /// An app, and the owner's token.
 fn make_app(api: &Api, token: &str, name: &str) -> String {
     let doc = AppDoc::empty(name);
-    let response = api.handle(
-        Request::new("POST", "/api/apps")
-            .with_header("authorization", &format!("Bearer {token}"))
-            .with_json(doc.to_value()),
-    );
+    let response = api.handle(authed("POST", "/api/apps", token).with_json(doc.to_value()));
     assert_eq!(response.status, 201, "the app was made");
     body_of(&response)
         .get("id")
@@ -36,10 +37,18 @@ fn make_app(api: &Api, token: &str, name: &str) -> String {
 }
 
 /// The configuration an application is in, as the world sees it.
-fn config_of(api: &Api, token: &str, app: &str) -> Value {
+fn config_of(api: &Api, app: &str, token: &str) -> Value {
     let response = api.handle(request("GET", "/api/v1/management/config", app, token));
     assert_eq!(response.status, 200, "the configuration was read");
     body_of(&response)
+}
+
+/// A configuration with a database in it.
+fn database_config(kind: &str, url: &str) -> Value {
+    obj(&[(
+        "database",
+        obj(&[("type", Value::str(kind)), ("url", Value::str(url))]),
+    )])
 }
 
 /// A store that can be told to refuse to write.
@@ -105,7 +114,7 @@ fn refusing() -> (Arc<AtomicBool>, Arc<nanobase::Service>, Api) {
 
 #[test]
 fn a_read_is_cached_and_a_miss_reads_the_platform_again() {
-    let service = common::platform::service();
+    let service = service();
     let api = Api::new(Arc::clone(&service));
     let token = token(&api);
     let app = make_app(&api, &token, "rows");
@@ -113,65 +122,57 @@ fn a_read_is_cached_and_a_miss_reads_the_platform_again() {
     // Nothing is cached before anything is read.
     assert_eq!(service.cached_config_count(), 0, "the cache starts empty");
 
-    let first = config_of(&api, &token, &app);
+    let first = config_of(&api, &app, &token);
     assert_eq!(service.cached_config_count(), 1, "the read is cached");
 
     // The second read is the same, and the cache is not grown by it.
-    let second = config_of(&api, &token, &app);
+    let second = config_of(&api, &app, &token);
     assert_eq!(first, second, "the configuration does not change under us");
     assert_eq!(service.cached_config_count(), 1, "the cache is not grown");
 
     // A miss reads the platform again, and gets the same answer.
     service.clear_config_cache();
     assert_eq!(service.cached_config_count(), 0, "the cache is empty");
-    let third = config_of(&api, &token, &app);
+    let third = config_of(&api, &app, &token);
     assert_eq!(first, third, "the platform still says the same thing");
     assert_eq!(service.cached_config_count(), 1, "the read is cached again");
 }
 
 #[test]
 fn the_cache_keeps_one_applications_configuration_out_of_anothers() {
-    let service = common::platform::service();
+    let service = service();
     let api = Api::new(Arc::clone(&service));
     let token = token(&api);
     let one = make_app(&api, &token, "one");
     let two = make_app(&api, &token, "two");
 
-    let first = config_of(&api, &token, &one);
-    let second = config_of(&api, &token, &two);
+    let first = config_of(&api, &one, &token);
+    let second = config_of(&api, &two, &token);
     assert_eq!(service.cached_config_count(), 2, "each app has its own entry");
 
     // A miss for one app does not answer for the other.
     service.clear_config_cache();
-    let one_again = config_of(&api, &token, &one);
+    let one_again = config_of(&api, &one, &token);
     assert_eq!(first, one_again, "the right app's configuration is read");
-    let two_again = config_of(&api, &token, &two);
+    let two_again = config_of(&api, &two, &token);
     assert_eq!(second, two_again, "the other app's configuration is read");
 }
 
 #[test]
 fn an_apply_replaces_the_stale_entry() {
-    let service = common::platform::service();
+    let service = service();
     let api = Api::new(Arc::clone(&service));
     let token = token(&api);
     let app = make_app(&api, &token, "rows");
 
     // The configuration as it is before the apply.
-    let before = config_of(&api, &token, &app);
+    let before = config_of(&api, &app, &token);
     assert_eq!(service.cached_config_count(), 1, "the read is cached");
 
     // The apply: a new database, and a revision to go with it.
     let response = api.handle(
-        request(
-            "PUT",
-            "/api/v1/management/config",
-            &app,
-            &token,
-        )
-        .with_json(obj(&[(
-            "database",
-            obj(&[("type", Value::str("postgres")), ("url", Value::str("postgres://host/db"))]),
-        )])),
+        request("PUT", "/api/v1/management/config", &app, &token)
+            .with_json(database_config("postgres", "postgres://host/db")),
     );
     assert_eq!(
         response.status,
@@ -182,7 +183,7 @@ fn an_apply_replaces_the_stale_entry() {
 
     // The configuration in force is the new one, and the old entry is
     // gone: the cache holds one entry per application.
-    let after = config_of(&api, &token, &app);
+    let after = config_of(&api, &app, &token);
     assert_ne!(before, after, "the configuration changed");
     assert_eq!(service.cached_config_count(), 1, "the stale entry is gone");
 
@@ -200,21 +201,13 @@ fn an_apply_that_fails_leaves_the_cached_configuration_alone() {
     let token = token(&api);
     let app = make_app(&api, &token, "rows");
 
-    let before = config_of(&api, &token, &app);
+    let before = config_of(&api, &app, &token);
 
     // The store refuses the write.
     refuse.store(true, Ordering::SeqCst);
     let response = api.handle(
-        request(
-            "PUT",
-            "/api/v1/management/config",
-            &app,
-            &token,
-        )
-        .with_json(obj(&[(
-            "database",
-            obj(&[("type", Value::str("postgres")), ("url", Value::str("postgres://host/db"))]),
-        )])),
+        request("PUT", "/api/v1/management/config", &app, &token)
+            .with_json(database_config("postgres", "postgres://host/db")),
     );
     assert!(
         response.status >= 400,
@@ -225,7 +218,7 @@ fn an_apply_that_fails_leaves_the_cached_configuration_alone() {
     // The configuration in force is the one that was there before: the
     // failed write changed nothing, and the cache does not serve a
     // configuration that was never applied.
-    let after = config_of(&api, &token, &app);
+    let after = config_of(&api, &app, &token);
     assert_eq!(before, after, "the configuration did not change");
     assert!(
         service.cached_config_count() <= 1,

@@ -87,7 +87,9 @@ fn a_reference_is_not_a_secret_the_document_carries() {
 }"#;
     let parsed = AppDoc::load(doc, &source()).expect("the file is not a liar");
     assert!(
-        !parsed.secret_paths().contains(&"config.database.url".to_string()),
+        !parsed
+            .secret_paths()
+            .contains(&"config.database.url".to_string()),
         "the file carries no secret: {:?}",
         parsed.secret_paths()
     );
@@ -161,21 +163,12 @@ fn the_api_resolves_a_reference_from_its_source() {
     let api = Api::new(service()).with_secrets(source());
     let token = token(&api);
     let response = api.handle(
-        request("POST", "/api/apps", "", &token).with_json(obj(&[(
-            "name",
-            Value::str("rows"),
-        )])),
+        request("POST", "/api/apps", "", &token).with_json(obj(&[("name", Value::str("rows"))])),
     );
     assert_eq!(response.status, 201, "the app is made");
 
     let response = api.handle(
-        request(
-            "PUT",
-            "/api/v1/management/config",
-            "rows",
-            &token,
-        )
-        .with_json(obj(&[(
+        request("PUT", "/api/v1/management/config", "rows", &token).with_json(obj(&[(
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
@@ -184,18 +177,14 @@ fn the_api_resolves_a_reference_from_its_source() {
         )])),
     );
     assert_eq!(
-        response.status, 200,
+        response.status,
+        200,
         "the configuration is applied: {}",
         mosql::to_json(&body_of(&response))
     );
 
     // The configuration in force is the resolved one.
-    let response = api.handle(request(
-        "GET",
-        "/api/v1/management/config",
-        "rows",
-        &token,
-    ));
+    let response = api.handle(request("GET", "/api/v1/management/config", "rows", &token));
     assert_eq!(response.status, 200);
     let config = body_of(&response);
     assert_eq!(
@@ -214,21 +203,12 @@ fn the_api_refuses_a_reference_it_cannot_resolve() {
     let api = Api::new(service()).with_secrets(source());
     let token = token(&api);
     let response = api.handle(
-        request("POST", "/api/apps", "", &token).with_json(obj(&[(
-            "name",
-            Value::str("rows"),
-        )])),
+        request("POST", "/api/apps", "", &token).with_json(obj(&[("name", Value::str("rows"))])),
     );
     assert_eq!(response.status, 201, "the app is made");
 
     let response = api.handle(
-        request(
-            "PUT",
-            "/api/v1/management/config",
-            "rows",
-            &token,
-        )
-        .with_json(obj(&[(
+        request("PUT", "/api/v1/management/config", "rows", &token).with_json(obj(&[(
             "database",
             obj(&[
                 ("type", Value::str("postgres")),
@@ -237,7 +217,8 @@ fn the_api_refuses_a_reference_it_cannot_resolve() {
         )])),
     );
     assert_eq!(
-        response.status, 422,
+        response.status,
+        422,
         "the configuration is refused: {}",
         mosql::to_json(&body_of(&response))
     );

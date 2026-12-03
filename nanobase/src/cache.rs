@@ -57,8 +57,9 @@ impl ConfigCache {
     /// An entry from another revision is not an answer: it describes a
     /// configuration that is no longer in force.
     pub fn get(&self, app: &str, revision: &str) -> Option<CachedConfig> {
+        let key = (app.to_string(), revision.to_string());
         let entries = self.entries.lock().expect("not poisoned");
-        entries.get(&(app.to_string(), revision.to_string())).cloned()
+        entries.get(&key).cloned()
     }
 
     /// Keep a configuration, replacing whatever was kept for the
@@ -70,7 +71,8 @@ impl ConfigCache {
     pub fn put(&self, app: &str, entry: CachedConfig) {
         let mut entries = self.entries.lock().expect("not poisoned");
         entries.retain(|(a, _), _| a != app);
-        entries.insert((app.to_string(), entry.revision.clone()), entry);
+        let key = (app.to_string(), entry.revision.clone());
+        entries.insert(key, entry);
     }
 
     /// Forget an application's configuration.

@@ -73,8 +73,11 @@ fn a_field_of_another_mail_provider_is_refused() {
     );
 
     // And the other way round: the SMTP password is not a Resend field.
+    // The document says it carries a secret, so the promise is kept and
+    // the refusal is about the field and not about the promise.
     let refusal = refuses(
-        r#"{ "app": { "name": "mail" }, "config": { "email": {
+        r#"{ "meta": { "includesSecrets": true },
+             "app": { "name": "mail" }, "config": { "email": {
              "provider": "resend", "from": "a@b.c", "password": "hunter2" } } }"#,
         "config.email.password",
     );
@@ -110,7 +113,7 @@ fn the_mail_provider_needs_its_own_fields() {
         r#"{ "app": { "name": "mail" }, "config": { "email": { "provider": "resend" } } }"#,
         "config.email.from",
     );
-    assert!(refusal.contains("from"), "{refusal}");
+    assert!(refusal.contains("required"), "{refusal}");
 }
 
 #[test]
@@ -125,7 +128,8 @@ fn a_mail_block_that_is_switched_off_is_not_held_to_its_provider() {
 #[test]
 fn the_mail_block_is_kept_as_it_was_written() {
     // The block is typed, not flattened: what went in comes back out.
-    let doc = r#"{ "app": { "name": "mail" }, "config": { "email": {
+    let doc = r#"{ "meta": { "includesSecrets": true },
+        "app": { "name": "mail" }, "config": { "email": {
         "enabled": true, "provider": "resend", "from": "a@b.c",
         "replyTo": "d@e.f", "apiKey": "k" } } }"#;
     let parsed = AppDoc::parse(doc).expect("parses");
@@ -177,9 +181,19 @@ fn a_storage_block_carries_one_block_out() {
         "s3": { "endpoint": "https://s3.example", "bucket": "b" } } } }"#;
     let parsed = AppDoc::parse(doc).expect("parses");
     let exported = parsed.to_json();
+    let storage = mosql::parse_json(&exported)
+        .expect("the export is JSON")
+        .get("config")
+        .and_then(|c| c.get("storage"))
+        .cloned()
+        .expect("the storage block is there");
     assert!(
-        !exported.contains("\"local\""),
+        storage.get("local").is_none(),
         "the export carries the block that is not the app's: {exported}"
+    );
+    assert!(
+        storage.get("s3").is_some(),
+        "the export carries the block the type names: {exported}"
     );
     let again = AppDoc::parse(&exported).expect("the export is a document");
     assert_eq!(again.config.storage.kind, parsed.config.storage.kind);
@@ -199,14 +213,16 @@ fn a_credential_the_engine_does_not_have_is_refused() {
     assert!(refusal.contains("memory"), "{refusal}");
 
     let refusal = refuses(
-        r#"{ "app": { "name": "rows" }, "config": { "database": {
+        r#"{ "meta": { "includesSecrets": true },
+             "app": { "name": "rows" }, "config": { "database": {
              "type": "memory", "token": "t" } } }"#,
         "config.database.token",
     );
     assert!(refusal.contains("memory"), "{refusal}");
 
     let refusal = refuses(
-        r#"{ "app": { "name": "rows" }, "config": { "database": {
+        r#"{ "meta": { "includesSecrets": true },
+             "app": { "name": "rows" }, "config": { "database": {
              "type": "sqlite", "token": "t" } } }"#,
         "config.database.token",
     );
@@ -217,7 +233,8 @@ fn a_credential_the_engine_does_not_have_is_refused() {
 fn an_engine_that_has_those_fields_is_left_alone() {
     // The other way round: a remote engine takes both, and a document
     // that says so is not refused.
-    let doc = r#"{ "app": { "name": "rows" }, "config": { "database": {
+    let doc = r#"{ "meta": { "includesSecrets": true },
+        "app": { "name": "rows" }, "config": { "database": {
         "type": "postgres", "url": "postgres://host/db", "token": "t" } } }"#;
     AppDoc::parse(doc).expect("a remote engine takes a url and a token");
 }
@@ -240,7 +257,8 @@ fn an_identity_provider_the_engine_does_not_know_is_refused() {
 
 #[test]
 fn an_identity_provider_the_engine_knows_is_left_alone() {
-    let doc = r#"{ "app": { "name": "signin" }, "config": { "auth": { "providers": {
+    let doc = r#"{ "meta": { "includesSecrets": true },
+        "app": { "name": "signin" }, "config": { "auth": { "providers": {
         "google": { "enabled": true, "clientId": "g", "clientSecret": "s" },
         "github": { "enabled": true, "clientId": "g", "clientSecret": "s" } } } } }"#;
     AppDoc::parse(doc).expect("the providers the engine knows are accepted");

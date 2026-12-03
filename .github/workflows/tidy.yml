@@ -46,10 +46,10 @@ jobs:
             (cd nanobase && cargo clippy --all-targets -- -D warnings) 2>&1
             echo "clippy: $?"
             echo "== tests"
-            (cd nanobase && cargo test --tests) 2>&1
+            (cd nanobase && cargo test --tests --no-fail-fast) 2>&1
             echo "tests: $?"
             echo "== the serverless edition"
-            (cd nanobase && cargo test --no-default-features --features serverless) 2>&1
+            (cd nanobase && cargo test --no-default-features --features serverless --no-fail-fast) 2>&1
             echo "tests: $?"
           } > report.txt
           set -e

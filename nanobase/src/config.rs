@@ -2398,9 +2398,7 @@ fn read_storage(v: Option<&Value>, issues: &mut Vec<Issue>) -> StorageConfig {
 /// The block is kept as it was written, so the export is lossless; what
 /// is added is the reading of it.
 fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
-    let Some(x) = v.filter(|x| !x.is_null()) else {
-        return None;
-    };
+    let x = v.filter(|x| !x.is_null())?;
     let Some(o) = x.as_object() else {
         issues.push(Issue::new("config.email", "must be an object"));
         return Some(x.clone());
@@ -2449,14 +2447,23 @@ fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
     let enabled = opt_bool(o, "enabled", true);
     if enabled {
         for field in email_provider_required(&provider) {
-            if o.get(field).and_then(Value::as_str).unwrap_or("").is_empty() {
+            if o
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
                 issues.push(Issue::new(
                     format!("config.email.{field}"),
                     format!("is required for the {provider} provider"),
                 ));
             }
         }
-        if o.get("from").and_then(Value::as_str).unwrap_or("").is_empty() {
+        if o.get("from")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
             issues.push(Issue::new(
                 "config.email.from",
                 "is required when email is enabled",
