@@ -398,6 +398,49 @@ shared carries nothing that has to be kept.
 | `nanobase/src/service.rs` | the reading of it: a miss reads the platform, an apply replaces what was kept, and a document that changes is read again |
 | `nanobase/tests/config_cache.rs` | 5 tests: the miss, the isolation between two applications, the apply that replaces the stale entry, the failed write, and the key that carries the revision |
 
+### The configuration itself: typed, and holding pointers
+
+Two things the configuration could not say before.
+
+**The provider decides what its block may say.** The configuration was
+validated as a whole: a document that named `resend` and carried an
+SMTP password was accepted, and nobody could say it was wrong. Now:
+
+- an unknown provider is refused, with its path and the list of the
+  ones there are;
+- a field of a provider that was not chosen is refused — a Twilio
+  account number in a Resend configuration is a credential nobody can
+  use;
+- the storage, database and mail blocks are checked against the
+  provider they name, and the block that is not the app's is carried
+  out of the export;
+- the mail block is typed: `provider` is required, and each of the
+  seven providers has its own fields and the one it cannot do without.
+
+**A document may point at a secret.** The exact text `${SECRET_NAME}`
+is a pointer, and it is resolved from an approved source — the
+environment for the server, and whatever an embedder hands the API.
+The pointer is resolved inside `config` and only there; a pointer to
+anything but a `SECRET_*` name is refused; a pointer with nothing
+behind it is refused before the apply, with the path of the field; and
+the redaction keeps the pointer, so an export is still a document
+somebody can use. The resolved value is the platform's to hold: it
+lives in the application's own document, and it is never in a
+revision, in a log, in an error or in a diagnostic.
+
+A pointer is not a secret value: `meta.includesSecrets` is about
+values, so a document that only points at its secrets does not set the
+flag — and the document the platform *holds* says so once the pointer
+has been followed.
+
+| file | what it is |
+| --- | --- |
+| `nanobase/src/config.rs` | the typed rules, and the parsing, the resolution and the redaction of a reference |
+| `nanobase/src/api.rs` | the API's own source, and `Api::with_secrets` |
+| `nanobase/docs/app-config.schema.json` | the same contract, machine-readable |
+| `nanobase/tests/provider_config.rs` | 12 tests: the provider rules, and the refusals they earn |
+| `nanobase/tests/secrets.rs` | 8 tests: the resolution, the refusal, the redaction and the wiring |
+
 ### API keys
 
 A **session token** is a person. An **API key** is a program. Until now
