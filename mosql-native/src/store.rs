@@ -145,7 +145,7 @@ impl AuthStore for SqlStore {
                 .rows
                 .first()
                 .and_then(|row| row.first())
-                .map(|value| from_sql(value))
+                .map(from_sql)
                 .and_then(|value| value.as_f64())
                 .map(|number| if number < 0.0 { 0 } else { number as u64 })
                 .unwrap_or(0))

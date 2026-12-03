@@ -16,9 +16,10 @@
 use std::net::SocketAddr;
 
 /// What the program was asked to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Command {
     /// Serve the API.
+    #[default]
     Serve,
     /// Open the database and report whether it answers.
     Check,
@@ -41,12 +42,6 @@ pub struct Cli {
     pub listen: Option<SocketAddr>,
     /// How many connections are served at once, if the command line named one.
     pub threads: Option<usize>,
-}
-
-impl Default for Command {
-    fn default() -> Command {
-        Command::Serve
-    }
 }
 
 impl Cli {
