@@ -1,0 +1,46 @@
+name: format
+
+# The formatter, run by hand.
+#
+# The sandbox this repository is written in has no Rust toolchain, so the
+# code cannot be formatted before it is committed. This workflow runs
+# `rustfmt` over the crates and commits what it changed, which is the
+# same thing a developer with a toolchain would do locally.
+#
+# It is dispatched by hand and it is not part of the pull request's
+# checks: the gate that matters is `nanobase/verify.sh`, which runs
+# `cargo fmt --check` itself.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: format every crate
+        run: |
+          for manifest in $(git ls-files '*Cargo.toml'); do
+            crate=$(dirname "$manifest")
+            echo "== $crate"
+            (cd "$crate" && cargo fmt --all) || true
+          done
+      - name: commit what changed
+        run: |
+          git config user.name "the formatter"
+          git config user.email "formatter@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing to format"
+            exit 0
+          fi
+          git commit -m "chore: rustfmt"
+          git push

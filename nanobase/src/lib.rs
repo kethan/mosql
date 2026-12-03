@@ -43,6 +43,8 @@ pub mod httpclient;
 pub mod jwt;
 pub mod keys;
 pub mod platform;
+#[cfg(feature = "curl")]
+pub mod s3;
 #[cfg(any(feature = "native", feature = "serverless"))]
 pub mod service;
 #[cfg(feature = "sqlite")]
