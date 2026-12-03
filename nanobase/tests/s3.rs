@@ -4,13 +4,22 @@
 //! down and remembers what it was asked, so the tests are about the
 //! client's own decisions — the URL, the method, the headers, the XML it
 //! reads — and not about a bucket.
+//!
+//! The client is asynchronous, and there is no runtime in this crate, so
+//! the futures are driven by `uflite`'s own `block_on`: the S3 client does
+//! its work in one poll, and a thread that parks until it is woken is
+//! enough to wait for it.
+
+// The S3 client is the one that needs the outbound transport.
+#![cfg(feature = "curl")]
 
 use std::sync::Mutex;
 
 use nanobase::http::ApiError;
 use nanobase::httpclient::{ApiResult, HttpClient, HttpRequest, HttpResponse};
-use nanobase::s3::{Clock, S3Client};
-use uflite::storage::{PresignCommand, S3Client as S3Service, S3Options};
+use nanobase::s3::{Clock, S3Client as NativeS3Client};
+use uflite::db::block_on;
+use uflite::storage::{PresignCommand, S3Client, S3Options};
 
 /// A transport that answers with the replies it was given.
 struct Stub {
@@ -98,11 +107,9 @@ fn an_object_is_asked_for_by_its_head() {
             ("x-amz-meta-colour".to_string(), "blue".to_string()),
         ],
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let head = client
-        .head_object("photos", "holiday/beach.jpg")
-        .await
+    let head = block_on(client.head_object("photos", "holiday/beach.jpg"))
         .expect("the object is there");
 
     assert_eq!(head.size, Some(1234));
@@ -126,12 +133,9 @@ fn the_request_carries_the_signature_and_the_hash() {
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    client
-        .head_object("photos", "holiday/beach.jpg")
-        .await
-        .expect("the object is there");
+    block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
     let request = stub.last();
     assert_eq!(request.method, "HEAD");
@@ -162,11 +166,9 @@ fn a_missing_object_is_not_there() {
         body: b"<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>".to_vec(),
         headers: Vec::new(),
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let error = client
-        .head_object("photos", "missing.jpg")
-        .await
+    let error = block_on(client.head_object("photos", "missing.jpg"))
         .expect_err("the object is not there");
     assert_eq!(error.status(), 404);
 }
@@ -178,11 +180,9 @@ fn a_refusal_is_refused() {
         body: b"<Error><Code>SignatureDoesNotMatch</Code></Error>".to_vec(),
         headers: Vec::new(),
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let error = client
-        .head_object("photos", "holiday/beach.jpg")
-        .await
+    let error = block_on(client.head_object("photos", "holiday/beach.jpg"))
         .expect_err("the request is refused");
     assert_eq!(error.status(), 403);
     let message = error
@@ -217,11 +217,9 @@ fn a_listing_is_read_out_of_the_xml() {
         body: body.to_vec(),
         headers: Vec::new(),
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let listing = client
-        .list_objects("photos", Some("holiday/"), 10, None)
-        .await
+    let listing = block_on(client.list_objects("photos", Some("holiday/"), 10, None))
         .expect("the listing is there");
 
     assert_eq!(listing.contents.len(), 2);
@@ -251,12 +249,9 @@ fn a_key_is_deleted_by_its_own_url() {
         body: Vec::new(),
         headers: Vec::new(),
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    client
-        .delete_object("photos", "holiday/beach.jpg")
-        .await
-        .expect("the key is gone");
+    block_on(client.delete_object("photos", "holiday/beach.jpg")).expect("the key is gone");
 
     let request = stub.last();
     assert_eq!(request.method, "DELETE");
@@ -267,21 +262,33 @@ fn a_key_is_deleted_by_its_own_url() {
 }
 
 #[test]
+fn deleting_a_key_that_is_not_there_is_not_a_failure() {
+    // S3 deletes a key that is not there without complaining, so a 404 is
+    // an answer, not a refusal.
+    let stub = Stub::new(vec![HttpResponse {
+        status: 404,
+        body: b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+        headers: Vec::new(),
+    }]);
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+
+    block_on(client.delete_object("photos", "missing.jpg")).expect("the key is gone");
+}
+
+#[test]
 fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
     let stub = Stub::new(vec![]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let url = client
-        .presign(
-            PresignCommand::Put {
-                bucket: "photos",
-                key: "holiday/beach.jpg",
-                content_type: Some("image/jpeg"),
-            },
-            900,
-        )
-        .await
-        .expect("the url is signed");
+    let url = block_on(client.presign(
+        PresignCommand::Put {
+            bucket: "photos",
+            key: "holiday/beach.jpg",
+            content_type: Some("image/jpeg"),
+        },
+        900,
+    ))
+    .expect("the url is signed");
 
     assert!(url.starts_with("https://s3.example.com/photos/holiday/beach.jpg?"));
     assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
@@ -295,18 +302,16 @@ fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
 #[test]
 fn a_presigned_download_is_a_get() {
     let stub = Stub::new(vec![]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let url = client
-        .presign(
-            PresignCommand::Get {
-                bucket: "photos",
-                key: "holiday/beach.jpg",
-            },
-            60,
-        )
-        .await
-        .expect("the url is signed");
+    let url = block_on(client.presign(
+        PresignCommand::Get {
+            bucket: "photos",
+            key: "holiday/beach.jpg",
+        },
+        60,
+    ))
+    .expect("the url is signed");
 
     assert!(url.contains("X-Amz-SignedHeaders=host"));
     assert!(url.contains("X-Amz-Expires=60"));
@@ -322,16 +327,33 @@ fn without_an_endpoint_the_bucket_is_the_host() {
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
     }]);
-    let client = S3Client::with_clock(options, stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
 
-    client
-        .head_object("photos", "holiday/beach.jpg")
-        .await
-        .expect("the object is there");
+    block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
     assert_eq!(
         stub.last().url,
         "https://photos.s3.eu-west-1.amazonaws.com/holiday/beach.jpg"
+    );
+}
+
+#[test]
+fn an_endpoint_without_the_path_style_puts_the_bucket_in_the_host() {
+    let mut options = S3Options::new("photos", "eu-west-1", "AKIDEXAMPLE", "secret");
+    options.endpoint = Some("https://s3.example.com".to_string());
+    options.force_path_style = false;
+    let stub = Stub::new(vec![HttpResponse {
+        status: 200,
+        body: Vec::new(),
+        headers: vec![("content-length".to_string(), "0".to_string())],
+    }]);
+    let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
+
+    block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
+
+    assert_eq!(
+        stub.last().url,
+        "https://photos.s3.example.com/holiday/beach.jpg"
     );
 }
 
@@ -342,12 +364,9 @@ fn a_key_is_escaped_on_the_way_out() {
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
     }]);
-    let client = S3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    client
-        .head_object("photos", "holiday/beach 1.jpg")
-        .await
-        .expect("the object is there");
+    block_on(client.head_object("photos", "holiday/beach 1.jpg")).expect("the object is there");
 
     assert_eq!(
         stub.last().url,

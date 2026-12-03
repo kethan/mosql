@@ -104,9 +104,6 @@ httparse = { version = "1.10.1", default-features = false }
 # The tests drive the serverless drivers through a mock transport, so a
 # wire protocol can be checked without a network.
 mosql-core = { version = "0.1", path = "../mosql-core" }
-# The storage service's own types: the tests fill the S3 client's contract
-# and read what it asks the bucket for.
-uflite = { version = "0.1", path = "../uflite" }
 
 [profile.release]
 opt-level = "s"

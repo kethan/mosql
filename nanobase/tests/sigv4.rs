@@ -10,6 +10,9 @@
 //! The fixture is fetched by `scripts/sigv4-fixtures.py`; the test
 //! reads the file the script wrote and never the network.
 
+// The S3 client is the one that needs the outbound transport.
+#![cfg(feature = "curl")]
+
 use nanobase::crypto::sha256;
 use nanobase::s3::{
     amz_date, canonical_headers, canonical_query, encode_path, query_pairs, SigV4, Signable,

@@ -469,7 +469,11 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
     let year_of_era = (y - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let mp = if month > 2 {
+        (month - 3) as u64
+    } else {
+        (month + 9) as u64
+    };
     let day_of_year = (153 * mp + 2) / 5 + day as u64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era as i64 - 719_468
@@ -866,7 +870,7 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 /// The text inside every `<tag>…</tag>`.
-fn xml_blocks(xml: &str, tag: &str) -> Vec<&str> {
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut blocks = Vec::new();
