@@ -62,18 +62,13 @@ fn token_of(response: &better_auth_core::http::Response) -> Option<String> {
 
 /// The engine, over a database in a container, with the tables made.
 ///
-/// The container is borrowed, not taken, and the caller keeps it: a
-/// container that is dropped is stopped, and a stopped container is not
-/// a database.
-fn engine<I: Image>(
-    runtime: &tokio::runtime::Runtime,
-    container: &ContainerAsync<I>,
-) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
-    let host = runtime
-        .block_on(container.get_host())
-        .expect("the container's host");
-    let port = runtime
-        .block_on(container.get_host_port_ipv4(3306))
+/// The container is borrowed, not taken: a container that is dropped is
+/// stopped, and a stopped container is not a database.
+async fn engine<I: Image>(container: &ContainerAsync<I>) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
+    let host = container.get_host().await.expect("the container's host");
+    let port = container
+        .get_host_port_ipv4(3306)
+        .await
         .expect("the container's port");
     let url = format!("mysql://root@{host}:{port}/test");
     // The pool is made here and the connections are made when they are
@@ -85,8 +80,8 @@ fn engine<I: Image>(
             return None;
         }
     };
-    runtime
-        .block_on(mosql_native::create_schema(&database))
+    mosql_native::create_schema(&database)
+        .await
         .expect("the tables are made");
     let store = Arc::new(SqlStore::new(Arc::new(database)));
     let mut config = AuthConfig::new("https://app.test", SECRET);
@@ -95,10 +90,10 @@ fn engine<I: Image>(
 }
 
 /// Sign up, sign in, and read the session back.
-fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &Arc<SqlStore>) {
+async fn the_whole_flow(auth: &Arc<Auth>, store: &Arc<SqlStore>) {
     let request =
         Request::new("POST", "/api/auth/sign-up/email").with_json(sign_up_body("ada@example.com"));
-    let response = runtime.block_on(routes::route(auth.clone(), request));
+    let response = routes::route(auth.clone(), request).await;
     assert_eq!(
         response.status,
         200,
@@ -114,12 +109,12 @@ fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &A
     );
 
     // The row is in the database, not just in the answer.
-    let count = runtime.block_on(store.count("user", &[])).expect("a count");
+    let count = store.count("user", &[]).await.expect("a count");
     assert_eq!(count, 1, "one user is in the database");
 
     let request =
         Request::new("POST", "/api/auth/sign-in/email").with_json(sign_in_body("ada@example.com"));
-    let response = runtime.block_on(routes::route(auth.clone(), request));
+    let response = routes::route(auth.clone(), request).await;
     assert_eq!(
         response.status,
         200,
@@ -130,7 +125,7 @@ fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &A
 
     let request = Request::new("GET", "/api/auth/get-session")
         .with_header("Authorization", &format!("Bearer {token}"));
-    let response = runtime.block_on(routes::route(auth.clone(), request));
+    let response = routes::route(auth.clone(), request).await;
     assert_eq!(response.status, 200);
     let json = body_of(&response);
     let user = json.get("user").cloned().unwrap_or(Value::Null);
@@ -144,31 +139,38 @@ fn the_whole_flow(runtime: &tokio::runtime::Runtime, auth: &Arc<Auth>, store: &A
 #[test]
 fn a_person_signs_up_and_signs_in_on_mysql() {
     let runtime = mosql_native::runtime().expect("a runtime");
-    let container = match runtime.block_on(Mysql::default().start()) {
-        Ok(container) => container,
-        Err(error) => {
-            eprintln!("MySQL could not be started: {error}");
+    // Everything runs inside the runtime, the container included: a
+    // container that is dropped outside a runtime panics in its own
+    // destructor.
+    runtime.block_on(async {
+        let container = match Mysql::default().start().await {
+            Ok(container) => container,
+            Err(error) => {
+                eprintln!("MySQL could not be started: {error}");
+                return;
+            }
+        };
+        let Some((auth, store)) = engine(&container).await else {
             return;
-        }
-    };
-    let Some((auth, store)) = engine(&runtime, &container) else {
-        return;
-    };
-    the_whole_flow(&runtime, &auth, &store);
+        };
+        the_whole_flow(&auth, &store).await;
+    });
 }
 
 #[test]
 fn a_person_signs_up_and_signs_in_on_mariadb() {
     let runtime = mosql_native::runtime().expect("a runtime");
-    let container = match runtime.block_on(Mariadb::default().start()) {
-        Ok(container) => container,
-        Err(error) => {
-            eprintln!("MariaDB could not be started: {error}");
+    runtime.block_on(async {
+        let container = match Mariadb::default().start().await {
+            Ok(container) => container,
+            Err(error) => {
+                eprintln!("MariaDB could not be started: {error}");
+                return;
+            }
+        };
+        let Some((auth, store)) = engine(&container).await else {
             return;
-        }
-    };
-    let Some((auth, store)) = engine(&runtime, &container) else {
-        return;
-    };
-    the_whole_flow(&runtime, &auth, &store);
+        };
+        the_whole_flow(&auth, &store).await;
+    });
 }

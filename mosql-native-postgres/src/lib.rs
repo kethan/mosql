@@ -100,12 +100,17 @@ fn to_param(value: &SqlValue) -> Param {
 }
 
 /// A value, as the engine wants it.
+///
+/// PostgreSQL names its types in lower case — `int8`, `bool`, `text` —
+/// so the name is compared in upper case, where it reads the same as
+/// the SQL it came from.
 fn from_row(
     row: &tokio_postgres::Row,
     index: usize,
     kind: &tokio_postgres::types::Type,
 ) -> SqlValue {
-    match kind.name() {
+    let name = kind.name().to_ascii_uppercase();
+    match name.as_str() {
         "BOOL" => match row.try_get::<_, Option<bool>>(index) {
             Ok(Some(flag)) => SqlValue::Bool(flag),
             Ok(None) => SqlValue::Null,
