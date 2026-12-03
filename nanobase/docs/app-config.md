@@ -883,6 +883,8 @@ column's:
 | `auth` | the app's own sign-in lives at `/api/v1/auth` |
 | `storage` | the app's files live at `/api/v1/storage` |
 | `health` | the health check lives at `/api/v1/health` |
+| `platform` | the platform's own surface lives at `/api/v1/platform` |
+| `management` | the management surface lives at `/api/v1/management` |
 | `id` | the platform gives every row one |
 | `createdAt` | the platform writes it |
 | `updatedAt` | the platform writes it |
@@ -890,7 +892,8 @@ column's:
 A document that uses one is refused, with the reason in the message.
 
 > ✅ **They are refused in the document too.** A document may not declare
-> a collection called `auth`, `storage` or `health`, and it may not
+> a collection called `auth`, `storage`, `health`, `platform` or
+> `management`, and it may not
 > declare a column called `createdAt` or `updatedAt`:
 >
 > ```
@@ -970,6 +973,15 @@ empty and let the environment fill it. The names are fixed:
 > A secret that comes from the environment is not the file's to answer
 > for: the file says nothing about it, and the platform sets the flag
 > when it puts one in.
+
+**A configuration applied through the management surface keeps the
+secrets it cannot show.** `PUT /api/v1/management/config` lays the
+caller's configuration over the application's own: the sections the
+caller names are theirs, the sections they do not name stay, and a
+secret the caller does not change stays too — the platform never shows
+a secret, so a caller cannot send it back, and one that sends back what
+it was shown is taken at its word. A client that reads the configuration
+and writes it back does not lose the password it was never given.
 
 ---
 
