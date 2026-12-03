@@ -95,10 +95,10 @@ pub use platform::{
 };
 #[cfg(any(feature = "native", feature = "serverless"))]
 pub use service::{CustomMethod, Event, EventContext, Hook, Hooks, Listener, Phase, Service};
-#[cfg(any(feature = "native", feature = "serverless"))]
-pub use storage::{AppStorage, StorageResolver};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{Connection, Row, Statement};
+#[cfg(any(feature = "native", feature = "serverless"))]
+pub use storage::{AppStorage, StorageResolver};
 #[cfg(feature = "sqlite")]
 pub use store::SqliteStore;
 #[cfg(feature = "curl")]

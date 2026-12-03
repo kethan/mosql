@@ -303,9 +303,7 @@ fn list_files(api: &Api, req: &Request) -> Result<Response, ApiError> {
     api.require_app_access(&principal, &app)?;
     principal.require(apikey::SCOPE_FILES_READ, "read the files")?;
     let storage = api.service.storage(&app).map_err(storage_error)?;
-    let page = storage
-        .find(&file_query_of(req))
-        .map_err(storage_error)?;
+    let page = storage.find(&file_query_of(req)).map_err(storage_error)?;
     Ok(json(200, &crate::storage::page_value(&page)))
 }
 

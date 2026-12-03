@@ -124,14 +124,22 @@ impl Created {
         o.set("type", Value::str(self.kind));
         o.set(
             "size",
-            self.size.map(|size| Value::Int(size as i64)).unwrap_or(Value::Null),
+            self.size
+                .map(|size| Value::Int(size as i64))
+                .unwrap_or(Value::Null),
         );
         o.set(
             "contentType",
-            self.content_type.clone().map(Value::Str).unwrap_or(Value::Null),
+            self.content_type
+                .clone()
+                .map(Value::Str)
+                .unwrap_or(Value::Null),
         );
         o.set("method", Value::str(self.method));
-        o.set("url", self.url.clone().map(Value::Str).unwrap_or(Value::Null));
+        o.set(
+            "url",
+            self.url.clone().map(Value::Str).unwrap_or(Value::Null),
+        );
         o.set("headers", self.headers.clone());
         o.set(
             "expiresIn",
@@ -204,11 +212,7 @@ impl<C: S3Client> AppStorage for Storage<C> {
         if let Some(content_type) = content_type {
             input.set("contentType", Value::str(content_type));
         }
-        let grant = block_on(Storage::presign_upload(
-            self,
-            &Value::Object(input),
-            params,
-        ))?;
+        let grant = block_on(Storage::presign_upload(self, &Value::Object(input), params))?;
         Ok(Presigned {
             key: grant.key,
             url: grant.url,
@@ -365,10 +369,16 @@ pub fn object_value(info: &ObjectInfo) -> Value {
             .map(Value::Str)
             .unwrap_or(Value::Null),
     );
-    o.set("etag", info.etag.clone().map(Value::Str).unwrap_or(Value::Null));
+    o.set(
+        "etag",
+        info.etag.clone().map(Value::Str).unwrap_or(Value::Null),
+    );
     o.set(
         "lastModified",
-        info.last_modified.clone().map(Value::Str).unwrap_or(Value::Null),
+        info.last_modified
+            .clone()
+            .map(Value::Str)
+            .unwrap_or(Value::Null),
     );
     Value::Object(o)
 }
@@ -386,7 +396,10 @@ pub fn page_value(page: &StoragePage) -> Value {
     );
     o.set(
         "nextCursor",
-        page.next_cursor.clone().map(Value::Str).unwrap_or(Value::Null),
+        page.next_cursor
+            .clone()
+            .map(Value::Str)
+            .unwrap_or(Value::Null),
     );
     Value::Object(o)
 }
@@ -407,5 +420,3 @@ pub fn presigned_value(grant: &Presigned) -> Value {
     );
     Value::Object(o)
 }
-
-

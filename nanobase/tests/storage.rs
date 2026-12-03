@@ -108,7 +108,9 @@ impl AppStorage for Stub {
         }
         Ok(Presigned {
             key: key.to_string(),
-            url: Some(format!("https://s3.example.com/photos/{key}?X-Amz-Signature=abc")),
+            url: Some(format!(
+                "https://s3.example.com/photos/{key}?X-Amz-Signature=abc"
+            )),
             method: "PUT",
             headers: Value::Object(headers),
             expires_in: Some(900),
@@ -118,7 +120,9 @@ impl AppStorage for Stub {
     fn presign_download(&self, key: &str, _params: &Params) -> Result<Presigned> {
         Ok(Presigned {
             key: key.to_string(),
-            url: Some(format!("https://s3.example.com/photos/{key}?X-Amz-Signature=abc")),
+            url: Some(format!(
+                "https://s3.example.com/photos/{key}?X-Amz-Signature=abc"
+            )),
             method: "GET",
             headers: Value::object(),
             expires_in: Some(900),
@@ -133,12 +137,17 @@ impl AppStorage for Stub {
         _params: &Params,
     ) -> Result<Created> {
         *self.asked.lock().expect("not poisoned") = Some(key.to_string());
-        self.bytes.lock().expect("not poisoned").push(bytes.to_vec());
+        self.bytes
+            .lock()
+            .expect("not poisoned")
+            .push(bytes.to_vec());
         Ok(Created {
             kind: "s3",
             key: key.to_string(),
             content_type: content_type.map(str::to_string),
-            url: Some(format!("https://s3.example.com/photos/{key}?X-Amz-Signature=abc")),
+            url: Some(format!(
+                "https://s3.example.com/photos/{key}?X-Amz-Signature=abc"
+            )),
             method: "PUT",
             headers: Value::object(),
             expires_in: Some(900),
@@ -147,7 +156,10 @@ impl AppStorage for Stub {
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        self.removed.lock().expect("not poisoned").push(key.to_string());
+        self.removed
+            .lock()
+            .expect("not poisoned")
+            .push(key.to_string());
         Ok(())
     }
 }
@@ -284,7 +296,10 @@ fn the_files_of_an_app_are_listed() {
     assert_eq!(response.status, 200);
 
     let body = body_of(&response);
-    let data = body.get("data").and_then(|v| v.as_array()).expect("the files");
+    let data = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("the files");
     assert_eq!(data.len(), 1);
     assert_eq!(
         data[0].get("key").and_then(|v| v.as_str()),
@@ -317,7 +332,10 @@ fn a_prefix_narrows_the_listing() {
     ));
     assert_eq!(response.status, 200);
     let body = body_of(&response);
-    let data = body.get("data").and_then(|v| v.as_array()).expect("the files");
+    let data = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("the files");
     assert_eq!(data.len(), 1);
     assert_eq!(
         data[0].get("key").and_then(|v| v.as_str()),
@@ -345,10 +363,7 @@ fn one_file_is_read() {
         "the key is the rest of the path"
     );
     assert_eq!(body.get("size").and_then(|v| v.as_f64()), Some(1234.0));
-    assert_eq!(
-        body.get("etag").and_then(|v| v.as_str()),
-        Some("\"abc\"")
-    );
+    assert_eq!(body.get("etag").and_then(|v| v.as_str()), Some("\"abc\""));
 }
 
 #[test]
@@ -563,7 +578,9 @@ impl nanobase::httpclient::HttpClient for Transport {
             .push(request.clone());
         let mut replies = self.replies.lock().expect("not poisoned");
         if replies.is_empty() {
-            return Err(nanobase::ApiError::internal("the transport has no reply left"));
+            return Err(nanobase::ApiError::internal(
+                "the transport has no reply left",
+            ));
         }
         Ok(replies.remove(0))
     }
@@ -611,7 +628,10 @@ fn the_disk_takes_the_bytes_and_gives_them_back() {
     let response = api.handle(for_app("GET", "/api/v1/storage", &app, &token));
     assert_eq!(response.status, 200);
     let body = body_of(&response);
-    let data = body.get("data").and_then(|v| v.as_array()).expect("the files");
+    let data = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("the files");
     assert_eq!(data.len(), 1);
     assert_eq!(
         data[0].get("key").and_then(|v| v.as_str()),
@@ -667,7 +687,10 @@ fn a_bucket_is_uploaded_to_by_the_client() {
         .get("url")
         .and_then(|v| v.as_str())
         .expect("a signed URL");
-    assert!(url.starts_with("https://s3.example.com/photos/holiday/beach.jpg?"), "{url}");
+    assert!(
+        url.starts_with("https://s3.example.com/photos/holiday/beach.jpg?"),
+        "{url}"
+    );
     assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), "{url}");
     assert!(url.contains("X-Amz-Signature="), "{url}");
     assert_eq!(body.get("size").and_then(|v| v.as_f64()), None);
@@ -703,7 +726,10 @@ fn a_bucket_is_asked_for_its_objects_signed() {
     assert_eq!(response.status, 200);
 
     let body = body_of(&response);
-    let data = body.get("data").and_then(|v| v.as_array()).expect("the files");
+    let data = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("the files");
     assert_eq!(data.len(), 1);
     assert_eq!(
         data[0].get("key").and_then(|v| v.as_str()),
