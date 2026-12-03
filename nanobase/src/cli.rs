@@ -1674,7 +1674,7 @@ fn db_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::service::DbResolve
 /// The requests go out over `curl`, which is the only transport in this
 /// build that speaks `https://` — and a bucket is nearly always over
 /// TLS.
-fn storage_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::service::StorageResolver {
+fn storage_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::storage::StorageResolver {
     let root = catalog.root().unwrap_or_else(|| PathBuf::from("."));
     let open: OpenStorages = Mutex::new(BTreeMap::new());
     Arc::new(move |record: &crate::platform::AppRecord| {
