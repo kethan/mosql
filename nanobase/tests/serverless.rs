@@ -13,10 +13,11 @@
 
 use std::sync::Arc;
 
+use mosql::{Object, Value};
 use nanobase::db::memory::MemoryDb;
 use nanobase::platform::{create_owner_with, now_secs, Platform, PlatformStore};
 use nanobase::store_serverless::COLLECTION;
-use nanobase::ServerlessStore;
+use nanobase::{ConfigPlanDraft, ServerlessStore};
 use uflite::db::block_on;
 
 const NOW: i64 = 1_700_000_000;
@@ -87,6 +88,40 @@ fn an_app_survives_a_round_trip() {
     assert_eq!(loaded.apps.len(), 1, "the app is still there");
     assert_eq!(loaded.apps[0].id, app_id, "with the same id");
     assert_eq!(loaded.apps[0].doc.app.name, "todos", "and the same name");
+}
+
+#[test]
+fn the_change_plans_survive_a_round_trip() {
+    let store = store();
+    let mut platform = signed_up();
+    let mut config = Object::new();
+    config.set("type", Value::str("postgres"));
+    let plan = platform.record_plan(
+        "app-1",
+        ConfigPlanDraft {
+            author: "owner:ada".to_string(),
+            summary: "the database moves to postgres".to_string(),
+            services: vec!["database".to_string()],
+            changes: Value::Array(Vec::new()),
+            base_checksum: "base".to_string(),
+            target_checksum: "target".to_string(),
+            config: Value::Object(config),
+            secrets: vec!["config.database.url".to_string()],
+        },
+        NOW,
+    );
+    block_on(store.save(&platform)).expect("saved");
+
+    let loaded = block_on(store.load()).expect("loaded");
+    assert_eq!(loaded.plans.len(), 1, "the plan is still there");
+    assert_eq!(loaded.plans[0].id, plan.id, "and it is the same plan");
+    assert_eq!(loaded.plans[0].app, "app-1", "and it is still its app's");
+    assert_eq!(loaded.plans[0].status, "pending", "and it is still pending");
+    assert_eq!(
+        loaded.plans[0].secrets,
+        vec!["config.database.url".to_string()],
+        "and the paths of the secrets are kept"
+    );
 }
 
 #[test]
