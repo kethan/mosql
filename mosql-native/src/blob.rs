@@ -134,16 +134,21 @@ fn key_of(root: &Path, path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn store() -> Blobs {
+    /// A store of its own, for one test.
+    ///
+    /// The name is part of the directory, because the tests run at the
+    /// same time: two tests sharing one directory would see each
+    /// other's blobs.
+    fn store(name: &str) -> Blobs {
         let directory =
-            std::env::temp_dir().join(format!("mosql-native-blobs-{}", std::process::id()));
+            std::env::temp_dir().join(format!("mosql-native-blobs-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         Blobs::open(directory).expect("a store")
     }
 
     #[test]
     fn a_blob_is_written_and_read() {
-        let blobs = store();
+        let blobs = store("written");
         blobs.put("a/b.txt", b"hello").expect("a put");
         assert_eq!(
             blobs.get("a/b.txt").expect("a get"),
@@ -154,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_key_cannot_climb_out_of_the_store() {
-        let blobs = store();
+        let blobs = store("escape");
         assert!(blobs.put("../escape", b"x").is_err());
         assert!(blobs.put("a/../../escape", b"x").is_err());
         assert!(blobs.put("", b"x").is_err());
@@ -162,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_keys_are_listed() {
-        let blobs = store();
+        let blobs = store("listed");
         blobs.put("a/one", b"1").expect("a put");
         blobs.put("a/two", b"2").expect("a put");
         blobs.put("b/three", b"3").expect("a put");
@@ -174,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_blob_is_removed() {
-        let blobs = store();
+        let blobs = store("removed");
         blobs.put("gone", b"x").expect("a put");
         blobs.delete("gone").expect("a delete");
         assert_eq!(blobs.get("gone").expect("a get"), None);
