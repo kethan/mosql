@@ -16,7 +16,7 @@ use better_auth_core::http::Request;
 use better_auth_core::routes;
 use better_auth_core::store::AuthStore;
 use mosql::Value;
-use mosql_native::{Database, SqlStore};
+use mosql_native::SqlStore;
 use mosql_native_mysql::MySql;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::mariadb::Mariadb;
@@ -69,7 +69,7 @@ fn engine(runtime: &tokio::runtime::Runtime, url: &str) -> Option<(Arc<Auth>, Ar
         }
     };
     runtime
-        .block_on(mosql_native::create_schema(database.as_ref()))
+        .block_on(mosql_native::create_schema(&database))
         .expect("the tables are made");
     let store = Arc::new(SqlStore::new(Arc::new(database)));
     let mut config = AuthConfig::new("https://app.test", SECRET);

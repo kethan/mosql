@@ -17,7 +17,7 @@ use better_auth_core::http::Request;
 use better_auth_core::routes;
 use better_auth_core::store::AuthStore;
 use mosql::Value;
-use mosql_native::{Database, SqlStore};
+use mosql_native::SqlStore;
 use mosql_native_postgres::Postgres;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres as PostgresImage;
@@ -86,7 +86,7 @@ fn engine(runtime: &tokio::runtime::Runtime) -> Option<(Arc<Auth>, Arc<SqlStore>
         }
     };
     runtime
-        .block_on(mosql_native::create_schema(database.as_ref()))
+        .block_on(mosql_native::create_schema(&database))
         .expect("the tables are made");
     let store = Arc::new(SqlStore::new(Arc::new(database)));
     let mut config = AuthConfig::new("https://app.test", SECRET);
