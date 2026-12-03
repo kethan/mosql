@@ -2346,8 +2346,8 @@ fn read_email(v: Option<&Value>, issues: &mut Vec<Issue>) -> Option<Value> {
     let own = email_provider_fields(&provider);
     // The keys every provider has.
     for key in o.keys() {
-        let common = matches!(key.as_str(), "enabled" | "provider" | "from" | "replyTo");
-        if !common && !own.contains(&key.as_str()) {
+        let common = matches!(key, "enabled" | "provider" | "from" | "replyTo");
+        if !common && !own.contains(&key) {
             issues.push(Issue::new(
                 format!("config.email.{key}"),
                 format!("is not a field the {provider} provider has"),
