@@ -283,31 +283,7 @@ impl Api {
             ["api", "v1", rest @ ..] => v1::route(self, req, rest),
             ["api", "health"] => Ok(health()),
             ["api", "auth", "login"] => self.login(req),
-            ["api", "auth", "me"] => {
-                let principal = self.authenticate(req)?;
-                let mut body = Object::new();
-                body.set("user", principal.user.to_value());
-                // The credential itself, so a client can tell a person
-                // from a program without decoding a token.
-                body.set(
-                    "credential",
-                    match &principal.key {
-                        Some(key) => {
-                            let mut c = Object::new();
-                            c.set("type", Value::str("apiKey"));
-                            c.set("id", Value::str(key.id.clone()));
-                            c.set("name", Value::str(key.name.clone()));
-                            Value::Object(c)
-                        }
-                        None => {
-                            let mut c = Object::new();
-                            c.set("type", Value::str("session"));
-                            Value::Object(c)
-                        }
-                    },
-                );
-                Ok(json(200, &Value::Object(body)))
-            }
+            ["api", "auth", "me"] => self.auth_me(req),
             ["api", "events"] => {
                 let principal = self.authenticate(req)?;
                 principal.require(apikey::SCOPE_APPS_READ, "read the platform's events")?;
@@ -454,12 +430,7 @@ impl Api {
                 self.require_app(key)?;
                 self.call_method(req, name)
             }
-            ["api", "auth", "logout"] => {
-                // Tokens are stateless; there is nothing to invalidate on the
-                // server. The call is here so a client has a route to call.
-                self.authenticate(req)?;
-                Ok(json(200, &Value::Bool(true)))
-            }
+            ["api", "auth", "logout"] => self.logout(req),
             _ => Err(ApiError::not_found("NOT_FOUND", "no such route")),
         }
     }
@@ -632,6 +603,44 @@ impl Api {
             "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS",
             "this API key may only be used with the app it was made for",
         ))
+    }
+
+    /// Who is asking, in the shape a client can read.
+    ///
+    /// The user, and the credential itself — so a client can tell a
+    /// person from a program without decoding a token.
+    fn auth_me(&self, req: &Request) -> Result<Response, ApiError> {
+        let principal = self.authenticate(req)?;
+        let mut body = Object::new();
+        body.set("user", principal.user.to_value());
+        body.set(
+            "credential",
+            match &principal.key {
+                Some(key) => {
+                    let mut c = Object::new();
+                    c.set("type", Value::str("apiKey"));
+                    c.set("id", Value::str(key.id.clone()));
+                    c.set("name", Value::str(key.name.clone()));
+                    Value::Object(c)
+                }
+                None => {
+                    let mut c = Object::new();
+                    c.set("type", Value::str("session"));
+                    Value::Object(c)
+                }
+            },
+        );
+        Ok(json(200, &Value::Object(body)))
+    }
+
+    /// Sign the caller out.
+    ///
+    /// The tokens are stateless; there is nothing to invalidate on the
+    /// server. The route is here so a client has one to call, and the
+    /// client throws the token away.
+    fn logout(&self, req: &Request) -> Result<Response, ApiError> {
+        self.authenticate(req)?;
+        Ok(json(200, &Value::Bool(true)))
     }
 
     /// Sign in with an email and a password.

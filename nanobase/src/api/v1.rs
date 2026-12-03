@@ -1,9 +1,18 @@
-//! The versioned runtime API: `/api/v1/...`.
+//! The versioned API: `/api/v1/...`.
 //!
-//! The app is named by a header, not by the path: `x-nanobase-app` carries
-//! the app's id or its name. The header says *which* app; the credential
-//! says whether the caller may use it. A key made for one app may not be
-//! used with another, and the platform says so rather than answering a
+//! Three surfaces live under it, and they do not overlap:
+//!
+//! | Surface | Base path | What it is about |
+//! |---|---|---|
+//! | the platform's | `/api/v1/platform` | the installation: the owner, the applications, the platform's health and events |
+//! | the management one | `/api/v1/management` | one application: its document, its configuration, its collections, its keys and its methods |
+//! | the runtime one | `/api/v1` | an application's own rows and files |
+//!
+//! The platform's requests are global and carry no app header. The other
+//! two name the application with `x-nanobase-app`, which carries the app's
+//! id or its name: the header says *which* app, the credential says
+//! whether the caller may use it. A key made for one app may not be used
+//! with another, and the platform says so rather than answering a
 //! question about an app the caller may not see.
 //!
 //! The collection is named in the path, so the routes read the way a client
@@ -45,14 +54,18 @@ use super::*;
 use uflite::storage::StorageQuery;
 use uflite::Params;
 
+mod management;
+mod platform;
+
 /// The header that names the app.
 pub const APP_HEADER: &str = "x-nanobase-app";
 
 /// The names the platform keeps for itself. A collection may not have one.
 ///
-/// `storage` is not here: it is the app's files, which is a route of
-/// its own. A collection may still not be *called* `storage` — that is
-/// refused in the document, where the names are kept.
+/// `storage`, `platform` and `management` are not here: they are routes
+/// of their own, and they are matched before this list is consulted.
+/// A collection may still not be *called* one of them — that is refused
+/// in the document, where the names are kept.
 const RESERVED: [&str; 2] = ["auth", "health"];
 
 /// The most rows a list may return.
@@ -77,6 +90,12 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
     match rest {
         [] => Err(ApiError::not_found("NOT_FOUND", "no such route")),
         ["health"] => Ok(health()),
+        // The platform's own surface: the installation, not an
+        // application. A request to it is global.
+        ["platform", more @ ..] => platform::route(api, req, more),
+        // The surface that manages one application, named by the
+        // header.
+        ["management", more @ ..] => management::route(api, req, more),
         // The app's files. The name is the platform's, so it is a route
         // and not a collection.
         ["storage", more @ ..] => files(api, req, more),

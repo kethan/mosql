@@ -1207,10 +1207,12 @@ pub fn check_app_name(name: &str) -> Option<&'static str> {
 /// The names that belong to the platform.
 ///
 /// A collection may not be called one of these: the app's own sign-in
-/// lives under `/api/v1/auth`, its files under `/api/v1/storage` and
-/// the health check under `/api/v1/health`, and a collection with one
-/// of those names is a route that cannot be reached.
-pub const RESERVED_COLLECTIONS: [&str; 3] = ["auth", "storage", "health"];
+/// lives under `/api/v1/auth`, its files under `/api/v1/storage`, the
+/// health check under `/api/v1/health`, and the platform's own two
+/// surfaces under `/api/v1/platform` and `/api/v1/management`. A
+/// collection with one of those names is a route that cannot be
+/// reached.
+pub const RESERVED_COLLECTIONS: [&str; 5] = ["auth", "storage", "health", "platform", "management"];
 
 /// The fields the platform writes on every row.
 ///
