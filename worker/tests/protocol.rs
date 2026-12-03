@@ -134,7 +134,9 @@ fn the_engine_answers_a_sign_up_and_a_sign_in() {
     let mut guard = DB.lock().expect("db");
     let connection = nanobase::sqlite::Connection::open_memory().expect("a database");
     connection
-        .execute_batch(&better_auth_core::models::schema_sql())
+        .execute_batch(&better_auth_core::models::schema_sql(
+            mosql_core::driver::Dialect::Sqlite,
+        ))
         .expect("the schema");
     *guard = Some(connection);
     drop(guard);

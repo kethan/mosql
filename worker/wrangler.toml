@@ -38,3 +38,21 @@ AUTH_BASE_URL = "http://localhost:8787"
 # The signing key and the allowed origins are secrets, not variables:
 #   wrangler secret put AUTH_SECRET
 #   wrangler secret put ALLOWED_ORIGINS
+#
+# The other capabilities are chosen by what is in the environment, so a
+# deployment can swap one for another without changing the module:
+#
+#   DATABASE_URL   a serverless database — `postgres://…` for Neon,
+#                  `libsql://…` for Turso, `mysql://…` for TiDB Cloud or
+#                  PlanetScale. When it is set, the engine speaks that
+#                  provider's protocol itself and D1 is not used.
+#   REDIS_URL      a Redis — `redis://[:password@]host[:port]`. When it is
+#                  set, the cache is Redis instead of KV.
+#   S3_BUCKET      an S3 bucket. When it is set, the blobs live in S3
+#                  instead of R2, and these say where:
+#
+#     S3_ENDPOINT          the service — `https://s3.eu-west-1.amazonaws.com`
+#     S3_REGION            the region — `eu-west-1`
+#     S3_BUCKET            the bucket
+#     S3_ACCESS_KEY_ID     the key id
+#     S3_SECRET_ACCESS_KEY the secret

@@ -14,13 +14,16 @@ use std::sync::Arc;
 use better_auth_core::auth::{Auth, AuthConfig};
 use better_auth_core::http::{Request, Response};
 use better_auth_core::routes;
+use better_auth_core::store::AuthStore;
 use mosql::Value;
 
 use crate::blob::{key_of, Blobs, PREFIX as BLOB_PREFIX};
 use crate::bus::Bus;
-use crate::cache::CachedStore;
-use crate::d1::D1Store;
+use crate::cache::{Backend, CachedStore};
+use crate::config::{Blobs as BlobStore, Cache, Config, Database};
+use crate::db::DbStore;
 use crate::fetch::FetchClient;
+use crate::redis::Redis;
 
 /// The engine, and what it was built with.
 pub struct Engine {
@@ -32,67 +35,69 @@ pub struct Engine {
 
 /// Build the engine from the host's configuration.
 ///
-/// The configuration is a JSON object:
+/// The configuration is a JSON object; see [`Config::parse`]. The three
+/// capabilities it names are the three adapters the engine will use:
 ///
-/// ```json
-/// {
-///   "baseUrl": "https://auth.example.com",
-///   "secret": "the signing key",
-///   "allowedOrigins": ["https://app.example.com"],
-///   "cache": true,
-///   "blobs": true
-/// }
-/// ```
+/// * the **database**, which is D1 or a serverless provider the engine
+///   speaks to itself;
+/// * the **cache**, which is KV, Redis, or nothing at all;
+/// * the **bucket**, which is R2 or S3, or nothing at all.
+///
+/// A capability that is not there is simply not used: the authentication
+/// routes work exactly the same with or without a cache, and the blob
+/// routes answer 404 when there is no bucket.
 pub fn build(config: &Value, bus: Bus) -> Result<Engine, String> {
-    let base_url = config
-        .get("baseUrl")
-        .and_then(|v| v.as_str())
-        .ok_or("the configuration has no baseUrl")?;
-    let secret = config
-        .get("secret")
-        .and_then(|v| v.as_str())
-        .ok_or("the configuration has no secret")?;
-    let mut auth_config = AuthConfig::new(base_url, secret.as_bytes().to_vec());
-    if let Some(origins) = config.get("allowedOrigins").and_then(|v| v.as_array()) {
-        auth_config.allowed_origins = origins
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
+    let config = Config::parse(config)?;
+    let mut auth_config = AuthConfig::new(&config.base_url, config.secret.clone());
+    auth_config.allowed_origins = config.allowed_origins.clone();
+    auth_config.require_email_verification = config.require_email_verification;
+    auth_config.allow_anonymous = config.allow_anonymous;
+    if let Some(ttl) = config.access_ttl_secs {
+        auth_config.access_ttl_secs = ttl;
     }
-    if let Some(flag) = config
-        .get("requireEmailVerification")
-        .and_then(|v| v.as_bool())
-    {
-        auth_config.require_email_verification = flag;
-    }
-    if let Some(flag) = config.get("allowAnonymous").and_then(|v| v.as_bool()) {
-        auth_config.allow_anonymous = flag;
-    }
-    if let Some(ttl) = config.get("accessTtlSecs").and_then(|v| v.as_f64()) {
-        auth_config.access_ttl_secs = ttl as i64;
-    }
-    if let Some(ttl) = config.get("refreshTtlSecs").and_then(|v| v.as_f64()) {
-        auth_config.refresh_ttl_secs = ttl as i64;
+    if let Some(ttl) = config.refresh_ttl_secs {
+        auth_config.refresh_ttl_secs = ttl;
     }
 
-    let database = Arc::new(D1Store::new(bus.clone()));
-    let wants_cache = config
-        .get("cache")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let store: Arc<dyn better_auth_core::store::AuthStore> = if wants_cache {
-        CachedStore::new(database, bus.clone())
-    } else {
-        database
+    // The database. D1 is the host's; a serverless provider is the
+    // engine's own protocol, carried by the host's `fetch`.
+    let database: Arc<dyn AuthStore> = match &config.database {
+        Database::D1 { binding } => Arc::new(DbStore::d1(bus.clone(), binding)),
+        Database::Serverless { url } => {
+            if url.is_empty() {
+                return Err("the database is a serverless one, but it has no url".to_string());
+            }
+            Arc::new(DbStore::serverless(bus.clone(), url)?)
+        }
+    };
+
+    // The cache, if there is one.
+    let store: Arc<dyn AuthStore> = match &config.cache {
+        Cache::None => database,
+        Cache::Kv { binding } => CachedStore::new(
+            database,
+            Backend::Kv {
+                binding: binding.clone(),
+            },
+            bus.clone(),
+        ),
+        Cache::Redis { url } => {
+            if url.is_empty() {
+                return Err("the cache is redis, but it has no url".to_string());
+            }
+            let redis = Arc::new(Redis::new(bus.clone(), url)?);
+            CachedStore::new(database, Backend::Redis(redis), bus.clone())
+        }
     };
 
     let auth = Auth::new(store, auth_config).with_http(FetchClient::new(bus.clone()));
 
-    let wants_blobs = config
-        .get("blobs")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let blobs = wants_blobs.then(|| Blobs::new(bus));
+    // The bucket, if there is one.
+    let blobs = match &config.blobs {
+        BlobStore::None => None,
+        BlobStore::R2 { binding } => Some(Blobs::new(bus.clone(), binding)),
+        BlobStore::S3 { store } => Some(Blobs::new(bus.clone(), store)),
+    };
 
     Ok(Engine {
         auth: Arc::new(auth),

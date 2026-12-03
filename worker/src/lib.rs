@@ -36,10 +36,13 @@
 pub mod blob;
 pub mod bus;
 pub mod cache;
-pub mod d1;
+pub mod config;
+pub mod db;
 pub mod engine;
 pub mod fetch;
 pub mod host;
+pub mod redis;
+pub mod transport;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::sync::{Arc, Mutex, OnceLock};

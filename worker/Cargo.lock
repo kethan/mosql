@@ -60,6 +60,7 @@ name = "better-auth-core"
 version = "0.1.0"
 dependencies = [
  "mosql",
+ "mosql-core",
  "nanobase",
  "uflite",
 ]
@@ -267,6 +268,7 @@ version = "0.1.0"
 dependencies = [
  "better-auth-core",
  "mosql",
+ "mosql-core",
  "nanobase",
 ]
 

@@ -18,6 +18,12 @@ pub const PREFIX: &str = "/api/blob/";
 /// The blob adapter.
 pub struct Blobs {
     bus: Bus,
+    /// The name of the store on the host.
+    ///
+    /// The engine does not know whether the store behind it is an R2
+    /// bucket or an S3 one; the host does, and the name is how the host
+    /// is told which to use.
+    store: String,
 }
 
 /// What a blob is: its body, and what kind of thing it is.
@@ -28,15 +34,19 @@ pub struct Blob {
 }
 
 impl Blobs {
-    /// An adapter that asks the host to reach the bucket.
-    pub fn new(bus: Bus) -> Blobs {
-        Blobs { bus }
+    /// An adapter that asks the host to reach the store.
+    pub fn new(bus: Bus, store: impl Into<String>) -> Blobs {
+        Blobs {
+            bus,
+            store: store.into(),
+        }
     }
 
     /// Read a blob.
     pub async fn get(&self, key: &str) -> Result<Option<Blob>, String> {
         let mut op = mosql::Object::new();
         op.set("kind", Value::str("blobGet"));
+        op.set("store", Value::str(&self.store));
         op.set("key", Value::str(key));
         let answer = self.bus.call(Value::Object(op)).await?;
         if let Some(message) = answer.get("error").and_then(|v| v.as_str()) {
@@ -63,6 +73,7 @@ impl Blobs {
     ) -> Result<(), String> {
         let mut op = mosql::Object::new();
         op.set("kind", Value::str("blobPut"));
+        op.set("store", Value::str(&self.store));
         op.set("key", Value::str(key));
         op.set(
             "body",
@@ -82,6 +93,7 @@ impl Blobs {
     pub async fn delete(&self, key: &str) -> Result<(), String> {
         let mut op = mosql::Object::new();
         op.set("kind", Value::str("blobDelete"));
+        op.set("store", Value::str(&self.store));
         op.set("key", Value::str(key));
         let answer = self.bus.call(Value::Object(op)).await?;
         if let Some(message) = answer.get("error").and_then(|v| v.as_str()) {
@@ -94,6 +106,7 @@ impl Blobs {
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
         let mut op = mosql::Object::new();
         op.set("kind", Value::str("blobList"));
+        op.set("store", Value::str(&self.store));
         op.set("prefix", Value::str(prefix));
         let answer = self.bus.call(Value::Object(op)).await?;
         if let Some(message) = answer.get("error").and_then(|v| v.as_str()) {

@@ -13,6 +13,21 @@
 // Two imports are given to the module, under the name `host`:
 // `host_now_ms` and `host_random`. They are the clock and the randomness,
 // which a Worker has no other way to get.
+//
+// # What the deployment has
+//
+// The environment says what is bound, and the configuration below turns
+// that into the three capabilities the engine knows about:
+//
+// | capability | the environment says | the engine gets |
+// | --- | --- | --- |
+// | database | `DATABASE_URL`, or a D1 binding | a serverless database, or D1 |
+// | cache | `REDIS_URL`, or a KV binding | Redis, KV, or nothing |
+// | blobs | `S3_BUCKET`, or an R2 binding | S3, R2, or nothing |
+//
+// The engine is told which, and asks for the operations it needs. What
+// the host does with them is the host's business: KV is KV, R2 is R2, and
+// an S3 request is signed here, where the credentials are.
 
 import wasmModule from "./mosql_worker.wasm";
 
@@ -50,23 +65,64 @@ async function getRuntime(env) {
   });
   const exports = instance.exports;
 
-  const config = {
+  const status = call(exports, "mosql_worker_init", JSON.stringify(configOf(env)));
+  if (status !== DONE) {
+    throw new Error(`the engine did not start: ${read(exports)}`);
+  }
+  runtime = { exports };
+  return runtime;
+}
+
+/**
+ * The configuration, as the engine reads it.
+ *
+ * Each of the three capabilities names its kind, and the host is what
+ * turns that into a binding or a service.
+ */
+function configOf(env) {
+  return {
     baseUrl: env.AUTH_BASE_URL || env.BETTER_AUTH_URL || "http://localhost:8787",
     secret: env.AUTH_SECRET || env.BETTER_AUTH_SECRET || "",
     allowedOrigins: (env.ALLOWED_ORIGINS || "")
       .split(",")
       .map((origin) => origin.trim())
       .filter(Boolean),
-    cache: Boolean(env.CACHE),
-    blobs: Boolean(env.BUCKET),
+    database: databaseOf(env),
+    cache: cacheOf(env),
+    blobs: blobsOf(env),
   };
+}
 
-  const status = call(exports, "mosql_worker_init", JSON.stringify(config));
-  if (status !== DONE) {
-    throw new Error(`the engine did not start: ${read(exports)}`);
+/** The database the deployment has. */
+function databaseOf(env) {
+  // A serverless database is named by its URL, and the engine speaks the
+  // provider's protocol itself.
+  if (env.DATABASE_URL) {
+    return { kind: "sql", url: env.DATABASE_URL };
   }
-  runtime = { exports };
-  return runtime;
+  return { kind: "d1", binding: "DB" };
+}
+
+/** The cache the deployment has. */
+function cacheOf(env) {
+  if (env.REDIS_URL) {
+    return { kind: "redis", url: env.REDIS_URL };
+  }
+  if (env.CACHE) {
+    return { kind: "kv", binding: "CACHE" };
+  }
+  return { kind: "none" };
+}
+
+/** The bucket the deployment has. */
+function blobsOf(env) {
+  if (env.S3_BUCKET) {
+    return { kind: "s3", store: "S3" };
+  }
+  if (env.BUCKET) {
+    return { kind: "r2", binding: "BUCKET" };
+  }
+  return { kind: "none" };
 }
 
 /** Read what the module last said. */
@@ -122,47 +178,296 @@ async function perform(env, op) {
     case "fetch":
       return fetchAnswer(op);
     case "cacheGet":
-      return { value: env.CACHE ? await env.CACHE.get(op.key, "text") : null };
+      return cacheGet(env, op);
     case "cachePut":
-      if (env.CACHE) {
-        await env.CACHE.put(op.key, op.value, { expirationTtl: op.ttl });
-      }
-      return {};
+      return cachePut(env, op);
     case "cacheDelete":
-      if (env.CACHE) {
-        await env.CACHE.delete(op.key);
-      }
-      return {};
+      return cacheDelete(env, op);
     case "cacheList":
-      if (!env.CACHE) return { keys: [] };
-      const entries = await env.CACHE.list({ prefix: op.prefix });
-      return { keys: entries.keys.map((key) => key.name) };
+      return cacheList(env, op);
     case "blobGet":
       return blobGet(env, op);
     case "blobPut":
-      if (env.BUCKET) {
-        await env.BUCKET.put(op.key, op.body, {
-          httpMetadata: op.contentType ? { contentType: op.contentType } : undefined,
-        });
-      }
-      return {};
+      return blobPut(env, op);
     case "blobDelete":
-      if (env.BUCKET) {
-        await env.BUCKET.delete(op.key);
-      }
-      return {};
+      return blobDelete(env, op);
     case "blobList":
-      if (!env.BUCKET) return { keys: [] };
-      const objects = await env.BUCKET.list({ prefix: op.prefix });
-      return { keys: objects.objects.map((object) => object.key) };
+      return blobList(env, op);
+    case "socketConnect":
+      return socketConnect(op);
+    case "socketWrite":
+      return socketWrite(op);
+    case "socketRead":
+      return socketRead();
     default:
       return { error: `the engine asked for something unknown: ${op.kind}` };
   }
 }
 
+// ------------------------------------------------------------------- cache ---
+
+/** The KV namespace the engine named. */
+function kvOf(env, op) {
+  const namespace = env[op.cache];
+  if (!namespace) {
+    throw new Error(`this deployment has no ${op.cache} namespace`);
+  }
+  return namespace;
+}
+
+/** Read a cached value. */
+async function cacheGet(env, op) {
+  const namespace = kvOf(env, op);
+  return { value: (await namespace.get(op.key, "text")) ?? null };
+}
+
+/** Write a cached value. */
+async function cachePut(env, op) {
+  const namespace = kvOf(env, op);
+  await namespace.put(op.key, op.value, { expirationTtl: op.ttl });
+  return {};
+}
+
+/** Remove a cached value. */
+async function cacheDelete(env, op) {
+  const namespace = kvOf(env, op);
+  await namespace.delete(op.key);
+  return {};
+}
+
+/** The keys under a prefix. */
+async function cacheList(env, op) {
+  const namespace = kvOf(env, op);
+  const entries = await namespace.list({ prefix: op.prefix });
+  return { keys: entries.keys.map((key) => key.name) };
+}
+
+// ------------------------------------------------------------------- blobs ---
+
+/** The name of the S3 store, as the engine knows it. */
+const S3_STORE = "S3";
+
+/**
+ * Is this the S3 store, rather than a bucket binding?
+ *
+ * A bucket binding is an object with `get`, `put` and `delete` on it.
+ * The S3 store is a name the engine uses to say "sign it yourself".
+ */
+function isS3(op) {
+  return op.store === S3_STORE;
+}
+
+/** Read a blob. */
+async function blobGet(env, op) {
+  if (isS3(op)) {
+    const response = await s3Request(env, "GET", s3Path(env, op.key), null, null);
+    if (response.status === 404) return { body: null };
+    if (response.status >= 400) return { error: `the store answered ${response.status}` };
+    return {
+      body: await response.text(),
+      contentType: response.headers.get("content-type") || undefined,
+    };
+  }
+  const bucket = bucketOf(env, op);
+  const object = await bucket.get(op.key);
+  if (!object) return { body: null };
+  return {
+    body: await object.text(),
+    contentType: object.httpMetadata ? object.httpMetadata.contentType : undefined,
+  };
+}
+
+/** Write a blob. */
+async function blobPut(env, op) {
+  if (isS3(op)) {
+    const response = await s3Request(env, "PUT", s3Path(env, op.key), op.body, op.contentType);
+    if (response.status >= 400) return { error: `the store answered ${response.status}` };
+    return {};
+  }
+  const bucket = bucketOf(env, op);
+  await bucket.put(op.key, op.body, {
+    httpMetadata: op.contentType ? { contentType: op.contentType } : undefined,
+  });
+  return {};
+}
+
+/** Remove a blob. */
+async function blobDelete(env, op) {
+  if (isS3(op)) {
+    const response = await s3Request(env, "DELETE", s3Path(env, op.key), null, null);
+    if (response.status >= 400 && response.status !== 404) {
+      return { error: `the store answered ${response.status}` };
+    }
+    return {};
+  }
+  const bucket = bucketOf(env, op);
+  await bucket.delete(op.key);
+  return {};
+}
+
+/** The keys under a prefix. */
+async function blobList(env, op) {
+  if (isS3(op)) {
+    const query = `list-type=2&prefix=${encodeRfc3986(op.prefix || "")}`;
+    const response = await s3Request(env, "GET", s3BucketPath(env), query, null, null);
+    if (response.status >= 400) return { error: `the store answered ${response.status}` };
+    const text = await response.text();
+    // The listing is XML, and the keys are the only `<Key>` elements in
+    // it: `<KeyCount>` and `<MaxKeys>` are different tags.
+    const keys = [...text.matchAll(/<Key>([^<]*)<\/Key>/g)].map((match) => decodeXml(match[1]));
+    return { keys };
+  }
+  const bucket = bucketOf(env, op);
+  const objects = await bucket.list({ prefix: op.prefix });
+  return { keys: objects.objects.map((object) => object.key) };
+}
+
+/** The bucket the engine named. */
+function bucketOf(env, op) {
+  const bucket = env[op.store];
+  if (!bucket) {
+    throw new Error(`this deployment has no ${op.store} bucket`);
+  }
+  return bucket;
+}
+
+// ---------------------------------------------------------------------- S3 ---
+
+/** The path of the bucket, in the S3 service. */
+function s3BucketPath(env) {
+  return `/${encodeRfc3986(env.S3_BUCKET || "")}`;
+}
+
+/** The path of a key, in the S3 service. */
+function s3Path(env, key) {
+  const encoded = String(key || "")
+    .split("/")
+    .map(encodeRfc3986)
+    .join("/");
+  return `${s3BucketPath(env)}/${encoded}`;
+}
+
+/**
+ * Make a signed request to an S3 service.
+ *
+ * The signature is the one Amazon calls Signature Version 4: a hash of
+ * the request, a hash of that hash under a key that is itself derived
+ * from the secret, and the result in an `Authorization` header. The
+ * credentials never leave this file — the engine asks for a blob, and
+ * the host signs the request that gets it.
+ */
+async function s3Request(env, method, path, query, body, contentType) {
+  const region = env.S3_REGION || "us-east-1";
+  const base = (env.S3_ENDPOINT || `https://s3.${region}.amazonaws.com`).replace(/\/+$/, "");
+  const url = `${base}${path}${query ? `?${query}` : ""}`;
+  const accessKeyId = env.S3_ACCESS_KEY_ID || "";
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY || "";
+
+  const payload = body == null ? new Uint8Array(0) : encoder.encode(body);
+  const payloadHash = await sha256Hex(payload);
+  const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+
+  const headers = {
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+  };
+  if (contentType) headers["content-type"] = contentType;
+  const names = Object.keys(headers).sort();
+  // The host is signed, but it is not sent: the runtime sets it from the
+  // URL, and the service reads the same value off the request line.
+  const signedHeaders = ["host", ...names].join(";");
+  const canonicalHeaders = [
+    `host:${new URL(url).host}`,
+    ...names.map((name) => `${name}:${headers[name]}`),
+  ]
+    .map((line) => `${line}\n`)
+    .join("");
+
+  const canonicalRequest = [
+    method,
+    path,
+    query || "",
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    scope,
+    await sha256Hex(encoder.encode(canonicalRequest)),
+  ].join("\n");
+
+  const key = await hmac(encoder.encode(`AWS4${secretAccessKey}`), encoder.encode(dateStamp));
+  const regional = await hmac(key, encoder.encode(region));
+  const service = await hmac(regional, encoder.encode("s3"));
+  const signing = await hmac(service, encoder.encode("aws4_request"));
+  const signature = toHex(await hmac(signing, encoder.encode(stringToSign)));
+
+  const authorization =
+    `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, ` +
+    `SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  return fetch(url, {
+    method,
+    headers: { ...headers, authorization },
+    body: method === "GET" || method === "DELETE" ? undefined : payload,
+  });
+}
+
+/** The SHA-256 of some bytes, as hex. */
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return toHex(new Uint8Array(digest));
+}
+
+/** An HMAC-SHA-256 of some bytes. */
+async function hmac(key, data) {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    key,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, data));
+}
+
+/** Some bytes, as hex. */
+function toHex(bytes) {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Percent-encode a name the way RFC 3986 says. */
+function encodeRfc3986(text) {
+  return encodeURIComponent(text).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
+/** The five XML entities, and the numbers. */
+function decodeXml(text) {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+// --------------------------------------------------------------- database ---
+
 /** Run a statement against the database. */
 async function query(env, op) {
-  const statement = env.DB.prepare(op.sql);
+  const database = env[op.database];
+  if (!database) {
+    return { error: `this deployment has no ${op.database} database` };
+  }
+  const statement = database.prepare(op.sql);
   const bound = op.params && op.params.length ? statement.bind(...op.params.map(bindable)) : statement;
   try {
     if (op.rows) {
@@ -186,7 +491,7 @@ function changesOf(result) {
   return typeof changes === "number" ? changes : 0;
 }
 
-/** A value D1 will accept. */
+/** A value the database will accept. */
 function bindable(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
@@ -194,6 +499,48 @@ function bindable(value) {
   }
   return JSON.stringify(value);
 }
+
+// ----------------------------------------------------------------- socket ---
+
+/** The open socket, if there is one. */
+let socket = null;
+
+/** Open a socket to a host. */
+async function socketConnect(op) {
+  // The socket API is imported lazily, so a deployment that never uses
+  // Redis does not need it.
+  const { connect } = await import("cloudflare:sockets");
+  socket = connect(`${op.host}:${op.port}`);
+  socket.opened.catch(() => {});
+  return {};
+}
+
+/** Write some bytes to the socket. */
+async function socketWrite(op) {
+  if (!socket) {
+    return { error: "no socket is open" };
+  }
+  const writer = socket.writable.getWriter();
+  await writer.write(encoder.encode(op.data || ""));
+  writer.releaseLock();
+  return {};
+}
+
+/** Read whatever the socket has. */
+async function socketRead() {
+  if (!socket) {
+    return { error: "no socket is open" };
+  }
+  const reader = socket.readable.getReader();
+  const { value, done } = await reader.read();
+  reader.releaseLock();
+  if (done || !value) {
+    return { data: "", eof: true };
+  }
+  return { data: decoder.decode(value), eof: false };
+}
+
+// ------------------------------------------------------------------ fetch ---
 
 /** Make an outbound request. */
 async function fetchAnswer(op) {
@@ -211,17 +558,6 @@ async function fetchAnswer(op) {
   } catch (error) {
     return { error: String(error && error.message ? error.message : error) };
   }
-}
-
-/** Read a blob. */
-async function blobGet(env, op) {
-  if (!env.BUCKET) return { error: "this deployment has no bucket" };
-  const object = await env.BUCKET.get(op.key);
-  if (!object) return { body: null };
-  return {
-    body: await object.text(),
-    contentType: object.httpMetadata ? object.httpMetadata.contentType : undefined,
-  };
 }
 
 export default {

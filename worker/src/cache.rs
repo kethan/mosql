@@ -1,9 +1,9 @@
-//! The cache, over KV.
+//! The cache, over KV or Redis.
 //!
-//! KV is optional. When the deployment binds one, the sessions it holds
-//! are cached there, so a request that only needs to know whether a token
-//! is live does not have to reach the database. The cache is keyed by
-//! session id — which is what every authenticated request looks the
+//! The cache is optional. When the deployment has one, the sessions it
+//! holds are cached there, so a request that only needs to know whether a
+//! token is live does not have to reach the database. The cache is keyed
+//! by session id — which is what every authenticated request looks the
 //! session up by — and it is invalidated whenever the session table is
 //! written to.
 //!
@@ -15,6 +15,17 @@
 //!
 //! The cache never changes an answer. It only avoids asking the same
 //! question twice.
+//!
+//! # Two backends, one contract
+//!
+//! The engine does not know which one it has. It asks for a key, for a
+//! write, for a delete, and for everything under a prefix, and the
+//! backend answers:
+//!
+//! * **KV** is the platform's own, and the host runs it: the engine hands
+//!   over the binding, the key and the value.
+//! * **Redis** the engine speaks itself — [`crate::redis`] — and the host
+//!   supplies the socket.
 
 use std::sync::Arc;
 
@@ -24,7 +35,7 @@ use better_auth_core::store::{AuthStore, BoxFuture, FindManyQuery, WhereClause};
 use mosql::Value;
 
 use crate::bus::Bus;
-use crate::d1::D1Store;
+use crate::redis::Redis;
 
 /// The prefix every cached session is stored under.
 const PREFIX: &str = "sess:";
@@ -37,6 +48,17 @@ const PREFIX: &str = "sess:";
 /// machine. A minute is short enough to be harmless and long enough to
 /// matter, and it is the shortest lifetime the cache will accept.
 const TTL_SECS: u64 = 60;
+
+/// Where the cached sessions are kept.
+pub enum Backend {
+    /// Cloudflare KV, on the host.
+    Kv {
+        /// The name of the binding on the host.
+        binding: String,
+    },
+    /// Redis, over a socket.
+    Redis(Arc<Redis>),
+}
 
 /// The cache key for a session id.
 fn key_for(id: &str) -> String {
@@ -57,24 +79,35 @@ fn session_id(r#where: &[WhereClause]) -> Option<String> {
 
 /// A store with a cache in front of it.
 pub struct CachedStore {
-    inner: Arc<D1Store>,
+    inner: Arc<dyn AuthStore>,
+    backend: Backend,
     bus: Bus,
 }
 
 impl CachedStore {
     /// Wrap a store, and cache its sessions.
-    pub fn new(inner: Arc<D1Store>, bus: Bus) -> Arc<CachedStore> {
-        Arc::new(CachedStore { inner, bus })
+    pub fn new(inner: Arc<dyn AuthStore>, backend: Backend, bus: Bus) -> Arc<CachedStore> {
+        Arc::new(CachedStore {
+            inner,
+            backend,
+            bus,
+        })
     }
 
     /// Read a cached session.
     async fn get(&self, id: &str) -> Option<RecordMap> {
-        let mut op = mosql::Object::new();
-        op.set("kind", Value::str("cacheGet"));
-        op.set("key", Value::str(key_for(id)));
-        let answer = self.bus.call(Value::Object(op)).await.ok()?;
-        let text = answer.get("value").and_then(|v| v.as_str())?;
-        let value = mosql::parse_json(text).ok()?;
+        let text = match &self.backend {
+            Backend::Kv { binding } => {
+                let mut op = mosql::Object::new();
+                op.set("kind", Value::str("cacheGet"));
+                op.set("cache", Value::str(binding));
+                op.set("key", Value::str(key_for(id)));
+                let answer = self.ask(op).await?;
+                answer.get("value").and_then(|v| v.as_str())?.to_string()
+            }
+            Backend::Redis(redis) => redis.get(&key_for(id)).await.ok()??,
+        };
+        let value = mosql::parse_json(&text).ok()?;
         let mut record = RecordMap::new();
         if let Value::Object(fields) = value {
             for (key, value) in fields.iter() {
@@ -86,23 +119,37 @@ impl CachedStore {
 
     /// Remember a session.
     async fn put(&self, id: &str, record: &RecordMap) {
-        let mut op = mosql::Object::new();
-        op.set("kind", Value::str("cachePut"));
-        op.set("key", Value::str(key_for(id)));
-        op.set(
-            "value",
-            Value::str(mosql::to_json(&Value::Object(record.clone()))),
-        );
-        op.set("ttl", Value::Int(TTL_SECS as i64));
-        let _ = self.bus.call(Value::Object(op)).await;
+        let text = mosql::to_json(&Value::Object(record.clone()));
+        match &self.backend {
+            Backend::Kv { binding } => {
+                let mut op = mosql::Object::new();
+                op.set("kind", Value::str("cachePut"));
+                op.set("cache", Value::str(binding));
+                op.set("key", Value::str(key_for(id)));
+                op.set("value", Value::str(text));
+                op.set("ttl", Value::Int(TTL_SECS as i64));
+                let _ = self.ask(op).await;
+            }
+            Backend::Redis(redis) => {
+                let _ = redis.set(&key_for(id), &text, TTL_SECS).await;
+            }
+        }
     }
 
     /// Forget a session.
     async fn forget(&self, id: &str) {
-        let mut op = mosql::Object::new();
-        op.set("kind", Value::str("cacheDelete"));
-        op.set("key", Value::str(key_for(id)));
-        let _ = self.bus.call(Value::Object(op)).await;
+        match &self.backend {
+            Backend::Kv { binding } => {
+                let mut op = mosql::Object::new();
+                op.set("kind", Value::str("cacheDelete"));
+                op.set("cache", Value::str(binding));
+                op.set("key", Value::str(key_for(id)));
+                let _ = self.ask(op).await;
+            }
+            Backend::Redis(redis) => {
+                let _ = redis.del(&key_for(id)).await;
+            }
+        }
     }
 
     /// Forget every session.
@@ -110,23 +157,42 @@ impl CachedStore {
     /// A write that does not name a session may touch any of them, so the
     /// whole prefix goes.
     async fn forget_all(&self) {
-        let mut op = mosql::Object::new();
-        op.set("kind", Value::str("cacheList"));
-        op.set("prefix", Value::str(PREFIX));
-        let Ok(answer) = self.bus.call(Value::Object(op)).await else {
-            return;
-        };
-        let Some(keys) = answer.get("keys").and_then(|v| v.as_array()) else {
-            return;
-        };
-        for key in keys {
-            if let Some(key) = key.as_str() {
+        match &self.backend {
+            Backend::Kv { binding } => {
                 let mut op = mosql::Object::new();
-                op.set("kind", Value::str("cacheDelete"));
-                op.set("key", Value::str(key));
-                let _ = self.bus.call(Value::Object(op)).await;
+                op.set("kind", Value::str("cacheList"));
+                op.set("cache", Value::str(binding));
+                op.set("prefix", Value::str(PREFIX));
+                let Some(answer) = self.ask(op).await else {
+                    return;
+                };
+                let Some(keys) = answer.get("keys").and_then(|v| v.as_array()) else {
+                    return;
+                };
+                for key in keys {
+                    if let Some(key) = key.as_str() {
+                        let mut op = mosql::Object::new();
+                        op.set("kind", Value::str("cacheDelete"));
+                        op.set("cache", Value::str(binding));
+                        op.set("key", Value::str(key));
+                        let _ = self.ask(op).await;
+                    }
+                }
+            }
+            Backend::Redis(redis) => {
+                let Ok(keys) = redis.keys(PREFIX).await else {
+                    return;
+                };
+                for key in keys {
+                    let _ = redis.del(&key).await;
+                }
             }
         }
+    }
+
+    /// Ask the host something, and read the answer.
+    async fn ask(&self, op: mosql::Object) -> Option<Value> {
+        self.bus.call(Value::Object(op)).await.ok()
     }
 
     /// Invalidate what a write to the session table may have changed.
@@ -260,5 +326,10 @@ mod tests {
     fn a_clause_that_names_something_else_gives_no_key() {
         let clauses = vec![WhereClause::eq("userId", Value::str("u1"))];
         assert_eq!(session_id(&clauses), None);
+    }
+
+    #[test]
+    fn the_key_carries_the_prefix() {
+        assert_eq!(key_for("s1"), "sess:s1");
     }
 }

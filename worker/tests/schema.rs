@@ -11,7 +11,7 @@
 
 #[test]
 fn the_schema_file_is_the_schema_the_engine_expects() {
-    let expected = better_auth_core::models::schema_sql();
+    let expected = better_auth_core::models::schema_sql(mosql_core::driver::Dialect::Sqlite);
     let found = include_str!("../schema.sql");
     assert_eq!(
         found.trim_end(),
@@ -22,7 +22,7 @@ fn the_schema_file_is_the_schema_the_engine_expects() {
 
 #[test]
 fn the_schema_has_a_table_for_every_model() {
-    let schema = better_auth_core::models::schema_sql();
+    let schema = better_auth_core::models::schema_sql(mosql_core::driver::Dialect::Sqlite);
     for model in ["user", "session", "account", "verification", "twoFactor"] {
         assert!(
             schema.contains(&format!("CREATE TABLE IF NOT EXISTS \"{model}\"")),

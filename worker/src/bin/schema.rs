@@ -4,5 +4,8 @@
 //! written to is checked against it by a test, so the two cannot drift.
 
 fn main() {
-    print!("{}", better_auth_core::models::schema_sql());
+    print!(
+        "{}",
+        better_auth_core::models::schema_sql(mosql_core::driver::Dialect::Sqlite)
+    );
 }

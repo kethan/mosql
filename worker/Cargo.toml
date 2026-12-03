@@ -22,6 +22,10 @@ categories = ["authentication", "web-programming::http-server", "wasm"]
 mosql = { version = "0.1", path = "../rust" }
 nanobase = { version = "0.1", path = "../nanobase", default-features = false }
 better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false, features = ["worker"] }
+# The serverless database drivers, and the dialect they speak. The engine
+# builds its statements for the dialect the provider names, and asks the
+# host to make the request the driver wants.
+mosql-core = { version = "0.1", path = "../mosql-core", default-features = false }
 
 # The tests play the part of the host, and answer the engine's questions
 # from a real SQLite database — so the statements the engine writes are
