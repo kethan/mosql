@@ -13,7 +13,7 @@
 // The S3 client is the one that needs the outbound transport.
 #![cfg(feature = "curl")]
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobase::http::ApiError;
 use nanobase::httpclient::{ApiResult, HttpClient, HttpRequest, HttpResponse};
@@ -93,7 +93,7 @@ fn header<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
 
 #[test]
 fn an_object_is_asked_for_by_its_head() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: Vec::new(),
         headers: vec![
@@ -107,7 +107,7 @@ fn an_object_is_asked_for_by_its_head() {
             ("x-amz-meta-colour".to_string(), "blue".to_string()),
         ],
     }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let head =
         block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
@@ -128,12 +128,12 @@ fn an_object_is_asked_for_by_its_head() {
 
 #[test]
 fn the_request_carries_the_signature_and_the_hash() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
@@ -161,12 +161,12 @@ fn the_request_carries_the_signature_and_the_hash() {
 
 #[test]
 fn a_missing_object_is_not_there() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 404,
         body: b"<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>".to_vec(),
         headers: Vec::new(),
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let error =
         block_on(client.head_object("photos", "missing.jpg")).expect_err("the object is not there");
@@ -175,12 +175,12 @@ fn a_missing_object_is_not_there() {
 
 #[test]
 fn a_refusal_is_refused() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 403,
         body: b"<Error><Code>SignatureDoesNotMatch</Code></Error>".to_vec(),
         headers: Vec::new(),
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let error = block_on(client.head_object("photos", "holiday/beach.jpg"))
         .expect_err("the request is refused");
@@ -212,12 +212,12 @@ fn a_listing_is_read_out_of_the_xml() {
     <Size>99</Size>
   </Contents>
 </ListBucketResult>"#;
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: body.to_vec(),
         headers: Vec::new(),
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let listing = block_on(client.list_objects("photos", Some("holiday/"), 10, None))
         .expect("the listing is there");
@@ -244,12 +244,12 @@ fn a_listing_is_read_out_of_the_xml() {
 
 #[test]
 fn a_key_is_deleted_by_its_own_url() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 204,
         body: Vec::new(),
         headers: Vec::new(),
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.delete_object("photos", "holiday/beach.jpg")).expect("the key is gone");
 
@@ -265,20 +265,20 @@ fn a_key_is_deleted_by_its_own_url() {
 fn deleting_a_key_that_is_not_there_is_not_a_failure() {
     // S3 deletes a key that is not there without complaining, so a 404 is
     // an answer, not a refusal.
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 404,
         body: b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
         headers: Vec::new(),
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.delete_object("photos", "missing.jpg")).expect("the key is gone");
 }
 
 #[test]
 fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
-    let stub = Stub::new(vec![]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let stub = Arc::new(Stub::new(vec![]);
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let url = block_on(client.presign(
         PresignCommand::Put {
@@ -301,8 +301,8 @@ fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
 
 #[test]
 fn a_presigned_download_is_a_get() {
-    let stub = Stub::new(vec![]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    let stub = Arc::new(Stub::new(vec![]);
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     let url = block_on(client.presign(
         PresignCommand::Get {
@@ -322,12 +322,12 @@ fn a_presigned_download_is_a_get() {
 fn without_an_endpoint_the_bucket_is_the_host() {
     let mut options = S3Options::new("photos", "eu-west-1", "AKIDEXAMPLE", "secret");
     options.endpoint = None;
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
     }]);
-    let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options, stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
@@ -342,12 +342,12 @@ fn an_endpoint_without_the_path_style_puts_the_bucket_in_the_host() {
     let mut options = S3Options::new("photos", "eu-west-1", "AKIDEXAMPLE", "secret");
     options.endpoint = Some("https://s3.example.com".to_string());
     options.force_path_style = false;
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
     }]);
-    let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
+    let client = NativeS3Client::with_clock(options, stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
@@ -359,12 +359,12 @@ fn an_endpoint_without_the_path_style_puts_the_bucket_in_the_host() {
 
 #[test]
 fn a_key_is_escaped_on_the_way_out() {
-    let stub = Stub::new(vec![HttpResponse {
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
         status: 200,
         body: Vec::new(),
         headers: vec![("content-length".to_string(), "0".to_string())],
-    }]);
-    let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
+    }]));
+    let client = NativeS3Client::with_clock(options(), stub.clone(), Fixed(1_440_938_160));
 
     block_on(client.head_object("photos", "holiday/beach 1.jpg")).expect("the object is there");
 
