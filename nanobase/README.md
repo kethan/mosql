@@ -426,13 +426,16 @@ And the app's **files**, which are not rows:
 |---|---|
 | `GET /api/v1/storage` | the files — `?prefix=…&limit=…&cursor=…` |
 | `POST /api/v1/storage` | a new file — `?key=…&contentType=…`, the bytes in the body |
-| `GET /api/v1/storage/{key}` | one file — `?download=1` for a signed URL instead |
+| `GET /api/v1/storage/{key}` | one file — `?raw=1` for the bytes, `?download=1` for the grant |
 | `DELETE /api/v1/storage/{key}` | the file, removed |
 
 The key is the rest of the path, so a file may live in a folder. A
 bucket is not written to by the platform: the answer is a signed URL
-the client uploads to. Reading and writing files are two scopes of their
-own — `files:read` and `files:write`.
+the client uploads to. The bytes are served too: `?raw=1` is the file
+itself — the platform's own route for the disk, and a redirect to the
+bucket's signed URL for a bucket — and `?download=1` is the grant, with
+the URL to fetch them from. Reading and writing files are two scopes of
+their own — `files:read` and `files:write`.
 
 Two shapes are fixed, so a client may rely on them. A list is
 `{"total": 42, "limit": 20, "skip": 0, "data": []}`, where `total` counts

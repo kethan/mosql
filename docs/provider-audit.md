@@ -84,7 +84,7 @@ url }` — validated, and **still nothing behind it**. There is no Redis
 client in `nanobase`, and none in the native stack either: the RESP2
 client is the Worker's, and it is written against the Worker's bus.
 
-### 3. Object & file storage — **the Rust client is here; the route is not**
+### 3. Object & file storage — **the Rust client and the route are here**
 
 `uflite/src/storage/s3.rs` defines `S3Client` — four calls
 (`head_object`, `delete_object`, `list_objects`, `presign`) — and
@@ -106,9 +106,11 @@ disk for a local configuration, and the bucket for an S3 one, with the
 keys the environment supplied. So `config.storage.s3` is no longer a
 validated-and-ignored field.
 
-What is still missing is the **route**. No route reaches the storage
-service, so no file is served and no upload is received; that is the file
-track, not the S3 one, and `STATUS.md` says so.
+The **route** is there too: `/api/v1/storage` lists the app's files,
+reads one, takes an upload and removes one, and the shapes are the same
+whichever backend is behind them — the disk, or a bucket with every
+request signed. The bytes of a file are served as well: `?raw=1` is the
+file itself, and `?download=1` is the grant that says where it is.
 
 The JavaScript signer is still here, and it still has a job:
 `worker/js/index.js` signs the Worker's own S3 requests, and the Worker
@@ -218,8 +220,8 @@ What does not apply:
   with their own manifests, not the core.)
 - **The rows that are "here" are often here only as a config field.**
   Redis in `nanobase` is still a *shape*. The S3 storage in `nanobase`
-  is half way out of it: the client and the wiring are here, and the
-  route is not.
+  is out of it: the client, the wiring and the route are here, and the
+  files are served.
 
 ## What is worth building, in order
 

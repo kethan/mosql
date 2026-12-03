@@ -75,7 +75,8 @@ Garage. They are the same protocol with different endpoints.
 The route is there too: `/api/v1/storage` lists the app's files, reads
 one, takes an upload and removes one, and the shapes are the same
 whichever backend is behind them — the disk, or a bucket with every
-request signed. Reading and writing files are two scopes of their own,
+request signed. The bytes are served too: `?raw=1` is the file itself,
+and `?download=1` is the grant that says where the bytes are. Reading and writing files are two scopes of their own,
 `files:read` and `files:write`, because a file may be a person's
 document and the rows may not be.
 
@@ -109,10 +110,11 @@ validated-and-ignored field into a working feature.
 Rust — SigV4, against Amazon's own test vectors — and implements the
 `S3Client` the storage service asks for. `storage_service` turns an
 app's `config.storage` into a live service, so `config.storage.s3` is a
-working feature and not a validated-and-ignored field. What is left is
-the route: no route reaches the storage service, so no file is served
-and no upload is received. The JavaScript signer stays, for the Worker's
-own requests.
+working feature and not a validated-and-ignored field. The route is
+there too: `/api/v1/storage` reaches the storage service, so a file is
+served and an upload is received, and `?raw=1` gives the bytes while
+`?download=1` gives the grant. The JavaScript signer stays, for the
+Worker's own requests.
 
 ### Idea B — the `Bus` generalised out of the Worker
 

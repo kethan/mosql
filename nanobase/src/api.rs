@@ -39,6 +39,9 @@
 //! * `GET    /api/v1/storage/{key}` — one file.
 //! * `DELETE /api/v1/storage/{key}` — the file, removed.
 //!
+//! The bytes of a file are served too: `?raw=1` is the file itself, and
+//! `?download=1` is the grant that says where it is.
+//!
 //! Every app operation goes through the service, so a change made over HTTP
 //! fires the same events as one made from the command line, and reaches the
 //! same hooks.

@@ -314,7 +314,7 @@ socket.
 |---|---|---|
 | `type` | `local` \| `s3` | where the files go |
 | `local.basePath` | string | a directory on this machine |
-| `local.publicUrl` | string | the URL those files are served at |
+| `local.publicUrl` | string | the URL those files are served at — optional; when it is empty the platform serves them itself |
 | `s3.endpoint` | string | the service: R2, MinIO, B2, or any S3-compatible one |
 | `s3.bucket` | string | the bucket |
 | `s3.region` | string | the region; `us-east-1` when it is not named — the region is part of the signature, so it cannot be left out |
@@ -340,6 +340,24 @@ query string (`?key=holiday/beach.jpg`), so a file that is not text
 survives the trip. A bucket is not written to by the platform — the
 answer is a signed URL the client uploads to — and the disk takes the
 bytes as they are.
+
+The bytes of a file are served too, and the route says where they come
+from:
+
+```
+GET /api/v1/storage/{key}?raw=1       the file itself
+GET /api/v1/storage/{key}?download=1   the grant: where to fetch it
+```
+
+`?raw=1` is the file: the bytes, with the file's own content type. On
+the disk the platform reads it; in a bucket the bytes are the bucket's
+to give, so the answer is a redirect to its signed URL. `?download=1` is
+the grant instead — `{ "key": …, "url": …, "method": "GET", "headers": {},
+"expiresIn": … }` — and the URL is where the bytes are: the named
+`local.publicUrl` if the operator gave one, the platform's own route
+when they did not, and the bucket's signed URL when the files are in a
+bucket. A `publicUrl` that is not an `http://` or `https://` URL is
+refused by the document, and an empty one is left out of it.
 
 A relative `local.basePath` is resolved against the app's own directory,
 beside its database, so two apps never share a directory.

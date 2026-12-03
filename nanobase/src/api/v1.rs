@@ -34,6 +34,9 @@
 //! DELETE /api/v1/storage/{key}       the file, removed
 //! ```
 //!
+//! The bytes of a file are served as well: `?raw=1` is the file itself,
+//! and `?download=1` is the grant that says where the bytes are.
+//!
 //! Their list is a cursor and not an offset — a bucket hands out a
 //! continuation token and not a count — so it is
 //! `{ "data": [...], "nextCursor": null }` and not the row envelope.

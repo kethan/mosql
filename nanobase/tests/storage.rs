@@ -595,6 +595,32 @@ fn the_method_must_be_one_the_route_has() {
     assert_eq!(response.status, 405);
 }
 
+/// The name of the files route is the platform's, and a collection may
+/// not take it.
+///
+/// The route is the app's files and not a collection, so the name is
+/// spent — and a document that asks for a collection called `storage`
+/// asks for a route the app cannot answer on. The document says no.
+#[test]
+fn a_collection_may_not_be_called_storage() {
+    let stub = Arc::new(Stub::new(vec![]));
+    let (api, token, app) = platform(&stub);
+
+    // The route is the platform's: it answers with the files.
+    let response = api.handle(for_app("GET", "/api/v1/storage", &app, &token));
+    assert_eq!(response.status, 200, "the files, and not a collection");
+
+    // And a collection may not take the name.
+    let body = mosql::parse_json(
+        r#"{"app":{"name":"reserved"},"schema":{"storage":{"columns":{"title":{"type":"text"}}}}}"#,
+    )
+    .expect("the document is json");
+    let response = api.handle(authed("POST", "/api/apps", &token).with_json(body));
+    assert_eq!(response.status, 422, "the name is refused");
+    let text = String::from_utf8(response.body.clone()).unwrap();
+    assert!(text.contains("storage"), "{text}");
+}
+
 // ---------------------------------------------------------------------------
 // The real services
 // ---------------------------------------------------------------------------
