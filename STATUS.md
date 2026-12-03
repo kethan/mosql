@@ -33,6 +33,7 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 171, plus the official client **22/22** |
 | `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
+| `mosql-native/` | the authentication engine as a native server: **one common core** and three database variants over SQLite, PostgreSQL and MySQL | 16 (core) + 4 (SQLite) + 2 (PostgreSQL) + 2 (MySQL) |
 
 The JavaScript implementation is untouched and remains the oracle for
 parity.
@@ -709,6 +710,19 @@ One table per area, one row per feature, and the state of each:
 | KV and R2 | **here** | Optional adapters |
 | The end-to-end run | **here** | Wrangler, the protocol, the schema |
 
+### The native edition (`mosql-native/`)
+
+The same engine, off the Worker and onto a socket: one common core, and
+three variants that choose the database underneath.
+
+| feature | state | what it is |
+| --- | --- | --- |
+| The core | **here** | The engine, the socket server, the blob store, the configuration, and the command line: `--check`, `--migrate`, `--url`, `--listen`, `--threads` |
+| The three drivers | **here** | `rusqlite` with the SQLite engine bundled, `tokio-postgres` with Rustls, `mysql_async` with Rustls — and no driver's dependency ever reaches the core |
+| The suites | **here** | The whole engine against a SQLite file, and against a PostgreSQL, a MySQL and a MariaDB in containers, reached over the wire by the very driver the binary uses |
+| The mail | **here** | The Resend transport: one JSON document over HTTPS, no SDK |
+| A Redis client | **out** | The Worker has one — `worker/src/redis.rs`, the RESP2 client — and a native server does not yet |
+
 ---
 
 ## 3. Speed — Rust against JavaScript and Go
@@ -840,7 +854,7 @@ field and a working implementation are very different things.
 | the outbound call | `nanobase::httpclient::HttpClient` | `PlainHttpClient` (`http://` only) and `CurlHttpClient` (both, through the system `curl`) |
 | the serverless database | `mosql_core::driver::Transport` | `CurlTransport` and `HostTransport` — five providers implemented over them: Turso, Neon, PlanetScale, TiDB, D1 |
 | the object store | `uflite::storage::S3Client` | **nothing.** `NoS3Client` refuses. Local disk is implemented in full; SigV4 and TLS are explicitly *not* in this crate |
-| the mail | `better_auth_core::auth::Mailer` | `ConsoleMailer` (stderr) and `MemoryMailer` (a `Vec`, for tests) |
+| the mail | `better_auth_core::auth::Mailer` | `ConsoleMailer` (stderr), `MemoryMailer` (a `Vec`, for tests) and the Resend transport (`better_auth_core::mail`, behind the `mail` feature) |
 | the Worker's I/O | `worker::bus::Bus` | D1, KV and R2, all three optional, all three through one question-in-flight bus |
 
 Two more shapes are here without anything behind them, and they are
@@ -867,7 +881,7 @@ fires in the process but is sent nowhere.
 | A `LICENSE` file at the repository root | missing | `license = "ISC"` matches `package.json`, and `include = ["LICENSE*"]` is already in place for it. |
 | **A Redis session cache** | **open** | `config.auth.redis` is a `{ enabled, url }` field and nothing else: there is no client, no RESP encoder and no cache behind it. The only cache in the tree is `worker/src/cache.rs`, over Cloudflare KV, and it is Worker-only. A shared session cache for more than one process is the thing this is for. |
 | **The object store, reachable** | **open** | `config.storage.s3` is validated (endpoint, bucket) and then never used: no route reaches the storage service, and no `S3Client` is implemented anywhere. The trait is there — four calls — and the local implementation is complete, including presigned uploads and downloads. What is missing is a client and a route. |
-| **A mail that leaves the process** | **open** | `Mailer` has two implementations and both stay inside it: stderr, and a `Vec` in a test. Nothing sends over SMTP and nothing calls an email API. |
+| **A mail that leaves the process** | **partial** | `Mailer` has three implementations now: stderr, a `Vec` in a test, and the Resend transport — one JSON document over HTTPS, no SDK. It is behind the `mail` feature, and it wants a key and the address the mail comes from. SMTP is still not here. |
 | **Scheduled jobs and cron** | **open** | `Event` (`Created`, `Updated`, `Patched`, `Removed`) fires in the process, and there is no queue, no worker, no retry and no scheduler. `STATUS.md` says it plainly: *nothing happens without a request*. |
 | **Webhooks on a change** | **open** | The events fire and are not sent anywhere. The `hmac` and `sha2` primitives a signed webhook needs are already here — for the API keys — so the signing half is not the work; the dispatch and the retry policy are. |
 | **Real-time** | **open** | No SSE and no WebSocket: `websocket`, `EventStream` and `text/event-stream` appear nowhere in the tree. `worker/src/bus.rs` is the shape one would take — the engine asks, the host answers — but it is deliberately one question at a time, and a streaming response wants a different primitive. |
@@ -886,7 +900,8 @@ fires in the process but is sent nowhere.
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |
-| every crate | `scripts/package-all.sh` — **all seven, packaged and rebuilt from the tarball**. `cargo publish --dry-run` can only cover `mosql`, because the other six name a path dependency by version and Cargo will not publish a crate whose dependency is not on crates.io yet. `cargo package` will: it resolves the same way, and the patch the script passes points the registry name back at the crate in this repository — where it will resolve once it is published. The tarball is then extracted and compiled there, so a file left out of `include`, a dependency the published manifest forgot, or a build script that needs something the tarball does not carry fails here rather than on the consumer's machine |
+| `mosql-native` | `mosql-native/verify.sh` — fmt, clippy, the tests, and a dependency check that writes the crates from a registry down and fails if the list changes. The suites are real: the SQLite one runs the whole engine against a file, and the PostgreSQL and MySQL ones run it against containers, over the wire, with the very driver the binary uses |
+| every crate | `scripts/package-all.sh` — **all eleven, packaged and rebuilt from the tarball**. `cargo publish --dry-run` can only cover `mosql`, because the other ten name a path dependency by version and Cargo will not publish a crate whose dependency is not on crates.io yet. `cargo package` will: it resolves the same way, and the patch the script passes points the registry name back at the crate in this repository — where it will resolve once it is published. The tarball is then extracted and compiled there, so a file left out of `include`, a dependency the published manifest forgot, or a build script that needs something the tarball does not carry fails here rather than on the consumer's machine |
 
 CI gives each stage its own step, so a red X says which stage broke. The
 packaging is its own job (`packaged`), because it is the one check that
