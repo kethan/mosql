@@ -40,6 +40,10 @@ on:
       - "better-auth-core/**"
       - "worker/**"
       - "mosql-core/**"
+      - "mosql-native/**"
+      - "mosql-native-sqlite/**"
+      - "mosql-native-postgres/**"
+      - "mosql-native-mysql/**"
       # The JS implementation is the oracle for the parity fixtures, so a change
       # to it can make the Rust port drift even though rust/ is untouched.
       - "src/**"
@@ -57,6 +61,10 @@ on:
       - "better-auth-core/**"
       - "worker/**"
       - "mosql-core/**"
+      - "mosql-native/**"
+      - "mosql-native-sqlite/**"
+      - "mosql-native-postgres/**"
+      - "mosql-native-mysql/**"
       - "src/**"
       - "lite/**"
       - "tiny/**"
@@ -365,6 +373,52 @@ jobs:
         shell: bash
         run: ./mosql-core/verify.sh features
 
+  # The native stack: the common core, and the three database variants.
+  # The suites that need a server — PostgreSQL, MySQL, MariaDB — start
+  # one in a container, so this is the job that runs them: the runner
+  # has Docker, and the containers are the real thing.
+  native:
+    name: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mosql-native,mosql-native-sqlite,mosql-native-postgres,mosql-native-mysql
+      # One step per stage rather than a single "verify" step: a red X
+      # beside the stage that broke is worth far more than one beside the
+      # whole job.
+      - name: fmt
+        shell: bash
+        run: ./mosql-native/verify.sh fmt
+      - name: clippy
+        shell: bash
+        run: ./mosql-native/verify.sh clippy
+      - name: test
+        shell: bash
+        run: ./mosql-native/verify.sh test
+      - name: dependencies
+        shell: bash
+        run: ./mosql-native/verify.sh deps
+      # The lock files the crates resolve into, handed back so that they
+      # can be committed: the suites above add dependencies to the
+      # manifests, and a lock file that does not know about them is a
+      # lock file that is out of date.
+      - name: the lock files
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-lock-files
+          path: |
+            mosql-native/Cargo.lock
+            mosql-native-sqlite/Cargo.lock
+            mosql-native-postgres/Cargo.lock
+            mosql-native-mysql/Cargo.lock
+          if-no-files-found: error
+
   # `cargo publish --dry-run` needs the crates.io index, which the sandbox that
   # developed this crate had no access to. CI has it, so this is the gate that
   # proves the manifest is actually publishable.
@@ -393,7 +447,10 @@ jobs:
   packaged:
     name: packaged
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The native crates are in here too, and each of them carries a
+    # driver: the SQLite engine is compiled from source, and the
+    # PostgreSQL and MySQL ones bring their TLS with them.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

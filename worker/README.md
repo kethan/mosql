@@ -196,6 +196,10 @@ curl -X DELETE http://127.0.0.1:8787/api/blob/notes/hello.txt
 the Worker script, where the credentials are, so they never reach the
 WebAssembly module.
 
+A body is bytes, and the line between the module and the host is JSON —
+which is text. So the body travels as base64 in both directions, and a
+byte that is not a character survives the trip unchanged.
+
 Without a bucket the routes answer 404, and nothing else changes.
 
 ## The feature switch

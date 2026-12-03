@@ -51,6 +51,10 @@ fi
 # directory names: `schemaless/` publishes as `mosql-schemaless` and
 # `worker/` as `mosql-worker`.
 #
+# The path dependencies are the ones that have to be patched: the normal
+# ones and the development ones alike, because Cargo resolves the whole
+# graph — dev dependencies included — when it packages a crate.
+#
 #   directory | published name | path dependencies
 CRATES=(
   "rust|mosql|"
@@ -58,8 +62,12 @@ CRATES=(
   "schemaless|mosql-schemaless|mosql,uflite"
   "mosql-core|mosql-core|mosql"
   "nanobase|nanobase|mosql,uflite,mosql-core"
-  "better-auth-core|better-auth-core|mosql,uflite,nanobase"
-  "worker|mosql-worker|mosql,nanobase,better-auth-core"
+  "better-auth-core|better-auth-core|mosql,uflite,nanobase,mosql-core"
+  "worker|mosql-worker|mosql,nanobase,better-auth-core,mosql-core"
+  "mosql-native|mosql-native|mosql,better-auth-core,nanobase,mosql-core"
+  "mosql-native-sqlite|mosql-native-sqlite|mosql-native,mosql-core,better-auth-core,mosql"
+  "mosql-native-postgres|mosql-native-postgres|mosql-native,mosql-core,better-auth-core,mosql"
+  "mosql-native-mysql|mosql-native-mysql|mosql-native,mosql-core,better-auth-core,mosql"
 )
 
 # Where each published name lives, for the patch.
@@ -71,6 +79,10 @@ declare -A DIRS=(
   [nanobase]="nanobase"
   [better-auth-core]="better-auth-core"
   [mosql-worker]="worker"
+  [mosql-native]="mosql-native"
+  [mosql-native-sqlite]="mosql-native-sqlite"
+  [mosql-native-postgres]="mosql-native-postgres"
+  [mosql-native-mysql]="mosql-native-mysql"
 )
 
 failed=0
@@ -93,6 +105,14 @@ for entry in "${CRATES[@]}"; do
   else
     echo "FAILED"
     echo "$output" | sed 's/^/    /' | tail -20
+    # The failure is also an annotation, so that it can be read through the
+    # API even where the log cannot be: the lines that name the problem
+    # are the ones worth having.
+    {
+      echo "$output" | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' \
+        | grep -E -A2 '^(error|warning)(\[|:)|failed to|Could not find|no matching package'
+    } | grep -vE '^--$' | head -n 8 \
+      | sed "s/^/::error title=package $name::/" >&2 || true
     failed=1
   fi
 done

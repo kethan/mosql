@@ -28,11 +28,11 @@ pub mod store;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use better_auth_core::auth::{Auth, AuthConfig};
+use better_auth_core::auth::{Auth, AuthConfig, Mailer};
 use better_auth_core::models;
 use nanobase::httpclient::{CurlHttpClient, SyncHttpClient};
 
-pub use cli::{Command, Cli};
+pub use cli::{Cli, Command};
 pub use config::Config;
 pub use database::{BoxFuture, Database};
 pub use server::Engine;
@@ -125,18 +125,16 @@ pub fn serve(
                 ExitCode::FAILURE
             }
         },
-        Command::Migrate => {
-            match runtime.block_on(create_schema(database.as_ref())) {
-                Ok(()) => {
-                    println!("{name}: the tables are there");
-                    ExitCode::SUCCESS
-                }
-                Err(message) => {
-                    eprintln!("{name}: {message}");
-                    ExitCode::FAILURE
-                }
+        Command::Migrate => match runtime.block_on(create_schema(database.as_ref())) {
+            Ok(()) => {
+                println!("{name}: the tables are there");
+                ExitCode::SUCCESS
             }
-        }
+            Err(message) => {
+                eprintln!("{name}: {message}");
+                ExitCode::FAILURE
+            }
+        },
         _ => match run(&runtime, config, database) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -151,14 +149,30 @@ pub fn serve(
 ///
 /// The statement is the same in all three dialects, which is the point:
 /// the check is about the connection, not about the database.
-pub fn check(
-    runtime: &tokio::runtime::Runtime,
-    database: &dyn Database,
-) -> Result<(), String> {
+pub fn check(runtime: &tokio::runtime::Runtime, database: &dyn Database) -> Result<(), String> {
     runtime
         .block_on(database.execute("SELECT 1", &[]))
         .map(|_| ())
         .map_err(|error| format!("the database does not answer: {error}"))
+}
+
+/// The mailer, when the environment names one.
+///
+/// The key is the whole of the configuration that matters: Resend's own
+/// address is the default, and the address the mail comes from is
+/// whatever the deployment verified with the domain.
+fn mailer() -> Option<Arc<dyn Mailer>> {
+    let key = std::env::var("RESEND_API_KEY").ok()?;
+    if key.trim().is_empty() {
+        return None;
+    }
+    match better_auth_core::mail::from_env() {
+        Ok(mailer) => Some(Arc::new(mailer)),
+        Err(message) => {
+            eprintln!("mosql-native: {message}");
+            None
+        }
+    }
 }
 
 /// Run the server.
@@ -181,7 +195,13 @@ pub fn run(
     auth_config.allowed_origins = config.allowed_origins.clone();
     auth_config.require_email_verification = config.require_email_verification;
     auth_config.allow_anonymous = config.allow_anonymous;
-    let auth = Auth::new(store, auth_config).with_http(Arc::new(SyncHttpClient(CurlHttpClient)));
+    // The mailer, when the deployment has a key for one. Without a key
+    // there is no mailer, and the routes that would send mail say so
+    // rather than pretending it went out.
+    let mailer = mailer();
+    let auth = Auth::new(store, auth_config)
+        .with_http(Arc::new(SyncHttpClient(CurlHttpClient)))
+        .with_mailer_opt(mailer);
 
     let blobs = match &config.blob_dir {
         Some(directory) => Some(

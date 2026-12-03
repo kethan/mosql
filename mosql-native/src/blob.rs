@@ -102,11 +102,17 @@ impl Blobs {
     fn path_of(&self, key: &str) -> AuthResult<PathBuf> {
         let key = key.trim();
         if key.is_empty() {
-            return Err(AuthError::bad_request("INVALID_REQUEST", "no blob was named"));
+            return Err(AuthError::bad_request(
+                "INVALID_REQUEST",
+                "no blob was named",
+            ));
         }
         for segment in key.split('/') {
             if segment.is_empty() || segment == "." || segment == ".." {
-                return Err(AuthError::bad_request("INVALID_REQUEST", "the blob's name is not usable"));
+                return Err(AuthError::bad_request(
+                    "INVALID_REQUEST",
+                    "the blob's name is not usable",
+                ));
             }
         }
         Ok(self.root.join(key))
@@ -129,10 +135,8 @@ mod tests {
     use super::*;
 
     fn store() -> Blobs {
-        let directory = std::env::temp_dir().join(format!(
-            "mosql-native-blobs-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("mosql-native-blobs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         Blobs::open(directory).expect("a store")
     }
@@ -141,7 +145,10 @@ mod tests {
     fn a_blob_is_written_and_read() {
         let blobs = store();
         blobs.put("a/b.txt", b"hello").expect("a put");
-        assert_eq!(blobs.get("a/b.txt").expect("a get"), Some(b"hello".to_vec()));
+        assert_eq!(
+            blobs.get("a/b.txt").expect("a get"),
+            Some(b"hello".to_vec())
+        );
         assert_eq!(blobs.get("a/none.txt").expect("a get"), None);
     }
 

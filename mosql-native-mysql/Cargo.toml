@@ -33,6 +33,24 @@ mysql_async = { version = "0.37", default-features = false, features = [
 better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
 mosql = { version = "0.1", path = "../rust" }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+# The MySQL and the MariaDB the tests run against. The containers are
+# the real thing: servers started by Testcontainers, reached over the
+# wire by the very driver the binary uses.
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", default-features = false, features = [
+  "mariadb",
+  "mysql",
+] }
+
+# The driver is a library, so that the integration tests can drive the
+# same code the binary runs; the binary is the program.
+[lib]
+name = "mosql_native_mysql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mosql-native-mysql"
+path = "src/main.rs"
 
 [profile.release]
 opt-level = "s"

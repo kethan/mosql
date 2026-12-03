@@ -75,11 +75,10 @@ impl Cli {
                 "--listen" => {
                     index += 1;
                     let address = value(args, index, "--listen")?;
-                    cli.listen = Some(
-                        address
-                            .parse()
-                            .map_err(|error| format!("the listen address is not usable: {error}"))?,
-                    );
+                    cli.listen =
+                        Some(address.parse().map_err(|error| {
+                            format!("the listen address is not usable: {error}")
+                        })?);
                 }
                 "--threads" => {
                     index += 1;
@@ -177,19 +176,27 @@ mod tests {
     #[test]
     fn the_commands_are_read() {
         assert_eq!(
-            Cli::parse(&args(&["--check"])).expect("the command line").command,
+            Cli::parse(&args(&["--check"]))
+                .expect("the command line")
+                .command,
             Command::Check
         );
         assert_eq!(
-            Cli::parse(&args(&["--migrate"])).expect("the command line").command,
+            Cli::parse(&args(&["--migrate"]))
+                .expect("the command line")
+                .command,
             Command::Migrate
         );
         assert_eq!(
-            Cli::parse(&args(&["--help"])).expect("the command line").command,
+            Cli::parse(&args(&["--help"]))
+                .expect("the command line")
+                .command,
             Command::Help
         );
         assert_eq!(
-            Cli::parse(&args(&["-V"])).expect("the command line").command,
+            Cli::parse(&args(&["-V"]))
+                .expect("the command line")
+                .command,
             Command::Version
         );
     }
@@ -211,11 +218,11 @@ mod tests {
             "4",
         ]))
         .expect("the command line");
-        assert_eq!(cli.database_url.as_deref(), Some("postgres://localhost/mosql"));
         assert_eq!(
-            cli.listen.map(|address| address.port()),
-            Some(9000)
+            cli.database_url.as_deref(),
+            Some("postgres://localhost/mosql")
         );
+        assert_eq!(cli.listen.map(|address| address.port()), Some(9000));
         assert_eq!(cli.threads, Some(4));
     }
 
@@ -235,7 +242,10 @@ mod tests {
     fn the_help_names_the_arguments() {
         let help = usage("mosql-native-sqlite");
         for argument in ["--check", "--migrate", "--url", "--listen", "--threads"] {
-            assert!(help.contains(argument), "the help does not mention {argument}");
+            assert!(
+                help.contains(argument),
+                "the help does not mention {argument}"
+            );
         }
     }
 }

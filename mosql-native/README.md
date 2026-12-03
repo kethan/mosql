@@ -38,6 +38,11 @@ Everything is configuration by environment:
 | `BETTER_AUTH_TRUSTED_ORIGINS` | Comma-separated origins allowed for CORS and as redirect targets. |
 | `MOSQL_BLOB_DIR` | A directory for the blob API. Without it, the blob routes answer 404. |
 | `MOSQL_THREADS` | How many connections are served at once. Default: the machine's parallelism. |
+| `MOSQL_DATABASE_POOL` | How many database connections are kept open. Default 8. |
+| `RESEND_API_KEY` | The key of the mail provider. Without it there is no mailer, and the routes that would send mail say so. |
+| `RESEND_FROM` | The address the mail comes from. Required with a key. |
+| `RESEND_REPLY_TO` | The address a reply goes to, if there is one. |
+| `RESEND_API` | Where the provider is. Default `https://api.resend.com`. |
 | `BETTER_AUTH_REQUIRE_EMAIL_VERIFICATION` | `1` to refuse sign-in until the address is verified. |
 | `BETTER_AUTH_DISABLE_ANONYMOUS` | `1` to turn anonymous sign-in off. |
 
@@ -77,6 +82,21 @@ The schema is the engine's, built for the dialect the driver reports:
 `user`, `session`, `account`, `verification` and `twoFactor`, with the
 extra fields a record carries in one JSON column. The server makes the
 tables when it starts, so nothing has to be run first.
+
+## The tests
+
+The suites are real, and they are the reason the drivers are written the
+way they are:
+
+- the SQLite suite runs the whole engine against a SQLite file — a
+  sign-up, a sign-in, a session read back, a wrong password refused,
+  and eight sign-ups served at once;
+- the PostgreSQL and MySQL suites run it against a PostgreSQL, a MySQL
+  and a MariaDB in containers, reached over the wire by the very driver
+  the binary uses.
+
+`./verify.sh` is the gate: formatting, clippy, the tests, and the
+dependency list.
 
 ## Licence
 

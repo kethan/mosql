@@ -27,7 +27,7 @@ mosql = { version = "0.1", path = "../rust" }
 # SQLite store of its own, and the database here is the variant's
 # business. The `nanobase` dependency below asks for the socket server and
 # the `curl` transport, and nothing more.
-better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
+better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false, features = ["mail"] }
 nanobase = { version = "0.1", path = "../nanobase", default-features = false, features = ["native"] }
 # The value model the drivers speak, and the three dialects.
 mosql-core = { version = "0.1", path = "../mosql-core" }

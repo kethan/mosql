@@ -42,7 +42,9 @@ impl Engine {
 
     /// The keys in the blob store, if there is one.
     pub fn list_blobs(&self, prefix: &str) -> Option<Vec<String>> {
-        self.blobs.as_ref().and_then(|blobs| blobs.list(prefix).ok())
+        self.blobs
+            .as_ref()
+            .and_then(|blobs| blobs.list(prefix).ok())
     }
 }
 
@@ -73,10 +75,9 @@ async fn blob(blobs: &Blobs, request: &Request) -> Response {
                     headers: Vec::new(),
                     body,
                 };
-                response.headers.push((
-                    "content-type".into(),
-                    "application/octet-stream".into(),
-                ));
+                response
+                    .headers
+                    .push(("content-type".into(), "application/octet-stream".into()));
                 response
             }
             Ok(None) => Response::json(404, &error_value("NOT_FOUND", "no such blob")),

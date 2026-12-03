@@ -32,6 +32,16 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
 
+# The driver is a library, so that the integration tests can drive the
+# same code the binary runs; the binary is the program.
+[lib]
+name = "mosql_native_sqlite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mosql-native-sqlite"
+path = "src/main.rs"
+
 [profile.release]
 opt-level = "s"
 lto = true

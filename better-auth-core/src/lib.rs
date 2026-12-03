@@ -3,6 +3,11 @@ pub mod bigint;
 pub mod crypto;
 pub mod error;
 pub mod http;
+// The mail that leaves the building. It needs a blocking HTTP client, so
+// it is the server's half of the crate: a Worker has no way to reach
+// Resend from inside.
+#[cfg(feature = "mail")]
+pub mod mail;
 pub mod middleware;
 pub mod models;
 pub mod oauth_presets;

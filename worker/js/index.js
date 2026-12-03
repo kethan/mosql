@@ -264,7 +264,7 @@ async function blobGet(env, op) {
     if (response.status === 404) return { body: null };
     if (response.status >= 400) return { error: `the store answered ${response.status}` };
     return {
-      body: await response.text(),
+      body: toBase64(new Uint8Array(await response.arrayBuffer())),
       contentType: response.headers.get("content-type") || undefined,
     };
   }
@@ -272,20 +272,21 @@ async function blobGet(env, op) {
   const object = await bucket.get(op.key);
   if (!object) return { body: null };
   return {
-    body: await object.text(),
+    body: toBase64(new Uint8Array(await object.arrayBuffer())),
     contentType: object.httpMetadata ? object.httpMetadata.contentType : undefined,
   };
 }
 
 /** Write a blob. */
 async function blobPut(env, op) {
+  const body = fromBase64(op.body || "");
   if (isS3(op)) {
-    const response = await s3Request(env, "PUT", s3Path(env, op.key), op.body, op.contentType);
+    const response = await s3Request(env, "PUT", s3Path(env, op.key), null, body, op.contentType);
     if (response.status >= 400) return { error: `the store answered ${response.status}` };
     return {};
   }
   const bucket = bucketOf(env, op);
-  await bucket.put(op.key, op.body, {
+  await bucket.put(op.key, body, {
     httpMetadata: op.contentType ? { contentType: op.contentType } : undefined,
   });
   return {};
@@ -363,7 +364,9 @@ async function s3Request(env, method, path, query, body, contentType) {
   const accessKeyId = env.S3_ACCESS_KEY_ID || "";
   const secretAccessKey = env.S3_SECRET_ACCESS_KEY || "";
 
-  const payload = body == null ? new Uint8Array(0) : encoder.encode(body);
+  // The body is bytes: a blob is not text, and the service is given
+  // exactly the bytes that were stored.
+  const payload = body == null ? new Uint8Array(0) : body;
   const payloadHash = await sha256Hex(payload);
   const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
   const dateStamp = amzDate.slice(0, 8);
@@ -439,6 +442,55 @@ async function hmac(key, data) {
 /** Some bytes, as hex. */
 function toHex(bytes) {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// ------------------------------------------------------------------ base64 ---
+
+/** The base64 alphabet, RFC 4648. */
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Some bytes, as base64.
+ *
+ * A blob is bytes, and the line to the engine is JSON — which is text.
+ * So the body travels as base64, and a byte that is not a character
+ * survives the trip unchanged.
+ *
+ * The alphabet is written out here rather than reached for through
+ * `btoa`, so that the encoding is the same everywhere the host runs.
+ */
+function toBase64(bytes) {
+  let out = "";
+  for (let index = 0; index < bytes.length; index += 3) {
+    const rest = bytes.length - index;
+    const n = (bytes[index] << 16) | ((rest > 1 ? bytes[index + 1] : 0) << 8) | (rest > 2 ? bytes[index + 2] : 0);
+    out += BASE64[(n >> 18) & 63];
+    out += BASE64[(n >> 12) & 63];
+    out += rest > 1 ? BASE64[(n >> 6) & 63] : "=";
+    out += rest > 2 ? BASE64[n & 63] : "=";
+  }
+  return out;
+}
+
+/** Some base64, as bytes. */
+function fromBase64(text) {
+  const bytes = new Uint8Array(Math.floor((text.length * 3) / 4));
+  let written = 0;
+  let buffer = 0;
+  let bits = 0;
+  for (const character of text) {
+    if (character === "=") break;
+    const value = BASE64.indexOf(character);
+    if (value < 0) continue;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[written] = (buffer >> bits) & 0xff;
+      written += 1;
+    }
+  }
+  return bytes.subarray(0, written);
 }
 
 /** Percent-encode a name the way RFC 3986 says. */

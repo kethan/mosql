@@ -28,8 +28,10 @@ use crate::store::{AuthStore, AuthStoreExt, WhereClause};
 // a socket, so its transport is a promise; the blocking transports answer
 // through the same interface.
 pub use nanobase::httpclient::{split_url, AsyncHttpClient, HttpRequest, HttpResponse};
+#[cfg(any(feature = "native", feature = "mail"))]
+pub use nanobase::httpclient::{CurlHttpClient, HttpClient};
 #[cfg(feature = "native")]
-pub use nanobase::httpclient::{CurlHttpClient, HttpClient, PlainHttpClient, SyncHttpClient};
+pub use nanobase::httpclient::{PlainHttpClient, SyncHttpClient};
 
 /// Where the whole API hangs off the host.
 pub const PATH_PREFIX: &str = "/api/auth";

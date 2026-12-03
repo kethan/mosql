@@ -32,6 +32,23 @@ webpki-roots = "1"
 better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
 mosql = { version = "0.1", path = "../rust" }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+# The PostgreSQL the tests run against. The container is the real thing:
+# a server started by Testcontainers, reached over the wire by the very
+# driver the binary uses.
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", default-features = false, features = [
+  "postgres",
+] }
+
+# The driver is a library, so that the integration tests can drive the
+# same code the binary runs; the binary is the program.
+[lib]
+name = "mosql_native_postgres"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mosql-native-postgres"
+path = "src/main.rs"
 
 [profile.release]
 opt-level = "s"
