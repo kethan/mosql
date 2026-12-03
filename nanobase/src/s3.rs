@@ -932,9 +932,7 @@ fn options_of(config: &StorageConfig) -> Result<Value> {
         }
         StorageKind::S3 => {
             let s3 = config.s3.as_ref().ok_or_else(|| {
-                Error::bad_request(
-                    "config.storage.s3 is required when the storage type is \"s3\"",
-                )
+                Error::bad_request("config.storage.s3 is required when the storage type is \"s3\"")
             })?;
             options.set("type", Value::str("s3"));
             options.set("bucket", Value::str(required(&s3.bucket, "bucket", "")?));
@@ -950,11 +948,19 @@ fn options_of(config: &StorageConfig) -> Result<Value> {
             );
             options.set(
                 "accessKeyId",
-                Value::str(required(&s3.access_key, "accessKey", "SECRET_S3_ACCESS_KEY")?),
+                Value::str(required(
+                    &s3.access_key,
+                    "accessKey",
+                    "SECRET_S3_ACCESS_KEY",
+                )?),
             );
             options.set(
                 "secretAccessKey",
-                Value::str(required(&s3.secret_key, "secretKey", "SECRET_S3_SECRET_KEY")?),
+                Value::str(required(
+                    &s3.secret_key,
+                    "secretKey",
+                    "SECRET_S3_SECRET_KEY",
+                )?),
             );
             if let Some(endpoint) = s3
                 .endpoint

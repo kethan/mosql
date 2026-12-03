@@ -1,44 +1,44 @@
 [1m[92m    Updating[0m crates.io index
 [1m[92m Downloading[0m crates ...
-[1m[92m  Downloaded[0m base64ct v1.8.3
-[1m[92m  Downloaded[0m argon2 v0.6.0
-[1m[92m  Downloaded[0m aes-gcm v0.11.1
-[1m[92m  Downloaded[0m crypto-common v0.2.2
-[1m[92m  Downloaded[0m cpubits v0.1.1
+[1m[92m  Downloaded[0m cmov v0.5.4
+[1m[92m  Downloaded[0m aes v0.9.4
 [1m[92m  Downloaded[0m block-buffer v0.12.1
-[1m[92m  Downloaded[0m equivalent v1.0.3
-[1m[92m  Downloaded[0m itoa v1.0.19
+[1m[92m  Downloaded[0m hybrid-array v0.4.15
+[1m[92m  Downloaded[0m crypto-common v0.2.2
+[1m[92m  Downloaded[0m pbkdf2 v0.13.0
+[1m[92m  Downloaded[0m aead v0.6.1
+[1m[92m  Downloaded[0m argon2 v0.6.0
+[1m[92m  Downloaded[0m blake2 v0.11.0
+[1m[92m  Downloaded[0m cipher v0.5.2
+[1m[92m  Downloaded[0m polyval v0.7.3
+[1m[92m  Downloaded[0m cpubits v0.1.1
+[1m[92m  Downloaded[0m base64ct v1.8.3
 [1m[92m  Downloaded[0m cfg-if v1.0.5
 [1m[92m  Downloaded[0m ghash v0.6.0
+[1m[92m  Downloaded[0m ctutils v0.4.8
+[1m[92m  Downloaded[0m httparse v1.10.1
 [1m[92m  Downloaded[0m cpufeatures v0.3.1
-[1m[92m  Downloaded[0m inout v0.2.6
+[1m[92m  Downloaded[0m typenum v1.20.1
+[1m[92m  Downloaded[0m phc v0.6.1
+[1m[92m  Downloaded[0m itoa v1.0.19
 [1m[92m  Downloaded[0m password-hash v0.6.1
 [1m[92m  Downloaded[0m universal-hash v0.6.1
-[1m[92m  Downloaded[0m aead v0.6.1
-[1m[92m  Downloaded[0m zmij v1.0.23
-[1m[92m  Downloaded[0m pbkdf2 v0.13.0
-[1m[92m  Downloaded[0m phc v0.6.1
-[1m[92m  Downloaded[0m blake2 v0.11.0
-[1m[92m  Downloaded[0m hybrid-array v0.4.15
-[1m[92m  Downloaded[0m cmov v0.5.4
-[1m[92m  Downloaded[0m polyval v0.7.3
-[1m[92m  Downloaded[0m cipher v0.5.2
-[1m[92m  Downloaded[0m ctr v0.10.1
 [1m[92m  Downloaded[0m foldhash v0.2.0
-[1m[92m  Downloaded[0m digest v0.11.3
 [1m[92m  Downloaded[0m scrypt v0.12.0
-[1m[92m  Downloaded[0m ctutils v0.4.8
-[1m[92m  Downloaded[0m sha2 v0.11.3
-[1m[92m  Downloaded[0m serde_core v1.0.229
-[1m[92m  Downloaded[0m httparse v1.10.1
-[1m[92m  Downloaded[0m hmac v0.13.0
+[1m[92m  Downloaded[0m inout v0.2.6
 [1m[92m  Downloaded[0m salsa20 v0.11.0
-[1m[92m  Downloaded[0m typenum v1.20.1
-[1m[92m  Downloaded[0m indexmap v2.14.2
-[1m[92m  Downloaded[0m memchr v2.8.3
-[1m[92m  Downloaded[0m serde v1.0.229
-[1m[92m  Downloaded[0m aes v0.9.4
+[1m[92m  Downloaded[0m serde_core v1.0.229
+[1m[92m  Downloaded[0m zmij v1.0.23
+[1m[92m  Downloaded[0m digest v0.11.3
+[1m[92m  Downloaded[0m equivalent v1.0.3
+[1m[92m  Downloaded[0m hmac v0.13.0
+[1m[92m  Downloaded[0m sha2 v0.11.3
+[1m[92m  Downloaded[0m ctr v0.10.1
 [1m[92m  Downloaded[0m hashbrown v0.17.2
+[1m[92m  Downloaded[0m aes-gcm v0.11.1
+[1m[92m  Downloaded[0m indexmap v2.14.2
+[1m[92m  Downloaded[0m serde v1.0.229
+[1m[92m  Downloaded[0m memchr v2.8.3
 [1m[92m  Downloaded[0m serde_json v1.0.154
 [1m[92m    Checking[0m typenum v1.20.1
 [1m[92m    Checking[0m cmov v0.5.4
@@ -48,39 +48,76 @@
 [1m[92m    Checking[0m ctutils v0.4.8
 [1m[92m    Checking[0m equivalent v1.0.3
 [1m[92m   Compiling[0m serde_json v1.0.154
-[1m[92m    Checking[0m hybrid-array v0.4.15
 [1m[92m   Compiling[0m serde v1.0.229
 [1m[92m    Checking[0m hashbrown v0.17.2
+[1m[92m    Checking[0m cpubits v0.1.1
+[1m[92m    Checking[0m foldhash v0.2.0
+[1m[92m    Checking[0m memchr v2.8.3
+[1m[92m    Checking[0m indexmap v2.14.2
+[1m[92m    Checking[0m hybrid-array v0.4.15
+[1m[92m    Checking[0m cfg-if v1.0.5
+[1m[92m    Checking[0m itoa v1.0.19
+[1m[92m   Compiling[0m httparse v1.10.1
 [1m[92m    Checking[0m crypto-common v0.2.2
 [1m[92m    Checking[0m block-buffer v0.12.1
 [1m[92m    Checking[0m inout v0.2.6
-[1m[92m    Checking[0m indexmap v2.14.2
-[1m[92m    Checking[0m foldhash v0.2.0
-[1m[92m    Checking[0m memchr v2.8.3
+[1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
+[1m[92m    Checking[0m base64ct v1.8.3
 [1m[92m    Checking[0m digest v0.11.3
 [1m[92m    Checking[0m cipher v0.5.2
-[1m[92m    Checking[0m cpubits v0.1.1
-[1m[92m    Checking[0m cfg-if v1.0.5
-[1m[92m    Checking[0m itoa v1.0.19
 [1m[92m    Checking[0m universal-hash v0.6.1
 [1m[92m    Checking[0m polyval v0.7.3
-[1m[92m    Checking[0m sha2 v0.11.3
 [1m[92m    Checking[0m hmac v0.13.0
-[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m    Checking[0m sha2 v0.11.3
 [1m[92m    Checking[0m ghash v0.6.0
-[1m[92m    Checking[0m ctr v0.10.1
 [1m[92m    Checking[0m aes v0.9.4
 [1m[92m    Checking[0m pbkdf2 v0.13.0
+[1m[92m    Checking[0m ctr v0.10.1
 [1m[92m    Checking[0m salsa20 v0.11.0
 [1m[92m    Checking[0m blake2 v0.11.0
 [1m[92m    Checking[0m aead v0.6.1
-[1m[92m    Checking[0m base64ct v1.8.3
-[1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
-[1m[92m    Checking[0m argon2 v0.6.0
 [1m[92m    Checking[0m aes-gcm v0.11.1
 [1m[92m    Checking[0m scrypt v0.12.0
+[1m[92m    Checking[0m argon2 v0.6.0
 [1m[92m    Checking[0m mosql v0.1.0 (/home/runner/work/mosql/mosql/rust)
 [1m[92m    Checking[0m uflite v0.1.0 (/home/runner/work/mosql/mosql/uflite)
 [1m[92m    Checking[0m mosql-core v0.1.0 (/home/runner/work/mosql/mosql/mosql-core)
-[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 19.33s
-clippy: 0
+[1m[91merror[E0277][0m[1m: `nanobase::s3::S3Client<std::sync::Arc<Stub>>` doesn't implement `std::fmt::Debug`[0m
+   [1m[94m--> [0mtests/s3.rs:472:63
+    [1m[94m|[0m
+[1m[94m472[0m [1m[94m|[0m         storage_service(&config, Arc::new(Stub::new(vec![]))).expect_err("the key is missing");
+    [1m[94m|[0m                                                               [1m[91m^^^^^^^^^^[0m [1m[91mthe trait `std::fmt::Debug` is not implemented for `nanobase::s3::S3Client<std::sync::Arc<Stub>>`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: the trait `std::fmt::Debug` [1m[35mis[0m conditionally implemented for `[1m[35muflite::storage::Storage<C>[0m`
+   [1m[94m--> [0m/home/runner/work/mosql/mosql/uflite/src/storage/mod.rs:460:10
+    [1m[94m|[0m
+[1m[94m460[0m [1m[94m|[0m #[derive(Debug)]
+    [1m[94m|[0m          [1m[96m^^^^^[0m
+[1m[94m461[0m [1m[94m|[0m pub enum Storage<C: S3Client = NoS3Client> {
+    [1m[94m|[0m                  [1m[94m-[0m [1m[94munsatisfied requirement introduced here: `nanobase::s3::S3Client<std::sync::Arc<Stub>>: std::fmt::Debug`[0m
+    [1m[94m= [0m[1mnote[0m: required for `uflite::storage::Storage<nanobase::s3::S3Client<std::sync::Arc<Stub>>>` to implement `std::fmt::Debug`
+[1m[92mnote[0m: required by a bound in `std::result::Result::<T, E>::expect_err`
+   [1m[94m--> [0m/rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1292:4
+
+[1m[91merror[E0716][0m[1m: temporary value dropped while borrowed[0m
+   [1m[94m--> [0mtests/s3.rs:460:33
+    [1m[94m|[0m
+[1m[94m460[0m [1m[94m|[0m     let authorization = header(&stub.last(), "authorization").expect("the request is signed");
+    [1m[94m|[0m                                 [1m[91m^^^^^^^^^^^[0m                                                  [1m[94m-[0m [1m[94mtemporary value is freed at the end of this statement[0m
+    [1m[94m|[0m                                 [1m[91m|[0m
+    [1m[94m|[0m                                 [1m[91mcreates a temporary value which is freed while still in use[0m
+[1m[94m461[0m [1m[94m|[0m     assert!(
+[1m[94m462[0m [1m[94m|[0m         authorization.contains("/us-east-1/s3/aws4_request"),
+    [1m[94m|[0m         [1m[94m-------------[0m [1m[94mborrow later used here[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: consider using a `let` binding to create a longer lived value
+    [1m[94m|[0m
+[1m[94m460[0m [92m~ [0m    [92mlet binding = stub.last();[0m
+[1m[94m461[0m [92m~     [0mlet authorization = header(&[92mbinding[0m, "authorization").expect("the request is signed");
+    [1m[94m|[0m
+
+[1mSome errors have detailed explanations: E0277, E0716.[0m
+[1mFor more information about an error, try `rustc --explain E0277`.[0m
+[1m[91merror[0m: could not compile `nanobase` (test "s3") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+clippy: 101

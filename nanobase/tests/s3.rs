@@ -408,7 +408,8 @@ fn the_configuration_makes_a_service_that_signs_its_requests() {
         .expect("the service is made");
     assert_eq!(storage.type_name(), "s3");
 
-    let head = block_on(storage.get(&Value::str("holiday/beach.jpg"))).expect("the object is there");
+    let head =
+        block_on(storage.get(&Value::str("holiday/beach.jpg"))).expect("the object is there");
     assert_eq!(
         head.get("key").map(|v| v.to_js_string()).as_deref(),
         Some("holiday/beach.jpg")
@@ -422,8 +423,7 @@ fn the_configuration_makes_a_service_that_signs_its_requests() {
     );
     let authorization = header(&request, "authorization").expect("the request is signed");
     assert!(
-        authorization
-            .contains("Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request"),
+        authorization.contains("Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request"),
         "{authorization}"
     );
     assert!(authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
@@ -468,8 +468,8 @@ fn the_region_defaults_when_the_configuration_does_not_name_one() {
 fn a_key_that_is_nowhere_says_where_to_look() {
     let mut config = s3_config();
     config.s3.as_mut().expect("the bucket is there").access_key = None;
-    let error = storage_service(&config, Arc::new(Stub::new(vec![])))
-        .expect_err("the key is missing");
+    let error =
+        storage_service(&config, Arc::new(Stub::new(vec![]))).expect_err("the key is missing");
     let message = error.to_string();
     assert!(message.contains("config.storage.s3.accessKey"), "{message}");
     assert!(message.contains("SECRET_S3_ACCESS_KEY"), "{message}");
