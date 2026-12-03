@@ -109,8 +109,8 @@ fn an_object_is_asked_for_by_its_head() {
     }]);
     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let head = block_on(client.head_object("photos", "holiday/beach.jpg"))
-        .expect("the object is there");
+    let head =
+        block_on(client.head_object("photos", "holiday/beach.jpg")).expect("the object is there");
 
     assert_eq!(head.size, Some(1234));
     assert_eq!(head.content_type.as_deref(), Some("image/jpeg"));
@@ -168,8 +168,8 @@ fn a_missing_object_is_not_there() {
     }]);
     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
 
-    let error = block_on(client.head_object("photos", "missing.jpg"))
-        .expect_err("the object is not there");
+    let error =
+        block_on(client.head_object("photos", "missing.jpg")).expect_err("the object is not there");
     assert_eq!(error.status(), 404);
 }
 
