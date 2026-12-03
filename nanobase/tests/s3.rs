@@ -384,17 +384,18 @@ fn a_key_is_escaped_on_the_way_out() {
 
 /// The configuration of an app whose files live in a bucket.
 fn s3_config() -> StorageConfig {
-    let mut config = StorageConfig::default();
-    config.kind = StorageKind::S3;
-    config.s3 = Some(S3Storage {
-        endpoint: Some("https://s3.example.com".to_string()),
-        bucket: Some("photos".to_string()),
-        region: Some("us-east-1".to_string()),
-        access_key: Some("AKIDEXAMPLE".to_string()),
-        secret_key: Some("secret".to_string()),
-        force_path_style: true,
-    });
-    config
+    StorageConfig {
+        kind: StorageKind::S3,
+        s3: Some(S3Storage {
+            endpoint: Some("https://s3.example.com".to_string()),
+            bucket: Some("photos".to_string()),
+            region: Some("us-east-1".to_string()),
+            access_key: Some("AKIDEXAMPLE".to_string()),
+            secret_key: Some("secret".to_string()),
+            force_path_style: true,
+        }),
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -432,11 +433,13 @@ fn the_configuration_makes_a_service_that_signs_its_requests() {
 #[test]
 fn a_local_configuration_makes_the_same_service_over_the_disk() {
     let dir = std::env::temp_dir().join(format!("nanobase-storage-{}", std::process::id()));
-    let mut config = StorageConfig::default();
-    config.local = Some(LocalStorage {
-        base_path: dir.to_string_lossy().into_owned(),
-        public_url: "http://localhost:3000/files".to_string(),
-    });
+    let config = StorageConfig {
+        local: Some(LocalStorage {
+            base_path: dir.to_string_lossy().into_owned(),
+            public_url: "http://localhost:3000/files".to_string(),
+        }),
+        ..Default::default()
+    };
     let storage =
         storage_service(&config, Arc::new(Stub::new(vec![]))).expect("the service is made");
     assert_eq!(storage.type_name(), "local");
