@@ -10,9 +10,7 @@
 
 use super::*;
 use crate::config::{ConfigError, DatabaseConfig, Issue};
-use crate::platform::{
-    ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft,
-};
+use crate::platform::{ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft};
 
 /// The routes under `/api/v1/management`.
 pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
@@ -470,14 +468,12 @@ fn check_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiErro
 /// service it cannot ask is simply not in the answer — the platform
 /// does not say "fine" about a service it never spoke to, and it does
 /// not refuse a change because a service it cannot reach is quiet.
-fn checks_of(
-    api: &Api,
-    app: &str,
-    parsed: &AppDoc,
-    services: &[String],
-) -> Vec<ConfigCheck> {
+fn checks_of(api: &Api, app: &str, parsed: &AppDoc, services: &[String]) -> Vec<ConfigCheck> {
     let mut checks = Vec::new();
-    if services.iter().any(|service| service.as_str() == "database") {
+    if services
+        .iter()
+        .any(|service| service.as_str() == "database")
+    {
         checks.push(check_database(api, app, &parsed.config.database));
     }
     checks

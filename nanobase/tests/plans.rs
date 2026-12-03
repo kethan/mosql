@@ -564,8 +564,9 @@ fn a_check_says_whether_the_database_answers() {
 
     // A database that answers.
     let response = api.handle(
-        request("POST", "/api/v1/management/config/check", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        request("POST", "/api/v1/management/config/check", &app, &token).with_json(
+            database_config("postgres", "postgres://db.example.com/todos"),
+        ),
     );
     assert_eq!(response.status, 200, "the check was made: {response:?}");
     let body = body_of(&response);
@@ -594,7 +595,10 @@ fn a_check_says_whether_the_database_answers() {
     // one failed.
     let response = api.handle(
         request("POST", "/api/v1/management/config/check", &app, &token).with_json(
-            database_config("postgres", "postgres://ada:hunter2@unreachable.example.com/db"),
+            database_config(
+                "postgres",
+                "postgres://ada:hunter2@unreachable.example.com/db",
+            ),
         ),
     );
     assert_eq!(response.status, 200, "the check was made: {response:?}");
@@ -617,7 +621,10 @@ fn a_check_says_whether_the_database_answers() {
         .get("detail")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    assert!(!detail.contains("hunter2"), "the password is not in it: {detail}");
+    assert!(
+        !detail.contains("hunter2"),
+        "the password is not in it: {detail}"
+    );
     assert!(
         detail.contains("unreachable.example.com"),
         "the host is: {detail}"
@@ -647,7 +654,9 @@ fn a_check_of_a_configuration_that_does_not_pass_is_a_refusal() {
         "the refusal names the field: {body:?}"
     );
     assert_eq!(
-        body.get("checks").and_then(|v| v.as_array()).map(|l| l.len()),
+        body.get("checks")
+            .and_then(|v| v.as_array())
+            .map(|l| l.len()),
         Some(0),
         "and nothing was checked: {body:?}"
     );
