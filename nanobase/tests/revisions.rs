@@ -544,8 +544,10 @@ fn the_history_is_in_order_and_it_does_not_grow_without_end() {
 
     // The first change, and then the second.
     let response = api.handle(
-        for_app("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/todos",
+        )),
     );
     assert_eq!(response.status, 200);
     let first = body_of(&response);
