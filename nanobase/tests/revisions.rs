@@ -33,13 +33,16 @@ impl PlatformStore for RefusingStore {
     }
 
     fn save(&self, platform: &Platform) -> BoxFuture<'_, uflite::error::Result<()>> {
+        // The future owns a copy of the platform, so it borrows only
+        // `self` — which is what `'_` in the signature promises.
+        let platform = platform.clone();
         let refuse = Arc::clone(&self.refuse);
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if refuse.load(Ordering::SeqCst) {
                 return Err(uflite::error::Error::internal("the store refuses to write"));
             }
-            inner.save(platform).await
+            inner.save(&platform).await
         })
     }
 }
