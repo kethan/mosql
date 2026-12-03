@@ -1085,7 +1085,13 @@ impl AppDoc {
         // The references, and what they resolve to.
         let (resolved, reference_issues) = resolve_references(v, secrets);
         issues.extend(reference_issues);
-        let doc = Self::read(&resolved, &mut issues);
+        let mut doc = Self::read(&resolved, &mut issues);
+        // A reference that resolved is a secret the platform put in, so
+        // the document says so: the promise is about the document that
+        // is held, and this one holds a secret now.
+        if !doc.secret_paths().is_empty() {
+            doc.meta.includes_secrets = true;
+        }
         let doc = doc.overlay(secrets);
         doc.check(&mut issues);
         if issues.is_empty() {

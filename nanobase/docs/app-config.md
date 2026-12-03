@@ -69,6 +69,7 @@ The gaps are in the order they will be closed.
     },
     "email": {
       "enabled": true,
+      "provider": "smtp",
       "host": "smtp.example.com",
       "port": 587,
       "from": "hello@example.com"
@@ -366,12 +367,13 @@ Reading and writing files are two scopes of their own — `files:read` and
 `files:write` — because a file may be a person's document and the rows
 may not be.
 
-### 4.4 `config.email` ◐
+### 4.4 `config.email` ✅
 
 ```json
 "config": {
   "email": {
     "enabled": true,
+    "provider": "smtp",
     "host": "smtp.example.com",
     "port": 587,
     "from": "hello@example.com",
@@ -382,14 +384,31 @@ may not be.
 }
 ```
 
-◐ **Today this block is free-form JSON** ✅ — the platform stores it and
-hands it back, and does not read it. This specification defines what it
-will be. `password` is a secret.
+**The provider decides what the block may say.** `provider` is required,
+and it is one of seven:
+
+| provider | its own fields | the one it cannot do without |
+|---|---|---|
+| `smtp` | `host`, `port`, `user`, `password`, `secure` | `host` |
+| `resend` | `apiKey` | — |
+| `postmark` | `apiKey` | — |
+| `sendgrid` | `apiKey` | — |
+| `mailgun` | `apiKey`, `domain` | `domain` |
+| `ses` | `apiKey`, `region` | `region` |
+| `brevo` | `apiKey` | — |
+
+Every provider also has `enabled`, `provider`, `from` and `replyTo`. A
+field of another provider is refused, with its path: a Twilio account
+number in a Resend configuration is a credential nobody can use. The
+API key is not among the fields a provider cannot do without — it
+comes from the environment (`SECRET_EMAIL_API_KEY`), and a document
+that leaves it out is complete once the environment has spoken.
 
 > ✅ **Two of its fields are secrets the platform knows.** `apiKey` and
 > `password` are named in §10, so they are redacted, named in the list of
 > secret paths, and held to the `meta.includesSecrets` promise like any
-> other secret. The rest of the block is left as it is written.
+> other secret. The rest of the block is left as it is written: the
+> block is typed, not flattened, so what went in comes back out.
 
 ### 4.5 `config.acl` ✅
 
@@ -1025,6 +1044,11 @@ values: a document that only points at its secrets does not set the
 flag, and the platform does not add the path of a pointer to the list
 of the secret paths. The pointer is a name, and a name is not a
 secret.
+
+The document the platform **holds** is a different matter: when the
+pointer is followed, the value is in it, and the platform says so. The
+file told the truth about itself, and the platform is honest about what
+it is holding.
 
 ---
 

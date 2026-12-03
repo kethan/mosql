@@ -85,13 +85,21 @@ fn a_reference_is_not_a_secret_the_document_carries() {
   "app": { "name": "rows" },
   "config": { "database": { "type": "postgres", "url": "${SECRET_DATA_DB_URL}" } }
 }"#;
-    let parsed = AppDoc::load(doc, &source()).expect("the file is not a liar");
+    // The file as it was written: a pointer, and not a value.
+    let value = mosql::parse_json(doc).expect("JSON");
+    let file = AppDoc::read_value(&value).expect("the file reads");
     assert!(
-        !parsed
-            .secret_paths()
-            .contains(&"config.database.url".to_string()),
+        !file.secret_paths().contains(&"config.database.url".to_string()),
         "the file carries no secret: {:?}",
-        parsed.secret_paths()
+        file.secret_paths()
+    );
+    // And the file is accepted: it did not lie about what it carries.
+    let parsed = AppDoc::load(doc, &source()).expect("the file is not a liar");
+    // The document the platform holds has the value in it now, so it
+    // says so.
+    assert!(
+        parsed.meta.includes_secrets,
+        "the resolved document admits to the secret it now holds"
     );
 }
 

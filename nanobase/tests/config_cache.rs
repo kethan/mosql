@@ -107,7 +107,7 @@ fn refusing() -> (Arc<AtomicBool>, Arc<nanobase::Service>, Api) {
                 Ok(db2.clone() as Arc<dyn nanobase::db::AppDb>)
             })),
     );
-    (refuse, service, Api::new(Arc::clone(&service)))
+    (refuse, Arc::clone(&service), Api::new(Arc::clone(&service)))
 }
 
 // ----------------------------------------------------------------- the cache ---
@@ -232,7 +232,7 @@ fn a_revision_older_than_the_one_in_force_is_not_served() {
     // revision describes a configuration that is no longer in force.
     use nanobase::cache::ConfigCache;
 
-    let mut cache = ConfigCache::new();
+    let cache = ConfigCache::new();
     let entry = nanobase::CachedConfig {
         revision: "rev-1".to_string(),
         checksum: "abc".to_string(),
