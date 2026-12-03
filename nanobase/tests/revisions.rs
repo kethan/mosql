@@ -537,6 +537,75 @@ fn a_rollback_says_what_it_cannot_restore() {
 }
 
 #[test]
+fn the_history_is_in_order_and_it_does_not_grow_without_end() {
+    let (_store, api) = platform();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // The first change, and then the second.
+    let response = api.handle(
+        for_app("PUT", "/api/v1/management/config", &app, &token)
+            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+    );
+    assert_eq!(response.status, 200);
+    let first = body_of(&response);
+    let first_id = first
+        .get("revision")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .expect("the first revision")
+        .to_string();
+
+    let response = api.handle(
+        for_app("PUT", "/api/v1/management/config", &app, &token)
+            .with_json(database_config("mysql", "mysql://db.example.com/todos")),
+    );
+    assert_eq!(response.status, 200);
+    let second = body_of(&response);
+    let second_id = second
+        .get("revision")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .expect("the second revision")
+        .to_string();
+
+    // The newest is first.
+    let revisions = revisions_of(&api, &app, &token);
+    assert_eq!(revisions.len(), 2, "there are two: {revisions:?}");
+    assert_eq!(
+        revisions[0].get("id").and_then(|v| v.as_str()),
+        Some(second_id.as_str()),
+        "the newest is first"
+    );
+    assert_eq!(
+        revisions[1].get("id").and_then(|v| v.as_str()),
+        Some(first_id.as_str()),
+        "and the oldest is last"
+    );
+
+    // The history is a tail, not an archive: it keeps the last twenty.
+    for _ in 0..25 {
+        let response = api.handle(
+            for_app("PUT", "/api/v1/management/config", &app, &token)
+                .with_json(database_config("mysql", "mysql://db.example.com/todos")),
+        );
+        assert_eq!(response.status, 200);
+    }
+    let revisions = revisions_of(&api, &app, &token);
+    assert_eq!(
+        revisions.len(),
+        nanobase::platform::REVISION_LIMIT,
+        "the history is kept to its limit, and no more"
+    );
+    assert!(
+        revisions
+            .iter()
+            .all(|r| r.get("id").and_then(|v| v.as_str()) != Some(first_id.as_str())),
+        "the oldest are the ones that went"
+    );
+}
+
+#[test]
 fn a_rollback_to_a_revision_that_is_not_there_is_refused() {
     let (_store, api) = platform();
     let token = token(&api);
