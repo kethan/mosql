@@ -16,7 +16,7 @@ use common::platform::{body_of, obj, request, service, token};
 #[cfg(feature = "native")]
 use mosql::Value;
 #[cfg(feature = "native")]
-use nanobase::config::Secrets;
+use nanobase::config::{Secrets, StorageConfig};
 #[cfg(feature = "native")]
 use nanobase::{Api, AppDoc, DatabaseConfig};
 
@@ -25,11 +25,13 @@ use nanobase::{Api, AppDoc, DatabaseConfig};
 #[cfg(feature = "native")]
 fn api() -> Api {
     Api::new(service())
-        .with_secrets(Secrets::from_pairs([(
-            "SECRET_DATA_DB_URL",
-            "postgres://user:pw@host/db",
-        )]))
+        .with_secrets(Secrets::from_pairs([
+            ("SECRET_DATA_DB_URL", "postgres://user:pw@host/db"),
+            ("SECRET_S3_ACCESS_KEY", "access-key-7b3c"),
+            ("SECRET_S3_SECRET_KEY", "bucket-key-4f2a"),
+        ]))
         .with_db_tester(Arc::new(tester))
+        .with_storage_tester(Arc::new(storage_tester))
 }
 
 /// The tester: a database that answers, and one that does not.
@@ -45,6 +47,25 @@ fn tester(_app: &str, config: &DatabaseConfig) -> Result<Vec<String>, String> {
         return Err(format!("could not connect to {url}"));
     }
     Ok(vec!["todos".to_string()])
+}
+
+/// The tester: a storage that answers, and one that does not.
+///
+/// The bucket says which. A bucket with "unreachable" in it is one
+/// that is not there, and the tester says so — with the secret in the
+/// message, because that is what a service does, and the platform is
+/// the one that has to take it out of the answer.
+#[cfg(feature = "native")]
+fn storage_tester(_app: &str, config: &StorageConfig) -> Result<usize, String> {
+    let s3 = config.s3.clone().unwrap_or_default();
+    let bucket = s3.bucket.clone().unwrap_or_default();
+    if bucket.contains("unreachable") {
+        return Err(format!(
+            "the bucket {bucket} did not answer, with the key {}",
+            s3.secret_key.clone().unwrap_or_default()
+        ));
+    }
+    Ok(3)
 }
 
 /// An app, and the owner's token.
@@ -108,6 +129,32 @@ fn database_config(kind: &str, url: &str) -> Value {
     obj(&[(
         "database",
         obj(&[("type", Value::str(kind)), ("url", Value::str(url))]),
+    )])
+}
+
+/// A configuration with a storage in it.
+///
+/// The keys are given by reference, because that is how a secret is
+/// given: the document points at the secret, and the platform follows
+/// the pointer. The tester is given the secret itself, and the answer
+/// has to take it back out.
+#[cfg(feature = "native")]
+fn storage_config(bucket: &str) -> Value {
+    obj(&[(
+        "storage",
+        obj(&[
+            ("type", Value::str("s3")),
+            (
+                "s3",
+                obj(&[
+                    ("endpoint", Value::str("https://s3.example.com")),
+                    ("bucket", Value::str(bucket)),
+                    ("region", Value::str("auto")),
+                    ("accessKey", Value::str("${SECRET_S3_ACCESS_KEY}")),
+                    ("secretKey", Value::str("${SECRET_S3_SECRET_KEY}")),
+                ]),
+            ),
+        ]),
     )])
 }
 
@@ -628,6 +675,178 @@ fn a_check_says_whether_the_database_answers() {
     assert!(
         detail.contains("unreachable.example.com"),
         "the host is: {detail}"
+    );
+}
+
+/// The check says whether the storage answers, in the same way it says
+/// whether the database answers: apart from the validity of the
+/// configuration, and with the secret taken out of the answer.
+#[cfg(feature = "native")]
+#[test]
+fn a_check_says_whether_the_storage_answers() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // A storage that answers.
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token)
+            .with_json(storage_config("photos")),
+    );
+    assert_eq!(response.status, 200, "the check was made: {response:?}");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "the configuration is valid: {body:?}"
+    );
+    let checks = body
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(checks.len(), 1, "the storage was checked: {body:?}");
+    assert_eq!(
+        checks[0].get("service").and_then(|v| v.as_str()),
+        Some("storage")
+    );
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "and it answered: {body:?}"
+    );
+
+    // A storage that does not answer. The configuration is still valid.
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token)
+            .with_json(storage_config("unreachable-bucket")),
+    );
+    assert_eq!(response.status, 200, "the check was made: {response:?}");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "the configuration is still valid: {body:?}"
+    );
+    let checks = body
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(false),
+        "the storage did not answer: {body:?}"
+    );
+    let detail = checks[0]
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(
+        !detail.contains("bucket-key-4f2a"),
+        "the secret is not in it: {detail}"
+    );
+    assert!(
+        detail.contains("unreachable-bucket"),
+        "the bucket is: {detail}"
+    );
+}
+
+/// A plan records what the storage said, in the plan and not only in
+/// the answer to the check.
+#[cfg(feature = "native")]
+#[test]
+fn a_plan_records_what_the_storage_answered() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let plan = make_plan(
+        &api,
+        &app,
+        &token,
+        storage_config("photos"),
+    );
+    assert_eq!(
+        plan.get("status").and_then(|v| v.as_str()),
+        Some("pending"),
+        "the plan was kept: {plan:?}"
+    );
+    let checks = plan
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(checks.len(), 1, "the storage was checked: {plan:?}");
+    assert_eq!(
+        checks[0].get("service").and_then(|v| v.as_str()),
+        Some("storage")
+    );
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "and it answered: {plan:?}"
+    );
+
+    // A plan whose storage does not answer is still a plan.
+    let plan = make_plan(
+        &api,
+        &app,
+        &token,
+        storage_config("unreachable-bucket"),
+    );
+    assert_eq!(
+        plan.get("status").and_then(|v| v.as_str()),
+        Some("pending"),
+        "the plan was kept: {plan:?}"
+    );
+    let checks = plan
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(false),
+        "and the check says so: {plan:?}"
+    );
+    let detail = checks[0]
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(
+        !detail.contains("bucket-key-4f2a"),
+        "the secret is not in it: {detail}"
+    );
+}
+
+/// A change that reaches no service the platform can check is checked
+/// against none: the platform speaks to the database and to the
+/// storage, and to nothing else.
+#[cfg(feature = "native")]
+#[test]
+fn a_check_of_a_change_that_reaches_no_service_checks_no_service() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token).with_json(obj(&[(
+            "cors",
+            obj(&[("origins", Value::Array(vec![Value::str("https://example.com")]))]),
+        )])),
+    );
+    assert_eq!(response.status, 200, "the check was made: {response:?}");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("services")
+            .and_then(|v| v.as_array())
+            .map(|l| l.len()),
+        Some(1),
+        "the change reaches one service: {body:?}"
+    );
+    assert_eq!(
+        body.get("checks")
+            .and_then(|v| v.as_array())
+            .map(|l| l.len()),
+        Some(0),
+        "and nothing was checked: {body:?}"
     );
 }
 

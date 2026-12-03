@@ -299,6 +299,7 @@ fn cmd_serve(rest: &[String]) -> u8 {
     let api = Arc::new(
         Api::with_options(Arc::clone(&service), options)
             .with_db_tester(db_tester(&parsed, &catalog))
+            .with_storage_tester(storage_tester(&parsed, &catalog))
             // A document may point at a secret instead of carrying it,
             // and the environment is where the pointer is followed.
             .with_secrets(Secrets::from_env()),
@@ -358,6 +359,33 @@ fn db_tester(_parsed: &Parsed, catalog: &Catalog) -> crate::api::DbTester {
             // connection that works.
             db.ping().map_err(|e| e.to_string())?;
             db.collections().map_err(|e| e.to_string())
+        },
+    )
+}
+
+/// A way to try a storage configuration and see whether it answers.
+///
+/// The same idea as the database one: the host opens the configuration
+/// — in the app's own directory — and says whether the storage
+/// answered, so that an operator finds out that the bucket is wrong
+/// while they are still looking at it.
+#[cfg(all(feature = "native", feature = "sqlite"))]
+fn storage_tester(_parsed: &Parsed, catalog: &Catalog) -> crate::api::StorageTester {
+    let root = catalog.root().unwrap_or_else(|| PathBuf::from("."));
+    Arc::new(
+        move |app_key: &str, config: &crate::config::StorageConfig| {
+            // In the app's own directory, because that is where the
+            // files would live if the configuration were saved.
+            let config = files_beside_the_app(config, &root, app_key);
+            let storage = crate::storage::storage_service(&config, crate::CurlHttpClient)
+                .map_err(|e| e.to_string())?;
+            // The storage is asked for its objects, and its answer is
+            // the answer: a bucket that cannot be reached is not a
+            // connection that works.
+            let page = storage
+                .find(&uflite::storage::StorageQuery::default())
+                .map_err(|e| e.to_string())?;
+            Ok(page.data.len())
         },
     )
 }

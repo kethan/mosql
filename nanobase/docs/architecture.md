@@ -1218,8 +1218,13 @@ refused with the reason, and a service that did not answer is
 a database that is not there. The check is made once and written into
 the plan beside the change, so the plan says what answered when it was
 made; the plan's own guard is still its checksum. The check covers the
-database today, and the storage, the mail and the rest follow their
-adapters.
+database and the storage today, and the mail and the rest follow their
+adapters. Each service is asked through a host seam — the platform
+does not know where an app's files live, so the host opens the
+configuration and says whether it answered — and a build with no seam
+says that it cannot say rather than saying the service is fine. What a
+service says is scrubbed of the secrets the configuration holds before
+it is shown.
 
 ### 8.4 Revisions
 
@@ -1777,7 +1782,8 @@ Where each decision stands in the tree today.
 | The secret handling | implemented | `config.rs` | — |
 | Configuration revisions | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs` | — |
 | The atomic apply | implemented | `nanobase/src/service.rs` | — |
-| The change plan | implemented | `nanobase/src/api/v1/management.rs` | the connectivity check as a separate step |
+| The change plan | implemented | `nanobase/src/api/v1/management.rs` | — |
+| The connectivity check | implemented | `nanobase/src/api/v1/management.rs`, `nanobase/src/api.rs`, `nanobase/src/cli.rs` | the services that have no host seam yet |
 | The change plan as an artefact | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs`, `nanobase/src/service.rs` | — |
 | The configuration cache | implemented | `nanobase/src/cache.rs`, `nanobase/src/service.rs` | the shared cache of §8.5, once there is a second process to share it with |
 | The typed provider validation | implemented | `nanobase/src/config.rs` | the providers that have no adapter yet |

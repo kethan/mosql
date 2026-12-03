@@ -9,7 +9,7 @@
 //! it, and a key made for one application may not touch another.
 
 use super::*;
-use crate::config::{ConfigError, DatabaseConfig, Issue};
+use crate::config::{ConfigError, DatabaseConfig, Issue, StorageConfig};
 use crate::platform::{ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft};
 
 /// The routes under `/api/v1/management`.
@@ -495,19 +495,65 @@ fn scrub_credentials(text: &str) -> String {
 
 /// The connectivity check of a change.
 ///
-/// What the platform can ask, it asks: the database, for now. A
-/// service it cannot ask is simply not in the answer — the platform
+/// What the platform can ask, it asks: the database and the storage.
+/// A service it cannot ask is simply not in the answer — the platform
 /// does not say "fine" about a service it never spoke to, and it does
 /// not refuse a change because a service it cannot reach is quiet.
 fn checks_of(api: &Api, app: &str, parsed: &AppDoc, services: &[String]) -> Vec<ConfigCheck> {
     let mut checks = Vec::new();
+    // What the configuration holds that must not be shown: every
+    // answer a service gives is scrubbed of it.
+    let secrets = secret_values(parsed);
     if services
         .iter()
         .any(|service| service.as_str() == "database")
     {
-        checks.push(check_database(api, app, &parsed.config.database));
+        checks.push(check_database(api, app, &parsed.config.database, &secrets));
+    }
+    if services
+        .iter()
+        .any(|service| service.as_str() == "storage")
+    {
+        checks.push(check_storage(api, app, &parsed.config.storage, &secrets));
     }
     checks
+}
+
+/// The secret values of a proposed configuration.
+///
+/// A service says what it was given, and what it was given may be a
+/// secret. These are the values the platform holds, and they are taken
+/// out of every answer before it is shown.
+fn secret_values(parsed: &AppDoc) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some(token) = parsed.config.database.token.as_deref() {
+        out.push(token);
+    }
+    if let Some(s3) = &parsed.config.storage.s3 {
+        if let Some(key) = s3.access_key.as_deref() {
+            out.push(key);
+        }
+        if let Some(secret) = s3.secret_key.as_deref() {
+            out.push(secret);
+        }
+    }
+    out
+}
+
+/// Take the secret values out of a message.
+///
+/// The value goes; the message stays, because it is the only thing
+/// anybody can act on. A value that is empty is nothing, and removing
+/// it would take the message with it.
+fn scrub_values(text: &str, values: &[&str]) -> String {
+    let mut out = text.to_string();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        out = out.replace(value, "***");
+    }
+    out
 }
 
 /// Whether the database answers.
@@ -516,7 +562,12 @@ fn checks_of(api: &Api, app: &str, parsed: &AppDoc, services: &[String]) -> Vec<
 /// files live, so it asks the host and reports what it was told. A
 /// build with no way to open a database says so, rather than saying
 /// the database is fine.
-fn check_database(api: &Api, app: &str, database: &DatabaseConfig) -> ConfigCheck {
+fn check_database(
+    api: &Api,
+    app: &str,
+    database: &DatabaseConfig,
+    secrets: &[&str],
+) -> ConfigCheck {
     let Some(tester) = api.db_tester() else {
         return ConfigCheck {
             service: "database".to_string(),
@@ -539,7 +590,43 @@ fn check_database(api: &Api, app: &str, database: &DatabaseConfig) -> ConfigChec
             // The driver says what it was given, and what it was given
             // may be a password. The message is kept; the password is
             // not.
-            detail: scrub_credentials(&e),
+            detail: scrub_credentials(&scrub_values(&e, secrets)),
+        },
+    }
+}
+
+/// Whether the storage answers.
+///
+/// The host opens the storage: the API does not know where an app's
+/// files live, so it asks the host and reports what it was told. A
+/// build with no way to open a storage says so, rather than saying
+/// the storage is fine.
+fn check_storage(
+    api: &Api,
+    app: &str,
+    storage: &StorageConfig,
+    secrets: &[&str],
+) -> ConfigCheck {
+    let Some(tester) = api.storage_tester() else {
+        return ConfigCheck {
+            service: "storage".to_string(),
+            ok: None,
+            detail: "this build cannot open a storage, so it cannot say".to_string(),
+        };
+    };
+    match tester(app, storage) {
+        Ok(count) => ConfigCheck {
+            service: "storage".to_string(),
+            ok: Some(true),
+            detail: format!("{count} object{}", if count == 1 { "" } else { "s" }),
+        },
+        Err(e) => ConfigCheck {
+            service: "storage".to_string(),
+            ok: Some(false),
+            // The service says what it was given, and what it was
+            // given may be a secret key. The message is kept; the
+            // secret is not.
+            detail: scrub_credentials(&scrub_values(&e, secrets)),
         },
     }
 }

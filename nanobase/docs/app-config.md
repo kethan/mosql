@@ -1105,7 +1105,9 @@ points at a database that is not there passes every check the platform
 can make on the document itself, and the answer says so: the check is
 `{"service":"database","ok":false,"detail":"could not connect to
 postgres://db.example.com/todos"}`. Nothing is refused for that — the
-caller asked whether it would work, and the answer is no.
+caller asked whether it would work, and the answer is no. The storage
+is asked in the same way: `{"service":"storage","ok":false,"detail":
+"the bucket photos did not answer"}`.
 
 A check is three things, and the three are kept apart:
 
@@ -1117,7 +1119,18 @@ A check is three things, and the three are kept apart:
 
 **A check holds no secret.** The driver says what it was given, and
 what it was given may be a password, so the credentials are taken out
-of the message before it is kept.
+of the message before it is kept. The same goes for the storage: the
+message a bucket sends back may carry the key it was given, so the
+secrets the proposed configuration holds — the database token, the
+bucket's access key and secret key — are taken out of every answer
+before it is shown.
+
+**The host opens the service.** The platform does not know where an
+app's files live, so it asks the host: the host opens the proposed
+configuration — in the app's own directory — and says whether it
+answered, and with how many objects. A build with no way to open a
+storage says that it cannot say, rather than saying the storage is
+fine.
 
 Nothing is written down: the check is the answer to "will this work?",
 asked before anybody commits to it.

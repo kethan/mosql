@@ -51,7 +51,7 @@ use std::sync::Arc;
 use mosql::{Object, Value};
 
 use crate::apikey::{self, ApiKey};
-use crate::config::{AppDoc, DatabaseConfig, Secrets};
+use crate::config::{AppDoc, DatabaseConfig, Secrets, StorageConfig};
 use crate::http::{ApiError, Request, Response};
 use crate::jwt;
 use crate::middleware::{self, CorsPolicy, HttpOptions};
@@ -69,6 +69,14 @@ pub const API_PREFIX: &str = "/api";
 /// the way in: it opens the configuration — in the app's own directory —
 /// and says whether it answered.
 pub type DbTester = Arc<dyn Fn(&str, &DatabaseConfig) -> Result<Vec<String>, String> + Send + Sync>;
+
+/// How the API opens a storage, for a connection test.
+///
+/// The API does not know where an app's files live, so the host
+/// supplies the way in: it opens the configuration — in the app's own
+/// directory — and says whether it answered, and with how many
+/// objects.
+pub type StorageTester = Arc<dyn Fn(&str, &StorageConfig) -> Result<usize, String> + Send + Sync>;
 
 /// Who is asking.
 ///
@@ -137,6 +145,12 @@ pub struct Api {
     service: Arc<Service>,
     options: HttpOptions,
     db_tester: Option<DbTester>,
+    /// How the host opens a storage, for a connection test.
+    ///
+    /// It is empty unless the platform is given one, and a build that
+    /// cannot open a storage says so rather than saying the storage is
+    /// fine.
+    storage_tester: Option<StorageTester>,
     /// Where a document's secret references are resolved from.
     ///
     /// A document may point at a secret instead of carrying it, and the
@@ -156,6 +170,7 @@ impl Api {
             service,
             options: HttpOptions::default_closed(),
             db_tester: None,
+            storage_tester: None,
             secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
         }
@@ -167,12 +182,19 @@ impl Api {
         self
     }
 
+    /// An API that can test a storage connection.
+    pub fn with_storage_tester(mut self, tester: StorageTester) -> Self {
+        self.storage_tester = Some(tester);
+        self
+    }
+
     /// An API with a CORS policy and, perhaps, a rate limit.
     pub fn with_options(service: Arc<Service>, options: HttpOptions) -> Self {
         Api {
             service,
             options,
             db_tester: None,
+            storage_tester: None,
             secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
         }
@@ -205,6 +227,11 @@ impl Api {
     /// answers, and says so rather than guessing.
     pub(crate) fn db_tester(&self) -> Option<&DbTester> {
         self.db_tester.as_ref()
+    }
+
+    /// How the host opens a storage, when it can.
+    pub(crate) fn storage_tester(&self) -> Option<&StorageTester> {
+        self.storage_tester.as_ref()
     }
 
     /// Answer one request.
