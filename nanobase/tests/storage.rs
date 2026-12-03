@@ -128,7 +128,9 @@ impl AppStorage for Stub {
     fn download_grant(&self, key: &str, _params: &Params) -> Result<Presigned> {
         Ok(Presigned {
             key: key.to_string(),
-            url: Some(format!("https://s3.example.com/photos/{key}?X-Amz-Signature=abc")),
+            url: Some(format!(
+                "https://s3.example.com/photos/{key}?X-Amz-Signature=abc"
+            )),
             method: "GET",
             headers: Value::object(),
             expires_in: Some(900),

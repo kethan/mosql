@@ -365,7 +365,7 @@ fn show_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> 
         return Ok(json(200, &crate::storage::presigned_value(&grant)));
     }
     if wants_raw(req) {
-        return Ok(raw_file(&storage, key, req)?);
+        return raw_file(&storage, key, req);
     }
     let info = storage.head(key).map_err(storage_error)?;
     Ok(json(200, &crate::storage::object_value(&info)))
@@ -398,9 +398,9 @@ fn raw_file(
             let grant = storage
                 .presign_download(key, &file_params_of(req))
                 .map_err(storage_error)?;
-            let url = grant.url.ok_or_else(|| {
-                ApiError::internal("the object store gave no url for the file")
-            })?;
+            let url = grant
+                .url
+                .ok_or_else(|| ApiError::internal("the object store gave no url for the file"))?;
             Ok(Response::redirect(&url))
         }
     }

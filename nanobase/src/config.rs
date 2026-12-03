@@ -1355,7 +1355,8 @@ impl AppDoc {
                     }
                     let public_url = l.public_url.trim();
                     if !public_url.is_empty()
-                        && !(public_url.starts_with("http://") || public_url.starts_with("https://"))
+                        && !(public_url.starts_with("http://")
+                            || public_url.starts_with("https://"))
                     {
                         issues.push(Issue::new(
                             "config.storage.local.publicUrl",
