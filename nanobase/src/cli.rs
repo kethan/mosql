@@ -216,15 +216,12 @@ fn cmd_serve(rest: &[String]) -> u8 {
         .map(str::to_string)
         .or_else(|| std::env::var("NANOBASE_HOST").ok())
         .unwrap_or_else(|| "0.0.0.0".to_string());
-    let port: u16 = match parsed.get("port").map(str::to_string) {
-        Some(p) => match p.parse() {
-            Ok(port) => port,
-            Err(_) => {
-                eprintln!("nanobase serve: --port needs a number");
-                return 2;
-            }
-        },
-        None => 8090,
+    let port: u16 = match port_of(&parsed, std::env::var("NANOBASE_PORT").ok().as_deref()) {
+        Ok(port) => port,
+        Err(e) => {
+            eprintln!("nanobase serve: {e}");
+            return 2;
+        }
     };
     let catalog = match Catalog::open(&parsed) {
         Ok(catalog) => catalog,
@@ -534,6 +531,32 @@ fn parse_args(rest: &[String], valued: &[&str], flags: &[&str]) -> Parsed {
         positional,
         error,
     }
+}
+
+/// The port the server listens on.
+///
+/// The flag wins. The environment says it too, because a container says
+/// everything in the environment, and a port is the one thing every
+/// container has to be told.
+///
+/// A port of zero is not a port: it means "any free one", and a server
+/// that answers where nobody knows is not reachable — so it is refused
+/// rather than obeyed.
+#[cfg(all(feature = "native", feature = "sqlite"))]
+fn port_of(parsed: &Parsed, from_env: Option<&str>) -> Result<u16, String> {
+    if let Some(text) = parsed.get("port") {
+        return match text.trim().parse::<u16>() {
+            Ok(0) | Err(_) => Err("--port needs a port number".to_string()),
+            Ok(port) => Ok(port),
+        };
+    }
+    if let Some(text) = from_env {
+        return match text.trim().parse::<u16>() {
+            Ok(0) | Err(_) => Err("NANOBASE_PORT needs a port number".to_string()),
+            Ok(port) => Ok(port),
+        };
+    }
+    Ok(8090)
 }
 
 /// Where the platform's state lives: `--data`, then `NANOBASE_DATA`, then
@@ -1920,6 +1943,40 @@ mod tests {
             ),
             "https://:s3cret@ep-cool.aws.neon.tech/mydb"
         );
+    }
+}
+
+/// The port the server listens on.
+///
+/// The tests are in a module of their own because the function is only
+/// in the editions that have a listener.
+#[cfg(all(test, feature = "native", feature = "sqlite"))]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn the_port_comes_from_the_flag_then_the_environment() {
+        let parsed = parse_args(&[String::from("--port"), String::from("9000")], &["port"], &[]);
+        // The flag wins over the environment.
+        assert_eq!(port_of(&parsed, Some("9001")), Ok(9000));
+        // With no flag, the environment says it.
+        let parsed = parse_args(&[], &["port"], &[]);
+        assert_eq!(port_of(&parsed, Some("9001")), Ok(9001));
+        // And with neither, the platform's own port.
+        assert_eq!(port_of(&parsed, None), Ok(8090));
+    }
+
+    #[test]
+    fn a_port_that_is_not_a_port_is_refused() {
+        let parsed = parse_args(&[String::from("--port"), String::from("zero")], &["port"], &[]);
+        assert!(port_of(&parsed, None).is_err(), "the flag is refused");
+        let parsed = parse_args(&[], &["port"], &[]);
+        assert!(port_of(&parsed, Some("zero")).is_err(), "the environment is refused");
+        // And a port of zero is refused: it means "any free one", and a
+        // server that answers where nobody knows is not reachable.
+        let parsed = parse_args(&[String::from("--port"), String::from("0")], &["port"], &[]);
+        assert!(port_of(&parsed, None).is_err(), "zero is not a port");
+        assert!(port_of(&parsed, Some("0")).is_err(), "zero is not a port");
     }
 }
 

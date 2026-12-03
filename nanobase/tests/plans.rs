@@ -759,12 +759,7 @@ fn a_plan_records_what_the_storage_answered() {
     let token = token(&api);
     let app = make_app(&api, &token, "todos");
 
-    let plan = make_plan(
-        &api,
-        &app,
-        &token,
-        storage_config("photos"),
-    );
+    let plan = make_plan(&api, &app, &token, storage_config("photos"));
     assert_eq!(
         plan.get("status").and_then(|v| v.as_str()),
         Some("pending"),
@@ -786,12 +781,7 @@ fn a_plan_records_what_the_storage_answered() {
     );
 
     // A plan whose storage does not answer is still a plan.
-    let plan = make_plan(
-        &api,
-        &app,
-        &token,
-        storage_config("unreachable-bucket"),
-    );
+    let plan = make_plan(&api, &app, &token, storage_config("unreachable-bucket"));
     assert_eq!(
         plan.get("status").and_then(|v| v.as_str()),
         Some("pending"),
@@ -829,7 +819,10 @@ fn a_check_of_a_change_that_reaches_no_service_checks_no_service() {
     let response = api.handle(
         request("POST", "/api/v1/management/config/check", &app, &token).with_json(obj(&[(
             "cors",
-            obj(&[("origins", Value::Array(vec![Value::str("https://example.com")]))]),
+            obj(&[(
+                "origins",
+                Value::Array(vec![Value::str("https://example.com")]),
+            )]),
         )])),
     );
     assert_eq!(response.status, 200, "the check was made: {response:?}");

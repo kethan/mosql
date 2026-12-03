@@ -1,0 +1,75 @@
+# The platform, deployed.
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml logs -f nanobase
+#
+# One service and one volume. The volume holds everything the platform
+# owns: its own catalog, and each application's rows and files beside
+# it. A backup is therefore one `tar` of one directory:
+#
+#   docker run --rm -v nanobase-data:/data -v "$PWD":/backup alpine \
+#     tar czf /backup/nanobase-backup.tgz -C /data .
+#
+# The ordinary `docker-compose.yml` in this repository is the *test*
+# fixture — PostgreSQL, MySQL and MongoDB for the suites. This file is
+# the deployment, and it is kept apart so that the two never fight over
+# a port or a name.
+
+services:
+  nanobase:
+    # The build context is the repository root: the crate depends on
+    # three siblings by path.
+    build:
+      context: .
+      dockerfile: nanobase/Dockerfile
+    image: nanobase:latest
+    container_name: nanobase
+    restart: unless-stopped
+    ports:
+      # The API and the console. Behind a reverse proxy in front of
+      # the internet, this is the only port that needs to be open.
+      - "8090:8090"
+    environment:
+      # Where the platform's own state lives. The applications' rows and
+      # files live beside it, under `apps/`.
+      NANOBASE_DATA: /data/nanobase.db
+      # Every interface: this is a server, and the address to reach it
+      # from is the operator's business.
+      NANOBASE_HOST: 0.0.0.0
+      NANOBASE_PORT: "8090"
+      # The origins a browser may call this API from. Empty means the
+      # platform's own policy: closed.
+      # NANOBASE_CORS_ORIGINS: "https://app.example.com"
+      # How many requests a minute one client may make. Zero is no
+      # limit.
+      # NANOBASE_RATE_LIMIT: "600"
+      #
+      # The platform's own state may live in a database reached over
+      # the network instead of in the volume — a serverless PostgreSQL,
+      # a Turso, a D1. Uncomment one of these and the volume holds only
+      # the applications' files:
+      # NANOBASE_DB_URL: "postgres://user:password@host:5432/nanobase"
+      # NANOBASE_DB_TOKEN: "${NANOBASE_DB_TOKEN}"
+      #
+      # A secret the platform's documents point at. The reference is
+      # `${SECRET_NAME}` in the document, and the value is here.
+      # SECRET_S3_ACCESS_KEY: "${SECRET_S3_ACCESS_KEY}"
+      # SECRET_S3_SECRET_KEY: "${SECRET_S3_SECRET_KEY}"
+    volumes:
+      - nanobase-data:/data
+    healthcheck:
+      # The platform's own health route: it answers without a
+      # credential, so the check needs none.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    # The container writes one directory and reads one directory. A
+    # read-only root filesystem is the default on a host that supports
+    # it, and the platform needs nothing else.
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  nanobase-data:

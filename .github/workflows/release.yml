@@ -1,0 +1,203 @@
+name: Release
+
+# A tagged release: the binaries, the container image, and the checksum
+# file that says which is which.
+#
+# The platform ships as one file. That is the whole idea of it — a
+# backend that is a single binary an operator can put behind a reverse
+# proxy, with no runtime to install and no database to provision for the
+# platform's own state — so a release is the binary, for each platform
+# somebody might run it on, and the container image for the one they
+# will run it in.
+#
+# The tag is the version: `v1.2.3` is release `1.2.3`. The crates.io
+# publication is not here: the platform depends on two sibling crates
+# by path, and `cargo publish` will not publish a crate whose
+# dependencies are not on the registry yet. That step belongs to the
+# siblings, and it comes first.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The version to release (without the v)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The binary, once per platform somebody might run it on. The matrix
+  # is the runners rather than a cross toolchain: a cross build of the
+  # vendored SQLite needs a C compiler for the target, and a runner
+  # that already has one is simpler to trust than a toolchain to
+  # install.
+  binary:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            windows: false
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            windows: false
+          - name: macos-x86_64
+            os: macos-13
+            windows: false
+          - name: macos-aarch64
+            os: macos-latest
+            windows: false
+          - name: windows-x86_64
+            os: windows-latest
+            windows: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release \
+            --manifest-path nanobase/Cargo.toml --bin nanobase
+          BIN="nanobase/target/release/nanobase"
+          test -x "$BIN" || test -f "$BIN.exe"
+          echo "binary: $(wc -c < "$BIN") bytes"
+
+      - name: Pack (unix)
+        if: ${{ ! matrix.windows }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="nanobase-${{ matrix.name }}"
+          mkdir -p "dist/$NAME"
+          cp nanobase/target/release/nanobase "dist/$NAME/nanobase"
+          # The licence and the readme travel with the binary: a
+          # release somebody cannot tell the version of is a release
+          # nobody can report a bug against.
+          cp nanobase/LICENSE* dist/ 2>/dev/null || true
+          tar czf "dist/$NAME.tar.gz" -C dist "$NAME"
+          ls -l "dist/$NAME.tar.gz"
+
+      - name: Pack (windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "nanobase-${{ matrix.name }}"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "nanobase/target/release/nanobase.exe" "$dir/nanobase.exe"
+          Copy-Item "nanobase/LICENSE*" "dist/" -ErrorAction SilentlyContinue
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
+          Get-ChildItem "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanobase-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  # The container image: the platform as a server runs it. It is built
+  # from the same source and the same lock file as the binary, so the
+  # two are the same platform.
+  image:
+    name: the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: The tags
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "list=ghcr.io/${{ github.repository }}:$version,ghcr.io/${{ github.repository }}:latest" \
+              >> "$GITHUB_OUTPUT"
+          else
+            echo "list=ghcr.io/${{ github.repository }}:$version" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: nanobase/Dockerfile
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # The release itself: the archives, the checksums, and the notes.
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    needs: [binary, image]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: false
+
+      - name: Gather the assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          find dist -mindepth 2 -maxdepth 2 \
+            \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} assets/ \;
+          ls -l assets
+
+      - name: The checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum ./*.tar.gz ./*.zip > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+
+      - name: The release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp SHA256SUMS.txt assets/
+          # The tag may not exist yet — a release made by hand from a
+          # branch is a tag that has to be made too.
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --target "$SHA" \
+            --generate-notes \
+            assets/* \
+            || gh release upload "$TAG" assets/* --clobber
+          gh release view "$TAG"

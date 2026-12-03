@@ -510,10 +510,7 @@ fn checks_of(api: &Api, app: &str, parsed: &AppDoc, services: &[String]) -> Vec<
     {
         checks.push(check_database(api, app, &parsed.config.database, &secrets));
     }
-    if services
-        .iter()
-        .any(|service| service.as_str() == "storage")
-    {
+    if services.iter().any(|service| service.as_str() == "storage") {
         checks.push(check_storage(api, app, &parsed.config.storage, &secrets));
     }
     checks
@@ -601,12 +598,7 @@ fn check_database(
 /// files live, so it asks the host and reports what it was told. A
 /// build with no way to open a storage says so, rather than saying
 /// the storage is fine.
-fn check_storage(
-    api: &Api,
-    app: &str,
-    storage: &StorageConfig,
-    secrets: &[&str],
-) -> ConfigCheck {
+fn check_storage(api: &Api, app: &str, storage: &StorageConfig, secrets: &[&str]) -> ConfigCheck {
     let Some(tester) = api.storage_tester() else {
         return ConfigCheck {
             service: "storage".to_string(),

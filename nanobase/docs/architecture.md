@@ -1795,6 +1795,7 @@ Where each decision stands in the tree today.
 | The bytes of a file | implemented | `?raw=1` and `?download=1` | — |
 | The file scopes | implemented | `files:read`, `files:write` | — |
 | The `uflite` dependency | decided | §19 | nothing; it stays |
+| The deployment | implemented | `nanobase/Dockerfile`, `docker-compose.prod.yml`, `.github/workflows/release.yml`, `nanobase/docs/deployment.md` | the signing of the image, and a registry other than the one it is published to |
 
 ---
 

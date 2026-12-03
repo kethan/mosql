@@ -726,6 +726,26 @@ plain HTML page that talks to those rows. It also has a
 to read before running, so the page is served over HTTP rather than from
 the disk.
 
+## Deploying
+
+The platform is one binary and one directory: there is no runtime to
+install, and the platform's own state is a SQLite file beside the
+applications' data.
+
+```
+docker build -f nanobase/Dockerfile -t nanobase:latest .
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+The image carries the binary, `curl` — which is how the platform speaks
+HTTPS, it has no TLS stack of its own — and the certificate bundle that
+makes an answer from a bucket trustworthy. The published image is
+`ghcr.io/kethan/mosql`, with a tag per release.
+
+[docs/deployment.md](docs/deployment.md) is the guide: the plain binary, the
+settings an operator decides, the reverse proxy in front of it, the backup,
+and the checklist before the traffic arrives.
+
 ## Develop
 
 The documents that say what this is and what it is becoming:
@@ -733,6 +753,7 @@ The documents that say what this is and what it is becoming:
 | Document | What it holds |
 |---|---|
 | [docs/app-config.md](docs/app-config.md) | The application document, field by field |
+| [docs/deployment.md](docs/deployment.md) | Running it: the image, the settings, the proxy, the backup |
 | [docs/app-config-review.md](docs/app-config-review.md) | The review of that document, and the gaps in it |
 | [docs/architecture.md](docs/architecture.md) | The target architecture and the implementation contract — the three API surfaces, the service configurations, the phases, and what is implemented today |
 | [docs/tenancy.md](docs/tenancy.md) | Organizations, teams and the ownership model |
