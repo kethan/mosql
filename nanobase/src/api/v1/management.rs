@@ -314,7 +314,10 @@ fn with_config(doc: Value, body: &Value) -> Value {
         None => body.clone(),
     };
     let current = doc.get("config").cloned().unwrap_or(Value::Null);
-    let secrets = match AppDoc::from_value(&doc) {
+    // The document is read, not checked: the check refuses a document
+    // that carries a secret and does not say so, and the promise is
+    // kept below, once the configuration is settled.
+    let secrets = match AppDoc::read_value(&doc) {
         Ok(parsed) => {
             let redacted = parsed.redacted_value();
             let redacted_config = redacted.get("config").cloned().unwrap_or(Value::Null);
@@ -343,7 +346,7 @@ fn with_config(doc: Value, body: &Value) -> Value {
 /// kept here — the document the platform holds is not a file somebody
 /// shares, and the platform knows what it is holding.
 fn keep_the_promise(doc: &mut Object) {
-    let carries = AppDoc::from_value(&Value::Object(doc.clone()))
+    let carries = AppDoc::read_value(&Value::Object(doc.clone()))
         .map(|parsed| !parsed.secret_paths().is_empty())
         .unwrap_or(false);
     if !carries {
@@ -477,7 +480,7 @@ fn effective_config(current: &Value, wanted: &Value, secrets: &HeldSecrets) -> V
 fn get_at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
     let mut current = root;
     for part in path {
-        current = current.as_object()?.get(*part)?;
+        current = current.as_object()?.get(part)?;
     }
     Some(current)
 }
