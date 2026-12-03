@@ -39,13 +39,13 @@ CRATES=(mosql-native mosql-native-sqlite mosql-native-postgres mosql-native-mysq
 allow_list() {
   case "$1" in
     mosql-native)
-      printf 'tokio 1' ;;
+      printf 'tokio ^1' ;;
     mosql-native-sqlite)
-      printf 'rusqlite 0.43\ntokio 1' ;;
+      printf 'rusqlite ^0.43\ntokio ^1' ;;
     mosql-native-postgres)
-      printf 'deadpool-postgres 0.15\nrustls 0.23\ntokio-postgres 0.7\ntokio-postgres-rustls 0.14\nwebpki-roots 1' ;;
+      printf 'deadpool-postgres ^0.15\nrustls ^0.23\ntokio-postgres ^0.7\ntokio-postgres-rustls ^0.14\nwebpki-roots ^1' ;;
     mosql-native-mysql)
-      printf 'mysql_async 0.37' ;;
+      printf 'mysql_async ^0.37' ;;
   esac
 }
 
@@ -65,7 +65,7 @@ stage() {
     # a line that begins with an escape sequence matches nothing at all.
     sed -i 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$log"
     local important errors
-    important='fatal error|error C[0-9]+|LNK[0-9]+|Could not find|cannot open|not recognized|^test .* \.\.\. FAILED|^---- |panicked at|assertion .*failed|^  (left|right):'
+    important='fatal error|error C[0-9]+|LNK[0-9]+|Could not find|cannot open|not recognized|^test .* \.\.\. FAILED|^---- |panicked at|assertion .*failed|^  (left|right):|unexpected:|missing:|not the ones expected'
     errors='^(error|warning)(\[|:)'
     { grep -E -A1 "$important" "$log"; grep -E -A3 "$errors" "$log"; } \
       | grep -vE '^--$|^$|^ *note: run with|^ *= note:|^ *\||^[0-9]+ *\|' \
