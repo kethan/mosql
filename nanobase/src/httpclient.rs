@@ -274,9 +274,7 @@ pub fn host_authority(url: &str) -> String {
     };
     let authority = rest.split('/').next().unwrap_or("");
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port))
-            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
-        {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
             (host, port.parse().unwrap_or(default_port))
         }
         _ => (authority, default_port),

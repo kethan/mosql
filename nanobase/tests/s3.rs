@@ -18,9 +18,7 @@ use std::sync::{Arc, Mutex};
 use mosql::Value;
 use nanobase::config::{LocalStorage, S3Storage, StorageConfig, StorageKind};
 use nanobase::http::ApiError;
-use nanobase::httpclient::{
-    host_authority, ApiResult, HttpClient, HttpRequest, HttpResponse,
-};
+use nanobase::httpclient::{host_authority, ApiResult, HttpClient, HttpRequest, HttpResponse};
 use nanobase::s3::{
     storage_service, storage_service_with_clock, Clock, S3Client as NativeS3Client,
 };
@@ -489,8 +487,14 @@ fn the_signed_host_is_the_one_the_transport_writes() {
     // kept: that is what the `Host` header carries, and the signature is
     // made over it.
     assert_eq!(host_authority("https://a.example.com/x"), "a.example.com");
-    assert_eq!(host_authority("https://a.example.com:443/x"), "a.example.com");
-    assert_eq!(host_authority("http://a.example.com:9000/x"), "a.example.com:9000");
+    assert_eq!(
+        host_authority("https://a.example.com:443/x"),
+        "a.example.com"
+    );
+    assert_eq!(
+        host_authority("http://a.example.com:9000/x"),
+        "a.example.com:9000"
+    );
 
     let mut options = S3Options::new("photos", "us-east-1", "AKIDEXAMPLE", "secret");
     options.endpoint = Some("http://minio.example.com:9000".to_string());
@@ -507,5 +511,8 @@ fn the_signed_host_is_the_one_the_transport_writes() {
     let request = stub.last();
     assert_eq!(request.url, "http://minio.example.com:9000/photos/a.jpg");
     let authorization = header(&request, "authorization").expect("the request is signed");
-    assert!(authorization.contains("SignedHeaders=host;"), "{authorization}");
+    assert!(
+        authorization.contains("SignedHeaders=host;"),
+        "{authorization}"
+    );
 }
