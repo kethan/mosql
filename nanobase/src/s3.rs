@@ -614,9 +614,13 @@ impl<C: HttpClient> S3Client<C> {
     }
 
     /// The host a request goes to, and the one that is signed.
+    ///
+    /// It is the authority as the `Host` header carries it: the host, and
+    /// the port when the port is not the default for the scheme. The
+    /// transport writes that header, and the service compares the
+    /// signature against what it sees.
     fn host_of(url: &str) -> String {
-        let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-        rest.split('/').next().unwrap_or("").to_string()
+        crate::httpclient::host_authority(url)
     }
 
     /// One signed request, and the reply.

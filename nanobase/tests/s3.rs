@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use mosql::Value;
 use nanobase::config::{LocalStorage, S3Storage, StorageConfig, StorageKind};
 use nanobase::http::ApiError;
-use nanobase::httpclient::{ApiResult, HttpClient, HttpRequest, HttpResponse};
+use nanobase::httpclient::{
+    host_authority, ApiResult, HttpClient, HttpRequest, HttpResponse,
+};
 use nanobase::s3::{
     storage_service, storage_service_with_clock, Clock, S3Client as NativeS3Client,
 };
@@ -479,4 +481,31 @@ fn a_key_that_is_nowhere_says_where_to_look() {
     let message = error.to_string();
     assert!(message.contains("config.storage.s3.accessKey"), "{message}");
     assert!(message.contains("SECRET_S3_ACCESS_KEY"), "{message}");
+}
+
+#[test]
+fn the_signed_host_is_the_one_the_transport_writes() {
+    // The default port is left out, and a port that is not the default is
+    // kept: that is what the `Host` header carries, and the signature is
+    // made over it.
+    assert_eq!(host_authority("https://a.example.com/x"), "a.example.com");
+    assert_eq!(host_authority("https://a.example.com:443/x"), "a.example.com");
+    assert_eq!(host_authority("http://a.example.com:9000/x"), "a.example.com:9000");
+
+    let mut options = S3Options::new("photos", "us-east-1", "AKIDEXAMPLE", "secret");
+    options.endpoint = Some("http://minio.example.com:9000".to_string());
+    options.force_path_style = true;
+    let stub = Arc::new(Stub::new(vec![HttpResponse {
+        status: 200,
+        body: Vec::new(),
+        headers: vec![("content-length".to_string(), "0".to_string())],
+    }]));
+    let client = NativeS3Client::with_clock(options, stub.clone(), Fixed(1_440_938_160));
+
+    block_on(client.head_object("photos", "a.jpg")).expect("the object is there");
+
+    let request = stub.last();
+    assert_eq!(request.url, "http://minio.example.com:9000/photos/a.jpg");
+    let authorization = header(&request, "authorization").expect("the request is signed");
+    assert!(authorization.contains("SignedHeaders=host;"), "{authorization}");
 }

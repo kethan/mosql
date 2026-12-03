@@ -151,8 +151,10 @@ impl HttpClient for PlainHttpClient {
             .set_read_timeout(Some(std::time::Duration::from_secs(15)))
             .map_err(ApiError::from)?;
         let mut head = format!(
-            "{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\naccept-encoding: identity\r\n",
-            request.method, path
+            "{} {} HTTP/1.1\r\nhost: {authority}\r\nconnection: close\r\naccept-encoding: identity\r\n",
+            request.method,
+            path,
+            authority = host_authority(&request.url),
         );
         for (name, value) in &request.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -251,6 +253,39 @@ pub fn split_url(url: &str) -> ApiResult<(String, u16, String)> {
         _ => (authority.to_string(), default_port),
     };
     Ok((host, port, path.to_string()))
+}
+
+/// The authority as a `Host` header carries it.
+///
+/// The host, and the port when the port is not the default for the
+/// scheme: `https://a.example.com:443` is `a.example.com`, and
+/// `http://a.example.com:9000` is `a.example.com:9000`. This is what
+/// `curl` writes, and a signature is made over exactly this — a host
+/// that says `:443` when the header will not is a signature the service
+/// refuses.
+pub fn host_authority(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("https", url),
+    };
+    let default_port = match scheme {
+        "http" => 80,
+        _ => 443,
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            (host, port.parse().unwrap_or(default_port))
+        }
+        _ => (authority, default_port),
+    };
+    if port == default_port {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// An `HttpClient` that shells out to `curl`, which every server has and
