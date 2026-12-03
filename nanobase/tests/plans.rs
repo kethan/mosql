@@ -67,7 +67,12 @@ fn revisions_of(api: &Api, app: &str, token: &str) -> Vec<Value> {
 /// The change plans of an app, newest first.
 #[cfg(feature = "native")]
 fn plans_of(api: &Api, app: &str, token: &str) -> Vec<Value> {
-    let response = api.handle(request("GET", "/api/v1/management/config-plans", app, token));
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/management/config-plans",
+        app,
+        token,
+    ));
     assert_eq!(response.status, 200);
     body_of(&response)
         .get("plans")
@@ -88,9 +93,8 @@ fn database_config(kind: &str, url: &str) -> Value {
 /// A plan, made and returned.
 #[cfg(feature = "native")]
 fn make_plan(api: &Api, app: &str, token: &str, config: Value) -> Value {
-    let response = api.handle(
-        request("POST", "/api/v1/management/config-plans", app, token).with_json(config),
-    );
+    let response = api
+        .handle(request("POST", "/api/v1/management/config-plans", app, token).with_json(config));
     assert_eq!(response.status, 201, "the plan was made");
     body_of(&response)
 }
@@ -356,10 +360,7 @@ fn a_plan_cannot_be_applied_twice() {
         &app,
         &token,
     ));
-    assert_eq!(
-        second.status, 409,
-        "a plan is applied once: {second:?}"
-    );
+    assert_eq!(second.status, 409, "a plan is applied once: {second:?}");
     assert_eq!(
         revisions_of(&api, &app, &token).len(),
         1,
@@ -384,8 +385,10 @@ fn a_plan_that_has_gone_stale_is_not_applied() {
     // Somebody else applies something else: the configuration in force
     // has moved on, and the plan is about one that is no longer there.
     let response = api.handle(
-        request("PUT", "/api/v1/management/config", &app, &token)
-            .with_json(database_config("postgres", "postgres://db.example.com/other")),
+        request("PUT", "/api/v1/management/config", &app, &token).with_json(database_config(
+            "postgres",
+            "postgres://db.example.com/other",
+        )),
     );
     assert_eq!(response.status, 200);
 
@@ -453,15 +456,15 @@ fn a_plan_holds_no_secret() {
     let app = make_app(&api, &token, "todos");
 
     // A password in a URL is a secret, and a plan cannot hold one.
+    // This one is not the password the platform already holds for the
+    // application: the proposal *changes* the secret, and a plan that
+    // cannot be applied without a secret it does not hold is not a
+    // plan.
     let response = api.handle(
-        request("POST", "/api/v1/management/config-plans", &app, &token).with_json(
-            database_config("postgres", "postgres://user:pw@host/db"),
-        ),
+        request("POST", "/api/v1/management/config-plans", &app, &token)
+            .with_json(database_config("postgres", "postgres://someone:else@db.example.com/db")),
     );
-    assert_eq!(
-        response.status, 422,
-        "a plan holds no secret: {response:?}"
-    );
+    assert_eq!(response.status, 422, "a plan holds no secret: {response:?}");
     let body = body_of(&response);
     let message = body
         .get("errors")

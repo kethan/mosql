@@ -1498,11 +1498,7 @@ impl Platform {
     /// The plan and the revision are written down together, so the
     /// plan and the history never disagree about what happened.
     pub fn mark_plan_applied(&mut self, app: &str, id: &str, revision: &str) -> bool {
-        let Some(plan) = self
-            .plans
-            .iter_mut()
-            .find(|p| p.app == app && p.id == id)
-        else {
+        let Some(plan) = self.plans.iter_mut().find(|p| p.app == app && p.id == id) else {
             return false;
         };
         plan.status = "applied".to_string();

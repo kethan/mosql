@@ -1147,12 +1147,15 @@ A plan holds:
 **A plan holds no secret.** The configuration it holds is redacted the
 way the rest of the world sees it, and `secrets` is a list of *paths* —
 `config.database.token`, `config.database.url` — not values. A
-proposal that carries a secret of its own cannot be written down at
-all: the platform refuses it with `422` and names the field, because a
-plan that cannot be applied without a secret it does not hold is not a
-plan. Give the secret by reference (`${SECRET_NAME}`) instead: the
-plan keeps the reference — a name, not a secret — and the reference is
-resolved when the plan is applied.
+proposal that would *change* a secret — that would put a new password,
+a new token, a new URL with a password in it — cannot be written down
+at all: the platform refuses it with `422` and names the field,
+because a plan that cannot be applied without a secret it does not
+hold is not a plan. A secret the application already holds is not a
+change: it stays where it is, and the plan does not carry it. Give
+the secret by reference (`${SECRET_NAME}`) instead: the plan keeps the
+reference — a name, not a secret — and the reference is resolved when
+the plan is applied.
 
 **`changes` says what would happen; `config` says what is proposed.**
 The changes are the paths that would change and the values as the

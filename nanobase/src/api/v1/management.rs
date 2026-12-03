@@ -504,12 +504,7 @@ fn plan_value(api: &Api, app: &str, id: &str) -> Result<Value, ApiError> {
 /// way the caller's own proposal would have been, and the result is
 /// recorded as a revision of its own: the application, the revision and
 /// the plan are written down together.
-fn apply_plan(
-    api: &Api,
-    app: &str,
-    id: &str,
-    principal: &Principal,
-) -> Result<Response, ApiError> {
+fn apply_plan(api: &Api, app: &str, id: &str, principal: &Principal) -> Result<Response, ApiError> {
     let plan = api
         .service()
         .find_plan(app, id)
