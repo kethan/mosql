@@ -1,234 +1,144 @@
 [1m[92m    Updating[0m crates.io index
 [1m[92m Downloading[0m crates ...
-[1m[92m  Downloaded[0m base64ct v1.8.3
+[1m[92m  Downloaded[0m itoa v1.0.19
+[1m[92m  Downloaded[0m cpubits v0.1.1
+[1m[92m  Downloaded[0m aes-gcm v0.11.1
+[1m[92m  Downloaded[0m block-buffer v0.12.1
 [1m[92m  Downloaded[0m argon2 v0.6.0
+[1m[92m  Downloaded[0m base64ct v1.8.3
 [1m[92m  Downloaded[0m blake2 v0.11.0
 [1m[92m  Downloaded[0m aead v0.6.1
-[1m[92m  Downloaded[0m aes-gcm v0.11.1
-[1m[92m  Downloaded[0m equivalent v1.0.3
-[1m[92m  Downloaded[0m cpufeatures v0.3.1
-[1m[92m  Downloaded[0m itoa v1.0.19
-[1m[92m  Downloaded[0m universal-hash v0.6.1
-[1m[92m  Downloaded[0m aes v0.9.4
 [1m[92m  Downloaded[0m ctr v0.10.1
-[1m[92m  Downloaded[0m ghash v0.6.0
-[1m[92m  Downloaded[0m phc v0.6.1
-[1m[92m  Downloaded[0m cpubits v0.1.1
-[1m[92m  Downloaded[0m pbkdf2 v0.13.0
-[1m[92m  Downloaded[0m polyval v0.7.3
+[1m[92m  Downloaded[0m aes v0.9.4
+[1m[92m  Downloaded[0m cfg-if v1.0.5
+[1m[92m  Downloaded[0m cipher v0.5.2
 [1m[92m  Downloaded[0m scrypt v0.12.0
 [1m[92m  Downloaded[0m zmij v1.0.23
-[1m[92m  Downloaded[0m block-buffer v0.12.1
-[1m[92m  Downloaded[0m inout v0.2.6
-[1m[92m  Downloaded[0m foldhash v0.2.0
-[1m[92m  Downloaded[0m password-hash v0.6.1
-[1m[92m  Downloaded[0m cfg-if v1.0.5
-[1m[92m  Downloaded[0m crypto-common v0.2.2
-[1m[92m  Downloaded[0m hybrid-array v0.4.15
-[1m[92m  Downloaded[0m serde_core v1.0.229
-[1m[92m  Downloaded[0m cipher v0.5.2
-[1m[92m  Downloaded[0m ctutils v0.4.8
-[1m[92m  Downloaded[0m digest v0.11.3
 [1m[92m  Downloaded[0m salsa20 v0.11.0
-[1m[92m  Downloaded[0m hmac v0.13.0
-[1m[92m  Downloaded[0m sha2 v0.11.3
-[1m[92m  Downloaded[0m cmov v0.5.4
-[1m[92m  Downloaded[0m httparse v1.10.1
-[1m[92m  Downloaded[0m indexmap v2.14.2
+[1m[92m  Downloaded[0m ctutils v0.4.8
+[1m[92m  Downloaded[0m crypto-common v0.2.2
+[1m[92m  Downloaded[0m pbkdf2 v0.13.0
 [1m[92m  Downloaded[0m memchr v2.8.3
-[1m[92m  Downloaded[0m serde v1.0.229
-[1m[92m  Downloaded[0m typenum v1.20.1
+[1m[92m  Downloaded[0m ghash v0.6.0
+[1m[92m  Downloaded[0m digest v0.11.3
+[1m[92m  Downloaded[0m phc v0.6.1
+[1m[92m  Downloaded[0m cmov v0.5.4
 [1m[92m  Downloaded[0m hashbrown v0.17.2
+[1m[92m  Downloaded[0m equivalent v1.0.3
+[1m[92m  Downloaded[0m indexmap v2.14.2
+[1m[92m  Downloaded[0m polyval v0.7.3
+[1m[92m  Downloaded[0m password-hash v0.6.1
 [1m[92m  Downloaded[0m serde_json v1.0.154
+[1m[92m  Downloaded[0m universal-hash v0.6.1
+[1m[92m  Downloaded[0m foldhash v0.2.0
+[1m[92m  Downloaded[0m serde v1.0.229
+[1m[92m  Downloaded[0m hybrid-array v0.4.15
+[1m[92m  Downloaded[0m typenum v1.20.1
+[1m[92m  Downloaded[0m inout v0.2.6
+[1m[92m  Downloaded[0m serde_core v1.0.229
+[1m[92m  Downloaded[0m hmac v0.13.0
+[1m[92m  Downloaded[0m httparse v1.10.1
+[1m[92m  Downloaded[0m cpufeatures v0.3.1
+[1m[92m  Downloaded[0m sha2 v0.11.3
 [1m[92m    Checking[0m typenum v1.20.1
 [1m[92m    Checking[0m cmov v0.5.4
 [1m[92m    Checking[0m cpufeatures v0.3.1
 [1m[92m   Compiling[0m serde_core v1.0.229
 [1m[92m   Compiling[0m zmij v1.0.23
 [1m[92m    Checking[0m ctutils v0.4.8
-[1m[92m    Checking[0m hybrid-array v0.4.15
-[1m[92m    Checking[0m hashbrown v0.17.2
-[1m[92m    Checking[0m crypto-common v0.2.2
-[1m[92m    Checking[0m block-buffer v0.12.1
-[1m[92m    Checking[0m inout v0.2.6
 [1m[92m    Checking[0m equivalent v1.0.3
 [1m[92m   Compiling[0m serde_json v1.0.154
-[1m[92m    Checking[0m digest v0.11.3
-[1m[92m    Checking[0m cipher v0.5.2
 [1m[92m   Compiling[0m serde v1.0.229
-[1m[92m    Checking[0m indexmap v2.14.2
-[1m[92m    Checking[0m itoa v1.0.19
+[1m[92m    Checking[0m hashbrown v0.17.2
 [1m[92m    Checking[0m foldhash v0.2.0
 [1m[92m    Checking[0m cpubits v0.1.1
 [1m[92m    Checking[0m memchr v2.8.3
+[1m[92m    Checking[0m indexmap v2.14.2
+[1m[92m    Checking[0m hybrid-array v0.4.15
 [1m[92m    Checking[0m cfg-if v1.0.5
-[1m[92m    Checking[0m universal-hash v0.6.1
-[1m[92m    Checking[0m polyval v0.7.3
-[1m[92m    Checking[0m sha2 v0.11.3
-[1m[92m    Checking[0m hmac v0.13.0
+[1m[92m    Checking[0m itoa v1.0.19
 [1m[92m   Compiling[0m httparse v1.10.1
-[1m[92m    Checking[0m ghash v0.6.0
-[1m[92m    Checking[0m salsa20 v0.11.0
-[1m[92m    Checking[0m aes v0.9.4
-[1m[92m    Checking[0m ctr v0.10.1
-[1m[92m    Checking[0m pbkdf2 v0.13.0
-[1m[92m    Checking[0m blake2 v0.11.0
-[1m[92m    Checking[0m aead v0.6.1
+[1m[92m    Checking[0m crypto-common v0.2.2
+[1m[92m    Checking[0m block-buffer v0.12.1
+[1m[92m    Checking[0m inout v0.2.6
 [1m[92m    Checking[0m base64ct v1.8.3
 [1m[92m   Compiling[0m nanobase v0.1.0 (/home/runner/work/mosql/mosql/nanobase)
-[1m[92m    Checking[0m argon2 v0.6.0
+[1m[92m    Checking[0m digest v0.11.3
+[1m[92m    Checking[0m cipher v0.5.2
+[1m[92m    Checking[0m universal-hash v0.6.1
+[1m[92m    Checking[0m polyval v0.7.3
+[1m[92m    Checking[0m hmac v0.13.0
+[1m[92m    Checking[0m sha2 v0.11.3
+[1m[92m    Checking[0m ghash v0.6.0
+[1m[92m    Checking[0m aes v0.9.4
+[1m[92m    Checking[0m pbkdf2 v0.13.0
+[1m[92m    Checking[0m ctr v0.10.1
+[1m[92m    Checking[0m salsa20 v0.11.0
+[1m[92m    Checking[0m blake2 v0.11.0
+[1m[92m    Checking[0m aead v0.6.1
 [1m[92m    Checking[0m aes-gcm v0.11.1
 [1m[92m    Checking[0m scrypt v0.12.0
+[1m[92m    Checking[0m argon2 v0.6.0
 [1m[92m    Checking[0m mosql v0.1.0 (/home/runner/work/mosql/mosql/rust)
 [1m[92m    Checking[0m uflite v0.1.0 (/home/runner/work/mosql/mosql/uflite)
 [1m[92m    Checking[0m mosql-core v0.1.0 (/home/runner/work/mosql/mosql/mosql-core)
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:140:19
+[1m[91merror[0m[1m: mismatched closing delimiter: `}`[0m
+   [1m[94m--> [0mtests/s3.rs:96:24
     [1m[94m|[0m
-[1m[94m131[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
+[1m[94m 95[0m [1m[94m|[0m fn an_object_is_asked_for_by_its_head() {
+    [1m[94m|[0m                                         [1m[94m-[0m [1m[94mclosing delimiter possibly meant for this[0m
+[1m[94m 96[0m [1m[94m|[0m     let stub = Arc::new(Stub::new(vec![HttpResponse {
+    [1m[94m|[0m                        [1m[91m^[0m [1m[91munclosed delimiter[0m
 [1m[94m...[0m
-[1m[94m136[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94mvalue moved here[0m
-[1m[94m...[0m
-[1m[94m140[0m [1m[94m|[0m     let request = stub.last();
-    [1m[94m|[0m                   [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m136[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94myou could clone this value[0m
+[1m[94m127[0m [1m[94m|[0m }
+    [1m[94m|[0m [1m[91m^[0m [1m[91mmismatched closing delimiter[0m
 
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:238:19
+[1m[91merror[0m[1m: mismatched closing delimiter: `}`[0m
+   [1m[94m--> [0mtests/s3.rs:280:24
     [1m[94m|[0m
-[1m[94m215[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
+[1m[94m279[0m [1m[94m|[0m fn a_presigned_upload_is_a_url_with_the_signature_in_it() {
+    [1m[94m|[0m                                                           [1m[94m-[0m [1m[94mclosing delimiter possibly meant for this[0m
+[1m[94m280[0m [1m[94m|[0m     let stub = Arc::new(Stub::new(vec![]);
+    [1m[94m|[0m                        [1m[91m^[0m [1m[91munclosed delimiter[0m
 [1m[94m...[0m
-[1m[94m220[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94mvalue moved here[0m
-[1m[94m...[0m
-[1m[94m238[0m [1m[94m|[0m     let request = stub.last();
-    [1m[94m|[0m                   [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m220[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94myou could clone this value[0m
+[1m[94m300[0m [1m[94m|[0m }
+    [1m[94m|[0m [1m[91m^[0m [1m[91mmismatched closing delimiter[0m
 
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:256:19
+[1m[91merror[0m[1m: mismatched closing delimiter: `}`[0m
+   [1m[94m--> [0mtests/s3.rs:304:24
     [1m[94m|[0m
-[1m[94m247[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
+[1m[94m303[0m [1m[94m|[0m fn a_presigned_download_is_a_get() {
+    [1m[94m|[0m                                    [1m[94m-[0m [1m[94mclosing delimiter possibly meant for this[0m
+[1m[94m304[0m [1m[94m|[0m     let stub = Arc::new(Stub::new(vec![]);
+    [1m[94m|[0m                        [1m[91m^[0m [1m[91munclosed delimiter[0m
 [1m[94m...[0m
-[1m[94m252[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94mvalue moved here[0m
-[1m[94m...[0m
-[1m[94m256[0m [1m[94m|[0m     let request = stub.last();
-    [1m[94m|[0m                   [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m252[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94myou could clone this value[0m
+[1m[94m319[0m [1m[94m|[0m }
+    [1m[94m|[0m [1m[91m^[0m [1m[91mmismatched closing delimiter[0m
 
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:299:16
+[1m[91merror[0m[1m: mismatched closing delimiter: `}`[0m
+   [1m[94m--> [0mtests/s3.rs:325:24
     [1m[94m|[0m
-[1m[94m280[0m [1m[94m|[0m     let stub = Stub::new(vec![]);
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
-[1m[94m281[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94mvalue moved here[0m
+[1m[94m322[0m [1m[94m|[0m fn without_an_endpoint_the_bucket_is_the_host() {
+    [1m[94m|[0m                                                 [1m[94m-[0m [1m[94mclosing delimiter possibly meant for this[0m
 [1m[94m...[0m
-[1m[94m299[0m [1m[94m|[0m     assert_eq!(stub.count(), 0);
-    [1m[94m|[0m                [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
+[1m[94m325[0m [1m[94m|[0m     let stub = Arc::new(Stub::new(vec![HttpResponse {
+    [1m[94m|[0m                        [1m[91m^[0m [1m[91munclosed delimiter[0m
 [1m[94m...[0m
-[1m[94m281[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94myou could clone this value[0m
+[1m[94m338[0m [1m[94m|[0m }
+    [1m[94m|[0m [1m[91m^[0m [1m[91mmismatched closing delimiter[0m
 
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:335:9
+[1m[91merror[0m[1m: mismatched closing delimiter: `}`[0m
+   [1m[94m--> [0mtests/s3.rs:345:24
     [1m[94m|[0m
-[1m[94m325[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
+[1m[94m341[0m [1m[94m|[0m fn an_endpoint_without_the_path_style_puts_the_bucket_in_the_host() {
+    [1m[94m|[0m                                                                     [1m[94m-[0m [1m[94mclosing delimiter possibly meant for this[0m
 [1m[94m...[0m
-[1m[94m330[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                      [1m[94m----[0m [1m[94mvalue moved here[0m
+[1m[94m345[0m [1m[94m|[0m     let stub = Arc::new(Stub::new(vec![HttpResponse {
+    [1m[94m|[0m                        [1m[91m^[0m [1m[91munclosed delimiter[0m
 [1m[94m...[0m
-[1m[94m335[0m [1m[94m|[0m         stub.last().url,
-    [1m[94m|[0m         [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m330[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                      [1m[94m----[0m [1m[94myou could clone this value[0m
+[1m[94m358[0m [1m[94m|[0m }
+    [1m[94m|[0m [1m[91m^[0m [1m[91mmismatched closing delimiter[0m
 
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:355:9
-    [1m[94m|[0m
-[1m[94m345[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
-[1m[94m...[0m
-[1m[94m350[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                      [1m[94m----[0m [1m[94mvalue moved here[0m
-[1m[94m...[0m
-[1m[94m355[0m [1m[94m|[0m         stub.last().url,
-    [1m[94m|[0m         [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m350[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options, stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                      [1m[94m----[0m [1m[94myou could clone this value[0m
-
-[1m[91merror[E0382][0m[1m: borrow of moved value: `stub`[0m
-   [1m[94m--> [0mtests/s3.rs:372:9
-    [1m[94m|[0m
-[1m[94m362[0m [1m[94m|[0m     let stub = Stub::new(vec![HttpResponse {
-    [1m[94m|[0m         [1m[94m----[0m [1m[94mmove occurs because `stub` has type `Stub`, which does not implement the `Copy` trait[0m
-[1m[94m...[0m
-[1m[94m367[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94mvalue moved here[0m
-[1m[94m...[0m
-[1m[94m372[0m [1m[94m|[0m         stub.last().url,
-    [1m[94m|[0m         [1m[91m^^^^[0m [1m[91mvalue borrowed here after move[0m
-    [1m[94m|[0m
-[1m[92mnote[0m: if `Stub` implemented `Clone`, you could clone the value
-   [1m[94m--> [0mtests/s3.rs:25:1
-    [1m[94m|[0m
-[1m[94m 25[0m [1m[94m|[0m struct Stub {
-    [1m[94m|[0m [1m[92m^^^^^^^^^^^[0m [1m[92mconsider implementing `Clone` for this type[0m
-[1m[94m...[0m
-[1m[94m367[0m [1m[94m|[0m     let client = NativeS3Client::with_clock(options(), stub, Fixed(1_440_938_160));
-    [1m[94m|[0m                                                        [1m[94m----[0m [1m[94myou could clone this value[0m
-
-[1mFor more information about this error, try `rustc --explain E0382`.[0m
-[1m[91merror[0m: could not compile `nanobase` (test "s3") due to 7 previous errors
+[1m[91merror[0m: could not compile `nanobase` (test "s3") due to 5 previous errors
 [1m[33mwarning[0m: build failed, waiting for other jobs to finish...
 clippy: 101
