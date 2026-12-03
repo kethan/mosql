@@ -9,8 +9,10 @@
 //! it, and a key made for one application may not touch another.
 
 use super::*;
-use crate::config::{ConfigError, Issue};
-use crate::platform::{ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft};
+use crate::config::{ConfigError, DatabaseConfig, Issue};
+use crate::platform::{
+    ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft,
+};
 
 /// The routes under `/api/v1/management`.
 pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
@@ -53,6 +55,16 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 return Err(method_not_allowed("POST"));
             }
             plan_config(api, req, &app)
+        }
+        // The check: whether the configuration is valid, and whether the
+        // services it touches answer. Two questions, two answers.
+        ["config", "check"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            check_config(api, req, &app)
         }
         // The apply: the same change, recorded and written down together.
         ["config", "apply"] => {
@@ -404,6 +416,107 @@ fn plan_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError
     }
 }
 
+/// The check of a proposed configuration.
+///
+/// Two questions, and they are answered apart on purpose: **is the
+/// configuration valid**, and **do the services it touches answer**. A
+/// document that does not pass is refused, with the reason; a service
+/// that did not answer is reported, because a configuration can be
+/// perfectly valid and still point at a database that is not there.
+///
+/// Nothing is written down. The check is the answer to "will this
+/// work?", asked before anybody commits to it.
+fn check_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let before = config_of(api, app)?;
+    let doc = document_with(api, app)?;
+    let doc = with_config(doc, &body);
+    let parsed = match AppDoc::from_value_with_secrets(&doc, api.secrets()) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            // The check of a configuration that does not pass is a
+            // refusal, and it says why. There is nothing to connect to
+            // yet, so nothing was checked.
+            let mut body = match e.to_wire() {
+                Value::Object(object) => object,
+                _ => Object::new(),
+            };
+            body.set("valid", Value::Bool(false));
+            body.set("changes", Value::Array(Vec::new()));
+            body.set("services", Value::Array(Vec::new()));
+            body.set("checks", Value::Array(Vec::new()));
+            return Ok(json(422, &Value::Object(body)));
+        }
+    };
+    let mut out = Object::new();
+    out.set("valid", Value::Bool(true));
+    out.set("issues", Value::Array(Vec::new()));
+    let after = redacted_config_of(&parsed);
+    let changes = changes_between(&before, &after);
+    out.set("changes", Value::Array(changes.clone()));
+    out.set("services", services_value(&changes));
+    out.set("summary", Value::str(summary_of(&changes)));
+    let checks = checks_of(api, app, &parsed, &services_of(&changes));
+    out.set(
+        "checks",
+        Value::Array(checks.iter().map(ConfigCheck::to_value).collect()),
+    );
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The connectivity check of a change.
+///
+/// What the platform can ask, it asks: the database, for now. A
+/// service it cannot ask is simply not in the answer — the platform
+/// does not say "fine" about a service it never spoke to, and it does
+/// not refuse a change because a service it cannot reach is quiet.
+fn checks_of(
+    api: &Api,
+    app: &str,
+    parsed: &AppDoc,
+    services: &[String],
+) -> Vec<ConfigCheck> {
+    let mut checks = Vec::new();
+    if services.iter().any(|service| service.as_str() == "database") {
+        checks.push(check_database(api, app, &parsed.config.database));
+    }
+    checks
+}
+
+/// Whether the database answers.
+///
+/// The host opens the database: the API does not know where an app's
+/// files live, so it asks the host and reports what it was told. A
+/// build with no way to open a database says so, rather than saying
+/// the database is fine.
+fn check_database(api: &Api, app: &str, database: &DatabaseConfig) -> ConfigCheck {
+    let Some(tester) = api.db_tester() else {
+        return ConfigCheck {
+            service: "database".to_string(),
+            ok: None,
+            detail: "this build cannot open a database, so it cannot say".to_string(),
+        };
+    };
+    match tester(app, database) {
+        Ok(collections) => {
+            let count = collections.len();
+            ConfigCheck {
+                service: "database".to_string(),
+                ok: Some(true),
+                detail: format!("{count} collection{}", if count == 1 { "" } else { "s" }),
+            }
+        }
+        Err(e) => ConfigCheck {
+            service: "database".to_string(),
+            ok: Some(false),
+            // The driver says what it was given, and what it was given
+            // may be a password. The message is kept; the password is
+            // not.
+            detail: crate::config::scrub_credentials(&e),
+        },
+    }
+}
+
 /// The change plan, written down.
 ///
 /// A plan is a proposal: what an apply would change, kept so that it
@@ -452,15 +565,22 @@ fn create_plan(
     // What the change would do, and the configuration it proposes.
     let changes = changes_between(&before, &redacted_config_of(&parsed));
     let proposal = proposal_of(&merged);
+    let services = services_of(&changes);
+    // What answered when the plan was made. It is a snapshot, and it is
+    // kept beside the change: a proposal that points at a database that
+    // is not there is still a proposal, and this is where the reader
+    // finds out.
+    let checks = checks_of(api, app, &parsed, &services);
     let draft = ConfigPlanDraft {
         author: author_of(principal),
         summary: summary_of(&changes),
-        services: services_of(&changes),
+        services,
         changes: Value::Array(changes),
         base_checksum: crate::config::checksum_of(&before),
         target_checksum: crate::config::checksum_of(&proposal),
         config: proposal,
         secrets: parsed.secret_paths(),
+        checks,
     };
     let plan = api
         .service()
@@ -630,6 +750,10 @@ fn plan_summary_value(plan: &ConfigPlan, stale: bool) -> Value {
     o.set(
         "secrets",
         Value::Array(plan.secrets.iter().map(Value::str).collect()),
+    );
+    o.set(
+        "checks",
+        Value::Array(plan.checks.iter().map(ConfigCheck::to_value).collect()),
     );
     o.set(
         "revision",

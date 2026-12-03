@@ -198,6 +198,15 @@ impl Api {
         &self.service
     }
 
+    /// The way this build opens a database, when it has one.
+    ///
+    /// The API does not know how to open a database: the host supplies
+    /// the way in. A build without one cannot say whether a database
+    /// answers, and says so rather than guessing.
+    pub(crate) fn db_tester(&self) -> Option<&DbTester> {
+        self.db_tester.as_ref()
+    }
+
     /// Answer one request.
     ///
     /// The order matters: the rate limit is checked first, because a

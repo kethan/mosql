@@ -20,8 +20,8 @@ use uflite::error::{Error, Result};
 
 use crate::config::AppDoc;
 use crate::platform::{
-    AppRecord, BoxFuture, ConfigPlan, ConfigRevision, PasswordCost, PasswordHash, Platform,
-    PlatformStore, User,
+    AppRecord, BoxFuture, ConfigCheck, ConfigPlan, ConfigRevision, PasswordCost, PasswordHash,
+    Platform, PlatformStore, User,
 };
 use crate::sqlite::Connection;
 
@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS plans (
     target_checksum TEXT NOT NULL,
     config        TEXT NOT NULL,
     secrets       TEXT NOT NULL,
+    checks        TEXT NOT NULL DEFAULT '[]',
     revision      TEXT
 );
 
@@ -185,6 +186,11 @@ impl SqliteStore {
         // and the column is added here — empty, because a history that
         // does not say where a secret was is still a history.
         add_column(&conn, "revisions", "secrets", "TEXT NOT NULL DEFAULT '[]'")?;
+        // The plans table grew a column too: what was checked when the
+        // plan was made. A database made before it has the table without
+        // them, and the column is added here — empty, because a plan
+        // that was not checked says nothing about what answered.
+        add_column(&conn, "plans", "checks", "TEXT NOT NULL DEFAULT '[]'")?;
         Ok(conn)
     }
 
@@ -496,7 +502,7 @@ impl SqliteStore {
     fn load_plans(conn: &Connection, platform: &mut Platform) -> Result<()> {
         for row in conn.query(
             "SELECT id, app, created_at, author, status, summary, services, changes,
-             base_checksum, target_checksum, config, secrets, revision
+             base_checksum, target_checksum, config, secrets, checks, revision
              FROM plans ORDER BY created_at, id",
             &[],
         )? {
@@ -544,6 +550,10 @@ impl SqliteStore {
                 .to_string();
             let config = json_value(&row, "config", &id)?;
             let secrets = json_list(&row, "secrets", &id)?;
+            let checks: Vec<ConfigCheck> = json_value(&row, "checks", &id)?
+                .as_array()
+                .map(|list| list.iter().filter_map(ConfigCheck::from_value).collect())
+                .unwrap_or_default();
             let revision = row
                 .get("revision")
                 .and_then(Value::as_str)
@@ -561,6 +571,7 @@ impl SqliteStore {
                 target_checksum,
                 config,
                 secrets,
+                checks,
                 revision,
             });
         }
@@ -663,8 +674,8 @@ impl SqliteStore {
                 conn.execute(
                     "INSERT INTO plans
                      (id, app, created_at, author, status, summary, services, changes,
-                      base_checksum, target_checksum, config, secrets, revision)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      base_checksum, target_checksum, config, secrets, checks, revision)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     &[
                         Value::str(plan.id.clone()),
                         Value::str(plan.app.clone()),
@@ -681,6 +692,9 @@ impl SqliteStore {
                         Value::str(mosql::to_json(&plan.config)),
                         Value::str(mosql::to_json(&Value::Array(
                             plan.secrets.iter().map(Value::str).collect(),
+                        ))),
+                        Value::str(mosql::to_json(&Value::Array(
+                            plan.checks.iter().map(ConfigCheck::to_value).collect(),
                         ))),
                         match &plan.revision {
                             Some(revision) => Value::str(revision.clone()),

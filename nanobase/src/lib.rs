@@ -91,9 +91,9 @@ pub use httpclient::{PlainHttpClient, SyncHttpClient};
 pub use platform::FileStore;
 pub use platform::{
     check_email, check_password, create_owner, iso8601, issue_token, normalize_email, now_secs,
-    set_clock, verify_login, AppRecord, BoxFuture, ConfigPlan, ConfigPlanDraft, MemoryStore,
-    PasswordCost, PasswordHash, Platform, PlatformStore, User, ARGON2_COST, MIN_PASSWORD_LEN,
-    PBKDF2_ITERATIONS, ROLE_OWNER, SESSION_TTL_SECS,
+    set_clock, verify_login, AppRecord, BoxFuture, ConfigCheck, ConfigPlan, ConfigPlanDraft,
+    MemoryStore, PasswordCost, PasswordHash, Platform, PlatformStore, User, ARGON2_COST,
+    MIN_PASSWORD_LEN, PBKDF2_ITERATIONS, ROLE_OWNER, SESSION_TTL_SECS,
 };
 #[cfg(any(feature = "native", feature = "serverless"))]
 pub use service::{CustomMethod, Event, EventContext, Hook, Hooks, Listener, Phase, Service};

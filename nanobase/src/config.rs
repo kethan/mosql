@@ -1341,6 +1341,37 @@ fn has_credentials(url: Option<&str>) -> bool {
     authority.contains('@')
 }
 
+/// Take the credentials out of every URL in a message.
+///
+/// A driver says what it was given, and what it was given may be a
+/// password. The message is kept — it is the only thing anybody can
+/// act on — and the password is not: the user name and the password
+/// go, and the host stays.
+pub(crate) fn scrub_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("://") {
+        let (before, after) = rest.split_at(index);
+        out.push_str(before);
+        out.push_str("://");
+        // The authority runs to the first thing that cannot be in one:
+        // the path, the query, the end of the word, or the end of the
+        // message.
+        let authority = &after[3..];
+        let end = authority
+            .find(['/', '?', ' ', '\t', '\n', '\'', '"', ')', ',', ';'])
+            .unwrap_or(authority.len());
+        let (hostport, tail) = authority.split_at(end);
+        match hostport.rsplit_once('@') {
+            Some((_, host)) => out.push_str(host),
+            None => out.push_str(hostport),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A URL with its user name and password taken out.
 ///
 /// The host, the port, the path and the query stay: the URL still says
@@ -3334,4 +3365,42 @@ fn fill_database(db: &mut DatabaseConfig, secrets: &Secrets, url: &str, token: &
         filled |= db.token.as_deref().is_some_and(|t| !t.is_empty());
     }
     filled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_loses_the_credentials_it_carries() {
+        let message = "could not connect to postgres://ada:hunter2@unreachable.example.com/db";
+        let scrubbed = scrub_credentials(message);
+        assert!(
+            !scrubbed.contains("hunter2"),
+            "the password is not in it: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("unreachable.example.com"),
+            "the host is: {scrubbed}"
+        );
+        assert_eq!(
+            scrubbed,
+            "could not connect to postgres://unreachable.example.com/db"
+        );
+    }
+
+    #[test]
+    fn a_message_without_a_url_is_itself() {
+        let message = "the database refused the connection";
+        assert_eq!(scrub_credentials(message), message);
+    }
+
+    #[test]
+    fn every_url_in_a_message_is_scrubbed() {
+        let scrubbed = scrub_credentials("postgres://u:p@h1/x and mysql://c:d@h2/y");
+        assert!(!scrubbed.contains("u:p"), "{scrubbed}");
+        assert!(!scrubbed.contains("c:d"), "{scrubbed}");
+        assert!(scrubbed.contains("h1/x"), "{scrubbed}");
+        assert!(scrubbed.contains("h2/y"), "{scrubbed}");
+    }
 }

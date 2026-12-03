@@ -456,6 +456,57 @@ impl ConfigRevision {
     }
 }
 
+/// What a connectivity check found.
+///
+/// A check is a fact about a service at a moment: the database
+/// answered, or it did not, or the platform could not ask. The syntax
+/// of a configuration and the reachability of its services are two
+/// different questions, and the two are kept apart: a document that
+/// does not pass is refused, and a service that did not answer is
+/// reported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigCheck {
+    /// The service that was checked: `database`.
+    pub service: String,
+    /// Whether it answered. `None` when the platform could not ask:
+    /// a build without a way to open a database cannot say whether one
+    /// is there, and does not pretend to.
+    pub ok: Option<bool>,
+    /// What it said, in a line.
+    pub detail: String,
+}
+
+impl ConfigCheck {
+    /// The check as the platform writes it down.
+    pub fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("service", Value::str(self.service.clone()));
+        o.set(
+            "ok",
+            match self.ok {
+                Some(ok) => Value::Bool(ok),
+                None => Value::Null,
+            },
+        );
+        o.set("detail", Value::str(self.detail.clone()));
+        Value::Object(o)
+    }
+
+    /// A check that was written down and read back.
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        Some(ConfigCheck {
+            service: o.get("service")?.as_str()?.to_string(),
+            ok: o.get("ok").and_then(|value| value.as_bool()),
+            detail: o
+                .get("detail")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+}
+
 /// One change plan, as the platform remembers it.
 ///
 /// A plan says what an apply would change, and it is kept so that the
@@ -494,6 +545,8 @@ pub struct ConfigPlan {
     pub config: Value,
     /// The paths that hold a secret in it.
     pub secrets: Vec<String>,
+    /// What was checked when it was made, and what answered.
+    pub checks: Vec<ConfigCheck>,
     /// The revision the apply made, once it has been applied.
     pub revision: Option<String>,
 }
@@ -517,6 +570,8 @@ pub struct ConfigPlanDraft {
     pub config: Value,
     /// The paths that hold a secret in it.
     pub secrets: Vec<String>,
+    /// What was checked when it was made, and what answered.
+    pub checks: Vec<ConfigCheck>,
 }
 
 impl ConfigPlan {
@@ -540,6 +595,10 @@ impl ConfigPlan {
         o.set(
             "secrets",
             Value::Array(self.secrets.iter().map(Value::str).collect()),
+        );
+        o.set(
+            "checks",
+            Value::Array(self.checks.iter().map(ConfigCheck::to_value).collect()),
         );
         o.set(
             "revision",
@@ -582,6 +641,11 @@ impl ConfigPlan {
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect()
                 })
+                .unwrap_or_default(),
+            checks: o
+                .get("checks")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(ConfigCheck::from_value).collect())
                 .unwrap_or_default(),
             revision: o
                 .get("revision")
@@ -1452,6 +1516,7 @@ impl Platform {
             target_checksum: draft.target_checksum,
             config: draft.config,
             secrets: draft.secrets,
+            checks: draft.checks,
             revision: None,
         };
         self.plans.push(plan.clone());

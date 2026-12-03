@@ -226,6 +226,25 @@ design:
   nobody looked at. The plan, the revision and the application are
   written down together, so the three never disagree about what
   happened.
+- The plan holds **what answered when it was made**. The connectivity
+  check is a step of its own, and it is reported apart from the
+  syntax: a document that does not pass is refused with the reason, and
+  a service that did not answer is reported, because a configuration
+  can be perfectly valid and still point at a database that is not
+  there. The check is written into the plan rather than enforced by
+  it — a proposal that points at a database that is down is exactly
+  the proposal somebody needs to argue about — and it is a snapshot:
+  the plan's own guard is still its checksum.
+
+**The check answers "will this work?", and it writes nothing down.**
+`POST /api/v1/management/config/check` is the ephemeral answer to the
+question the kept plan answers once and writes down. The two verdicts
+are kept apart on purpose, and a check is three things rather than
+two: the service answered, the service was asked and did not answer,
+or the platform could not ask at all — a build without a way to open a
+database says so rather than saying the database is fine. The driver's
+own message is kept, because it is the only thing anybody can act on,
+and the credentials are taken out of it before it is.
 
 ### 2.6 The tests that hold it to this
 
@@ -239,7 +258,7 @@ design:
 | `nanobase/tests/provider_config.rs` | The typed provider validation: the provider that decides what its block may say, and the refusal of a field that belongs to a provider that was not chosen. |
 | `nanobase/tests/secrets.rs` | The secret references: the resolution from an approved source, the refusal of a pointer with nothing behind it, the redaction that keeps the pointer, and the wiring of the source into the API. |
 | `nanobase/tests/config_cache.rs` | The cache: the miss that reads the platform again, the stale entry that is not served, the isolation between two applications, the apply that replaces it, the failed write that leaves it alone, and the key that carries the revision. |
-| `nanobase/tests/plans.rs` | The kept plan: the plan that changes nothing, the list of them, the isolation between two applications, the apply that records the plan and the revision together, the plan that has gone stale and is not applied, the refusal of a proposal that would change a secret, the plan that holds no secret even when the application already has one, and the reference a plan keeps. |
+| `nanobase/tests/plans.rs` | The kept plan: the plan that changes nothing, the list of them, the isolation between two applications, the apply that records the plan and the revision together, the plan that has gone stale and is not applied, the refusal of a proposal that would change a secret, the plan that holds no secret even when the application already has one, the reference a plan keeps, the check that says whether the database answers, the check that keeps the password out of the driver's own message, and the plan that records what answered. |
 | `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because there is no `jsonschema` crate to reach for. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
 
 The generated suite is the interesting one. It does not enumerate the

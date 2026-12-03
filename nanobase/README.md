@@ -510,6 +510,7 @@ The management surface holds one application, the one the header names:
 | `GET /api/v1/management/config-plans/{id}` | one kept plan |
 | `POST /api/v1/management/config-plans/{id}/apply` | apply a kept plan, and record it |
 | `POST /api/v1/management/config/validate` | check a configuration without applying it |
+| `POST /api/v1/management/config/check` | whether it is valid, and whether the services it touches answer |
 | `POST /api/v1/management/database/test` | test the database it names |
 | `GET /api/v1/management/collections` | the collections it has |
 | `GET /api/v1/management/collections/{name}` | one collection's schema |

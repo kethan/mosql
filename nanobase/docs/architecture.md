@@ -1208,6 +1208,17 @@ plan is refused rather than applied to a configuration nobody looked
 at. The plan, the revision and the application are persisted together,
 so the three never disagree about what happened.
 
+**The connectivity check is a step of its own.** Where a provider can
+only be checked by a live request, syntax validation and connectivity
+testing are reported separately: a document that does not pass is
+refused with the reason, and a service that did not answer is
+*reported* — a configuration can be perfectly valid and still point at
+a database that is not there. The check is made once and written into
+the plan beside the change, so the plan says what answered when it was
+made; the plan's own guard is still its checksum. The check covers the
+database today, and the storage, the mail and the rest follow their
+adapters.
+
 ### 8.4 Revisions
 
 A revision records the application id, the revision id, the
@@ -1530,11 +1541,15 @@ references and the revision-keyed cache are here:
 | the atomic apply | `nanobase/src/service.rs` — the application and the revision are written together, and a store that refuses the write leaves the application as it was |
 | the plan, the apply, the rollback and the history | `nanobase/src/api/v1/management.rs` |
 | the change plan as an artefact | `nanobase/src/platform.rs`, `nanobase/src/store.rs`, `nanobase/src/service.rs`, `nanobase/src/api/v1/management.rs` — the plan is written down, it holds no secret, it holds the checksum of the configuration it was made against, and a stale plan is refused |
+| the connectivity check as a step of its own | `nanobase/src/api/v1/management.rs`, `nanobase/src/platform.rs` — `POST /api/v1/management/config/check` answers "is it valid" and "do the services answer" apart, and the kept plan holds what answered when it was made |
 | the typed provider validation | `nanobase/src/config.rs` — an unknown provider is refused, a field of a provider that was not chosen is refused, and the storage, database and mail blocks are checked against the provider they name |
 | the secret references | `nanobase/src/config.rs`, `nanobase/src/api.rs` — a document may point at a secret with `${SECRET_NAME}`; the pointer is resolved from an approved source, a pointer with no value behind it is refused before the apply, and the redaction keeps the pointer |
 | the revision-keyed cache | `nanobase/src/cache.rs`, `nanobase/src/service.rs` — one entry per application and revision; a miss reads the platform, and an apply replaces what was kept |
 
-What is **not** in it yet: the connectivity check as a step of its own.
+What is **not** in it yet: nothing the phase names. The connectivity
+check is a step of its own, and the database is the service it can
+reach today; the storage, the mail and the rest are checked when their
+adapters land.
 
 ### Phase 3 — Application-user authentication
 

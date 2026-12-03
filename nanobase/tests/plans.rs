@@ -9,21 +9,42 @@
 mod common;
 
 #[cfg(feature = "native")]
+use std::sync::Arc;
+
+#[cfg(feature = "native")]
 use common::platform::{body_of, obj, request, service, token};
 #[cfg(feature = "native")]
 use mosql::Value;
 #[cfg(feature = "native")]
 use nanobase::config::Secrets;
 #[cfg(feature = "native")]
-use nanobase::{Api, AppDoc};
+use nanobase::{Api, AppDoc, DatabaseConfig};
 
-/// The API, with a source of secrets for the plans that point at one.
+/// The API, with a source of secrets for the plans that point at one,
+/// and a way to try a database.
 #[cfg(feature = "native")]
 fn api() -> Api {
-    Api::new(service()).with_secrets(Secrets::from_pairs([(
-        "SECRET_DATA_DB_URL",
-        "postgres://user:pw@host/db",
-    )]))
+    Api::new(service())
+        .with_secrets(Secrets::from_pairs([(
+            "SECRET_DATA_DB_URL",
+            "postgres://user:pw@host/db",
+        )]))
+        .with_db_tester(Arc::new(tester))
+}
+
+/// The tester: a database that answers, and one that does not.
+///
+/// The URL says which. A URL with "unreachable" in it is a database
+/// that is not there, and the tester says so — with the URL it was
+/// given, because that is what a driver does, and the platform is the
+/// one that has to take the password out of the answer.
+#[cfg(feature = "native")]
+fn tester(_app: &str, config: &DatabaseConfig) -> Result<Vec<String>, String> {
+    let url = config.url.clone().unwrap_or_default();
+    if url.contains("unreachable") {
+        return Err(format!("could not connect to {url}"));
+    }
+    Ok(vec!["todos".to_string()])
 }
 
 /// An app, and the owner's token.
@@ -531,6 +552,163 @@ fn a_plan_holds_no_secret_the_application_already_has() {
     let raw = String::from_utf8(response.body.clone()).unwrap();
     assert!(!raw.contains("hunter2"), "the password is not in the plan");
     assert!(!raw.contains("s3cret"), "the token is not in the plan");
+}
+
+/// The check answers two questions, and it answers them apart.
+#[cfg(feature = "native")]
+#[test]
+fn a_check_says_whether_the_database_answers() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // A database that answers.
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token)
+            .with_json(database_config("postgres", "postgres://db.example.com/todos")),
+    );
+    assert_eq!(response.status, 200, "the check was made: {response:?}");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "the configuration is valid: {body:?}"
+    );
+    let checks = body
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(checks.len(), 1, "the database was checked: {body:?}");
+    assert_eq!(
+        checks[0].get("service").and_then(|v| v.as_str()),
+        Some("database")
+    );
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "and it answered: {body:?}"
+    );
+
+    // A database that does not answer. The configuration is still
+    // valid — the two questions are apart — and the answer says which
+    // one failed.
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token).with_json(
+            database_config("postgres", "postgres://ada:hunter2@unreachable.example.com/db"),
+        ),
+    );
+    assert_eq!(response.status, 200, "the check was made: {response:?}");
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "the configuration is still valid: {body:?}"
+    );
+    let checks = body
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(false),
+        "the database did not answer: {body:?}"
+    );
+    let detail = checks[0]
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(!detail.contains("hunter2"), "the password is not in it: {detail}");
+    assert!(
+        detail.contains("unreachable.example.com"),
+        "the host is: {detail}"
+    );
+}
+
+/// A configuration that does not pass is refused, and nothing was
+/// checked: there was nothing to connect to.
+#[cfg(feature = "native")]
+#[test]
+fn a_check_of_a_configuration_that_does_not_pass_is_a_refusal() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let response = api.handle(
+        request("POST", "/api/v1/management/config/check", &app, &token)
+            .with_json(obj(&[("storage", obj(&[("type", Value::str("ftp"))]))])),
+    );
+    assert_eq!(response.status, 422, "the configuration is not valid");
+    let body = body_of(&response);
+    assert_eq!(body.get("valid").and_then(|v| v.as_bool()), Some(false));
+    assert!(
+        body.get("errors")
+            .and_then(|e| e.get("config.storage.type"))
+            .is_some(),
+        "the refusal names the field: {body:?}"
+    );
+    assert_eq!(
+        body.get("checks").and_then(|v| v.as_array()).map(|l| l.len()),
+        Some(0),
+        "and nothing was checked: {body:?}"
+    );
+}
+
+/// A plan records what answered when it was made.
+#[cfg(feature = "native")]
+#[test]
+fn a_plan_records_what_answered() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let plan = make_plan(
+        &api,
+        &app,
+        &token,
+        database_config("postgres", "postgres://db.example.com/todos"),
+    );
+    let checks = plan
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(checks.len(), 1, "the database was checked: {plan:?}");
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "and it answered: {plan:?}"
+    );
+}
+
+/// A plan whose database does not answer is still a plan: the check is
+/// reported, not enforced. A proposal that points at a database that is
+/// not there is exactly the proposal somebody needs to argue about.
+#[cfg(feature = "native")]
+#[test]
+fn a_plan_whose_database_does_not_answer_is_still_a_plan() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let plan = make_plan(
+        &api,
+        &app,
+        &token,
+        database_config("postgres", "postgres://unreachable.example.com/db"),
+    );
+    assert_eq!(
+        plan.get("status").and_then(|v| v.as_str()),
+        Some("pending"),
+        "the plan was kept: {plan:?}"
+    );
+    let checks = plan
+        .get("checks")
+        .and_then(|v| v.as_array())
+        .expect("the checks");
+    assert_eq!(
+        checks[0].get("ok").and_then(|v| v.as_bool()),
+        Some(false),
+        "and the check says so: {plan:?}"
+    );
 }
 
 #[cfg(feature = "native")]

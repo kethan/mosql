@@ -17,7 +17,7 @@ use mosql::{Object, Value};
 use nanobase::db::memory::MemoryDb;
 use nanobase::platform::{create_owner_with, now_secs, Platform, PlatformStore};
 use nanobase::store_serverless::COLLECTION;
-use nanobase::{ConfigPlanDraft, ServerlessStore};
+use nanobase::{ConfigCheck, ConfigPlanDraft, ServerlessStore};
 use uflite::db::block_on;
 
 const NOW: i64 = 1_700_000_000;
@@ -107,6 +107,11 @@ fn the_change_plans_survive_a_round_trip() {
             target_checksum: "target".to_string(),
             config: Value::Object(config),
             secrets: vec!["config.database.url".to_string()],
+            checks: vec![ConfigCheck {
+                service: "database".to_string(),
+                ok: Some(true),
+                detail: "3 collections".to_string(),
+            }],
         },
         NOW,
     );
@@ -122,6 +127,9 @@ fn the_change_plans_survive_a_round_trip() {
         vec!["config.database.url".to_string()],
         "and the paths of the secrets are kept"
     );
+    assert_eq!(loaded.plans[0].checks.len(), 1, "and what was checked");
+    assert_eq!(loaded.plans[0].checks[0].service, "database");
+    assert_eq!(loaded.plans[0].checks[0].ok, Some(true));
 }
 
 #[test]

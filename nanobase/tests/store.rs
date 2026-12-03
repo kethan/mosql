@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use nanobase::platform::{
-    create_owner_with, now_secs, ConfigPlan, ConfigPlanDraft, ConfigRevision, FileStore, Platform,
-    PlatformStore, RevisionDraft,
+    create_owner_with, now_secs, ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision,
+    FileStore, Platform, PlatformStore, RevisionDraft,
 };
 use nanobase::AppDoc;
 use nanobase::SqliteStore;
@@ -181,6 +181,11 @@ fn the_change_plans_survive_a_restart() {
             target_checksum: "target".to_string(),
             config: mosql::parse_json(r#"{"database":{"type":"postgres"}}"#).unwrap(),
             secrets: vec!["config.database.token".to_string()],
+            checks: vec![ConfigCheck {
+                service: "database".to_string(),
+                ok: Some(true),
+                detail: "3 collections".to_string(),
+            }],
         },
         NOW,
     );
@@ -196,6 +201,10 @@ fn the_change_plans_survive_a_restart() {
     assert_eq!(plan.base_checksum, "base");
     assert_eq!(plan.target_checksum, "target");
     assert_eq!(plan.secrets, vec!["config.database.token"]);
+    assert_eq!(plan.checks.len(), 1, "what was checked is still there");
+    assert_eq!(plan.checks[0].service, "database");
+    assert_eq!(plan.checks[0].ok, Some(true));
+    assert_eq!(plan.checks[0].detail, "3 collections");
     assert_eq!(plan.revision, None, "it has not been applied");
     assert_eq!(
         plan.config.get("database").and_then(|d| d.get("type")),

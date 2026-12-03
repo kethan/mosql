@@ -1082,7 +1082,39 @@ and writes nothing down. It says whether the configuration is valid, and
 if it is not, why. If it is, it says the paths that would change, the
 values as the world sees them, and the services the change would touch.
 
-### 11.2 The apply
+### 11.2 The check
+
+`POST /api/v1/management/config/check` asks two questions about a
+proposed configuration, and it answers them apart on purpose:
+
+| question | the answer |
+|---|---|
+| is the configuration valid? | `valid`, and `issues` when it is not |
+| do the services it touches answer? | `checks` — one entry per service |
+
+**A configuration can be valid and still not work.** A document that
+points at a database that is not there passes every check the platform
+can make on the document itself, and the answer says so: the check is
+`{"service":"database","ok":false,"detail":"could not connect to
+postgres://db.example.com/todos"}`. Nothing is refused for that — the
+caller asked whether it would work, and the answer is no.
+
+A check is three things, and the three are kept apart:
+
+| `ok` | what it means |
+|---|---|
+| `true` | the service answered |
+| `false` | the service was asked and did not answer; `detail` says why |
+| `null` | the platform could not ask — this build cannot open a database |
+
+**A check holds no secret.** The driver says what it was given, and
+what it was given may be a password, so the credentials are taken out
+of the message before it is kept.
+
+Nothing is written down: the check is the answer to "will this work?",
+asked before anybody commits to it.
+
+### 11.3 The apply
 
 `POST /api/v1/management/config/apply` — and `PUT /config`, which is the
 same apply — makes the change and records it. The application and the
@@ -1090,7 +1122,7 @@ revision are written together: a store that cannot take them leaves the
 application exactly as it was, and the answer says the apply failed. A
 half-applied configuration is not a state this platform is in.
 
-### 11.3 The rollback
+### 11.4 The rollback
 
 `POST /api/v1/management/config/rollback` applies an earlier revision
 again. It is a revision of its own, so the history is never erased.
@@ -1102,7 +1134,7 @@ held and the application no longer has cannot be restored, because the
 value was never written down. The answer says so, in `missingSecrets`:
 the paths the caller has to give again.
 
-### 11.4 The history
+### 11.5 The history
 
 `GET /api/v1/management/config-versions` lists the revisions of the
 selected application, newest first. `GET
@@ -1142,6 +1174,7 @@ A plan holds:
 | `targetChecksum` | a digest of the configuration it proposes |
 | `config` | the configuration it proposes, as the world sees it |
 | `secrets` | the paths that hold a secret in it |
+| `checks` | what was checked when it was made, and what answered |
 | `revision` | the revision the apply made, once it has been applied |
 
 **A plan holds no secret.** The configuration it holds is redacted the
@@ -1156,6 +1189,16 @@ change: it stays where it is, and the plan does not carry it. Give
 the secret by reference (`${SECRET_NAME}`) instead: the plan keeps the
 reference — a name, not a secret — and the reference is resolved when
 the plan is applied.
+
+**A plan says what answered when it was made.** The `checks` are the
+connectivity check of the change, kept beside it: the same check
+`POST /config/check` makes, made once and written down. A proposal
+that points at a database that is not there is still a proposal — a
+plan is not refused for a service that did not answer — and this is
+where the reader finds out that it did not. The check is a snapshot:
+it says what answered when the plan was made, and the plan's own guard
+is still its checksum, because a configuration that has moved on is a
+plan about something that is no longer there.
 
 **`changes` says what would happen; `config` says what is proposed.**
 The changes are the paths that would change and the values as the
