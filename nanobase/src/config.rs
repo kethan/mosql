@@ -3335,4 +3335,3 @@ fn fill_database(db: &mut DatabaseConfig, secrets: &Secrets, url: &str, token: &
     }
     filled
 }
-
