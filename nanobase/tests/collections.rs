@@ -125,7 +125,10 @@ fn a_collection_is_made_and_declared() {
         request("POST", "/api/v1/management/collections", &token)
             .with_json(collection_body("notes")),
     );
-    assert_eq!(response.status, 200, "the collection was made: {response:?}");
+    assert_eq!(
+        response.status, 200,
+        "the collection was made: {response:?}"
+    );
     assert_eq!(collections(&api, &token), vec!["notes".to_string()]);
 
     // And the document says so.
@@ -244,12 +247,19 @@ fn the_columns_of_a_collection_are_replaced() {
     );
     assert_eq!(response.status, 200, "the columns changed: {response:?}");
 
-    let response = api.handle(request("GET", "/api/v1/management/collections/notes", &token));
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/management/collections/notes",
+        &token,
+    ));
     assert_eq!(response.status, 200);
     let body = body_of(&response);
     let columns = body.get("columns").expect("the columns");
     assert!(columns.get("title").is_some(), "the old column is there");
-    assert!(columns.get("done").is_some(), "and the new one: {columns:?}");
+    assert!(
+        columns.get("done").is_some(),
+        "and the new one: {columns:?}"
+    );
 }
 
 #[test]
@@ -269,12 +279,22 @@ fn some_of_the_columns_of_a_collection_are_changed() {
     );
     assert_eq!(response.status, 200, "the column was added: {response:?}");
 
-    let response = api.handle(request("GET", "/api/v1/management/collections/notes", &token));
+    let response = api.handle(request(
+        "GET",
+        "/api/v1/management/collections/notes",
+        &token,
+    ));
     assert_eq!(response.status, 200);
     let body = body_of(&response);
     let columns = body.get("columns").expect("the columns");
-    assert!(columns.get("title").is_some(), "the old column is still there");
-    assert!(columns.get("done").is_some(), "and the new one: {columns:?}");
+    assert!(
+        columns.get("title").is_some(),
+        "the old column is still there"
+    );
+    assert!(
+        columns.get("done").is_some(),
+        "and the new one: {columns:?}"
+    );
 }
 
 #[test]
@@ -294,7 +314,10 @@ fn a_collection_is_removed_with_its_rows() {
         request("DELETE", "/api/v1/management/collections/notes", &token)
             .with_json(obj(&[("confirm", Value::str("something else"))])),
     );
-    assert_eq!(response.status, 400, "the confirmation is refused: {response:?}");
+    assert_eq!(
+        response.status, 400,
+        "the confirmation is refused: {response:?}"
+    );
     assert_eq!(collections(&api, &token), vec!["notes".to_string()]);
 
     let response = api.handle(
@@ -328,9 +351,9 @@ fn the_change_is_recorded_as_a_revision() {
         .and_then(|v| v.as_array())
         .expect("the revisions");
     assert!(
-        revisions
-            .iter()
-            .any(|r| r.get("summary").and_then(|v| v.as_str()) == Some("added the collection notes")),
+        revisions.iter().any(
+            |r| r.get("summary").and_then(|v| v.as_str()) == Some("added the collection notes")
+        ),
         "the revision says what changed: {body:?}"
     );
 }
