@@ -566,7 +566,9 @@ impl Default for LocalStorage {
     fn default() -> Self {
         LocalStorage {
             base_path: "./data/files".to_string(),
-            public_url: "http://localhost:3000/files".to_string(),
+            // No public URL is named, so the platform serves the files
+            // itself. A URL here says that something else does.
+            public_url: String::new(),
         }
     }
 }
@@ -1351,8 +1353,9 @@ impl AppDoc {
                             "must not be empty",
                         ));
                     }
-                    if !(l.public_url.starts_with("http://")
-                        || l.public_url.starts_with("https://"))
+                    let public_url = l.public_url.trim();
+                    if !public_url.is_empty()
+                        && !(public_url.starts_with("http://") || public_url.starts_with("https://"))
                     {
                         issues.push(Issue::new(
                             "config.storage.local.publicUrl",
@@ -1637,7 +1640,9 @@ fn storage_to_value(s: &StorageConfig) -> Value {
     if let Some(l) = &s.local {
         let mut lo = Object::new();
         lo.set("basePath", Value::str(l.base_path.clone()));
-        lo.set("publicUrl", Value::str(l.public_url.clone()));
+        if !l.public_url.trim().is_empty() {
+            lo.set("publicUrl", Value::str(l.public_url.clone()));
+        }
         o.set("local", Value::Object(lo));
     }
     if let Some(x) = &s.s3 {
@@ -2115,7 +2120,7 @@ fn read_local(v: &Value, issues: &mut Vec<Issue>) -> LocalStorage {
     let Some(o) = v.as_object() else {
         issues.push(Issue::new(
             "config.storage.local",
-            "must be an object with basePath and publicUrl",
+            "must be an object with basePath and, at most, a publicUrl",
         ));
         return l;
     };

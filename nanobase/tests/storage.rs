@@ -15,7 +15,7 @@ use nanobase::platform::{create_owner_with, now_secs, Platform, PlatformStore};
 use nanobase::storage::{AppStorage, Created, Presigned, StorageResolver};
 use nanobase::{Api, AppDoc, MemoryStore, Request, Response, Service};
 use uflite::error::{Error, Result};
-use uflite::storage::{ObjectInfo, StoragePage, StorageQuery};
+use uflite::storage::{FileBody, ObjectInfo, StoragePage, StorageQuery};
 use uflite::Params;
 
 /// The header that names the app.
@@ -113,6 +113,24 @@ impl AppStorage for Stub {
             )),
             method: "PUT",
             headers: Value::Object(headers),
+            expires_in: Some(900),
+        })
+    }
+
+    fn read(&self, key: &str) -> Result<Option<FileBody>> {
+        *self.asked.lock().expect("not poisoned") = Some(key.to_string());
+        Ok(Some(FileBody {
+            meta: info(key, 9),
+            body: b"the bytes".to_vec(),
+        }))
+    }
+
+    fn download_grant(&self, key: &str, _params: &Params) -> Result<Presigned> {
+        Ok(Presigned {
+            key: key.to_string(),
+            url: Some(format!("https://s3.example.com/photos/{key}?X-Amz-Signature=abc")),
+            method: "GET",
+            headers: Value::object(),
             expires_in: Some(900),
         })
     }
@@ -452,6 +470,49 @@ fn a_file_without_a_key_is_refused() {
 }
 
 #[test]
+fn the_bytes_of_a_file_are_served() {
+    let stub = Arc::new(Stub::new(vec![info("holiday/beach.jpg", 9)]));
+    let (api, token, app) = platform(&stub);
+
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.jpg?raw=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"the bytes".to_vec());
+    assert_eq!(
+        response
+            .headers
+            .iter()
+            .find(|(name, _)| name == "content-type")
+            .map(|(_, value)| value.as_str()),
+        Some("image/jpeg")
+    );
+}
+
+#[test]
+fn the_grant_says_where_the_bytes_are() {
+    let stub = Arc::new(Stub::new(vec![info("holiday/beach.jpg", 9)]));
+    let (api, token, app) = platform(&stub);
+
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.jpg?download=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    assert_eq!(body.get("method").and_then(|v| v.as_str()), Some("GET"));
+    assert_eq!(
+        body.get("url").and_then(|v| v.as_str()),
+        Some("https://s3.example.com/photos/holiday/beach.jpg?X-Amz-Signature=abc")
+    );
+}
+
+#[test]
 fn a_file_is_removed() {
     let stub = Arc::new(Stub::new(vec![]));
     let (api, token, app) = platform(&stub);
@@ -593,7 +654,9 @@ fn the_disk_takes_the_bytes_and_gives_them_back() {
         kind: nanobase::config::StorageKind::Local,
         local: Some(nanobase::config::LocalStorage {
             base_path: dir.to_string_lossy().into_owned(),
-            public_url: "http://localhost:8090/files".to_string(),
+            // No public URL is named, so the platform serves the files
+            // itself.
+            public_url: String::new(),
         }),
         ..Default::default()
     };
@@ -622,6 +685,31 @@ fn the_disk_takes_the_bytes_and_gives_them_back() {
         std::fs::read(dir.join("holiday/beach.txt")).unwrap(),
         b"the bytes".to_vec(),
         "the file is on the disk"
+    );
+
+    // And the bytes come back.
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.txt?raw=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"the bytes".to_vec());
+
+    // And the grant says where they are: the platform's own route,
+    // because no public URL was named.
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.txt?download=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("url").and_then(|v| v.as_str()),
+        Some("http://localhost/api/v1/storage/holiday/beach.txt?raw=1")
     );
 
     // And the listing says it is there.
@@ -694,6 +782,77 @@ fn a_bucket_is_uploaded_to_by_the_client() {
     assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), "{url}");
     assert!(url.contains("X-Amz-Signature="), "{url}");
     assert_eq!(body.get("size").and_then(|v| v.as_f64()), None);
+}
+
+#[test]
+fn a_named_public_url_is_where_the_files_are() {
+    let dir = disk("public");
+    let config = nanobase::config::StorageConfig {
+        kind: nanobase::config::StorageKind::Local,
+        local: Some(nanobase::config::LocalStorage {
+            base_path: dir.to_string_lossy().into_owned(),
+            // The operator has them served from somewhere else.
+            public_url: "https://cdn.example.com/files".to_string(),
+        }),
+        ..Default::default()
+    };
+    let storage = nanobase::storage::storage_service(&config, nanobase::CurlHttpClient)
+        .expect("the service is made");
+    let (api, token, app) = platform_with(Arc::new(move |_record| Ok(storage.clone())));
+
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.txt?download=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    assert_eq!(
+        body.get("url").and_then(|v| v.as_str()),
+        Some("https://cdn.example.com/files/holiday/beach.txt")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bucket_sends_the_client_to_the_bucket() {
+    let config = nanobase::config::StorageConfig {
+        kind: nanobase::config::StorageKind::S3,
+        s3: Some(nanobase::config::S3Storage {
+            endpoint: Some("https://s3.example.com".to_string()),
+            bucket: Some("photos".to_string()),
+            region: Some("us-east-1".to_string()),
+            access_key: Some("AKIDEXAMPLE".to_string()),
+            secret_key: Some("secret".to_string()),
+            force_path_style: true,
+        }),
+        ..Default::default()
+    };
+    let transport = Arc::new(Transport::new(vec![]));
+    let storage = nanobase::storage::storage_service(&config, transport.clone())
+        .expect("the service is made");
+    let (api, token, app) = platform_with(Arc::new(move |_record| Ok(storage.clone())));
+
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/storage/holiday/beach.jpg?raw=1",
+        &app,
+        &token,
+    ));
+    assert_eq!(response.status, 302, "the client is sent to the bucket");
+    let location = response
+        .headers
+        .iter()
+        .find(|(name, _)| name == "location")
+        .map(|(_, value)| value.as_str())
+        .expect("a location");
+    assert!(
+        location.starts_with("https://s3.example.com/photos/holiday/beach.jpg?"),
+        "{location}"
+    );
+    assert!(location.contains("X-Amz-Signature="), "{location}");
 }
 
 #[test]

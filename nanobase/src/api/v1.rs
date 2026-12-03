@@ -344,8 +344,14 @@ fn create_file(api: &Api, req: &Request) -> Result<Response, ApiError> {
     Ok(json(201, &created.to_value()))
 }
 
-/// One file: its metadata, or — with `?download=1` — a grant to fetch
-/// its bytes.
+/// One file.
+///
+/// The metadata by default, the bytes with `?raw=1`, and the URL the
+/// bytes may be fetched from with `?download=1`.
+///
+/// The bytes are the platform's own for a file on the disk. A bucket
+/// is not: the platform answers with a redirect to the signed URL, and
+/// the client fetches the bytes from the bucket itself.
 fn show_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> {
     let app = app_of(api, req)?;
     let principal = api.authenticate(req)?;
@@ -354,12 +360,50 @@ fn show_file(api: &Api, req: &Request, key: &str) -> Result<Response, ApiError> 
     let storage = api.service.storage(&app).map_err(storage_error)?;
     if wants_download(req) {
         let grant = storage
-            .presign_download(key, &file_params_of(req))
+            .download_grant(key, &file_params_of(req))
             .map_err(storage_error)?;
         return Ok(json(200, &crate::storage::presigned_value(&grant)));
     }
+    if wants_raw(req) {
+        return Ok(raw_file(&storage, key, req)?);
+    }
     let info = storage.head(key).map_err(storage_error)?;
     Ok(json(200, &crate::storage::object_value(&info)))
+}
+
+/// The bytes of a file.
+///
+/// The disk has them and the platform serves them. A bucket does not:
+/// the answer is a redirect to the signed URL, so the client fetches
+/// the bytes from the bucket itself.
+fn raw_file(
+    storage: &Arc<dyn crate::storage::AppStorage>,
+    key: &str,
+    req: &Request,
+) -> Result<Response, ApiError> {
+    match storage.read(key).map_err(storage_error)? {
+        Some(file) => {
+            let content_type = file
+                .meta
+                .content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            Ok(Response {
+                status: 200,
+                headers: vec![("content-type".into(), content_type)],
+                body: file.body,
+            })
+        }
+        None => {
+            let grant = storage
+                .presign_download(key, &file_params_of(req))
+                .map_err(storage_error)?;
+            let url = grant.url.ok_or_else(|| {
+                ApiError::internal("the object store gave no url for the file")
+            })?;
+            Ok(Response::redirect(&url))
+        }
+    }
 }
 
 /// The file, removed.
@@ -420,10 +464,18 @@ fn origin_of(req: &Request) -> String {
     format!("{scheme}://{host}")
 }
 
-/// Does the caller ask for the bytes rather than the metadata?
+/// Does the caller ask for the URL the bytes may be fetched from?
 fn wants_download(req: &Request) -> bool {
     matches!(
         req.query_param("download"),
+        Some(value) if value.eq_ignore_ascii_case("true") || value == "1"
+    )
+}
+
+/// Does the caller ask for the bytes themselves?
+fn wants_raw(req: &Request) -> bool {
+    matches!(
+        req.query_param("raw"),
         Some(value) if value.eq_ignore_ascii_case("true") || value == "1"
     )
 }

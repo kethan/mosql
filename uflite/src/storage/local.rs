@@ -342,6 +342,14 @@ fn no_follow_flag() -> i32 {
 }
 
 impl LocalStorage {
+    /// Where the files are served from, when the operator named a
+    /// place for them.
+    ///
+    /// `None` when they are not: the host serves them itself.
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
     /// `createLocalStorageService(options)`, validated.
     pub fn new(options: LocalOptions) -> Result<LocalStorage> {
         if options.base_path.trim().is_empty() {

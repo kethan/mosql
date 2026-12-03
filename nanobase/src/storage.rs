@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use mosql::{Object, Value};
 use uflite::error::Result;
-use uflite::storage::{ObjectInfo, S3Client, Storage, StoragePage, StorageQuery};
+use uflite::storage::{FileBody, ObjectInfo, S3Client, Storage, StoragePage, StorageQuery};
 use uflite::Params;
 
 use crate::config::StorageConfig;
@@ -60,6 +60,19 @@ pub trait AppStorage: Send + Sync {
         params: &Params,
     ) -> Result<Presigned>;
 
+    /// The bytes of an object.
+    ///
+    /// `None` when the backend does not hand the bytes over: a bucket
+    /// is fetched from its signed URL, by the client.
+    fn read(&self, key: &str) -> Result<Option<FileBody>>;
+
+    /// A grant to fetch the bytes of an object.
+    ///
+    /// For a bucket this is the signed URL of the bucket. For the disk
+    /// it is the platform's own route — unless the operator named a
+    /// place for the files, and something else serves them there.
+    fn download_grant(&self, key: &str, params: &Params) -> Result<Presigned>;
+
     /// A grant to fetch the bytes of an object.
     fn presign_download(&self, key: &str, params: &Params) -> Result<Presigned>;
 
@@ -79,6 +92,24 @@ pub trait AppStorage: Send + Sync {
 
     /// The object, removed.
     fn remove(&self, key: &str) -> Result<()>;
+}
+
+/// Where the platform serves an app's files.
+///
+/// The grant the platform hands out for a file on the disk points here,
+/// so the URL a client is given is one the platform answers.
+pub const FILES_PATH: &str = "/api/v1/storage";
+
+/// A key, as it goes in a path.
+///
+/// Every segment is percent-encoded, so a key may hold a space, a `%`
+/// or anything else the path would not otherwise carry. The slashes
+/// between the segments are left alone: they are the key's own.
+fn encode_key(key: &str) -> String {
+    key.split('/')
+        .map(crate::http::percent_encode)
+        .collect::<Vec<String>>()
+        .join("/")
 }
 
 /// How an app's files are reached.
@@ -220,6 +251,59 @@ impl<C: S3Client> AppStorage for Storage<C> {
             headers: grant.headers,
             expires_in: grant.expires_in,
         })
+    }
+
+    fn read(&self, key: &str) -> Result<Option<FileBody>> {
+        match self {
+            // The disk has the bytes; a bucket does not — the client
+            // fetches those from the signed URL itself.
+            Storage::Local(s) => Ok(Some(block_on(s.download(key))?)),
+            Storage::S3(_) => Ok(None),
+        }
+    }
+
+    fn download_grant(&self, key: &str, params: &Params) -> Result<Presigned> {
+        match self {
+            Storage::Local(s) => {
+                // The operator may have named a place for the files — a
+                // CDN, a static server — and something else serves them
+                // there. With no such place, the platform serves them
+                // itself, and the grant says where.
+                let url = match s.public_url() {
+                    Some(base) => format!("{base}/{}", encode_key(key)),
+                    None => match &params.base_url {
+                        Some(base) => format!(
+                            "{base}{FILES_PATH}/{}?raw=1",
+                            encode_key(key)
+                        ),
+                        None => None,
+                    },
+                };
+                Ok(Presigned {
+                    key: key.to_string(),
+                    url,
+                    method: "GET",
+                    headers: Value::object(),
+                    expires_in: None,
+                })
+            }
+            Storage::S3(_) => {
+                let mut input = Object::new();
+                input.set("key", Value::str(key));
+                let grant = block_on(Storage::presign_download(
+                    self,
+                    &Value::Object(input),
+                    params,
+                ))?;
+                Ok(Presigned {
+                    key: grant.key,
+                    url: grant.url,
+                    method: grant.method,
+                    headers: grant.headers,
+                    expires_in: grant.expires_in,
+                })
+            }
+        }
     }
 
     fn presign_download(&self, key: &str, params: &Params) -> Result<Presigned> {

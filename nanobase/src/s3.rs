@@ -932,7 +932,11 @@ fn options_of(config: &StorageConfig) -> Result<Value> {
             let local = config.local.clone().unwrap_or_default();
             options.set("type", Value::str("local"));
             options.set("basePath", Value::str(local.base_path));
-            options.set("publicUrl", Value::str(local.public_url));
+            // Only when the operator named a place for the files: with
+            // none, the platform serves them itself.
+            if !local.public_url.trim().is_empty() {
+                options.set("publicUrl", Value::str(local.public_url));
+            }
         }
         StorageKind::S3 => {
             let s3 = config.s3.as_ref().ok_or_else(|| {
