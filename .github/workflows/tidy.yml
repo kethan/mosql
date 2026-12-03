@@ -7,13 +7,12 @@ name: tidy
 # is committed and a failure cannot be read after it happens. This
 # workflow does both: it runs `rustfmt` over the crates, it runs the
 # crate's own clippy gate and its tests, and it commits what it found —
-# the formatting and the report — so that both can be fetched with `git`.
+# the formatting and the report — to a **side branch**, so that both can
+# be fetched with `git` without touching the branch under review.
 #
 # It runs on a push to the branch and it is not part of the pull
 # request's checks: the gate that matters is `nanobase/verify.sh`, which
-# runs `cargo fmt --check` and `cargo clippy` itself. The commit it makes
-# is made with the workflow's own token, which GitHub does not let
-# trigger a workflow again, so it cannot run in circles.
+# runs `cargo fmt --check` and `cargo clippy` itself.
 on:
   push:
     branches:
@@ -55,14 +54,10 @@ jobs:
           } > report.txt
           set -e
           grep -E "^(==|test result|running [0-9]+ tests|error|clippy:|tests:)" report.txt || true
-      - name: commit what changed
+      - name: commit to the side branch
         run: |
           git config user.name "the formatter"
           git config user.email "formatter@users.noreply.github.com"
           git add -A
-          if git diff --cached --quiet; then
-            echo "nothing to commit"
-            exit 0
-          fi
-          git commit -m "chore: rustfmt, and the report"
-          git push
+          git commit -m "chore: rustfmt, and the report" || true
+          git push --force origin HEAD:refs/heads/arena/tidy
