@@ -227,6 +227,11 @@ The crates.io publication is a separate step and comes first: the platform
 crate depends on two sibling crates by path, and `cargo publish` will not
 publish a crate whose dependencies are not on the registry yet.
 
+The image is built before the tag as well: the image workflow builds it,
+starts it, and asks it for its health — so a Dockerfile that does not
+build, or a binary that does not start, is caught while it can still be
+changed rather than at the moment somebody cuts a release.
+
 ---
 
 ## 8. Before the traffic arrives
