@@ -1,7 +1,8 @@
 //! The platform's own data, in SQLite.
 //!
-//! Four tables: `meta` for the signing key, `users` for accounts, `apps` for
-//! the app list, and `api_keys` for the credentials a program holds. An app's
+//! Five tables: `meta` for the signing key, `users` for accounts, `apps` for
+//! the app list, `revisions` for the history of the configurations that have
+//! been applied, and `api_keys` for the credentials a program holds. An app's
 //! *configuration* is stored as one JSON document
 //! rather than exploded into columns, because the platform never queries inside
 //! it — it hands the whole document to whoever serves the app. The things that
@@ -18,7 +19,8 @@ use uflite::error::{Error, Result};
 
 use crate::config::AppDoc;
 use crate::platform::{
-    AppRecord, BoxFuture, PasswordCost, PasswordHash, Platform, PlatformStore, User,
+    AppRecord, BoxFuture, ConfigRevision, PasswordCost, PasswordHash, Platform, PlatformStore,
+    User,
 };
 use crate::sqlite::Connection;
 
@@ -49,6 +51,19 @@ CREATE TABLE IF NOT EXISTS apps (
     name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
     created_at  TEXT NOT NULL,
     document    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS revisions (
+    id          TEXT PRIMARY KEY,
+    app         TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    checksum    TEXT NOT NULL,
+    summary     TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    config      TEXT NOT NULL,
+    secrets     TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -342,6 +357,85 @@ impl SqliteStore {
             });
         }
 
+        for row in conn.query(
+            "SELECT id, app, created_at, author, version, checksum, summary, status, config, secrets
+             FROM revisions ORDER BY created_at, id",
+            &[],
+        )? {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.id is not text"))?
+                .to_string();
+            let app = row
+                .get("app")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.app is not text"))?
+                .to_string();
+            let created_at = row
+                .get("created_at")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.created_at is not text"))?
+                .to_string();
+            let author = row
+                .get("author")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.author is not text"))?
+                .to_string();
+            let version = match row.get("version") {
+                Some(Value::Int(version)) => *version,
+                _ => 1,
+            };
+            let checksum = row
+                .get("checksum")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.checksum is not text"))?
+                .to_string();
+            let summary = row
+                .get("summary")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.summary is not text"))?
+                .to_string();
+            let status = row
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.status is not text"))?
+                .to_string();
+            let config = row
+                .get("config")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal(format!("revisions.config for {id} is not text")))?;
+            let config = mosql::parse_json(config).map_err(|e| {
+                Error::internal(format!("revision {id} has an unreadable config: {e}"))
+            })?;
+            let secrets = row
+                .get("secrets")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::internal("revisions.secrets is not text"))?;
+            let secrets = mosql::parse_json(secrets)
+                .ok()
+                .and_then(|value| {
+                    value.as_array().map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            platform.revisions.push(ConfigRevision {
+                id,
+                app,
+                created_at,
+                author,
+                version,
+                checksum,
+                summary,
+                status,
+                config,
+                secrets,
+            });
+        }
+
         Ok(platform)
     }
 
@@ -352,7 +446,8 @@ impl SqliteStore {
             // than diffing to decide what changed. The transaction is what
             // makes that safe: a crash leaves the previous state intact.
             conn.execute_batch(
-                "DELETE FROM meta; DELETE FROM users; DELETE FROM apps; DELETE FROM api_keys;",
+                "DELETE FROM meta; DELETE FROM users; DELETE FROM apps; DELETE FROM api_keys;
+                 DELETE FROM revisions;",
             )?;
 
             conn.execute(
@@ -405,6 +500,31 @@ impl SqliteStore {
                         Value::str(app.doc.app.name.clone()),
                         Value::str(app.created_at.clone()),
                         Value::str(app.doc.to_json()),
+                    ],
+                )?;
+            }
+
+            // The history of the configurations that have been applied.
+            // A revision holds the configuration as the world sees it:
+            // the secrets are not in it.
+            for revision in &platform.revisions {
+                conn.execute(
+                    "INSERT INTO revisions
+                     (id, app, created_at, author, version, checksum, summary, status, config, secrets)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    &[
+                        Value::str(revision.id.clone()),
+                        Value::str(revision.app.clone()),
+                        Value::str(revision.created_at.clone()),
+                        Value::str(revision.author.clone()),
+                        Value::Int(revision.version),
+                        Value::str(revision.checksum.clone()),
+                        Value::str(revision.summary.clone()),
+                        Value::str(revision.status.clone()),
+                        Value::str(mosql::to_json(&revision.config)),
+                        Value::str(mosql::to_json(&Value::Array(
+                            revision.secrets.iter().map(Value::str).collect(),
+                        ))),
                     ],
                 )?;
             }
@@ -481,7 +601,10 @@ mod tests {
             .iter()
             .filter_map(|r| r.at(0).and_then(Value::as_str).map(str::to_string))
             .collect();
-        assert_eq!(tables, vec!["api_keys", "apps", "meta", "users"]);
+        assert_eq!(
+            tables,
+            vec!["api_keys", "apps", "meta", "revisions", "users"]
+        );
     }
 
     #[test]

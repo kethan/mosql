@@ -323,6 +323,134 @@ pub struct Platform {
     /// app waits until somebody says which app it is for, rather than
     /// being dropped.
     pub legacy_keys: Vec<crate::apikey::LegacyKey>,
+    /// The configurations that have been applied, and rolled back.
+    ///
+    /// The history of every application: what was applied, when, by whom,
+    /// and what changed. A rollback adds a revision rather than erasing
+    /// one, so the history is never rewritten — it only grows, and it is
+    /// trimmed at the end.
+    pub revisions: Vec<ConfigRevision>,
+}
+
+/// How many revisions of one application are kept.
+///
+/// The history is there to be looked at, not to be a second copy of the
+/// platform. Twenty is enough to see what happened and to go back to
+/// something that worked; the rest is noise, and the noise is what makes
+/// a platform file big.
+pub const REVISION_LIMIT: usize = 20;
+
+/// One applied configuration, as the platform remembers it.
+///
+/// A revision says what was applied, when, by whom, and what changed. It
+/// holds the configuration **as the world sees it**: the secrets are not
+/// in it, and never were. The secrets stay in the application's own
+/// document, and a rollback keeps the ones the caller does not change —
+/// which is what makes a rollback safe to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigRevision {
+    /// The revision's own id.
+    pub id: String,
+    /// The application it belongs to.
+    pub app: String,
+    /// When it was made.
+    pub created_at: String,
+    /// Who made it: the owner's id, a key's id, or `unknown`.
+    pub author: String,
+    /// The manifest's configuration version.
+    pub version: i64,
+    /// A checksum of the configuration it holds.
+    pub checksum: String,
+    /// What changed, in words.
+    pub summary: String,
+    /// How it ended: `applied`, `rolled back` or `failed`.
+    pub status: String,
+    /// The configuration as the world sees it — no secrets in it.
+    pub config: Value,
+    /// The paths that held a secret at that revision.
+    ///
+    /// The paths, not the values: a history that says "there was a
+    /// token here" is a history, and a history that says what the token
+    /// was is a copy of the application's document. A rollback uses this
+    /// to say what the application no longer holds and the caller has to
+    /// give again.
+    pub secrets: Vec<String>,
+}
+
+/// What an apply wants recorded.
+#[derive(Debug, Clone)]
+pub struct RevisionDraft {
+    /// Who is applying it.
+    pub author: String,
+    /// What changed, in words.
+    pub summary: String,
+    /// How it ended: `applied` or `rolled back`.
+    pub status: String,
+    /// The configuration as the world sees it — no secrets in it.
+    pub config: Value,
+    /// The paths that hold a secret in it.
+    pub secrets: Vec<String>,
+    /// The manifest's configuration version.
+    pub version: i64,
+    /// A checksum of the configuration.
+    pub checksum: String,
+}
+
+impl ConfigRevision {
+    /// The revision as the platform writes it down.
+    pub fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("id", Value::str(self.id.clone()));
+        o.set("app", Value::str(self.app.clone()));
+        o.set("createdAt", Value::str(self.created_at.clone()));
+        o.set("author", Value::str(self.author.clone()));
+        o.set("version", Value::Int(self.version));
+        o.set("checksum", Value::str(self.checksum.clone()));
+        o.set("summary", Value::str(self.summary.clone()));
+        o.set("status", Value::str(self.status.clone()));
+        o.set("config", self.config.clone());
+        o.set(
+            "secrets",
+            Value::Array(self.secrets.iter().map(Value::str).collect()),
+        );
+        Value::Object(o)
+    }
+
+    /// A revision that has been written down and read back.
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        Some(ConfigRevision {
+            id: o.get("id")?.as_str()?.to_string(),
+            app: o.get("app")?.as_str()?.to_string(),
+            created_at: o.get("createdAt")?.as_str()?.to_string(),
+            author: o.get("author")?.as_str()?.to_string(),
+            version: o.get("version").and_then(Value::as_f64).unwrap_or(1.0) as i64,
+            checksum: o.get("checksum")?.as_str()?.to_string(),
+            summary: o.get("summary")?.as_str()?.to_string(),
+            status: o.get("status")?.as_str()?.to_string(),
+            config: o.get("config")?.clone(),
+            secrets: o
+                .get("secrets")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// A new revision id: `rev_` and 24 hex characters.
+fn new_revision_id() -> String {
+    let bytes = random_bytes(12);
+    let mut s = String::with_capacity(28);
+    s.push_str("rev_");
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 /// One app's API keys, as the platform knows them.
@@ -421,6 +549,10 @@ impl Platform {
             Value::Array(self.apps.iter().map(AppRecord::to_value).collect()),
         );
         o.set(
+            "revisions",
+            Value::Array(self.revisions.iter().map(ConfigRevision::to_value).collect()),
+        );
+        o.set(
             "keyIndex",
             Value::Array(self.key_index.iter().map(KeyDirectory::to_value).collect()),
         );
@@ -479,12 +611,24 @@ impl Platform {
                 })?);
             }
         }
+        // The revisions of the configurations that have been applied. A
+        // platform written before this had none, and that is not an
+        // error: it has no history yet.
+        let mut revisions = Vec::new();
+        if let Some(Value::Array(list)) = o.get("revisions") {
+            for item in list {
+                revisions.push(ConfigRevision::from_value(item).ok_or_else(|| {
+                    Error::internal("platform file has a revision that cannot be read")
+                })?);
+            }
+        }
         Ok(Platform {
             jwt_secret,
             users,
             apps,
             key_index,
             legacy_keys,
+            revisions,
         })
     }
 
@@ -1024,6 +1168,83 @@ impl Platform {
         }
         self.apps[index].doc = doc;
         Ok(&self.apps[index])
+    }
+
+    /// Record a revision of an application's configuration.
+    ///
+    /// The revision is stamped with the time and given an id of its own.
+    /// It holds the configuration as the world sees it: the secrets are
+    /// not in it, and the application's own document keeps them.
+    pub fn record_revision(
+        &mut self,
+        app: &str,
+        draft: RevisionDraft,
+        now: i64,
+    ) -> ConfigRevision {
+        let revision = ConfigRevision {
+            id: new_revision_id(),
+            app: app.to_string(),
+            created_at: iso8601(now),
+            author: draft.author,
+            version: draft.version,
+            checksum: draft.checksum,
+            summary: draft.summary,
+            status: draft.status,
+            config: draft.config,
+            secrets: draft.secrets,
+        };
+        self.revisions.push(revision.clone());
+        self.trim_revisions(app);
+        revision
+    }
+
+    /// Keep the history of one application to its limit.
+    ///
+    /// The oldest go first: the newest are the ones anybody is looking
+    /// at, and the history is a tail, not an archive.
+    fn trim_revisions(&mut self, app: &str) {
+        let count = self.revisions.iter().filter(|r| r.app == app).count();
+        if count <= REVISION_LIMIT {
+            return;
+        }
+        let mut drop = count - REVISION_LIMIT;
+        self.revisions.retain(|revision| {
+            if drop > 0 && revision.app == app {
+                drop -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// The revisions of one application, newest first.
+    pub fn revisions_of(&self, app: &str) -> Vec<&ConfigRevision> {
+        let mut found: Vec<&ConfigRevision> =
+            self.revisions.iter().filter(|r| r.app == app).collect();
+        found.reverse();
+        found
+    }
+
+    /// Put an application's record back, as it was.
+    ///
+    /// An apply is one change to the platform: the application and the
+    /// revision that records it. When the store cannot take the change,
+    /// the application goes back to what it was — so a failed write
+    /// leaves no half-applied configuration behind.
+    pub fn restore_app(&mut self, key: &str, record: AppRecord) -> Result<()> {
+        let index = self
+            .find_app_index(key)
+            .ok_or_else(|| Error::not_found(format!("no app for {key:?}")))?;
+        self.apps[index] = record;
+        Ok(())
+    }
+
+    /// One revision of one application.
+    ///
+    /// The application's own id is part of the question: a revision
+    /// belongs to the app it was made for, and to no other.
+    pub fn find_revision(&self, app: &str, id: &str) -> Option<&ConfigRevision> {
+        self.revisions.iter().find(|r| r.app == app && r.id == id)
     }
 
     // ------------------------------------------------------------- keys ---

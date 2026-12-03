@@ -9,6 +9,7 @@
 //! it, and a key made for one application may not touch another.
 
 use super::*;
+use crate::platform::{ConfigRevision, RevisionDraft};
 
 /// The routes under `/api/v1/management`.
 pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
@@ -37,10 +38,56 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 }
                 "PUT" => {
                     principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
-                    replace_config(api, req, &app)
+                    apply_config(api, req, &app, &principal)
                 }
                 _ => Err(method_not_allowed("GET, PUT")),
             }
+        }
+        // The change plan: what an apply would change, and what it would
+        // touch. Nothing is written down.
+        ["config", "plan"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            plan_config(api, req, &app)
+        }
+        // The apply: the same change, recorded and written down together.
+        ["config", "apply"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            apply_config(api, req, &app, &principal)
+        }
+        // The rollback: an earlier configuration, applied again. The
+        // history is not erased — the rollback is a revision of its own.
+        ["config", "rollback"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            rollback_config(api, req, &app, &principal)
+        }
+        // The history: what has been applied, and what it changed.
+        ["config-versions"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_READ, "read the configuration")?;
+            if req.method != "GET" {
+                return Err(method_not_allowed("GET"));
+            }
+            Ok(json(200, &revisions_value(api, &app)))
+        }
+        ["config-versions", id] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_READ, "read the configuration")?;
+            if req.method != "GET" {
+                return Err(method_not_allowed("GET"));
+            }
+            Ok(json(200, &revision_value(api, &app, id)?))
         }
         ["config", "validate"] => {
             let (app, principal) = selected(api, req)?;
@@ -242,8 +289,18 @@ fn schema_of(api: &Api, app: &str) -> Result<Vec<(String, Value)>, ApiError> {
 /// The whole document is then checked, and it is saved only if it is
 /// valid: a configuration that does not pass leaves the application as
 /// it was.
-fn replace_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError> {
+///
+/// The change and the revision that records it are written together, so
+/// the history and the application never disagree about what is in
+/// force.
+fn apply_config(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
     let body = req.json()?;
+    let before = config_of(api, app)?;
     let doc = document_with(api, app)?;
     let doc = with_config(doc, &body);
     let parsed = AppDoc::from_value(&doc).map_err(|e| {
@@ -253,11 +310,300 @@ fn replace_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiEr
             format!("the document is not valid: {e}"),
         )
     })?;
-    let record = api
+    let after = redacted_config_of(&parsed);
+    let changes = changes_between(&before, &after);
+    let draft = RevisionDraft {
+        author: author_of(principal),
+        summary: summary_of(&changes),
+        status: "applied".to_string(),
+        config: after,
+        secrets: parsed.secret_paths(),
+        version: parsed.meta.config_version.unwrap_or(1),
+        checksum: checksum_of(&after),
+    };
+    let (record, revision) = api
         .service()
-        .update(app, parsed)
+        .apply_config(app, parsed, draft)
         .map_err(|e| platform_error("platform", e))?;
-    Ok(json(200, &record))
+    let mut out = Object::new();
+    out.set("revision", revision_summary_value(&revision));
+    out.set("changes", Value::Array(changes));
+    out.set("app", record);
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The change plan: what an apply would change, and what it would touch.
+///
+/// Nothing is written down. The plan is the answer to "what does this
+/// do?", and it is made of the configuration as the world sees it — a
+/// secret is never in it.
+fn plan_config(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let before = config_of(api, app)?;
+    let doc = document_with(api, app)?;
+    let doc = with_config(doc, &body);
+    let mut out = Object::new();
+    match AppDoc::from_value(&doc) {
+        Ok(parsed) => {
+            let after = redacted_config_of(&parsed);
+            let changes = changes_between(&before, &after);
+            out.set("valid", Value::Bool(true));
+            out.set("issues", Value::Array(Vec::new()));
+            out.set("changes", Value::Array(changes.clone()));
+            out.set("services", services_of(&changes));
+            out.set("summary", Value::str(summary_of(&changes)));
+            Ok(json(200, &Value::Object(out)))
+        }
+        Err(e) => {
+            // The plan of a configuration that does not pass is a
+            // refusal, and it says why.
+            let wire = e.to_wire();
+            let mut body = match wire {
+                Value::Object(object) => object,
+                _ => Object::new(),
+            };
+            body.set("valid", Value::Bool(false));
+            body.set("changes", Value::Array(Vec::new()));
+            body.set("services", Value::Array(Vec::new()));
+            Ok(json(422, &Value::Object(body)))
+        }
+    }
+}
+
+/// Roll back to an earlier revision.
+///
+/// The revision holds the configuration as the world sees it. Laying it
+/// over the application's own keeps the secrets — a rollback does not
+/// take the credentials away — and the rollback is recorded as a
+/// revision of its own, so the history is never erased.
+fn rollback_config(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let id = body
+        .get("revision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ApiError::invalid_request("revision is required"))?
+        .to_string();
+    let revision = api
+        .service()
+        .find_revision(app, &id)
+        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such revision"))?;
+    let before = config_of(api, app)?;
+    let doc = document_with(api, app)?;
+    // What the application holds now: the secrets a rollback keeps are
+    // the ones it still has.
+    let held = AppDoc::read_value(&doc)
+        .map(|parsed| parsed.secret_paths())
+        .unwrap_or_default();
+    let doc = with_config(doc, &revision.config);
+    let parsed = AppDoc::from_value(&doc).map_err(|e| {
+        ApiError::new(
+            422,
+            "INVALID_DOCUMENT",
+            format!("the document is not valid: {e}"),
+        )
+    })?;
+    let after = redacted_config_of(&parsed);
+    let changes = changes_between(&before, &after);
+    // The secrets the revision held and the application no longer has.
+    // The history keeps the paths and not the values, so these cannot be
+    // restored — and the answer says so rather than losing them quietly.
+    let missing: Vec<Value> = revision
+        .secrets
+        .iter()
+        .filter(|path| !held.contains(path))
+        .map(|path| Value::str(path.clone()))
+        .collect();
+    let draft = RevisionDraft {
+        author: author_of(principal),
+        summary: format!("rolled back to {}", revision.id),
+        status: "rolled back".to_string(),
+        config: after,
+        secrets: parsed.secret_paths(),
+        version: parsed.meta.config_version.unwrap_or(1),
+        checksum: checksum_of(&after),
+    };
+    let (record, revision) = api
+        .service()
+        .apply_config(app, parsed, draft)
+        .map_err(|e| platform_error("platform", e))?;
+    let mut out = Object::new();
+    out.set("revision", revision_summary_value(&revision));
+    out.set("changes", Value::Array(changes));
+    out.set("missingSecrets", Value::Array(missing));
+    out.set("app", record);
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// The history of an application's configurations, newest first.
+fn revisions_value(api: &Api, app: &str) -> Value {
+    let revisions: Vec<Value> = api
+        .service()
+        .revisions_of(app)
+        .iter()
+        .map(revision_summary_value)
+        .collect();
+    let mut out = Object::new();
+    out.set("revisions", Value::Array(revisions));
+    Value::Object(out)
+}
+
+/// One revision of an application, with the configuration it holds.
+fn revision_value(api: &Api, app: &str, id: &str) -> Result<Value, ApiError> {
+    let revision = api
+        .service()
+        .find_revision(app, id)
+        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such revision"))?;
+    let mut out = match revision_summary_value(revision) {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    };
+    out.set("config", revision.config.clone());
+    Ok(Value::Object(out))
+}
+
+/// A revision, without its configuration.
+fn revision_summary_value(revision: &ConfigRevision) -> Value {
+    let mut o = Object::new();
+    o.set("id", Value::str(revision.id.clone()));
+    o.set("app", Value::str(revision.app.clone()));
+    o.set("createdAt", Value::str(revision.created_at.clone()));
+    o.set("author", Value::str(revision.author.clone()));
+    o.set("version", Value::Int(revision.version));
+    o.set("checksum", Value::str(revision.checksum.clone()));
+    o.set("summary", Value::str(revision.summary.clone()));
+    o.set("status", Value::str(revision.status.clone()));
+    o.set(
+        "secrets",
+        Value::Array(revision.secrets.iter().map(Value::str).collect()),
+    );
+    Value::Object(o)
+}
+
+/// The configuration of a document, as the world sees it.
+fn redacted_config_of(doc: &AppDoc) -> Value {
+    doc.redacted_value()
+        .get("config")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Who is applying: the owner, or the program holding a key.
+fn author_of(principal: &Principal) -> String {
+    match &principal.key {
+        Some(key) => format!("key:{}", key.id),
+        None => format!("owner:{}", principal.user.id),
+    }
+}
+
+/// What changes between two configurations.
+///
+/// The paths are the ones a person reads — `config.database.type` — and
+/// the values are the ones the world sees: both sides are the redacted
+/// configurations, so a secret is never in the plan.
+fn changes_between(from: &Value, to: &Value) -> Vec<Value> {
+    let mut changes = Vec::new();
+    diff_values(from, to, "config", &mut changes);
+    changes
+}
+
+/// The difference between two values, path by path.
+fn diff_values(from: &Value, to: &Value, path: &str, out: &mut Vec<Value>) {
+    let (Some(a), Some(b)) = (from.as_object(), to.as_object()) else {
+        if from != to {
+            out.push(change_value(path, from, to));
+        }
+        return;
+    };
+    let mut keys: Vec<&str> = Vec::new();
+    for key in a.keys() {
+        keys.push(key);
+    }
+    for key in b.keys() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    for key in keys {
+        let child = format!("{path}.{key}");
+        match (a.get(key), b.get(key)) {
+            (Some(x), Some(y)) => diff_values(x, y, &child, out),
+            (Some(x), None) => out.push(change_value(&child, x, &Value::Null)),
+            (None, Some(y)) => out.push(change_value(&child, &Value::Null, y)),
+            (None, None) => {}
+        }
+    }
+}
+
+/// One change: the path, and what it was and what it would be.
+fn change_value(path: &str, from: &Value, to: &Value) -> Value {
+    let mut o = Object::new();
+    o.set("path", Value::str(path));
+    o.set("from", from.clone());
+    o.set("to", to.clone());
+    Value::Object(o)
+}
+
+/// The services a set of changes touches.
+fn services_of(changes: &[Value]) -> Value {
+    let mut services: Vec<String> = Vec::new();
+    for change in changes {
+        let Some(path) = change.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(section) = path.split('.').nth(1) else {
+            continue;
+        };
+        let service = match section {
+            "database" => "database",
+            "storage" => "storage",
+            "auth" => "authentication",
+            "email" => "email",
+            "acl" => "authorization",
+            _ => section,
+        };
+        if !services.iter().any(|known| known == service) {
+            services.push(service.to_string());
+        }
+    }
+    Value::Array(services.into_iter().map(Value::str).collect())
+}
+
+/// What the change was, in words.
+fn summary_of(changes: &[Value]) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    for change in changes {
+        let Some(path) = change.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(section) = path.split('.').nth(1) else {
+            continue;
+        };
+        if !section.is_empty() && !sections.iter().any(|known| known == section) {
+            sections.push(section.to_string());
+        }
+    }
+    match sections.len() {
+        0 => "no change".to_string(),
+        1 => format!("the {} changed", sections[0]),
+        _ => format!("the {} changed", sections.join(" and the ")),
+    }
+}
+
+/// A checksum of a configuration.
+///
+/// The manifest's own checksum, so a revision can be compared with
+/// another without reading either of them.
+fn checksum_of(config: &Value) -> String {
+    let text = mosql::to_json(config);
+    let digest = crate::crypto::sha256(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Check a configuration without applying it.

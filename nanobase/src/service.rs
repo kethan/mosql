@@ -1058,6 +1058,88 @@ impl Service {
         Ok(record)
     }
 
+    /// Apply a configuration to an application, and record the revision.
+    ///
+    /// The change and the revision are written together: if the store
+    /// cannot take them, the application goes back to what it was, and
+    /// the answer says the apply failed. A half-applied configuration is
+    /// not a state this platform is in.
+    ///
+    /// The revision holds the configuration as the world sees it. The
+    /// secrets stay in the application's own document, and a rollback
+    /// keeps the ones the caller does not change.
+    pub fn apply_config(
+        &self,
+        key: &str,
+        doc: AppDoc,
+        draft: crate::platform::RevisionDraft,
+    ) -> Result<(Value, crate::platform::ConfigRevision)> {
+        let ctx = self.context("apply_config", Some(key));
+        self.run_before(&ctx);
+        let now = crate::platform::now_secs();
+        let (record, revision) = {
+            let mut platform = self.inner.platform.lock().expect("not poisoned");
+            let app_id = platform
+                .find_app(key)
+                .ok_or_else(|| Error::not_found(format!("no app for {key:?}")))?
+                .id
+                .clone();
+            // What was there, so a failed write can put it back.
+            let before = platform.find_app(key).cloned();
+            platform.replace_app(key, doc)?;
+            let revision = platform.record_revision(&app_id, draft, now);
+            let value = record_value(
+                platform
+                    .find_app(key)
+                    .ok_or_else(|| Error::internal("the app is not there"))?,
+            );
+            if let Err(e) = block_on(self.inner.store.save(&platform)) {
+                // The store did not take it: the platform goes back to
+                // what it was, revision and all.
+                if let Some(before) = before {
+                    let _ = platform.restore_app(key, before);
+                }
+                platform.revisions.retain(|r| r.id != revision.id);
+                return Err(e);
+            }
+            (value, revision)
+        };
+        let ctx = EventContext {
+            id: record
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            record: Some(record.clone()),
+            ..ctx
+        };
+        self.run_after(&ctx);
+        self.fire(Event::Updated, &ctx);
+        Ok((record, revision))
+    }
+
+    /// The revisions of an application, newest first.
+    ///
+    /// The history of its configurations. A revision is the app's own:
+    /// one application's history is never another's.
+    pub fn revisions_of(&self, app: &str) -> Vec<crate::platform::ConfigRevision> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        platform
+            .revisions_of(app)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// One revision of an application.
+    pub fn find_revision(
+        &self,
+        app: &str,
+        id: &str,
+    ) -> Option<crate::platform::ConfigRevision> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        platform.find_revision(app, id).cloned()
+    }
+
     /// Change part of an app's document. Fires [`Event::Patched`].
     ///
     /// The changes are given as a JSON object and are merged into the

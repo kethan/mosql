@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use nanobase::platform::{create_owner_with, now_secs, FileStore, Platform, PlatformStore};
+use nanobase::platform::{
+    create_owner_with, now_secs, ConfigRevision, FileStore, Platform, PlatformStore, RevisionDraft,
+};
 use nanobase::AppDoc;
 use nanobase::SqliteStore;
 use uflite::db::block_on;
@@ -57,6 +59,48 @@ fn save(store: &SqliteStore, platform: &Platform) {
 
 fn load(store: &SqliteStore) -> Platform {
     block_on(store.load()).expect("loaded")
+}
+
+// ---------------------------------------------------------- the history ---
+
+#[test]
+fn the_history_of_the_configurations_survives_a_restart() {
+    // A revision is part of the platform's state, so it is written with
+    // it and read back with it.
+    let dir = TempDir::new();
+    let store = SqliteStore::new(dir.path().join("platform.db"));
+    let mut p = signed_up();
+    let app = p.create_app(AppDoc::empty("notes"), NOW).unwrap();
+    let app_id = app.id.clone();
+    p.record_revision(
+        &app_id,
+        RevisionDraft {
+            author: "owner:ada".to_string(),
+            summary: "the database changed".to_string(),
+            status: "applied".to_string(),
+            config: mosql::parse_json(r#"{"database":{"type":"postgres"}}"#).unwrap(),
+            secrets: vec!["config.database.token".to_string()],
+            version: 1,
+            checksum: "abc123".to_string(),
+        },
+        NOW,
+    );
+    save(&store, &p);
+
+    let back = load(&store);
+    assert_eq!(back.revisions.len(), 1, "the revision is there");
+    let revision: &ConfigRevision = &back.revisions[0];
+    assert_eq!(revision.app, app_id, "it belongs to the app");
+    assert_eq!(revision.summary, "the database changed");
+    assert_eq!(revision.status, "applied");
+    assert_eq!(revision.checksum, "abc123");
+    assert_eq!(revision.secrets, vec!["config.database.token"]);
+    assert_eq!(
+        revision.config.get("database").and_then(|d| d.get("type")),
+        Some(&mosql::Value::str("postgres")),
+        "the configuration it holds came back: {:?}",
+        revision.config
+    );
 }
 
 // ------------------------------------------------------------- the file ---
