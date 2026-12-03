@@ -461,8 +461,9 @@ fn a_plan_holds_no_secret() {
     // cannot be applied without a secret it does not hold is not a
     // plan.
     let response = api.handle(
-        request("POST", "/api/v1/management/config-plans", &app, &token)
-            .with_json(database_config("postgres", "postgres://someone:else@db.example.com/db")),
+        request("POST", "/api/v1/management/config-plans", &app, &token).with_json(
+            database_config("postgres", "postgres://someone:else@db.example.com/db"),
+        ),
     );
     assert_eq!(response.status, 422, "a plan holds no secret: {response:?}");
     let body = body_of(&response);
