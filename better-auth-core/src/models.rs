@@ -12,8 +12,10 @@
 //! columns survive a round trip.
 
 use mosql::{Object, Value};
+use mosql_core::driver::Dialect;
 
 use crate::error::{AuthError, AuthResult};
+use crate::sql::quote;
 
 /// A record: an insertion-ordered JSON object.
 pub type RecordMap = Object;
@@ -224,50 +226,170 @@ pub fn defaults(model: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// The table definitions. Quoted identifiers and `TEXT`/`BOOLEAN` only, so
-/// the same statements run on SQLite, MySQL and Postgres. The extra `data`
-/// column holds whatever a caller adds beyond the declared fields.
-pub fn schema_sql() -> String {
+/// The indexes a deployment wants, and the columns they cover.
+///
+/// The names are the same on every dialect, so a deployment that moves
+/// from one database to another keeps its index names.
+const INDEXES: [(&str, &str, &[&str]); 4] = [
+    ("session_userId", "session", &["userId"]),
+    ("account_userId", "account", &["userId"]),
+    ("account_provider", "account", &["providerId", "accountId"]),
+    ("verification_identifier", "verification", &["identifier"]),
+];
+
+/// The table definitions.
+///
+/// The same models are declared for every dialect, but the statements
+/// differ, because the databases differ:
+///
+/// * **SQLite and PostgreSQL** take `TEXT` for everything, quoted with
+///   double quotes, and their indexes are separate `CREATE INDEX IF NOT
+///   EXISTS` statements.
+/// * **MySQL** will not index a `TEXT` column, and will not give a
+///   `TEXT` column a default, so every column that is indexed, unique
+///   or has a default is a `VARCHAR(191)` — 191 characters is the most
+///   a `utf8mb4` index key may be on the older row formats — and the
+///   indexes are declared inside the table, because MySQL has no
+///   `CREATE INDEX IF NOT EXISTS`.
+///
+/// The extra `data` column holds whatever a caller adds beyond the
+/// declared fields.
+pub fn schema_sql(dialect: Dialect) -> String {
     let mut sql = String::new();
     for model in MODELS {
-        sql.push_str(&format!("CREATE TABLE IF NOT EXISTS \"{model}\" (\n"));
-        let mut lines: Vec<String> = Vec::new();
-        for col in columns(model).expect("declared model") {
-            let line = match (model, *col) {
-                (_, "id") => format!("  \"{col}\" TEXT PRIMARY KEY"),
-                (MODEL_USER, "email") => format!("  \"{col}\" TEXT NOT NULL UNIQUE"),
-                (MODEL_USER, "username") => format!("  \"{col}\" TEXT UNIQUE"),
-                (MODEL_USER, "name") => format!("  \"{col}\" TEXT NOT NULL"),
-                (MODEL_SESSION, "token") => format!("  \"{col}\" TEXT NOT NULL UNIQUE"),
-                (MODEL_SESSION, "userId") | (MODEL_ACCOUNT, "userId") => {
-                    format!("  \"{col}\" TEXT NOT NULL")
-                }
-                (MODEL_TWO_FACTOR, "userId") => format!("  \"{col}\" TEXT NOT NULL UNIQUE"),
-                (MODEL_USER, "role") => "  \"role\" TEXT NOT NULL DEFAULT 'user'".to_string(),
-                _ if boolean_columns(model).contains(col) => {
-                    format!("  \"{col}\" BOOLEAN NOT NULL DEFAULT FALSE")
-                }
-                (_, "createdAt") | (_, "updatedAt") => format!("  \"{col}\" TEXT NOT NULL"),
-                (MODEL_VERIFICATION, "identifier" | "value" | "expiresAt")
-                | (MODEL_ACCOUNT, "accountId" | "providerId")
-                | (MODEL_TWO_FACTOR, "secret" | "backupCodes") => {
-                    format!("  \"{col}\" TEXT NOT NULL")
-                }
-                _ => format!("  \"{col}\" TEXT"),
-            };
-            lines.push(line);
-        }
-        lines.push(format!("  \"{EXTRA_COLUMN}\" TEXT NOT NULL DEFAULT '{{}}'"));
-        sql.push_str(&lines.join(",\n"));
-        sql.push_str("\n);\n\n");
+        sql.push_str(&table_sql(dialect, model));
+        sql.push_str("\n\n");
     }
-    sql.push_str(
-        "CREATE INDEX IF NOT EXISTS \"session_userId\" ON \"session\" (\"userId\");\n\
-         CREATE INDEX IF NOT EXISTS \"account_userId\" ON \"account\" (\"userId\");\n\
-         CREATE INDEX IF NOT EXISTS \"account_provider\" ON \"account\" (\"providerId\", \"accountId\");\n\
-         CREATE INDEX IF NOT EXISTS \"verification_identifier\" ON \"verification\" (\"identifier\");\n",
-    );
+    sql.push_str(&index_sql(dialect));
     sql
+}
+
+/// One table, for one dialect.
+fn table_sql(dialect: Dialect, model: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for col in columns(model).expect("declared model") {
+        lines.push(column_sql(dialect, model, col));
+    }
+    // The extra column: what a record carries beyond the declared fields.
+    lines.push(match dialect {
+        // MySQL will not give a `TEXT` column a default, and the value is
+        // always written anyway.
+        Dialect::Mysql => format!("  {} LONGTEXT NOT NULL", quote(dialect, EXTRA_COLUMN)),
+        _ => format!(
+            "  {} TEXT NOT NULL DEFAULT '{{}}'",
+            quote(dialect, EXTRA_COLUMN)
+        ),
+    });
+    // MySQL's indexes live inside the table.
+    if dialect == Dialect::Mysql {
+        for (name, table, cols) in INDEXES {
+            if table != model {
+                continue;
+            }
+            let cols = cols
+                .iter()
+                .map(|col| quote(dialect, col))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("  KEY {} ({cols})", quote(dialect, name)));
+        }
+    }
+    let tail = match dialect {
+        // The character set is named, so the index keys are the length
+        // they are meant to be.
+        Dialect::Mysql => ") DEFAULT CHARACTER SET utf8mb4;",
+        _ => ");",
+    };
+    format!(
+        "CREATE TABLE IF NOT EXISTS {} (\n{}\n{tail}",
+        quote(dialect, model),
+        lines.join(",\n")
+    )
+}
+
+/// One column, for one dialect.
+fn column_sql(dialect: Dialect, model: &str, col: &str) -> String {
+    let name = quote(dialect, col);
+    match dialect {
+        Dialect::Mysql => mysql_column(model, col, &name),
+        _ => standard_column(model, col, &name),
+    }
+}
+
+/// One column, for SQLite and PostgreSQL.
+fn standard_column(model: &str, col: &str, name: &str) -> String {
+    match (model, col) {
+        (_, "id") => format!("  {name} TEXT PRIMARY KEY"),
+        (MODEL_USER, "email") => format!("  {name} TEXT NOT NULL UNIQUE"),
+        (MODEL_USER, "username") => format!("  {name} TEXT UNIQUE"),
+        (MODEL_USER, "name") => format!("  {name} TEXT NOT NULL"),
+        (MODEL_SESSION, "token") => format!("  {name} TEXT NOT NULL UNIQUE"),
+        (MODEL_SESSION, "userId") | (MODEL_ACCOUNT, "userId") => {
+            format!("  {name} TEXT NOT NULL")
+        }
+        (MODEL_TWO_FACTOR, "userId") => format!("  {name} TEXT NOT NULL UNIQUE"),
+        (MODEL_USER, "role") => format!("  {name} TEXT NOT NULL DEFAULT 'user'"),
+        _ if boolean_columns(model).contains(&col) => {
+            format!("  {name} BOOLEAN NOT NULL DEFAULT FALSE")
+        }
+        (_, "createdAt") | (_, "updatedAt") => format!("  {name} TEXT NOT NULL"),
+        (MODEL_VERIFICATION, "identifier" | "value" | "expiresAt")
+        | (MODEL_ACCOUNT, "accountId" | "providerId")
+        | (MODEL_TWO_FACTOR, "secret" | "backupCodes") => format!("  {name} TEXT NOT NULL"),
+        _ => format!("  {name} TEXT"),
+    }
+}
+
+/// One column, for MySQL.
+///
+/// A `TEXT` column cannot be indexed and cannot have a default in MySQL,
+/// so the columns that are indexed, unique or defaulted are `VARCHAR(191)`
+/// and the rest are `TEXT`.
+fn mysql_column(model: &str, col: &str, name: &str) -> String {
+    match (model, col) {
+        (_, "id") => format!("  {name} VARCHAR(191) NOT NULL PRIMARY KEY"),
+        (MODEL_USER, "email") => format!("  {name} VARCHAR(191) NOT NULL UNIQUE"),
+        (MODEL_USER, "username") => format!("  {name} VARCHAR(191) UNIQUE"),
+        (MODEL_USER, "role") => format!("  {name} VARCHAR(191) NOT NULL DEFAULT 'user'"),
+        (MODEL_USER, "name") => format!("  {name} TEXT NOT NULL"),
+        (MODEL_SESSION, "token") => format!("  {name} VARCHAR(191) NOT NULL UNIQUE"),
+        (MODEL_SESSION, "userId") | (MODEL_ACCOUNT, "userId") => {
+            format!("  {name} VARCHAR(191) NOT NULL")
+        }
+        (MODEL_ACCOUNT, "accountId" | "providerId") => format!("  {name} VARCHAR(191) NOT NULL"),
+        (MODEL_VERIFICATION, "identifier") => format!("  {name} VARCHAR(191) NOT NULL"),
+        (MODEL_TWO_FACTOR, "userId") => format!("  {name} VARCHAR(191) NOT NULL UNIQUE"),
+        _ if boolean_columns(model).contains(&col) => {
+            format!("  {name} BOOLEAN NOT NULL DEFAULT FALSE")
+        }
+        (_, "createdAt") | (_, "updatedAt") => format!("  {name} TEXT NOT NULL"),
+        (MODEL_VERIFICATION, "value" | "expiresAt")
+        | (MODEL_TWO_FACTOR, "secret" | "backupCodes") => format!("  {name} TEXT NOT NULL"),
+        _ => format!("  {name} TEXT"),
+    }
+}
+
+/// The indexes, for the dialects that make them their own statements.
+fn index_sql(dialect: Dialect) -> String {
+    if dialect == Dialect::Mysql {
+        // MySQL's indexes are inside the tables.
+        return String::new();
+    }
+    INDEXES
+        .iter()
+        .map(|(name, table, cols)| {
+            let cols = cols
+                .iter()
+                .map(|col| quote(dialect, col))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "CREATE INDEX IF NOT EXISTS {} ON {} ({cols});\n",
+                quote(dialect, name),
+                quote(dialect, table)
+            )
+        })
+        .collect()
 }
 
 /// A model as Rust sees it: convertible both ways, with the model's name.
@@ -726,7 +848,7 @@ mod tests {
 
     #[test]
     fn schema_declares_every_model_with_an_extra_column() {
-        let sql = schema_sql();
+        let sql = schema_sql(Dialect::Sqlite);
         for model in MODELS {
             assert!(
                 sql.contains(&format!("CREATE TABLE IF NOT EXISTS \"{model}\"")),

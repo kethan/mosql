@@ -20,6 +20,10 @@ categories = ["authentication", "web-programming::http-server"]
 mosql = { version = "0.1", path = "../rust" }
 uflite = { version = "0.1", path = "../uflite", default-features = false }
 nanobase = { version = "0.1", path = "../nanobase", default-features = false }
+# The dialect: which SQL a database speaks. The drivers themselves live in
+# `mosql-core`, and the engine only needs the name of the dialect it is
+# talking to.
+mosql-core = { version = "0.1", path = "../mosql-core" }
 
 [lib]
 doctest = false

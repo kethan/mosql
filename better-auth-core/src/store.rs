@@ -39,6 +39,8 @@ use crate::sql::{check_field, check_model, check_update};
 use crate::sql::{
     count_sql, delete_sql, insert_sql, row_to_record, select_one_sql, select_sql, update_sql,
 };
+#[cfg(feature = "native")]
+use mosql_core::driver::Dialect;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -578,7 +580,7 @@ impl SqliteAuthStore {
     }
 
     fn init(conn: Connection, path: PathBuf) -> AuthResult<Self> {
-        conn.execute_batch(&models::schema_sql())?;
+        conn.execute_batch(&models::schema_sql(Dialect::Sqlite))?;
         Ok(SqliteAuthStore {
             conn: Mutex::new(conn),
             path,
@@ -596,19 +598,19 @@ impl SqliteAuthStore {
 
     fn create_now(&self, model: &str, data: RecordMap) -> AuthResult<RecordMap> {
         let record = prepare_create(model, data)?;
-        let (sql, params) = insert_sql(model, &record)?;
+        let (sql, params) = insert_sql(Dialect::Sqlite, model, &record)?;
         self.with(|conn| conn.execute(&sql, &params))?;
         Ok(record)
     }
 
     fn find_one_now(&self, model: &str, r#where: &[WhereClause]) -> AuthResult<Option<RecordMap>> {
-        let (sql, params) = select_one_sql(model, r#where)?;
+        let (sql, params) = select_one_sql(Dialect::Sqlite, model, r#where)?;
         let row = self.with(|conn| conn.query_one(&sql, &params))?;
         Ok(row.map(|row| row_to_record(model, &row.columns, &row.values)))
     }
 
     fn find_many_now(&self, model: &str, query: &FindManyQuery) -> AuthResult<Vec<RecordMap>> {
-        let (sql, params) = select_sql(model, query)?;
+        let (sql, params) = select_sql(Dialect::Sqlite, model, query)?;
         let rows = self.with(|conn| conn.query(&sql, &params))?;
         Ok(rows
             .iter()
@@ -617,7 +619,7 @@ impl SqliteAuthStore {
     }
 
     fn count_now(&self, model: &str, r#where: &[WhereClause]) -> AuthResult<u64> {
-        let (sql, params) = count_sql(model, r#where)?;
+        let (sql, params) = count_sql(Dialect::Sqlite, model, r#where)?;
         let row = self.with(|conn| conn.query_one(&sql, &params))?;
         Ok(row
             .and_then(|r| {
@@ -649,7 +651,7 @@ impl SqliteAuthStore {
         r#where: &[WhereClause],
         update: &RecordMap,
     ) -> AuthResult<u64> {
-        let Some((sql, params)) = update_sql(model, r#where, update)? else {
+        let Some((sql, params)) = update_sql(Dialect::Sqlite, model, r#where, update)? else {
             return Ok(0);
         };
         self.with(|conn| conn.execute(&sql, &params))
@@ -660,7 +662,7 @@ impl SqliteAuthStore {
     }
 
     fn delete_many_now(&self, model: &str, r#where: &[WhereClause]) -> AuthResult<u64> {
-        let (sql, params) = delete_sql(model, r#where)?;
+        let (sql, params) = delete_sql(Dialect::Sqlite, model, r#where)?;
         self.with(|conn| conn.execute(&sql, &params))
     }
 }
