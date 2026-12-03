@@ -496,7 +496,10 @@ fn a_plan_holds_no_secret_the_application_already_has() {
         "database",
         obj(&[
             ("type", Value::str("postgres")),
-            ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+            (
+                "url",
+                Value::str("postgres://ada:hunter2@db.example.com/todos"),
+            ),
             ("token", Value::str("s3cret")),
         ]),
     )]);
