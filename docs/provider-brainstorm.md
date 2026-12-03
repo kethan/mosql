@@ -13,9 +13,10 @@ Because most of that directory is not fifty providers. It is about
 
 This is the **second pass**. It was written before the native stack,
 before the Resend mailer, and before the Worker grew a Redis client and
-an S3 path. Section 6 says where each of the five ideas stands now: none
-of them is finished, two of them are half built, and the one that used
-to be the cheapest is still the cheapest.
+an S3 path. Section 6 says where each of the five ideas stands now: the
+first one — SigV4 and the `S3Client` — is finished, two of the others
+are half built, and the one that used to be the cheapest is still the
+cheapest.
 
 ---
 
@@ -46,33 +47,34 @@ the fourth took a signing function rather than a provider.
 | HTTP request → JSON reply | `nanobase::httpclient::HttpClient` | `PlainHttpClient`, `CurlHttpClient` |
 | HTTP request → JSON reply, async | `nanobase::httpclient::AsyncHttpClient` | the Worker path |
 | HTTP request → rows | `mosql_core::driver::HttpTransport` | `CurlTransport`, `HostTransport` |
-| HTTP request → signed request | — | **in the Worker's host**: SigV4 in `worker/js/index.js`; still missing in Rust |
+| HTTP request → signed request | `nanobase::s3::SigV4` | in Rust (`nanobase/src/s3.rs`) and in the Worker's host (`worker/js/index.js`) |
 | KV get/put/list | `worker::bus::Bus` (Worker only) | Cloudflare KV |
-| object store | `uflite::storage::S3Client` | **none** (`NoS3Client` refuses) |
+| object store | `uflite::storage::S3Client` | `nanobase::s3::S3Client` — SigV4, over the platform's HTTP seam |
 | mail | `better_auth_core::auth::Mailer` | `ConsoleMailer`, `MemoryMailer`, `ResendMailer` |
 | a socket the engine speaks to itself | — (`worker/src/redis.rs`) | Redis, over RESP2, on a socket the host opens |
 
-Five traits, a bus, a socket client and a signer that lives in the
-host. Three of the traits say "the host decides" outright —
-`AsyncHttpClient`, `S3Client` and `Mailer` — and `HttpTransport` has a
-host variant beside its curl one. The tree is already shaped like the
-answer.
+Five traits, a bus, a socket client and a signer. Three of the traits
+say "the host decides" outright — `AsyncHttpClient`, `S3Client` and
+`Mailer` — and `HttpTransport` has a host variant beside its curl one.
+The tree is already shaped like the answer.
 
-**The missing primitive is SigV4 in Rust.** The first pass said SigV4
-was missing entirely. It is not any more: `worker/js/index.js` signs
-S3 requests with `AWS4-HMAC-SHA256`, and the Worker engine never sees a
-credential — the host signs and the host holds the key. What is still
-missing is the same ~120 lines in Rust, where `uflite` and `nanobase`
-would use them. The *crypto* is already here: `hmac` and `sha2` are
-dependencies of `nanobase`.
+**SigV4 in Rust was the missing primitive, and it is here now.** The
+first pass said SigV4 was missing entirely. It was not, for long:
+`worker/js/index.js` signs S3 requests with `AWS4-HMAC-SHA256`, and the
+Worker engine never sees a credential — the host signs and the host
+holds the key. The same ~270 lines are now in Rust as well
+(`nanobase/src/s3.rs`), where `uflite` and `nanobase` use them, with
+the *crypto* they already had: `hmac` and `sha2` are dependencies of
+`nanobase`. The signer is checked against Amazon's own test suite, so
+the two implementations agree with each other and with AWS.
 
-And the signing unlocks **eight** storage providers at once: R2, B2,
+And the signing unlocks **nine** storage providers at once: R2, B2,
 Tigris, Supabase Storage, S3, DigitalOcean Spaces, Wasabi, MinIO,
 Garage. They are the same protocol with different endpoints.
 
 ## 3. The five ideas, ranked by leverage per line of code
 
-### Idea A — one `Signer` trait, eight providers
+### Idea A — one `Signer` trait, nine providers
 
 ```rust
 /// Signs one request. The caller supplies the parts; the signer supplies
@@ -86,14 +88,24 @@ SigV4 is the only S3-compatible scheme, so one implementation covers
 every row. The trait is there so a different scheme is a different
 implementation, not a different codebase.
 
+*What was built instead:* not a `Signer` trait, but a concrete `SigV4`
+behind the `S3Client` seam that was already there. A second scheme
+would need a second `S3Client`, not a second signer — and the trait that
+matters is the one the storage service already asks for.
+
 *Cost:* ~120 lines of signing, plus the `S3Client` implementation (~150),
 plus tests against the AWS test vectors.
-*Unlocks:* eight storage providers, and turns `config.storage.s3` from a
+*Unlocks:* nine storage providers, and turns `config.storage.s3` from a
 validated-and-ignored field into a working feature.
 
-*Where it stands:* the signing is written, in JavaScript, for the
-Worker's host. The Rust half — the `Signer` trait, the `S3Client`, and
-`config.storage.s3` becoming real — is not written.
+*Where it stands:* **done, in Rust.** `nanobase/src/s3.rs` signs in
+Rust — SigV4, against Amazon's own test vectors — and implements the
+`S3Client` the storage service asks for. `storage_service` turns an
+app's `config.storage` into a live service, so `config.storage.s3` is a
+working feature and not a validated-and-ignored field. What is left is
+the route: no route reaches the storage service, so no file is served
+and no upload is received. The JavaScript signer stays, for the Worker's
+own requests.
 
 ### Idea B — the `Bus` generalised out of the Worker
 
@@ -250,7 +262,7 @@ problem, and it is the one genuinely *new* thing in the directory.
 
 | # | idea | state |
 |---|---|---|
-| 1 | **SigV4 + one `S3Client`.** ~270 lines, unlocks eight providers, and makes `config.storage.s3` real. | **half done** — SigV4 is written in the Worker's JavaScript host; the Rust signer, the `S3Client` and `config.storage.s3` are not |
+| 1 | **SigV4 + one `S3Client`.** ~270 lines, unlocks nine providers, and makes `config.storage.s3` real. | **done** — the Rust signer, the `S3Client` and the wiring are written and tested against the AWS vectors; the route is not |
 | 2 | **The `Dispatcher` trait over `Event`.** ~150 lines plus the queue, unlocks webhooks, jobs and cron — and the retry policy, which is the part worth having. | **not started** — the cheapest thing left |
 | 3 | **Redis over HTTP.** ~100 lines, unlocks three KV providers, makes `config.auth.redis` real. | **not started** — the Worker has a TCP Redis client instead |
 | 4 | **The shared `host` crate** with `Op` and a capability model — but only once 1–3 have shown what it should contain. Doing it first would be designing an abstraction from three examples instead of the whole tree's worth. | **not started** — and the Worker bus has grown capabilities faster than it has been generalised |

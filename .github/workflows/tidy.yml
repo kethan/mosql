@@ -47,6 +47,14 @@ jobs:
           set -e
           echo "clippy: $status" >> clippy-report.txt
           cat clippy-report.txt
+      - name: the tests, and the report
+        run: |
+          set +e
+          (cd nanobase && cargo test --tests) > test-report.txt 2>&1
+          status=$?
+          set -e
+          echo "tests: $status" >> test-report.txt
+          grep -E "^(test result|running|error|failures)" test-report.txt || true
       - name: commit what changed
         run: |
           git config user.name "the formatter"
@@ -56,5 +64,5 @@ jobs:
             echo "nothing to commit"
             exit 0
           fi
-          git commit -m "chore: rustfmt, and the clippy report"
+          git commit -m "chore: rustfmt, and the reports"
           git push

@@ -635,7 +635,7 @@ One table per area, one row per feature, and the state of each:
 | Secrets | **partial** | The console never sees a secret; it says which fields hold one and leaves them alone unless they are typed |
 | Editing the schema | **missing** | The document is the schema; the console shows it and does not change it |
 | Signing in as an app's user | **planned** | With the app's own sign-in |
-| Uploading a file | **missing** | The storage is configured; nothing serves or receives a file |
+| Uploading a file | **missing** | The storage is configured and the service is behind it; nothing serves or receives a file, because no route reaches the storage service |
 
 ### The command line
 
@@ -653,8 +653,8 @@ One table per area, one row per feature, and the state of each:
 
 | feature | state | what it is |
 | --- | --- | --- |
-| The storage configuration | **partial** | Local and S3 are stored and checked — the bucket, the region, the keys, the path style — but the platform serves no file and receives no upload |
-| A signed URL for a file | **missing** | |
+| The storage configuration | **partial** | Local and S3 are stored and checked — the bucket, the region, the keys, the path style — and the configuration now makes a live storage service: `nanobase::s3::storage_service` builds it, the local disk or the bucket. What is still missing is the route: the platform serves no file and receives no upload |
+| A signed URL for a file | **partial** | The service signs them — a presigned PUT and a presigned GET, with SigV4 — and the configuration reaches it; no route hands one out |
 
 ### Events, hooks and extensions
 
@@ -853,7 +853,7 @@ field and a working implementation are very different things.
 | --- | --- | --- |
 | the outbound call | `nanobase::httpclient::HttpClient` | `PlainHttpClient` (`http://` only) and `CurlHttpClient` (both, through the system `curl`) |
 | the serverless database | `mosql_core::driver::Transport` | `CurlTransport` and `HostTransport` — five providers implemented over them: Turso, Neon, PlanetScale, TiDB, D1 |
-| the object store | `uflite::storage::S3Client` | **nothing.** `NoS3Client` refuses. Local disk is implemented in full; SigV4 and TLS are explicitly *not* in this crate |
+| the object store | `uflite::storage::S3Client` | `nanobase::s3::S3Client` — SigV4 in Rust, over the platform's own HTTP seam, so there is no SDK and no TLS stack. Local disk is implemented in full, in `uflite` |
 | the mail | `better_auth_core::auth::Mailer` | `ConsoleMailer` (stderr), `MemoryMailer` (a `Vec`, for tests) and the Resend transport (`better_auth_core::mail`, behind the `mail` feature) |
 | the Worker's I/O | `worker::bus::Bus` | D1, KV and R2, all three optional, all three through one question-in-flight bus |
 
@@ -880,7 +880,7 @@ fires in the process but is sent nowhere.
 | A `ureq`-backed transport in `mosql-core` | reserved | The same reason. The `transport-curl` transport covers the same ground without a registry dependency of its own, and `transport-worker` covers a Worker. |
 | A `LICENSE` file at the repository root | missing | `license = "ISC"` matches `package.json`, and `include = ["LICENSE*"]` is already in place for it. |
 | **A Redis session cache** | **open** | `config.auth.redis` is a `{ enabled, url }` field and nothing else: there is no client, no RESP encoder and no cache behind it. The only cache in the tree is `worker/src/cache.rs`, over Cloudflare KV, and it is Worker-only. A shared session cache for more than one process is the thing this is for. |
-| **The object store, reachable** | **open** | `config.storage.s3` is validated (endpoint, bucket) and then never used: no route reaches the storage service, and no `S3Client` is implemented anywhere. The trait is there — four calls — and the local implementation is complete, including presigned uploads and downloads. What is missing is a client and a route. |
+| **The object store, reachable** | **partial** | The client is here: `nanobase::s3::S3Client` implements the trait's four calls, with SigV4 written in Rust and checked against Amazon's own test vectors, over the platform's HTTP seam — no SDK, no TLS stack. `storage_service` turns an app's `config.storage` into a live service, so the configuration is no longer validated and ignored. What is missing is the **route**: nothing reaches the storage service, so no file is served and no upload is received. That is the file track, not the S3 one. |
 | **A mail that leaves the process** | **partial** | `Mailer` has three implementations now: stderr, a `Vec` in a test, and the Resend transport — one JSON document over HTTPS, no SDK. It is behind the `mail` feature, and it wants a key and the address the mail comes from. SMTP is still not here. |
 | **Scheduled jobs and cron** | **open** | `Event` (`Created`, `Updated`, `Patched`, `Removed`) fires in the process, and there is no queue, no worker, no retry and no scheduler. `STATUS.md` says it plainly: *nothing happens without a request*. |
 | **Webhooks on a change** | **open** | The events fire and are not sent anywhere. The `hmac` and `sha2` primitives a signed webhook needs are already here — for the API keys — so the signing half is not the work; the dispatch and the retry policy are. |
@@ -918,6 +918,8 @@ useful subset of it would be is in
 
 The short version: the fifty providers are **five protocols wearing fifty
 URL formats**, and four of the five are HTTP. The tree already has the
-HTTP seam. The one missing primitive is not a provider — it is **SigV4**,
-a signing function that the eight S3-compatible stores share and that
-the `hmac` and `sha2` already in this tree can do.
+HTTP seam. The one primitive that was missing is not a provider — it was
+**SigV4**, a signing function that the nine S3-compatible stores share
+and that the `hmac` and `sha2` already in this tree can do. It is now
+written in Rust as well (`nanobase/src/s3.rs`), against Amazon's own
+test vectors, and the nine stores are one endpoint away.

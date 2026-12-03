@@ -84,31 +84,38 @@ url }` — validated, and **still nothing behind it**. There is no Redis
 client in `nanobase`, and none in the native stack either: the RESP2
 client is the Worker's, and it is written against the Worker's bus.
 
-### 3. Object & file storage — **the Rust client is still missing; the host signs**
+### 3. Object & file storage — **the Rust client is here; the route is not**
 
 `uflite/src/storage/s3.rs` defines `S3Client` — four calls
 (`head_object`, `delete_object`, `list_objects`, `presign`) — and
 `uflite/src/storage/local.rs` implements local disk fully, including
 presigned uploads and downloads.
 
-But **no `S3Client` is implemented anywhere**. The only implementation is
-`NoS3Client` (`uflite/src/storage/mod.rs:432`), which refuses.
+**The Rust client now exists.** `nanobase/src/s3.rs` implements the
+trait, with **SigV4** — `AWS4-HMAC-SHA256`, with the date, the scope and
+the signed headers — written against the `hmac` and `sha2` the crate
+already depended on, and checked against Amazon's own test suite
+(`nanobase/tests/sigv4.rs`, twenty-one cases from the AWS vectors). It
+sends its requests through the platform's own HTTP seam, so there is no
+SDK and no TLS stack: `curl` brings the TLS, on a server, and the host
+brings it in a Worker.
 
-What *has* changed is where the signing happens. `worker/js/index.js`
-implements **SigV4** — `AWS4-HMAC-SHA256`, with the date, the scope and
-the signed headers — and the Worker engine never sees a credential: it
-asks the host for a blob, and the host decides whether that means an R2
-binding or an S3 request it signs itself (`worker/src/config.rs`, the
-`Blobs::S3` variant). So the *missing primitive* is no longer missing;
-what is missing is the **Rust** client, the one `uflite` and `nanobase`
-would use.
+`nanobase/src/s3.rs` also has the **wiring**: `storage_service` turns an
+app's `config.storage` into a live `uflite::storage::Storage` — the local
+disk for a local configuration, and the bucket for an S3 one, with the
+keys the environment supplied. So `config.storage.s3` is no longer a
+validated-and-ignored field.
 
-`nanobase` still validates `config.storage.s3` (endpoint, bucket) and
-then **never uses it**: no route reaches the storage service. So the
-document's column — "Core (hmac + sha2)" — still describes a Rust SigV4
-signer that does not exist. The Rust `hmac` and `sha2` are here, and
-they are used: `sha2` hashes the API keys, `hmac` signs the JWTs. The
-signer that *is* written is JavaScript, and it uses Web Crypto.
+What is still missing is the **route**. No route reaches the storage
+service, so no file is served and no upload is received; that is the file
+track, not the S3 one, and `STATUS.md` says so.
+
+The JavaScript signer is still here, and it still has a job:
+`worker/js/index.js` signs the Worker's own S3 requests, and the Worker
+engine never sees a credential — it asks the host for a blob, and the
+host decides whether that means an R2 binding or an S3 request it signs
+itself (`worker/src/config.rs`, the `Blobs::S3` variant). The two
+signers are the same scheme; only the language differs.
 
 ### 4. Transactional email — **a trait, and three of the document's rows**
 
@@ -210,8 +217,9 @@ What does not apply:
   stack. (The native variants do carry Rustls — and they are variants,
   with their own manifests, not the core.)
 - **The rows that are "here" are often here only as a config field.**
-  Redis in `nanobase`, and the S3 storage in `nanobase`, are still
-  *shapes*. The directory reads as though they were implemented.
+  Redis in `nanobase` is still a *shape*. The S3 storage in `nanobase`
+  is half way out of it: the client and the wiring are here, and the
+  route is not.
 
 ## What is worth building, in order
 
@@ -247,12 +255,12 @@ Inngest, Trigger.dev, QStash) because they are all "POST this JSON
 somewhere with a retry policy". **Still the cheapest thing left, and
 still not built.**
 
-**Cheap — the Rust side of the object store.** SigV4 exists now, in the
-Worker's JavaScript host. The same ~120 lines in Rust, plus the
-`S3Client` implementation, would make `config.storage.s3` real for
-`nanobase` and would let the native stack keep blobs somewhere other
-than a directory. The signing is the same in both places; only the
-language differs.
+**Done — the Rust side of the object store.** SigV4 was in the Worker's
+JavaScript host; it is now in Rust too (`nanobase/src/s3.rs`), with the
+`S3Client` implementation on top of it, checked against Amazon's own
+test vectors. `config.storage.s3` is real for `nanobase`: the
+configuration makes a service, and the service signs every request it
+makes. What is left of this row is the route, which is the file track.
 
 **Expensive — TCP/TLS.** Every "Plugin (tokio-postgres)" row is a
 TLS stack, a connection pool, an async runtime, and a wire protocol.
