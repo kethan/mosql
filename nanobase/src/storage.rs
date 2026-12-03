@@ -270,14 +270,10 @@ impl<C: S3Client> AppStorage for Storage<C> {
                 // there. With no such place, the platform serves them
                 // itself, and the grant says where.
                 let url = match s.public_url() {
-                    Some(base) => format!("{base}/{}", encode_key(key)),
-                    None => match &params.base_url {
-                        Some(base) => format!(
-                            "{base}{FILES_PATH}/{}?raw=1",
-                            encode_key(key)
-                        ),
-                        None => None,
-                    },
+                    Some(base) => Some(format!("{base}/{}", encode_key(key))),
+                    None => params.base_url.as_ref().map(|base| {
+                        format!("{base}{FILES_PATH}/{}?raw=1", encode_key(key))
+                    }),
                 };
                 Ok(Presigned {
                     key: key.to_string(),
