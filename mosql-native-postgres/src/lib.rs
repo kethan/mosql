@@ -41,12 +41,20 @@ impl Postgres {
 }
 
 /// The TLS the connections use: the roots the world trusts.
+///
+/// The provider is named rather than looked for, because another crate
+/// in the tree may ask for a different one: a client that cannot say
+/// which provider it wants has no provider at all.
 fn tls_config() -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Ok(rustls::ClientConfig::builder()
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
         .with_root_certificates(roots)
-        .with_no_client_auth())
+        .with_no_client_auth(),
+    )
 }
 
 /// A parameter, as PostgreSQL wants it.

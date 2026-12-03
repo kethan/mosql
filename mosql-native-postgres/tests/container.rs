@@ -19,6 +19,7 @@ use better_auth_core::store::AuthStore;
 use mosql::Value;
 use mosql_native::SqlStore;
 use mosql_native_postgres::Postgres;
+use testcontainers::core::{ContainerAsync, Image};
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres as PostgresImage;
 
@@ -61,16 +62,16 @@ fn token_of(response: &better_auth_core::http::Response) -> Option<String> {
 
 /// The engine, over a PostgreSQL in a container.
 ///
-/// The container is the whole of the fixture: it is started, the URL is
-/// built from the port it was given, and the engine is made over it.
-fn engine(runtime: &tokio::runtime::Runtime) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
-    let container = match runtime.block_on(PostgresImage::default().start()) {
-        Ok(container) => container,
-        Err(error) => {
-            eprintln!("PostgreSQL could not be started: {error}");
-            return None;
-        }
-    };
+/// The container is the whole of the fixture: the URL is built from the
+/// host and the port it was given, and the engine is made over it.
+///
+/// The container is borrowed, not taken, and the caller keeps it: a
+/// container that is dropped is stopped, and a stopped container is not
+/// a database.
+fn engine<I: Image>(
+    runtime: &tokio::runtime::Runtime,
+    container: &ContainerAsync<I>,
+) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
     let host = runtime
         .block_on(container.get_host())
         .expect("the container's host");
@@ -94,10 +95,24 @@ fn engine(runtime: &tokio::runtime::Runtime) -> Option<(Arc<Auth>, Arc<SqlStore>
     Some((Arc::new(Auth::new(store.clone(), config)), store))
 }
 
+/// A PostgreSQL in a container, or nothing if it cannot be started.
+fn container(runtime: &tokio::runtime::Runtime) -> Option<ContainerAsync<PostgresImage>> {
+    match runtime.block_on(PostgresImage::default().start()) {
+        Ok(container) => Some(container),
+        Err(error) => {
+            eprintln!("PostgreSQL could not be started: {error}");
+            None
+        }
+    }
+}
+
 #[test]
 fn a_person_signs_up_and_signs_in() {
     let runtime = mosql_native::runtime().expect("a runtime");
-    let Some((auth, store)) = engine(&runtime) else {
+    let Some(container) = container(&runtime) else {
+        return;
+    };
+    let Some((auth, store)) = engine(&runtime, &container) else {
         return;
     };
 
@@ -152,7 +167,10 @@ fn a_person_signs_up_and_signs_in() {
 #[test]
 fn the_statements_are_postgresqls() {
     let runtime = mosql_native::runtime().expect("a runtime");
-    let Some((_auth, store)) = engine(&runtime) else {
+    let Some(container) = container(&runtime) else {
+        return;
+    };
+    let Some((_auth, store)) = engine(&runtime, &container) else {
         return;
     };
     // The engine quotes identifiers with double quotes and numbers its

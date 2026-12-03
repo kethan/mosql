@@ -18,6 +18,7 @@ use better_auth_core::store::AuthStore;
 use mosql::Value;
 use mosql_native::SqlStore;
 use mosql_native_mysql::MySql;
+use testcontainers::core::{ContainerAsync, Image};
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::mariadb::Mariadb;
 use testcontainers_modules::mysql::Mysql;
@@ -59,11 +60,25 @@ fn token_of(response: &better_auth_core::http::Response) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-/// The engine, over a database at `url`, with the tables made.
-fn engine(runtime: &tokio::runtime::Runtime, url: &str) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
+/// The engine, over a database in a container, with the tables made.
+///
+/// The container is borrowed, not taken, and the caller keeps it: a
+/// container that is dropped is stopped, and a stopped container is not
+/// a database.
+fn engine<I: Image>(
+    runtime: &tokio::runtime::Runtime,
+    container: &ContainerAsync<I>,
+) -> Option<(Arc<Auth>, Arc<SqlStore>)> {
+    let host = runtime
+        .block_on(container.get_host())
+        .expect("the container's host");
+    let port = runtime
+        .block_on(container.get_host_port_ipv4(3306))
+        .expect("the container's port");
+    let url = format!("mysql://root@{host}:{port}/test");
     // The pool is made here and the connections are made when they are
     // asked for, so there is nothing to wait for.
-    let database = match MySql::connect(url, 4) {
+    let database = match MySql::connect(&url, 4) {
         Ok(database) => database,
         Err(error) => {
             eprintln!("the database could not be opened: {error}");
@@ -136,14 +151,7 @@ fn a_person_signs_up_and_signs_in_on_mysql() {
             return;
         }
     };
-    let host = runtime
-        .block_on(container.get_host())
-        .expect("the container's host");
-    let port = runtime
-        .block_on(container.get_host_port_ipv4(3306))
-        .expect("the container's port");
-    let url = format!("mysql://root@{host}:{port}/test");
-    let Some((auth, store)) = engine(&runtime, &url) else {
+    let Some((auth, store)) = engine(&runtime, &container) else {
         return;
     };
     the_whole_flow(&runtime, &auth, &store);
@@ -159,14 +167,7 @@ fn a_person_signs_up_and_signs_in_on_mariadb() {
             return;
         }
     };
-    let host = runtime
-        .block_on(container.get_host())
-        .expect("the container's host");
-    let port = runtime
-        .block_on(container.get_host_port_ipv4(3306))
-        .expect("the container's port");
-    let url = format!("mysql://root@{host}:{port}/test");
-    let Some((auth, store)) = engine(&runtime, &url) else {
+    let Some((auth, store)) = engine(&runtime, &container) else {
         return;
     };
     the_whole_flow(&runtime, &auth, &store);
