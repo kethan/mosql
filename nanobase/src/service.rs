@@ -1107,12 +1107,15 @@ impl Service {
         let record = {
             let mut platform = self.inner.platform.lock().expect("not poisoned");
             let updated = platform.replace_app(key, doc)?;
+            // The id is taken before the write: the record borrows the
+            // platform, and the platform is written after it.
+            let id = updated.id.clone();
             let value = record_value(updated);
             block_on(self.inner.store.save(&platform))?;
             // The document changed, so the configuration that was
             // cached for it is a copy of something that is no longer
             // true.
-            self.inner.config_cache.invalidate(&updated.id);
+            self.inner.config_cache.invalidate(&id);
             value
         };
         let ctx = EventContext {
@@ -1241,12 +1244,15 @@ impl Service {
                 Error::unprocessable(format!("the patched document is not valid: {e}"))
             })?;
             let updated = platform.replace_app(key, doc)?;
+            // The id is taken before the write: the record borrows the
+            // platform, and the platform is written after it.
+            let id = updated.id.clone();
             let value = record_value(updated);
             block_on(self.inner.store.save(&platform))?;
             // The document changed, so the configuration that was
             // cached for it is a copy of something that is no longer
             // true.
-            self.inner.config_cache.invalidate(&updated.id);
+            self.inner.config_cache.invalidate(&id);
             value
         };
         let ctx = EventContext {
