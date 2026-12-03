@@ -250,17 +250,15 @@ fn selected(api: &Api, req: &Request) -> Result<(String, Principal), ApiError> {
 /// The secrets are taken out: the document the platform holds is
 /// redacted, and the configuration is part of it. The paths of the
 /// secrets are in the application's own record.
+///
+/// This is the cached one: the service holds the configuration of
+/// each application, keyed by the revision it was read at, and the
+/// platform is read again when the cache does not hold it.
 fn config_of(api: &Api, app: &str) -> Result<Value, ApiError> {
-    let record = api
-        .service()
-        .find(app)
-        .map_err(|e| platform_error("platform", e))?
-        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such app"))?;
-    Ok(record
-        .get("doc")
-        .and_then(|d| d.get("config"))
-        .cloned()
-        .unwrap_or(Value::Null))
+    api.service()
+        .config_for(app)
+        .map(|entry| entry.config)
+        .map_err(|e| platform_error("platform", e))
 }
 
 /// The collections the application's document declares.
@@ -312,7 +310,7 @@ fn apply_config(
     })?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
-    let checksum = checksum_of(&after);
+    let checksum = crate::config::checksum_of(&after);
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: summary_of(&changes),
@@ -412,7 +410,7 @@ fn rollback_config(
     })?;
     let after = redacted_config_of(&parsed);
     let changes = changes_between(&before, &after);
-    let checksum = checksum_of(&after);
+    let checksum = crate::config::checksum_of(&after);
     // The secrets the revision held and the application no longer has.
     // The history keeps the paths and not the values, so these cannot be
     // restored — and the answer says so rather than losing them quietly.
@@ -596,16 +594,6 @@ fn summary_of(changes: &[Value]) -> String {
         1 => format!("the {} changed", sections[0]),
         _ => format!("the {} changed", sections.join(" and the ")),
     }
-}
-
-/// A checksum of a configuration.
-///
-/// The manifest's own checksum, so a revision can be compared with
-/// another without reading either of them.
-fn checksum_of(config: &Value) -> String {
-    let text = mosql::to_json(config);
-    let digest = crate::crypto::sha256(text.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Check a configuration without applying it.

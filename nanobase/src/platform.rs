@@ -1217,6 +1217,14 @@ impl Platform {
         });
     }
 
+    /// The revision in force for an application, if it has one.
+    ///
+    /// The newest of the application's revisions: the configuration
+    /// that is in force is the one that was applied last.
+    pub fn current_revision(&self, app: &str) -> Option<&ConfigRevision> {
+        self.revisions.iter().rev().find(|r| r.app == app)
+    }
+
     /// The revisions of one application, newest first.
     pub fn revisions_of(&self, app: &str) -> Vec<&ConfigRevision> {
         let mut found: Vec<&ConfigRevision> =

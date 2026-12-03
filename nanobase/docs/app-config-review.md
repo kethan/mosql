@@ -149,7 +149,58 @@ a credential it did not mean to. A document that says it holds no
 secrets is a document somebody is about to paste into a ticket, and a
 flag nobody checks is a flag nobody can rely on.
 
-### 2.5 The tests that hold it to this
+### 2.5 The configuration foundation: providers, secrets and the cache
+
+The specification describes one configuration; the platform had one
+reader for all of it. Three things were added, and each one is a
+decision rather than a feature.
+
+**The provider decides what its block may say.** A configuration that
+names `resend` may hold Resend's fields and no others; a field of a
+provider that was not chosen is refused, with its path, and so is a
+provider name nobody knows. The same is true of the storage, database
+and mail blocks: a block that names its provider is checked against it.
+The reason is the one from §1 — a document is executable policy, and a
+permissive object with arbitrary keys is policy that is quietly wider
+than it looks. A configuration that holds `smtp` credentials and names
+`resend` is not a configuration anybody meant to write.
+
+**A document may point at a secret instead of carrying it.** The exact
+text `${SECRET_NAME}` is a pointer, and the pointer is resolved from an
+approved source — the environment for the server, and whatever an
+embedder hands the API. Three things follow, and they are the whole
+design:
+
+- The pointer is resolved inside `config`, and only there. A row may
+  hold a `${...}` of its own, and that is the row's business.
+- A pointer with no value behind it is refused **before** the apply,
+  with the path of the field that names it. A configuration that points
+  at a secret that is not there is a configuration that cannot work,
+  and saying so is better than storing the pointer and failing later.
+- The redaction keeps the **pointer**. An export that holds
+  `${SECRET_DATA_DB_TOKEN}` is still a document somebody can use, and
+  one that holds an empty credential is not.
+
+A pointer is not a secret value: `meta.includesSecrets` is about
+values, so a document that only points at its secrets does not set the
+flag. The value the pointer resolves to is the platform's to hold — it
+lives in the application's own document, and it is never in a revision,
+in a history entry, in a log, in an error or in a diagnostic.
+
+**The platform store stays the source of truth, and the cache is a
+copy.** The cache is keyed by the application *and* the revision, so an
+entry from an earlier revision is not served after an apply replaces
+it; a miss reads the platform again, for the application that was asked
+about; and a document that changes — an update, a patch, a removal, or
+the platform read from the store once more — is read again. The cache
+holds the configuration as the world sees it, so a cache that is dumped
+carries nothing that has to be kept.
+
+The key carries the revision rather than the checksum because the
+revision is the thing that changes: two configurations may have the
+same checksum, and only one of them is in force.
+
+### 2.6 The tests that hold it to this
 
 | file | what it holds |
 |---|---|
@@ -158,6 +209,9 @@ flag nobody checks is a flag nobody can rely on.
 | `nanobase/tests/config_matrix.rs` | The generated space: twenty fixed seeds, twenty covering arrays, every property of every row. |
 | `nanobase/tests/config.rs` | The document reader: the metadata contract (`configVersion`, `meta.includesSecrets`), the secret paths, the redaction, and the environment's place in both. |
 | `nanobase/tests/templates.rs` | The gallery in `templates/`: five apps that somebody can take and use. |
+| `nanobase/tests/provider_config.rs` | The typed provider validation: the provider that decides what its block may say, and the refusal of a field that belongs to a provider that was not chosen. |
+| `nanobase/tests/secrets.rs` | The secret references: the resolution from an approved source, the refusal of a pointer with nothing behind it, the redaction that keeps the pointer, and the wiring of the source into the API. |
+| `nanobase/tests/config_cache.rs` | The cache: the miss that reads the platform again, the stale entry that is not served, the isolation between two applications, the apply that replaces it, the failed write that leaves it alone, and the key that carries the revision. |
 | `nanobase/tests/common/schema.rs` | A small JSON Schema validator, because there is no `jsonschema` crate to reach for. It was checked against the reference `jsonschema` implementation on 54 documents, with no disagreements. |
 
 The generated suite is the interesting one. It does not enumerate the

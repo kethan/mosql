@@ -25,6 +25,7 @@ use uflite::db::block_on;
 use uflite::error::{Error, Result};
 
 use crate::acl::{Acl, Caller, Direction, Policy};
+use crate::cache::{CachedConfig, ConfigCache};
 use crate::clone::{CloneRequest, CloneSummary};
 use crate::config::AppDoc;
 use crate::db::AppDb;
@@ -222,6 +223,11 @@ struct Inner {
     dbs: Mutex<Option<DbResolver>>,
     /// How an app's files are reached.
     storage: Mutex<Option<StorageResolver>>,
+    /// The configurations already read, one per application.
+    ///
+    /// A copy of what the platform said, and never the authority: a
+    /// miss reads the platform again.
+    config_cache: ConfigCache,
     /// Whether the keys of an older platform have been moved yet.
     migrated: AtomicBool,
 }
@@ -248,6 +254,7 @@ impl Service {
                 methods: Mutex::new(BTreeMap::new()),
                 dbs: Mutex::new(None),
                 storage: Mutex::new(None),
+                config_cache: ConfigCache::new(),
                 migrated: AtomicBool::new(false),
             }),
         })
@@ -367,6 +374,10 @@ impl Service {
     pub fn reload(&self) -> Result<()> {
         let platform = block_on(self.inner.store.load())?;
         *self.inner.platform.lock().expect("not poisoned") = platform;
+        // The platform has been read again, so every cached
+        // configuration is a copy of something that may no longer be
+        // true.
+        self.inner.config_cache.clear();
         // The platform that has just come in may have keys of an older
         // platform in it, so the migration is due again.
         self.inner.migrated.store(false, Ordering::SeqCst);
@@ -735,6 +746,61 @@ impl Service {
         Ok(platform.find_app(key).map(record_value))
     }
 
+    /// The configuration an application is in, as the world sees it.
+    ///
+    /// The secrets are out of it: this is the redacted configuration,
+    /// the one the world may be shown.
+    ///
+    /// The platform is the authority. The cache holds what the
+    /// platform last said, keyed by the application and the revision
+    /// it was read at, so an entry from an earlier revision is never
+    /// served; a miss reads the platform again.
+    pub fn config_for(&self, app: &str) -> Result<CachedConfig> {
+        // The platform is read once: the application's id, the
+        // revision it is at, and — on a miss — the configuration
+        // itself. The cache is consulted in between, and it is only
+        // ever consulted with the revision the platform says.
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        let record = platform
+            .find_app(app)
+            .ok_or_else(|| Error::not_found(format!("no app named {app}")))?;
+        let id = record.id.clone();
+        let revision = platform
+            .current_revision(&id)
+            .map(|r| r.id.clone())
+            .unwrap_or_default();
+        if let Some(entry) = self.inner.config_cache.get(&id, &revision) {
+            return Ok(entry);
+        }
+        // A miss: the platform is the authority, so the configuration
+        // is read from it and what it says is what is cached.
+        let config = record.doc.config.redacted_value();
+        let checksum = crate::config::checksum_of(&config);
+        let entry = CachedConfig {
+            revision,
+            checksum,
+            config,
+        };
+        self.inner.config_cache.put(&id, entry.clone());
+        Ok(entry)
+    }
+
+    /// How many configurations the cache holds.
+    ///
+    /// The cache is a copy and never the authority; this is here so a
+    /// test can see that a miss really did read the platform again.
+    pub fn cached_config_count(&self) -> usize {
+        self.inner.config_cache.len()
+    }
+
+    /// Forget every cached configuration.
+    ///
+    /// The platform has been read again, so every entry is a copy of
+    /// something that may no longer be true.
+    pub fn clear_config_cache(&self) {
+        self.inner.config_cache.clear();
+    }
+
     /// An app's own database configuration, with its secrets.
     ///
     /// The document the world sees has the password taken out of it, but
@@ -1043,6 +1109,10 @@ impl Service {
             let updated = platform.replace_app(key, doc)?;
             let value = record_value(updated);
             block_on(self.inner.store.save(&platform))?;
+            // The document changed, so the configuration that was
+            // cached for it is a copy of something that is no longer
+            // true.
+            self.inner.config_cache.invalidate(&updated.id);
             value
         };
         let ctx = EventContext {
@@ -1100,8 +1170,29 @@ impl Service {
                     let _ = platform.restore_app(key, before);
                 }
                 platform.revisions.retain(|r| r.id != revision.id);
+                // The write failed, so the configuration in force is
+                // the one that was there before: the cache is put back
+                // the way it was.
+                self.inner.config_cache.invalidate(&app_id);
                 return Err(e);
             }
+            // The apply is in force. The cached configuration is
+            // replaced by the one that was applied, under the
+            // revision that applied it — so the next read is a hit
+            // and a read of an earlier revision is not.
+            let applied = platform
+                .find_app(&app_id)
+                .map(|record| record.doc.config.redacted_value())
+                .unwrap_or(Value::Null);
+            let checksum = crate::config::checksum_of(&applied);
+            self.inner.config_cache.put(
+                &app_id,
+                CachedConfig {
+                    revision: revision.id.clone(),
+                    checksum,
+                    config: applied,
+                },
+            );
             (value, revision)
         };
         let ctx = EventContext {
@@ -1152,6 +1243,10 @@ impl Service {
             let updated = platform.replace_app(key, doc)?;
             let value = record_value(updated);
             block_on(self.inner.store.save(&platform))?;
+            // The document changed, so the configuration that was
+            // cached for it is a copy of something that is no longer
+            // true.
+            self.inner.config_cache.invalidate(&updated.id);
             value
         };
         let ctx = EventContext {
@@ -1182,6 +1277,8 @@ impl Service {
             platform.forget_app_keys(&removed.id);
             let value = record_value(&removed);
             block_on(self.inner.store.save(&platform))?;
+            // The application is gone, and so is its configuration.
+            self.inner.config_cache.invalidate(&removed.id);
             value
         };
         let ctx = EventContext {

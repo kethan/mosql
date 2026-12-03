@@ -983,6 +983,49 @@ a secret, so a caller cannot send it back, and one that sends back what
 it was shown is taken at its word. A client that reads the configuration
 and writes it back does not lose the password it was never given.
 
+### 10.1 A reference to a secret ✅
+
+A document may **point at** a secret instead of carrying it. The
+pointer is the exact text `${SECRET_NAME}` — the name of a variable in
+an approved source, and nothing else:
+
+```json
+{
+  "config": {
+    "database": {
+      "type": "postgres",
+      "url": "postgres://host/db",
+      "token": "${SECRET_DATA_DB_TOKEN}"
+    }
+  }
+}
+```
+
+- The pointer is resolved **inside `config`**, and only there: a row
+  may hold a `${...}` of its own, and that is the row's business.
+- The name must begin with `SECRET_`. A pointer to anything else —
+  `${TOKEN}`, `${config.auth.secret}` — is **refused**, and the refusal
+  names the field it is in.
+- The value comes from an **approved source**: the environment for the
+  server (`Secrets::from_env()`), and whatever an embedder hands the
+  API (`Api::with_secrets`). There is no other source.
+- A pointer with no value behind it is **refused before the apply**,
+  with the path of the field that names it. A configuration that points
+  at a secret that is not there is a configuration that cannot work,
+  and saying so is better than storing the pointer and failing later.
+- The redaction keeps the **pointer**: an export that holds
+  `${SECRET_DATA_DB_TOKEN}` is still a document somebody can use, and
+  one that holds an empty credential is not.
+- The resolved value is the platform's to hold. It lives in the
+  application's own document, and it is never in a revision, in a
+  history entry, in a log, in an error or in a diagnostic.
+
+**A reference is not a secret value.** `meta.includesSecrets` is about
+values: a document that only points at its secrets does not set the
+flag, and the platform does not add the path of a pointer to the list
+of the secret paths. The pointer is a name, and a name is not a
+secret.
+
 ---
 
 ## 11. The history of a configuration ✅
@@ -1044,9 +1087,49 @@ application's history is never another's.
 
 ---
 
-## 12. Worked examples
+## 12. The configuration cache ✅
 
-### 12.1 A todo app
+The platform store stays the source of truth. The cache is a copy of
+what the store last said, and it is never the authority.
+
+**The key carries the application and the revision.** An entry is read
+at one revision and is only served at that revision: after an apply,
+the entry from the earlier revision describes a configuration that is
+no longer in force, and it is not served.
+
+| what | what it does |
+|---|---|
+| `nanobase/src/cache.rs` | the cache: one entry per application and revision, the configuration as the world sees it, and its checksum |
+| `nanobase/src/service.rs` | the reading of it: a miss reads the platform, and an apply replaces what was kept |
+| `nanobase/tests/config_cache.rs` | the tests: the miss, the stale entry, the isolation, the apply, the failed write and the revision key |
+
+**A miss reads the platform again**, for the application that was
+asked about and no other: the key is the application's own id, so one
+application's configuration is never served for another's.
+
+**An apply replaces what was kept.** The configuration that was applied
+is put in the cache under the revision that applied it, so the next
+read is a hit and the read of an earlier revision is not.
+
+**A write that fails leaves nothing behind.** The apply is taken back,
+the revision is removed, and the cached configuration is forgotten: the
+configuration in force is the one that was there before, and a cache
+that served the one that was never applied would be lying.
+
+**A document that changes is a document that is read again.** Changing
+an application, patching it, removing it, or reading the platform from
+the store again all forget what was cached: the copy is of something
+that may no longer be true.
+
+**The cache holds no secret.** It holds the configuration as the world
+sees it — the redacted one — so a cache that is dumped, logged or
+shared carries nothing that has to be kept.
+
+---
+
+## 13. Worked examples
+
+### 13.1 A todo app
 
 The smallest useful app: one collection, one rule, nothing hidden.
 
@@ -1088,7 +1171,7 @@ The smallest useful app: one collection, one rule, nothing hidden.
 }
 ```
 
-### 12.2 A multi-tenant app
+### 13.2 A multi-tenant app
 
 Several organisations, each with its own rows, and a field that only the
 owner of a row may see.
@@ -1148,7 +1231,7 @@ Note the `result` in the first rule — a member may change a row of their
 own organisation, and may not move it to another one — and the explicit
 `deny` rule, which is not needed here but shows the shape.
 
-### 12.3 A public read-only app
+### 13.3 A public read-only app
 
 No auth, no rules, one table. The simplest app there is, and the one that
 shows why an app with no rules is open.
@@ -1169,7 +1252,7 @@ shows why an app with no rules is open.
 
 ---
 
-## 13. Writing one
+## 14. Writing one
 
 The rules, in order:
 
@@ -1217,7 +1300,7 @@ and §6 is the part to read before writing them.
 
 ---
 
-## 14. Checking one
+## 15. Checking one
 
 ```console
 $ nanobase validate todos.json

@@ -24,6 +24,7 @@ pub mod acl;
 #[cfg(feature = "native")]
 pub mod api;
 pub mod apikey;
+pub mod cache;
 #[cfg(feature = "native")]
 pub mod console;
 #[cfg(feature = "native")]
@@ -65,6 +66,7 @@ pub use acl::Caller;
 #[cfg(feature = "native")]
 pub use api::{Api, Principal};
 pub use apikey::ApiKey;
+pub use cache::{CachedConfig, ConfigCache};
 #[cfg(feature = "curl")]
 pub use client::ApiClient;
 pub use clone::{CloneData, ClonePlan, CloneRequest};

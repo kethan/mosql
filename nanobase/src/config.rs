@@ -135,6 +135,19 @@ pub fn email_provider_required(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// A checksum of a value.
+///
+/// The manifest's own checksum: a revision can be compared with
+/// another without reading either of them, and a configuration can be
+/// told from the one it was. The digest is over the value's own JSON,
+/// so two configurations with the same shape and the same values have
+/// the same checksum, and two that differ anywhere do not.
+pub fn checksum_of(value: &Value) -> String {
+    let text = mosql::to_json(value);
+    let digest = crate::crypto::sha256(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// One thing wrong with a document, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -939,6 +952,83 @@ pub struct AppConfig {
     pub cors: CorsConfig,
 }
 
+impl AppConfig {
+    /// The configuration as the world sees it: with the secrets taken
+    /// out.
+    ///
+    /// The configuration on its own, so that a caller who needs only
+    /// this part of a document does not have to copy the whole of it —
+    /// the schema and the rows are none of the caller's business, and
+    /// copying them is the expensive part.
+    pub fn redacted_value(&self) -> Value {
+        let mut copy = self.clone();
+        copy.redact();
+        copy.redact_urls();
+        config_to_value(&copy)
+    }
+
+    /// Take the secrets out of the configuration.
+    ///
+    /// A reference is a pointer to a secret, not the secret: an export
+    /// that keeps the pointer is still a document somebody can use, and
+    /// one that keeps an empty credential is not.
+    pub fn redact(&mut self) {
+        if !self.auth.secret.as_deref().is_some_and(is_reference) {
+            self.auth.secret = None;
+        }
+        for p in self.auth.providers.values_mut() {
+            if !p.client_secret.as_deref().is_some_and(is_reference) {
+                p.client_secret = None;
+            }
+        }
+        if let Some(db) = &mut self.auth.database {
+            if !db.token.as_deref().is_some_and(is_reference) {
+                db.token = None;
+            }
+        }
+        // The app's own database: the token is the password of the
+        // connection, and it is the one secret most likely to be in the
+        // document, because it is the one an operator typed.
+        if !self.database.token.as_deref().is_some_and(is_reference) {
+            self.database.token = None;
+        }
+        if let Some(s3) = &mut self.storage.s3 {
+            if !s3.access_key.as_deref().is_some_and(is_reference) {
+                s3.access_key = None;
+            }
+            if !s3.secret_key.as_deref().is_some_and(is_reference) {
+                s3.secret_key = None;
+            }
+        }
+        // The mail block names its provider, and two of the fields a
+        // provider has are named as secrets.
+        if let Some(Value::Object(email)) = &mut self.email {
+            for field in EMAIL_SECRET_FIELDS {
+                if email
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty() && !is_reference(v))
+                {
+                    email.remove(field);
+                }
+            }
+        }
+    }
+
+    /// Take the credentials out of every URL the configuration holds.
+    pub fn redact_urls(&mut self) {
+        for url in [
+            self.database.url.as_mut(),
+            self.auth.database.as_mut().and_then(|db| db.url.as_mut()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *url = without_credentials(url);
+        }
+    }
+}
+
 impl AppDoc {
     /// A valid, empty app: SQLite, local storage, no auth, no rules, no
     /// tables. What `nanobase app new` writes.
@@ -1117,55 +1207,7 @@ impl AppDoc {
     /// secret too, and [`Config::redact_urls`] takes that one away.
     pub fn redact(&mut self) {
         self.meta.includes_secrets = false;
-        // A reference is a pointer to a secret, not the secret: an
-        // export that keeps the pointer is still a document somebody
-        // can use, and one that keeps an empty credential is not.
-        if !self
-            .config
-            .auth
-            .secret
-            .as_deref()
-            .is_some_and(is_reference)
-        {
-            self.config.auth.secret = None;
-        }
-        for p in self.config.auth.providers.values_mut() {
-            if !p.client_secret.as_deref().is_some_and(is_reference) {
-                p.client_secret = None;
-            }
-        }
-        if let Some(db) = &mut self.config.auth.database {
-            if !db.token.as_deref().is_some_and(is_reference) {
-                db.token = None;
-            }
-        }
-        // The app's own database: the token is the password of the
-        // connection, and it is the one secret most likely to be in the
-        // document, because it is the one an operator typed.
-        if !self.config.database.token.as_deref().is_some_and(is_reference) {
-            self.config.database.token = None;
-        }
-        if let Some(s3) = &mut self.config.storage.s3 {
-            if !s3.access_key.as_deref().is_some_and(is_reference) {
-                s3.access_key = None;
-            }
-            if !s3.secret_key.as_deref().is_some_and(is_reference) {
-                s3.secret_key = None;
-            }
-        }
-        // The mail block names its provider, and two of the fields a
-        // provider has are named as secrets.
-        if let Some(Value::Object(email)) = &mut self.config.email {
-            for field in EMAIL_SECRET_FIELDS {
-                if email
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| !v.is_empty() && !is_reference(v))
-                {
-                    email.remove(field);
-                }
-            }
-        }
+        self.config.redact();
     }
 
     /// Take the credentials out of every URL the document holds.
@@ -1175,19 +1217,7 @@ impl AppDoc {
     /// says the password twice. What is left is `postgres://host/db` —
     /// enough to say which database it is, not enough to open it.
     pub fn redact_urls(&mut self) {
-        for url in [
-            self.config.database.url.as_mut(),
-            self.config
-                .auth
-                .database
-                .as_mut()
-                .and_then(|db| db.url.as_mut()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *url = without_credentials(url);
-        }
+        self.config.redact_urls();
     }
 
     /// The document as the world sees it: with the secrets taken out.

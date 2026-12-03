@@ -358,6 +358,46 @@ the application it was made for, and the platform keeps the last
 | `nanobase/src/api/v1/management.rs` | the plan, the apply, the rollback and the history |
 | `nanobase/tests/revisions.rs` | 12 tests: the apply that is recorded, the configuration in force, the plan, the refusal, the redaction, the rollback, the secrets a rollback keeps, the secrets a rollback cannot restore, the revision that is not there, the app that cannot see another's history, the failed write, and the history in order and kept to its limit |
 
+### The cache of a configuration
+
+The platform store is the source of truth. The cache is a copy of what
+the store last said, and it is never the authority.
+
+**The key carries the application and the revision.** An entry is read
+at one revision and is only served at that one: after an apply, the
+entry from the earlier revision describes a configuration that is no
+longer in force, and it is not served. The revision is in the key and
+not the checksum because the revision is the thing that changes — two
+configurations may have the same checksum, and only one of them is in
+force.
+
+**A miss reads the platform again**, for the application that was asked
+about and no other. One application's configuration is never served for
+another's.
+
+**An apply replaces what was kept.** The configuration that was applied
+goes into the cache under the revision that applied it, so the next
+read is a hit and a read of an earlier revision is not.
+
+**A write that fails leaves nothing behind.** The apply is taken back,
+the revision is removed, and the cached configuration is forgotten: the
+configuration in force is the one that was there before, and a cache
+that served the one that was never applied would be lying.
+
+**A document that changes is read again.** An update, a patch, a
+removal, or the platform read from the store once more all forget what
+was cached.
+
+**The cache holds no secret.** It holds the configuration as the world
+sees it — the redacted one — so a cache that is dumped, logged or
+shared carries nothing that has to be kept.
+
+| file | what it is |
+| --- | --- |
+| `nanobase/src/cache.rs` | the cache: one entry per application and revision, the configuration as the world sees it, and its checksum |
+| `nanobase/src/service.rs` | the reading of it: a miss reads the platform, an apply replaces what was kept, and a document that changes is read again |
+| `nanobase/tests/config_cache.rs` | 5 tests: the miss, the isolation between two applications, the apply that replaces the stale entry, the failed write, and the key that carries the revision |
+
 ### API keys
 
 A **session token** is a person. An **API key** is a program. Until now
@@ -620,6 +660,9 @@ One table per area, one row per feature, and the state of each:
 | A change plan | **here** | `POST /api/v1/management/config/plan` — what an apply would change, the values as the world sees them, and the services it would touch. It writes nothing down, and a configuration that does not pass is refused with the reason |
 | An atomic apply | **here** | The application and the revision are written together: a store that refuses the write leaves the application exactly as it was, and the answer says the apply failed. A half-applied configuration is not a state this platform is in |
 | A rollback | **here** | `POST /api/v1/management/config/rollback` — an earlier revision is applied again, and the rollback is a revision of its own, so the history is never erased. The secrets the application still has stay; the ones it no longer has cannot come back, and the answer names them in `missingSecrets` |
+| A provider's own rules | **here** | The provider decides what its block may say: an unknown provider is refused, a field of a provider that was not chosen is refused, and the storage, database and mail blocks are checked against the provider they name. `nanobase/tests/provider_config.rs` |
+| A reference to a secret | **here** | A document may point at a secret with `${SECRET_NAME}` instead of carrying it. The pointer is resolved inside `config` from an approved source — the environment for the server, `Api::with_secrets` for an embedder — a pointer with no value behind it is refused before the apply with the path of the field, and the redaction keeps the pointer. `nanobase/tests/secrets.rs` |
+| The configuration cache | **here** | The platform store is the source of truth; the cache is a copy of what it last said, keyed by the application **and** the revision. A miss reads the platform again, an apply replaces what was kept, a document that changes is read again, and the cache holds the configuration as the world sees it. `nanobase/tests/config_cache.rs` |
 | Export an app | **here** | Redacted by default; `--with-secrets`, or `?includeSecrets=true` for the owner |
 | Rename an app | **here** | |
 | Remove an app | **here** | The app's id has to be confirmed, and its keys go with it |
@@ -996,14 +1039,15 @@ The first phase of that plan is **done**: the three surfaces are mounted
 reserves `platform` and `management` so they may not be a collection's
 name, the management surface resolves the header to the application's
 own id and checks the credential against it, and the old `/api/...`
-routes answer as the platform's aliases. The second phase is **partly
-done**: the revisions, the change plan, the atomic apply and the
-rollback are here — the revision is written with the application and
-read back with it, a revision holds no secret, and a write that fails
-leaves the application as it was. What is not in it yet is the complete
-configuration schema and the typed provider-specific validation, the
-extended secret resolution, and the revision-keyed configuration
-cache.
+routes answer as the platform's aliases. The second phase is **done**:
+the revisions, the change plan, the atomic apply and the rollback are
+here — the revision is written with the application and read back with
+it, a revision holds no secret, and a write that fails leaves the
+application as it was — and so are the typed provider-specific
+validation, the secret references and the revision-keyed configuration
+cache. What is not in it yet is the connectivity check as a step of its
+own, and the shared cache of §8.5: there is one process, and the
+memory cache is that process's own.
 
 Ownership is decided there too, in
 [`nanobase/docs/tenancy.md`](nanobase/docs/tenancy.md): Nanobase is a

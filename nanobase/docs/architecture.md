@@ -1206,6 +1206,13 @@ memory, in a shared cache, or in Cloudflare KV — is a cache:
   security-sensitive revocation.
 - A cache miss loads the right configuration from the source of truth.
 
+This is what the platform has today: a per-instance memory cache,
+keyed by the application id and the revision, in
+`nanobase/src/cache.rs`. A miss reads the platform, an apply replaces
+the entry under the revision that applied it, and a document that
+changes is read again. The shared cache is not built: there is one
+process, and the memory cache is that process's own.
+
 ---
 
 ## 9. The platform database and the application database
@@ -1489,8 +1496,9 @@ invalidation.
 **Acceptance.** A full manifest validates and applies safely; an
 invalid provider configuration and an unknown key are both refused.
 
-**Done, in part.** The revisions, the change planning, the atomic apply
-and the rollback are here:
+**Done.** The revisions, the change planning, the atomic apply, the
+rollback, the typed provider-specific validation, the secret
+references and the revision-keyed cache are here:
 
 | What | Where |
 |---|---|
@@ -1498,13 +1506,13 @@ and the rollback are here:
 | the history in the store | `nanobase/src/store.rs` — a `revisions` table, written with the platform and read back with it |
 | the atomic apply | `nanobase/src/service.rs` — the application and the revision are written together, and a store that refuses the write leaves the application as it was |
 | the plan, the apply, the rollback and the history | `nanobase/src/api/v1/management.rs` |
+| the typed provider validation | `nanobase/src/config.rs` — an unknown provider is refused, a field of a provider that was not chosen is refused, and the storage, database and mail blocks are checked against the provider they name |
+| the secret references | `nanobase/src/config.rs`, `nanobase/src/api.rs` — a document may point at a secret with `${SECRET_NAME}`; the pointer is resolved from an approved source, a pointer with no value behind it is refused before the apply, and the redaction keeps the pointer |
+| the revision-keyed cache | `nanobase/src/cache.rs`, `nanobase/src/service.rs` — one entry per application and revision; a miss reads the platform, and an apply replaces what was kept |
 
-What is **not** in it yet: the complete configuration schema and the
-typed provider-specific validation (the configuration is still validated
-as a whole, and a provider's own fields are not checked against the
-provider that was chosen), the extended secret resolution, and the
-revision-keyed configuration cache — the platform store is still the
-source of truth and there is no cache to invalidate.
+What is **not** in it yet: the change plan of §8.3 as an artefact of
+its own — the plan is answered by the route and is not written down —
+and the connectivity check as a step of its own.
 
 ### Phase 3 — Application-user authentication
 
@@ -1728,10 +1736,12 @@ Where each decision stands in the tree today.
 | The CORS configuration | implemented | `config.rs`, `middleware.rs` | — |
 | The API limits configuration | refused | `config.rs` (`read_config` refuses the key) | the block, its validation, its enforcement |
 | The secret handling | implemented | `config.rs` | — |
-| Configuration revisions | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs` | the typed provider-specific validation |
-| The atomic apply | implemented | `nanobase/src/service.rs` | §8.3's change plan as a separate artefact, and the revision-keyed cache |
+| Configuration revisions | implemented | `nanobase/src/platform.rs`, `nanobase/src/store.rs` | — |
+| The atomic apply | implemented | `nanobase/src/service.rs` | §8.3's change plan as a separate artefact |
 | The change plan | implemented | `nanobase/src/api/v1/management.rs` | the connectivity check as a separate step |
-| The configuration cache | partial | the platform store is the source of truth | the revision-keyed cache and its invalidation |
+| The configuration cache | implemented | `nanobase/src/cache.rs`, `nanobase/src/service.rs` | the shared cache of §8.5, once there is a second process to share it with |
+| The typed provider validation | implemented | `nanobase/src/config.rs` | the providers that have no adapter yet |
+| The secret references | implemented | `nanobase/src/config.rs`, `nanobase/src/api.rs` | the sources beyond the environment |
 | The API-key model | implemented | `apikey.rs`, `keys.rs` | the new service scopes |
 | The error envelope | implemented | `api.rs`, `http.rs` | the provider-error normalization |
 | The rate limits | partial | `middleware.rs` (an IP limit) | the per-application and per-destination limits |
