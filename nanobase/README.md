@@ -5,7 +5,10 @@ A PocketBase-style backend platform that runs on your own database.
 One binary. It keeps a platform database of **apps**, and each app brings its
 own database, auth providers, storage bucket and permission rules. The runtime
 API is per-app and flat: `/api/v1/{collection}`, with the app named by the
-`x-nanobase-app` header rather than in the path.
+`x-nanobase-app` header rather than in the path. The versioned API has
+three surfaces: `/api/v1/platform` for the owner of the installation,
+`/api/v1/management` for one application, and `/api/v1` for the
+application's own rows and files.
 
 **A small, pinned dependency set.** JSON, the query builder, the in-memory
 engine and permission evaluation come from [`mosql`](../rust) and
@@ -421,6 +424,9 @@ name — and the collection by the path:
 | `PATCH /api/v1/{collection}/{id}` | change the fields given |
 | `DELETE /api/v1/{collection}/{id}` | take the row out |
 
+`platform` and `management` are the platform's own names, so they may not
+be a collection's name either.
+
 And the app's **files**, which are not rows:
 
 | route | what it does |
@@ -460,6 +466,67 @@ $ curl -s -X POST localhost:8090/api/auth/login \
     -d '{"email":"ada@example.com","password":"correct horse"}'
 {"token":"eyJ…","user":{"id":"…","email":"ada@example.com",…}}
 ```
+
+### The three surfaces
+
+The versioned API is one of three, and each answers a different question:
+
+| surface | who it is for | how the app is named |
+|---|---|---|
+| `/api/v1/platform` | the owner of the installation | not at all — it is global |
+| `/api/v1/management` | whoever manages one application | `x-nanobase-app` |
+| `/api/v1` | the application itself | `x-nanobase-app` |
+
+The platform's surface holds the owner and the applications:
+
+| route | what it does |
+|---|---|
+| `POST /api/v1/platform/auth/login` | email and password in, a bearer token out |
+| `GET /api/v1/platform/auth/me` | who the token belongs to |
+| `POST /api/v1/platform/auth/logout` | let the token go |
+| `GET /api/v1/platform/apps` | the apps |
+| `POST /api/v1/platform/apps` | make one |
+| `GET /api/v1/platform/apps/{id}` | one app |
+| `PATCH /api/v1/platform/apps/{id}` | change part of its document |
+| `DELETE /api/v1/platform/apps/{id}` | remove it |
+| `GET /api/v1/platform/health` | is the platform up |
+| `GET /api/v1/platform/events` | the events a successful change fires |
+
+The management surface holds one application, the one the header names:
+
+| route | what it does |
+|---|---|
+| `GET /api/v1/management/app` | the application |
+| `PATCH /api/v1/management/app` | change part of its document |
+| `GET /api/v1/management/config` | its configuration |
+| `PUT /api/v1/management/config` | apply a configuration — what you name changes, what you do not name stays |
+| `POST /api/v1/management/config/validate` | check a configuration without applying it |
+| `POST /api/v1/management/database/test` | test the database it names |
+| `GET /api/v1/management/collections` | the collections it has |
+| `GET /api/v1/management/collections/{name}` | one collection's schema |
+| `GET /api/v1/management/keys` | its keys |
+| `POST /api/v1/management/keys` | make one |
+| `GET /api/v1/management/keys/{id}` | one key |
+| `PATCH /api/v1/management/keys/{id}` | change its name or its scopes |
+| `DELETE /api/v1/management/keys/{id}` | revoke it |
+| `GET /api/v1/management/methods` | its custom methods |
+| `POST /api/v1/management/methods/{name}` | call one |
+| `GET /api/v1/management/health` | the services it runs |
+| `GET /api/v1/management/status` | how it stands |
+
+The header names the application; it does not authorize it. The name is
+resolved to the application's own id, and the credential is checked
+against that — so a key made for one application cannot reach another.
+
+A configuration is applied, not swapped in: the sections it names are
+the caller's, and the ones it does not name are still there — the
+database, the rules, the providers. The secrets are in the same case:
+the platform never shows them, so a caller cannot send them back, and
+the ones the caller does not change stay.
+
+The routes under `/api` above are the platform's own under their older
+names, and both answer the same way. They stay for the clients that
+know them.
 
 ## Where an app's rows live
 

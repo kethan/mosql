@@ -356,13 +356,12 @@ It never exposes platform-management capabilities.
 The header is mandatory for app-scoped endpoints. The application id
 does not go into every URL.
 
-> **A note for the implementer.** The runtime router treats any first
-> segment as a collection name, and reserves `auth`, `health` and
-> `storage` for the platform. `/api/v1/platform` and
-> `/api/v1/management` therefore need two more reserved names, and the
-> router has to check them before it looks for a collection. This is
-> the one place where the target surface touches the existing router,
-> and it is a small, local change.
+The runtime router treats any first segment as a collection name, and
+reserves `auth`, `health` and `storage` for the platform.
+`/api/v1/platform` and `/api/v1/management` are two more reserved
+names, and the router checks them before it looks for a collection —
+so a document may not declare a collection called `platform` or
+`management` either.
 
 ---
 
@@ -378,9 +377,9 @@ throughout, and no resource segment is repeated.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `POST` | `/auth/login` | Authenticate the platform owner | planned |
-| `GET` | `/auth/me` | The authenticated platform identity | planned |
-| `POST` | `/auth/logout` | Client-side logout | planned |
+| `POST` | `/auth/login` | Authenticate the platform owner | implemented |
+| `GET` | `/auth/me` | The authenticated platform identity | implemented |
+| `POST` | `/auth/logout` | Client-side logout | implemented |
 
 The platform JWT is stateless, so logout cannot revoke a token that has
 already been issued. The client discards it. No revocation is claimed
@@ -390,11 +389,11 @@ unless a revocation mechanism is deliberately introduced.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `GET` | `/apps` | List applications | planned |
-| `POST` | `/apps` | Create an application | planned |
-| `GET` | `/apps/:id` | Application metadata | planned |
-| `PATCH` | `/apps/:id` | Update application metadata | planned |
-| `DELETE` | `/apps/:id` | Delete an application | planned |
+| `GET` | `/apps` | List applications | implemented |
+| `POST` | `/apps` | Create an application | implemented |
+| `GET` | `/apps/:id` | Application metadata | implemented |
+| `PATCH` | `/apps/:id` | Update application metadata | implemented |
+| `DELETE` | `/apps/:id` | Delete an application | implemented |
 
 Application *configuration* is managed through the management API, not
 mixed into platform metadata.
@@ -403,8 +402,8 @@ mixed into platform metadata.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `GET` | `/health` | Platform health | planned |
-| `GET` | `/events` | Platform events | planned |
+| `GET` | `/health` | Platform health | implemented |
+| `GET` | `/events` | Platform events | implemented |
 | `GET` | `/settings` | Read platform settings | planned |
 | `PATCH` | `/settings` | Update platform settings | planned |
 | `GET` | `/usage` | Platform-wide usage | planned |
@@ -422,18 +421,18 @@ Every request needs an authorized management principal and
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `GET` | `/app` | Read the selected application | planned |
-| `PATCH` | `/app` | Update the selected application | planned |
-| `GET` | `/config` | The effective configuration | planned |
-| `PUT` | `/config` | Replace the configuration | planned |
-| `POST` | `/config/validate` | Validate without applying | planned |
+| `GET` | `/app` | Read the selected application | implemented |
+| `PATCH` | `/app` | Update the selected application | implemented |
+| `GET` | `/config` | The effective configuration | implemented |
+| `PUT` | `/config` | Apply a configuration | implemented |
+| `POST` | `/config/validate` | Validate without applying | implemented |
 | `POST` | `/config/plan` | Produce a change plan | planned |
 | `POST` | `/config/apply` | Apply a validated configuration | planned |
 | `POST` | `/config/rollback` | Roll back to a revision | planned |
 | `GET` | `/config-versions` | List revisions | planned |
 | `GET` | `/config-versions/:revision` | Read a revision | planned |
-| `GET` | `/health` | The application's service health | planned |
-| `GET` | `/status` | Operational status | planned |
+| `GET` | `/health` | The application's service health | implemented |
+| `GET` | `/status` | Operational status | implemented |
 | `GET` | `/usage` | The application's usage | planned |
 | `GET` | `/logs` | The application's logs | planned |
 | `POST` | `/export` | Export the application manifest | planned |
@@ -442,6 +441,15 @@ Configuration operations are transactional: a failed validation or a
 failed apply never leaves an application running with half a
 configuration.
 
+The apply in this phase lays the caller's configuration over the
+application's own: the sections the caller names are theirs, and the
+sections they do not name stay — the database, the rules, the auth
+providers. Within a section they name, the secrets the platform holds
+stay too, because the world never sees them and a caller cannot send
+back what it was not shown. A caller that sends a value of its own is
+taken at its word, and that value is the new one. The change plan, the
+revisions and the rollback arrive with the rest of §8.
+
 A long operation answers `202 Accepted` with an operation id and a
 resource to poll. It never blocks indefinitely.
 
@@ -449,9 +457,9 @@ resource to poll. It never blocks indefinitely.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `POST` | `/database/test` | Test the configured database | planned |
-| `GET` | `/collections` | List the collections | planned |
-| `GET` | `/collections/:name` | One collection's schema | planned |
+| `POST` | `/database/test` | Test the configured database | implemented |
+| `GET` | `/collections` | List the collections | implemented |
+| `GET` | `/collections/:name` | One collection's schema | implemented |
 | `POST` | `/collections` | Create a collection | planned |
 | `PATCH` | `/collections/:name` | Update a collection | planned |
 | `DELETE` | `/collections/:name` | Delete a collection | planned |
@@ -463,11 +471,11 @@ manifest changes.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `GET` | `/keys` | List the application's keys | planned |
-| `POST` | `/keys` | Create a key | planned |
-| `GET` | `/keys/:id` | Key metadata | planned |
-| `PATCH` | `/keys/:id` | Update the allowed metadata or scopes | planned |
-| `DELETE` | `/keys/:id` | Revoke a key | planned |
+| `GET` | `/keys` | List the application's keys | implemented |
+| `POST` | `/keys` | Create a key | implemented |
+| `GET` | `/keys/:id` | Key metadata | implemented |
+| `PATCH` | `/keys/:id` | Update the allowed metadata or scopes | implemented |
+| `DELETE` | `/keys/:id` | Revoke a key | implemented |
 
 The plaintext key is shown once, at creation. The stored hash is never
 returned as if it were the key.
@@ -476,11 +484,12 @@ returned as if it were the key.
 
 | Method | Endpoint | Purpose | |
 |---|---|---|---|
-| `GET` | `/methods` | List the methods | planned |
+| `GET` | `/methods` | List the methods | implemented |
 | `POST` | `/methods` | Create a method | planned |
 | `GET` | `/methods/:name` | Read a method | planned |
 | `PATCH` | `/methods/:name` | Update a method | planned |
 | `DELETE` | `/methods/:name` | Delete a method | planned |
+| `POST` | `/methods/:name` | Call a method | implemented |
 
 ### 4.3 Application runtime API — `/api/v1`
 
@@ -1432,6 +1441,28 @@ router and the service boundary.
 **Acceptance.** Three separated surfaces, header-based app routing, and
 no duplicated application id in a management or runtime path.
 
+**Done.** The three surfaces are mounted, and the router checks
+`platform` and `management` before it looks for a collection:
+
+| Surface | Base path | What it answers |
+|---|---|---|
+| the platform's | `/api/v1/platform` | the owner, the applications, the platform's health and events |
+| the management one | `/api/v1/management` | one application: its document, its configuration, its collections, its keys, its methods |
+| the runtime one | `/api/v1` | the application's own rows and files |
+
+The platform's requests carry no app header. The management one names
+the application with `x-nanobase-app`, resolves it to its immutable id,
+and checks the credential against that app — so a key made for one
+application cannot reach another. The unversioned `/api/...` routes are
+the platform surface under their old names, and both answer the same
+way; the old routes are the compatibility aliases, and a client that
+knows them is not broken.
+
+What is **not** in it yet: the configuration revisions, the change
+plan, the atomic apply and the rollback are Phase 2, and the
+collection editor, the method editor, the export and the usage are
+still to come.
+
 ### Phase 2 — Manifest and configuration foundation
 
 Keep the root manifest, define the complete configuration schema,
@@ -1641,8 +1672,9 @@ Where each decision stands in the tree today.
 | One native binary, server and CLI | implemented | `nanobase/src/cli.rs`, `nanobase/src/main.rs`, `nanobase/src/bin/serverless.rs` | — |
 | Two editions, one command line | implemented | the `native` and `serverless` features | — |
 | One shared Worker for every app | not started | `worker/` is the authentication engine | the application-serving entry point, the dynamic app resolution, the shared-binding partitioning |
-| Three API surfaces | not started | `/api` and `/api/v1` | the `/api/v1/platform` and `/api/v1/management` namespaces, the compatibility aliases |
+| Three API surfaces | implemented | `/api/v1/platform`, `/api/v1/management`, `/api/v1` | the configuration revisions, the change plan, the atomic apply and the rollback — the rest of the management surface |
 | Flat runtime routes | implemented | `nanobase/src/api/v1.rs` | `PUT /api/v1/:collection/:id` |
+| The compatibility aliases | implemented | `nanobase/src/api.rs` | — |
 | `X-Nanobase-App` selection | implemented | `api/v1.rs` (`APP_HEADER`) | — |
 | Platform data separate from app data | implemented | `platform.rs`, `store.rs`, `store_serverless.rs` | — |
 | An isolated context per app | implemented | `db/factory.rs`, the per-app `AppDb` | the storage, cache, job and webhook namespaces of §3.4, once those services exist |

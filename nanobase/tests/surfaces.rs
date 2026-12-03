@@ -150,10 +150,12 @@ fn the_platform_surface_is_global() {
 #[test]
 fn the_platform_surface_signs_the_owner_in() {
     let api = api();
-    let response = api.handle(Request::new("POST", "/api/v1/platform/auth/login").with_json(obj(&[
-        ("email", Value::str("ada@example.com")),
-        ("password", Value::str("correct horse")),
-    ])));
+    let response = api.handle(
+        Request::new("POST", "/api/v1/platform/auth/login").with_json(obj(&[
+            ("email", Value::str("ada@example.com")),
+            ("password", Value::str("correct horse")),
+        ])),
+    );
     assert_eq!(response.status, 200, "login failed");
     let token = body_of(&response)
         .get("token")
@@ -229,7 +231,10 @@ fn the_management_surface_names_the_app_with_a_header() {
     let response = api.handle(authed("GET", "/api/v1/management/app", &token));
     assert_eq!(response.status, 400, "the app was not named");
     let body = body_of(&response);
-    assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("BadRequest"));
+    assert_eq!(
+        body.get("name").and_then(|v| v.as_str()),
+        Some("BadRequest")
+    );
 
     // With it, the app.
     let response = api.handle(for_app("GET", "/api/v1/management/app", &app, &token));
@@ -257,16 +262,14 @@ fn the_management_surface_reads_and_writes_the_configuration() {
         Some("local")
     );
 
-    // The configuration is replaced, not merged.
+    // The configuration is applied: what the caller names changes, and
+    // what they do not name stays.
     let response = api.handle(
         for_app("PUT", "/api/v1/management/config", &app, &token).with_json(obj(&[(
             "storage",
             obj(&[
                 ("type", Value::str("local")),
-                (
-                    "local",
-                    obj(&[("basePath", Value::str("./files"))]),
-                ),
+                ("local", obj(&[("basePath", Value::str("./files"))])),
             ]),
         )])),
     );
@@ -286,6 +289,109 @@ fn the_management_surface_reads_and_writes_the_configuration() {
 }
 
 #[test]
+fn a_configuration_keeps_what_the_caller_does_not_name() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // A configuration that says nothing about the database.
+    let response = api.handle(
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(obj(&[(
+            "storage",
+            obj(&[
+                ("type", Value::str("local")),
+                ("local", obj(&[("basePath", Value::str("./files"))])),
+            ]),
+        )])),
+    );
+    assert_eq!(response.status, 200, "the configuration was applied");
+
+    let response = api.handle(for_app("GET", "/api/v1/management/config", &app, &token));
+    assert_eq!(response.status, 200);
+    let config = body_of(&response);
+    assert_eq!(
+        config
+            .get("storage")
+            .and_then(|s| s.get("local"))
+            .and_then(|l| l.get("basePath"))
+            .and_then(|v| v.as_str()),
+        Some("./files"),
+        "the storage is the one that was asked for"
+    );
+    assert_eq!(
+        config
+            .get("database")
+            .and_then(|d| d.get("type"))
+            .and_then(|v| v.as_str()),
+        Some("sqlite"),
+        "the database the caller did not name is still there: {config:?}"
+    );
+}
+
+#[test]
+fn a_secret_the_caller_cannot_see_stays() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    // A database with a password in it.
+    let response = api.handle(
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(obj(&[(
+            "database",
+            obj(&[
+                ("type", Value::str("postgres")),
+                ("url", Value::str("postgres://ada:hunter2@db.example.com/todos")),
+                ("token", Value::str("s3cret")),
+            ]),
+        )])),
+    );
+    assert_eq!(response.status, 200, "the configuration was applied");
+
+    // The world does not see the secret, nor the password in the URL.
+    let response = api.handle(for_app("GET", "/api/v1/management/config", &app, &token));
+    assert_eq!(response.status, 200);
+    let config = body_of(&response);
+    let database = config.get("database").expect("the database");
+    assert_eq!(database.get("token"), None, "the token is not shown");
+    assert_eq!(
+        database.get("url").and_then(|v| v.as_str()),
+        Some("postgres://db.example.com/todos"),
+        "the password is not shown: {database:?}"
+    );
+
+    // A client that reads the configuration and writes it back does not
+    // lose the secret it was never shown.
+    let response = api.handle(
+        for_app("PUT", "/api/v1/management/config", &app, &token).with_json(config.clone()),
+    );
+    assert_eq!(response.status, 200, "the configuration was applied");
+
+    // The platform still holds it.
+    let response = api.handle(authed(
+        "GET",
+        &format!("/api/apps/{app}?includeSecrets=true"),
+        &token,
+    ));
+    assert_eq!(response.status, 200);
+    let body = body_of(&response);
+    let database = body
+        .get("doc")
+        .and_then(|d| d.get("config"))
+        .and_then(|c| c.get("database"))
+        .expect("the database");
+    assert_eq!(
+        database.get("token").and_then(|v| v.as_str()),
+        Some("s3cret"),
+        "the token is still held: {database:?}"
+    );
+    assert_eq!(
+        database.get("url").and_then(|v| v.as_str()),
+        Some("postgres://ada:hunter2@db.example.com/todos"),
+        "the URL still has its password: {database:?}"
+    );
+}
+
+#[test]
 fn the_management_surface_validates_without_applying() {
     let api = api();
     let token = token(&api);
@@ -294,14 +400,14 @@ fn the_management_surface_validates_without_applying() {
     // A storage type that is not one the platform knows.
     let response = api.handle(
         for_app("POST", "/api/v1/management/config/validate", &app, &token)
-            .with_json(obj(&[(
-                "storage",
-                obj(&[("type", Value::str("ftp"))]),
-            )])),
+            .with_json(obj(&[("storage", obj(&[("type", Value::str("ftp"))]))])),
     );
     assert_eq!(response.status, 422, "the configuration is not valid");
     let body = body_of(&response);
-    assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("Unprocessable"));
+    assert_eq!(
+        body.get("name").and_then(|v| v.as_str()),
+        Some("Unprocessable")
+    );
     assert!(
         body.get("errors")
             .and_then(|e| e.get("config.storage.type"))
@@ -328,17 +434,13 @@ fn a_valid_configuration_is_valid() {
     let app = make_app(&api, &token, "todos");
 
     let response = api.handle(
-        for_app("POST", "/api/v1/management/config/validate", &app, &token)
-            .with_json(obj(&[(
-                "storage",
-                obj(&[
-                    ("type", Value::str("local")),
-                    (
-                        "local",
-                        obj(&[("basePath", Value::str("./files"))]),
-                    ),
-                ]),
-            )])),
+        for_app("POST", "/api/v1/management/config/validate", &app, &token).with_json(obj(&[(
+            "storage",
+            obj(&[
+                ("type", Value::str("local")),
+                ("local", obj(&[("basePath", Value::str("./files"))])),
+            ]),
+        )])),
     );
     assert_eq!(response.status, 200);
     assert_eq!(
@@ -353,7 +455,12 @@ fn the_management_surface_lists_the_collections() {
     let token = token(&api);
     let app = make_app_with_schema(&api, &token, "todos", "todos");
 
-    let response = api.handle(for_app("GET", "/api/v1/management/collections", &app, &token));
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/management/collections",
+        &app,
+        &token,
+    ));
     assert_eq!(response.status, 200);
     let names = body_of(&response)
         .get("collections")
@@ -363,8 +470,12 @@ fn the_management_surface_lists_the_collections() {
     assert_eq!(names.len(), 1);
     assert_eq!(names[0].as_str(), Some("todos"));
 
-    let response =
-        api.handle(for_app("GET", "/api/v1/management/collections/todos", &app, &token));
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/management/collections/todos",
+        &app,
+        &token,
+    ));
     assert_eq!(response.status, 200);
     let body = body_of(&response);
     assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("todos"));
@@ -373,8 +484,12 @@ fn the_management_surface_lists_the_collections() {
         "the columns are there: {body:?}"
     );
 
-    let response =
-        api.handle(for_app("GET", "/api/v1/management/collections/nope", &app, &token));
+    let response = api.handle(for_app(
+        "GET",
+        "/api/v1/management/collections/nope",
+        &app,
+        &token,
+    ));
     assert_eq!(response.status, 404, "there is no such collection");
 }
 
