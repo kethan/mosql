@@ -55,7 +55,11 @@ jobs:
             os: ubuntu-24.04-arm
             windows: false
           - name: macos-x86_64
-            os: macos-13
+            # `macos-13` was retired: no runner claims the label any
+            # more, so the job sits in the queue for ever and the
+            # release never happens. `macos-15-intel` is the Intel
+            # macOS that replaced it.
+            os: macos-15-intel
             windows: false
           - name: macos-aarch64
             os: macos-latest
