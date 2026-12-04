@@ -50,8 +50,12 @@ jobs:
           cargo test --features std-panic 2>&1 | tee /tmp/test.log
           rc=$?
           if [ "$rc" -ne 0 ]; then
-            msg=$(grep -E '^(error|warning: unused)' /tmp/test.log | head -3 | tr '\n' ' | ')
-            [ -z "$msg" ] && msg=$(tail -c 600 /tmp/test.log | tr '\n' ' | ')
+            # Strip ANSI colour codes first: the runner emits them even when
+            # stdout is not a tty, and they make the annotation unreadable.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -6 | tr '\n' ' ')
+            [ -z "$msg" ] && msg=$(grep -E '^error' /tmp/plain.log | head -3 | tr '\n' ' ')
+            [ -z "$msg" ] && msg=$(tail -c 500 /tmp/plain.log | tr '\n' ' ')
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
           fi
           exit "$rc"

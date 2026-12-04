@@ -20,6 +20,12 @@
 // signatures are the real ones, so the lint is noise for this file.
 #![allow(unknown_lints)]
 #![allow(suspicious_runtime_symbol_definitions)]
+// rustc 1.100 denies declarations whose *link name* matches a symbol the Rust
+// runtime may emit (`read`, `write`, `open`, `close`, `malloc`, `free`, …).
+// This module exists precisely to declare those, with their real C signatures,
+// so the diagnostic is expected rather than a bug. `deny`-by-default is still
+// overridable by `allow` (it is not `forbid`).
+#![allow(invalid_runtime_symbol_definitions)]
 
 use alloc::string::String;
 use alloc::vec::Vec;
