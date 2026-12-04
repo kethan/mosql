@@ -369,14 +369,15 @@ fn apply_config(
     let doc = with_config(doc, &body);
     let parsed =
         AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
-    let after = redacted_config_of(&parsed);
+    let (after, schema) = redacted_state_of(&parsed);
     let changes = changes_between(&before, &after);
-    let checksum = crate::config::checksum_of(&after);
+    let checksum = crate::config::state_checksum_of(&after, schema.as_ref());
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: summary_of(&changes),
         status: "applied".to_string(),
         config: after,
+        schema,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
         checksum,
@@ -515,6 +516,15 @@ fn patch_collection(
 ///
 /// The document is read and checked first: a change that does not pass
 /// takes nothing away.
+///
+/// **The order is the safe one.** The declaration goes first and the
+/// rows go after it, and not the other way round: a store that refuses
+/// the write then leaves the rows where they were, where a removal
+/// that goes the other way round would have taken them away and left
+/// the collection behind. A removal whose rows cannot go puts the
+/// declaration back, so the application is as it was — and the answer
+/// says what happened rather than leaving a half-made state to be
+/// found later.
 fn remove_collection(
     api: &Api,
     req: &Request,
@@ -541,10 +551,6 @@ fn remove_collection(
     // The document is checked before anything is taken away: a change
     // that does not pass takes nothing.
     let parsed = document_with_schema(api, app, &schema)?;
-    let removed = api
-        .service()
-        .remove_rows(app, name, &Value::Object(Object::new()))
-        .map_err(db_error)?;
     let mut out = apply_parsed_schema(
         api,
         app,
@@ -554,6 +560,43 @@ fn remove_collection(
         &schema,
         &format!("removed the collection {name}"),
     )?;
+    let removed = match api
+        .service()
+        .remove_rows(app, name, &Value::Object(Object::new()))
+    {
+        Ok(removed) => removed,
+        Err(e) => {
+            // The rows could not go. The collection is put back, so the
+            // application is as it was: a collection that is declared
+            // and empty is a state somebody asked for, and a
+            // collection that is not declared and full is not.
+            let put_back = match document_with_schema(api, app, &before) {
+                Ok(parsed) => apply_parsed_schema(
+                    api,
+                    app,
+                    principal,
+                    parsed,
+                    &schema,
+                    &before,
+                    &format!("put the collection {name} back: its rows could not be removed"),
+                )
+                .is_ok(),
+                Err(_) => false,
+            };
+            let detail = e.to_string();
+            let mut error = db_error(e);
+            error.message = if put_back {
+                format!(
+                    "the rows of {name} could not be removed, so the collection was put back: {detail}"
+                )
+            } else {
+                format!(
+                    "the rows of {name} could not be removed, and the collection could not be put back: {detail}"
+                )
+            };
+            return Err(error);
+        }
+    };
     out.set("removed", Value::Bool(true));
     out.set("name", Value::str(name));
     out.set("rows", Value::Int(removed as i64));
@@ -637,13 +680,17 @@ fn apply_parsed_schema(
         "schema",
         &mut changes,
     );
-    let config = redacted_config_of(&parsed);
-    let checksum = crate::config::checksum_of(&config);
+    // The revision says what the collections became, and the checksum
+    // covers them: a revision that changed the schema and does not
+    // carry it is a revision that cannot be read.
+    let (config, schema) = redacted_state_of(&parsed);
+    let checksum = crate::config::state_checksum_of(&config, schema.as_ref());
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: summary.to_string(),
         status: "applied".to_string(),
         config,
+        schema,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
         checksum,
@@ -1040,14 +1087,15 @@ fn apply_plan(api: &Api, app: &str, id: &str, principal: &Principal) -> Result<R
     let doc = with_config(doc, &plan.config);
     let parsed =
         AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
-    let after = redacted_config_of(&parsed);
+    let (after, schema) = redacted_state_of(&parsed);
     let changes = changes_between(&before, &after);
-    let checksum = crate::config::checksum_of(&after);
+    let checksum = crate::config::state_checksum_of(&after, schema.as_ref());
     let draft = RevisionDraft {
         author: author_of(principal),
         summary: plan.summary.clone(),
         status: "applied".to_string(),
         config: after,
+        schema,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
         checksum,
@@ -1198,9 +1246,9 @@ fn rollback_config(
     let doc = with_config(doc, &revision.config);
     let parsed =
         AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
-    let after = redacted_config_of(&parsed);
+    let (after, schema) = redacted_state_of(&parsed);
     let changes = changes_between(&before, &after);
-    let checksum = crate::config::checksum_of(&after);
+    let checksum = crate::config::state_checksum_of(&after, schema.as_ref());
     // The secrets the revision held and the application no longer has.
     // The history keeps the paths and not the values, so these cannot be
     // restored — and the answer says so rather than losing them quietly.
@@ -1215,6 +1263,7 @@ fn rollback_config(
         summary: format!("rolled back to {}", revision.id),
         status: "rolled back".to_string(),
         config: after,
+        schema,
         secrets: parsed.secret_paths(),
         version: parsed.meta.config_version.unwrap_or(1),
         checksum,
@@ -1255,6 +1304,11 @@ fn revision_value(api: &Api, app: &str, id: &str) -> Result<Value, ApiError> {
         _ => Object::new(),
     };
     out.set("config", revision.config.clone());
+    // The collections too, when the revision holds them: a revision
+    // that changed the schema says what the schema became.
+    if let Some(schema) = &revision.schema {
+        out.set("schema", schema.clone());
+    }
     Ok(Value::Object(out))
 }
 
@@ -1282,6 +1336,22 @@ fn redacted_config_of(doc: &AppDoc) -> Value {
         .get("config")
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// The document as the world sees it: the configuration and the
+/// collections, with the secrets taken out.
+///
+/// The two together are what the application looked like when a
+/// revision was made, and a revision that holds one and not the other
+/// cannot be read as a history of the application.
+fn redacted_state_of(doc: &AppDoc) -> (Value, Option<Value>) {
+    let redacted = doc.redacted_value();
+    let config = redacted.get("config").cloned().unwrap_or(Value::Null);
+    let schema = redacted
+        .get("schema")
+        .filter(|schema| schema.as_object().is_some())
+        .cloned();
+    (config, schema)
 }
 
 /// Who is applying: the owner, or the program holding a key.

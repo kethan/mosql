@@ -80,6 +80,7 @@ fn the_history_of_the_configurations_survives_a_restart() {
             summary: "the database changed".to_string(),
             status: "applied".to_string(),
             config: mosql::parse_json(r#"{"database":{"type":"postgres"}}"#).unwrap(),
+            schema: Some(mosql::parse_json(r#"{"notes":{"columns":{}}}"#).unwrap()),
             secrets: vec!["config.database.token".to_string()],
             version: 1,
             checksum: "abc123".to_string(),
@@ -101,6 +102,15 @@ fn the_history_of_the_configurations_survives_a_restart() {
         Some(&mosql::Value::str("postgres")),
         "the configuration it holds came back: {:?}",
         revision.config
+    );
+    assert!(
+        revision
+            .schema
+            .as_ref()
+            .and_then(|schema| schema.get("notes"))
+            .is_some(),
+        "and the collections it held came back: {:?}",
+        revision.schema
     );
 }
 
@@ -153,6 +163,10 @@ fn an_older_revisions_table_is_brought_forward() {
     assert!(
         back.revisions[0].secrets.is_empty(),
         "it says nothing about the secrets, because it does not know"
+    );
+    assert!(
+        back.revisions[0].schema.is_none(),
+        "and nothing about the collections either, because it does not know those"
     );
 }
 

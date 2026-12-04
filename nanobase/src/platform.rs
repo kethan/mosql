@@ -385,6 +385,15 @@ pub struct ConfigRevision {
     pub status: String,
     /// The configuration as the world sees it — no secrets in it.
     pub config: Value,
+    /// The schema as the world sees it — the collections the application
+    /// declared, with no secret in it.
+    ///
+    /// A revision says what the application looked like when it was
+    /// made, and the collections are part of that: a revision that
+    /// changed them and does not say what they became is a revision
+    /// that cannot be read. A revision of an older platform, made
+    /// before the schema was written down, holds nothing here.
+    pub schema: Option<Value>,
     /// The paths that held a secret at that revision.
     ///
     /// The paths, not the values: a history that says "there was a
@@ -406,6 +415,12 @@ pub struct RevisionDraft {
     pub status: String,
     /// The configuration as the world sees it — no secrets in it.
     pub config: Value,
+    /// The schema as the world sees it, when the change touched it.
+    ///
+    /// `None` when the change was to the configuration alone: the
+    /// revision then says nothing about the collections, and the
+    /// checksum covers the configuration on its own.
+    pub schema: Option<Value>,
     /// The paths that hold a secret in it.
     pub secrets: Vec<String>,
     /// The manifest's configuration version.
@@ -427,6 +442,9 @@ impl ConfigRevision {
         o.set("summary", Value::str(self.summary.clone()));
         o.set("status", Value::str(self.status.clone()));
         o.set("config", self.config.clone());
+        if let Some(schema) = &self.schema {
+            o.set("schema", schema.clone());
+        }
         o.set(
             "secrets",
             Value::Array(self.secrets.iter().map(Value::str).collect()),
@@ -447,6 +465,10 @@ impl ConfigRevision {
             summary: o.get("summary")?.as_str()?.to_string(),
             status: o.get("status")?.as_str()?.to_string(),
             config: o.get("config")?.clone(),
+            schema: o
+                .get("schema")
+                .filter(|schema| schema.as_object().is_some())
+                .cloned(),
             secrets: o
                 .get("secrets")
                 .and_then(Value::as_array)
@@ -1435,6 +1457,7 @@ impl Platform {
             summary: draft.summary,
             status: draft.status,
             config: draft.config,
+            schema: draft.schema,
             secrets: draft.secrets,
         };
         self.revisions.push(revision.clone());

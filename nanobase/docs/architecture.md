@@ -476,10 +476,15 @@ a stale plan is not applied. The application, the revision and the
 plan are written down together.
 
 **A revision holds no secret.** It holds the configuration as the world
-sees it, and the *paths* that held a secret, so a rollback can say what
-the application no longer holds and the caller has to give again. The
-secrets themselves stay in the application's own document, and a
-rollback keeps the ones the application still has.
+sees it, the collections the application declared, and the *paths* that
+held a secret, so a rollback can say what the application no longer
+holds and the caller has to give again. The secrets themselves stay in
+the application's own document, and a rollback keeps the ones the
+application still has. The checksum of a revision covers what it holds
+— the configuration and the collections — so two revisions that hold
+the same thing have the same checksum, and a revision that changed the
+schema does not carry the checksum of a change to the configuration
+alone.
 
 A long operation answers `202 Accepted` with an operation id and a
 resource to poll. It never blocks indefinitely.
@@ -501,8 +506,17 @@ manifest changes: the document's own rules decide whether the change is
 any good — a name the platform keeps, a column that is a field the
 platform writes, a type that is not a type — and the refusal names the
 field. A change is recorded as a revision, the way a change to the
-configuration is, and a collection that is removed takes its rows with
-it and says how many rows went.
+configuration is, and the revision holds the collections as well as the
+configuration, so a change to the schema can be read back. A collection
+that is removed takes its rows with it and says how many rows went.
+
+**The order of a removal is the safe one.** The declaration is written
+down first and the rows go after it: a store that refuses the write
+then leaves the rows where they were, where removing the rows first
+would have taken them away and left the collection behind. A removal
+whose rows cannot go puts the declaration back, so the application is
+as it was — and the answer says what happened rather than leaving a
+half-made state to be found later.
 
 **API keys**
 

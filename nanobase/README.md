@@ -563,11 +563,14 @@ Every apply is recorded. The application and the revision that
 describes it are written together, so the history and the application
 never disagree about what is in force — and a write that fails leaves
 the application exactly as it was. A revision holds the configuration as
-the world sees it and the *paths* that held a secret, so a rollback can
-say what the caller has to give again; the secrets themselves stay in
-the application's own document, and a rollback keeps the ones the
-application still has. The rollback is a revision of its own: the
-history is never erased.
+the world sees it, the collections the application declared, and the
+*paths* that held a secret, so a rollback can say what the caller has to
+give again; the secrets themselves stay in the application's own
+document, and a rollback keeps the ones the application still has. The
+checksum of a revision covers what it holds — the configuration and the
+collections — so a revision that changed the schema does not carry the
+checksum of a change to the configuration alone. The rollback is a
+revision of its own: the history is never erased.
 
 A collection is declared, not written by hand. The editor takes the
 columns and puts them in the application's own document, and the
@@ -575,9 +578,13 @@ document's rules decide whether the change is any good: a name the
 platform keeps, a column that is a field the platform writes, a type
 that is not a type — each is refused by the same check that refuses
 them in a file, and the refusal names the field. The change is
-recorded as a revision, the way a change to the configuration is. A
-collection that is removed takes its rows with it, and the answer says
-how many rows went — so it does not happen by accident:
+recorded as a revision, the way a change to the configuration is, and
+the revision says what the collections became. A collection that is
+removed takes its rows with it, and the answer says how many rows went
+— so it does not happen by accident. The declaration goes first and the
+rows go after it: a store that refuses the write leaves the rows where
+they were, and a removal whose rows cannot go puts the collection back,
+so the application is as it was either way:
 
 ```bash
 curl -X POST http://localhost:8090/api/v1/management/collections \

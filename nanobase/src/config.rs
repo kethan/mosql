@@ -148,6 +148,27 @@ pub fn checksum_of(value: &Value) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A checksum of what a revision holds.
+///
+/// A revision holds the configuration as the world sees it and the
+/// schema beside it, and the checksum covers both: two revisions that
+/// hold the same thing have the same checksum, and two that do not do
+/// not. A revision that changed the collections therefore does not
+/// carry the checksum of a change to the configuration alone, which is
+/// what makes the checksum worth comparing.
+pub fn state_checksum_of(config: &Value, schema: Option<&Value>) -> String {
+    let mut state = Object::new();
+    state.set("config", config.clone());
+    state.set(
+        "schema",
+        match schema {
+            Some(schema) => schema.clone(),
+            None => Value::Null,
+        },
+    );
+    checksum_of(&Value::Object(state))
+}
+
 /// One thing wrong with a document, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {

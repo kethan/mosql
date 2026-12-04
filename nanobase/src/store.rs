@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS revisions (
     summary     TEXT NOT NULL,
     status      TEXT NOT NULL,
     config      TEXT NOT NULL,
-    secrets     TEXT NOT NULL
+    secrets     TEXT NOT NULL,
+    schema      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -186,6 +187,12 @@ impl SqliteStore {
         // and the column is added here — empty, because a history that
         // does not say where a secret was is still a history.
         add_column(&conn, "revisions", "secrets", "TEXT NOT NULL DEFAULT '[]'")?;
+        // And one more: the collections the application declared at that
+        // revision. A database made before it has the table without the
+        // column, and the column is added here — empty, because a
+        // revision that does not say what the collections were is still
+        // a revision.
+        add_column(&conn, "revisions", "schema", "TEXT")?;
         // The plans table grew a column too: what was checked when the
         // plan was made. A database made before it has the table without
         // them, and the column is added here — empty, because a plan
@@ -412,7 +419,7 @@ impl SqliteStore {
         }
 
         for row in conn.query(
-            "SELECT id, app, created_at, author, version, checksum, summary, status, config, secrets
+            "SELECT id, app, created_at, author, version, checksum, summary, status, config, secrets, schema
              FROM revisions ORDER BY created_at, id",
             &[],
         )? {
@@ -475,6 +482,13 @@ impl SqliteStore {
                     })
                 })
                 .unwrap_or_default();
+            // The column is new, so an old row may not have it, and a
+            // history without the collections is still a history.
+            let schema = row
+                .get("schema")
+                .and_then(Value::as_str)
+                .and_then(|text| mosql::parse_json(text).ok())
+                .filter(|schema| schema.as_object().is_some());
             platform.revisions.push(ConfigRevision {
                 id,
                 app,
@@ -485,6 +499,7 @@ impl SqliteStore {
                 summary,
                 status,
                 config,
+                schema,
                 secrets,
             });
         }
@@ -649,8 +664,8 @@ impl SqliteStore {
             for revision in &platform.revisions {
                 conn.execute(
                     "INSERT INTO revisions
-                     (id, app, created_at, author, version, checksum, summary, status, config, secrets)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     (id, app, created_at, author, version, checksum, summary, status, config, secrets, schema)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     &[
                         Value::str(revision.id.clone()),
                         Value::str(revision.app.clone()),
@@ -664,6 +679,10 @@ impl SqliteStore {
                         Value::str(mosql::to_json(&Value::Array(
                             revision.secrets.iter().map(Value::str).collect(),
                         ))),
+                        match &revision.schema {
+                            Some(schema) => Value::str(mosql::to_json(schema)),
+                            None => Value::Null,
+                        },
                     ],
                 )?;
             }
