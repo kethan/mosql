@@ -90,6 +90,27 @@ with `node --test`. They load the real page and the real scripts into a
 small document of their own, sign in, and walk every page and every
 tab: a page that throws throws there. `./verify.sh ui` runs them.
 
+That document has no layout, so it cannot see how the console looks.
+`nanobase/ui/browser-review.mjs` is the other half: a real Chromium, the
+real page, every page and every tab walked, a screenshot of each, and
+every console error and failed request collected.
+
+```sh
+npm install --no-save puppeteer-core
+node nanobase/ui/browser-review.mjs
+```
+
+It starts a platform of its own on a port of its own, with a file of
+its own — nothing it does touches an installation somebody else is
+using. `CHROME_PATH` says which browser, and `BASE` says which platform
+to walk instead of one of its own.
+
+The review found what the document could not: the sign-in card stayed
+on the page after the sign-in, because a rule that sets `display` beats
+the browser's own `[hidden] { display: none }`, and the console was
+drawn behind the card before one. The stylesheet now keeps the
+attribute working, and a test keeps it working.
+
 ### API keys
 
 A **session token** is a person. An **API key** is a program. The owner
@@ -308,7 +329,8 @@ a serverless deployment points at.
 | HTTP API and the server | done — 19 tests |
 | Command line as an API client | done |
 | Two editions: full (TCP, local SQLite) and serverless (no TCP, no file) | done — one command line, two binaries |
-| The console: accounts, apps, and sixteen tabs per app | done — five files inside the binary, and 14 tests of its own |
+| The console: accounts, apps, and sixteen tabs per app | done — five files inside the binary, and 20 tests of its own |
+| The console in a real browser | done — `nanobase/ui/browser-review.mjs` walks every page and every tab in Chromium, and writes a screenshot of each |
 | Security headers, CORS (platform and per app), rate limit | done |
 | API keys with a scope, an app and an expiry | done — the command line and the console |
 | App database: memory, SQLite, HTTP, TCP | done — 6 tests |

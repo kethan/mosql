@@ -63,6 +63,18 @@
   box-sizing: border-box;
 }
 
+/*
+ * The `hidden` attribute is how the console swaps between the sign-in
+ * card and the console itself. A rule that sets `display` on those two
+ * beats the browser's own `[hidden] { display: none }` — a stylesheet
+ * always wins over the default one — so the rule has to be here, or the
+ * sign-in card stays on the page after the sign-in, and the console is
+ * drawn behind it before one.
+ */
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -680,6 +692,36 @@ textarea {
 
 .tabs::-webkit-scrollbar {
   display: none;
+}
+
+/*
+ * The strip of tabs is wider than the panel on a narrow screen, and the
+ * scrollbar is hidden — so the edge has to say that there is more of it
+ * than can be seen. The fade is at the right while there is more to the
+ * right, and at the left once the strip has been scrolled away from the
+ * beginning. Without it, the last two tabs of an application are simply
+ * not on the screen.
+ */
+.tabs.scrolls {
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);
+}
+
+.tabs.scrolls.scrolled {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 36px,
+    #000 calc(100% - 36px),
+    transparent 100%
+  );
+}
+
+.tabs.scrolls.at-end {
+  mask-image: linear-gradient(to right, transparent 0, #000 36px);
+}
+
+.tabs.scrolls.scrolled.at-end {
+  mask-image: linear-gradient(to right, transparent 0, #000 36px);
 }
 
 .tab {

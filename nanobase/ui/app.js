@@ -105,6 +105,22 @@
           );
         });
 
+        // There are sixteen tabs, and on a narrow screen they do not all
+        // fit. The strip scrolls, and the scrollbar is hidden, so
+        // without this the last two are simply not there. The edge says
+        // so: a fade where the strip goes under, and one at the other
+        // end once it has been scrolled.
+        var edges = function () {
+          var over = tabs.scrollWidth - tabs.clientWidth;
+          tabs.classList.toggle("scrolls", over > 1);
+          tabs.classList.toggle("scrolled", tabs.scrollLeft > 1);
+          tabs.classList.toggle("at-end", over - tabs.scrollLeft <= 1);
+        };
+        tabs.addEventListener("scroll", edges);
+        // The width is not known until the strip is in the document.
+        setTimeout(edges, 0);
+        window.addEventListener("resize", edges);
+
         var renderer = TAB_RENDERERS[tab] || TAB_RENDERERS.overview;
         renderer(body, record);
       })

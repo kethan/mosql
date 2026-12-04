@@ -924,3 +924,30 @@ test("the console asks the API for the accounts and the app's people", async () 
   assert.ok(paths.includes("/api/v1/platform/accounts"), "the accounts are asked for");
   assert.ok(paths.includes("/api/v1/management/users"), "the people are asked for");
 });
+
+test("the stylesheet keeps the hidden attribute working", () => {
+  // The console is two things that swap: the sign-in card and the
+  // console itself. The swap is the `hidden` attribute — and a rule
+  // that sets `display` beats the browser's own `[hidden] { display:
+  // none }`, because a stylesheet always wins over the default one.
+  //
+  // The document in `testdom.mjs` has no layout, so it cannot see this:
+  // the property is set either way. A real browser can, and did — the
+  // sign-in card stayed on the page after the sign-in, and the console
+  // was drawn behind it before one. So the rule is checked here, in the
+  // one place that can check it without a browser.
+  const css = read("console.css");
+  const rule = css.match(/\[hidden\]\s*\{([^}]*)\}/);
+  assert.ok(rule, "the stylesheet has a rule for the hidden attribute");
+  assert.match(rule[1], /display\s*:\s*none/, "the hidden attribute hides");
+
+  // And the two rules that would defeat it are still there, which is
+  // why the rule above has to be `!important`.
+  for (const selector of [".app", ".login"]) {
+    const own = css.match(
+      new RegExp(`^\\s*${selector.replace(".", "\\.")}\\s*\\{([^}]*)\\}`, "m")
+    );
+    assert.ok(own, `${selector} has a rule of its own`);
+    assert.match(own[1], /display\s*:/, `${selector} sets a display, so it needs the guard`);
+  }
+});
