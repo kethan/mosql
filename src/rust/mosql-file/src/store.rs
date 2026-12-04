@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::codec::{self, Format, ReadOpts, Table, WriteOpts};
 use crate::engine;
-use crate::json::{self, Val};
+use crate::json::{self, Obj, Val};
 use crate::sys;
 
 /// Order in which a collection name resolves to a file inside `--db <dir>`.
@@ -282,7 +282,7 @@ fn normalize_projection(spec: Option<&Val>) -> Option<Val> {
             if names.is_empty() {
                 None
             } else if names.len() == 1 {
-                let mut m = alloc::collections::BTreeMap::new();
+                let mut m = Obj::new();
                 if let Val::Str(name) = &names[0] {
                     m.insert(name.clone(), Val::int(1));
                 }
@@ -582,14 +582,28 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
         _ => None,
     };
 
+    // A count of everything only needs the number of records, so skip decoding
+    // entirely (still format-aware: blank lines are not records).
+    if state.op == "count" && engine::is_match_all(query) && !state.opts.distinct {
+        let n = codec::count_records(&path, format)?;
+        let n = match state.opts.limit {
+            Some(l) if l >= 0 => n.min(l as usize),
+            _ => n,
+        };
+        return Ok(Outcome::plain(Val::int(n as i64)));
+    }
+
+    // Skip JSON parsing for lines the query provably cannot match.
+    let plan = crate::prefilter::compile(query);
     let mut matched: Vec<Val> = Vec::new();
     let mut hist: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
     let mut matched_count = 0usize;
-    let (_, _, _complete) = codec::scan_file(
+    let (_, _, _complete) = codec::scan_file_filtered(
         &path,
         format,
         &state.opts.read_opts(),
         early_limit,
+        Some(&plan),
         &mut |doc: &Val| -> Result<(), String> {
             if engine::matches(doc, query)? {
                 matched_count += 1;
@@ -802,7 +816,7 @@ fn insert_op(state: &Request) -> Result<Outcome, String> {
     all.extend(docs);
     let header = loaded.table.header.clone();
     persist(state, &loaded, all, header)?;
-    let mut result = alloc::collections::BTreeMap::new();
+    let mut result = Obj::new();
     result.insert(String::from("insertedCount"), Val::int(ids.len() as i64));
     result.insert(String::from("insertedIds"), Val::Arr(ids));
     if wants_returning(&state.opts) {
@@ -867,7 +881,7 @@ fn update_op(state: &Request, single: bool) -> Result<Outcome, String> {
     let header = loaded.table.header.clone();
     persist(state, &loaded, docs, header)?;
 
-    let mut result = alloc::collections::BTreeMap::new();
+    let mut result = Obj::new();
     result.insert(String::from("matchedCount"), Val::int(matched as i64));
     result.insert(String::from("modifiedCount"), Val::int(modified as i64));
     result.insert(String::from("upsertedCount"), Val::int(upserted as i64));
@@ -906,7 +920,7 @@ fn delete_op(state: &Request, single: bool) -> Result<Outcome, String> {
     let header = loaded.table.header.clone();
     persist(state, &loaded, kept, header)?;
 
-    let mut result = alloc::collections::BTreeMap::new();
+    let mut result = Obj::new();
     result.insert(String::from("deletedCount"), Val::int(deleted as i64));
     if wants_returning(&state.opts) {
         result.insert(String::from("documents"), Val::Arr(removed));

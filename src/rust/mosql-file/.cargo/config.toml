@@ -10,3 +10,16 @@
 # `cargo t` is the shortcut alias for exactly that.
 [alias]
 t = "test --features std-panic"
+
+# Link-time size knobs for the release binary (see Cargo.toml [profile.release]).
+#
+# `--gc-sections` drops unreachable sections, and pinning the page size to the
+# real 4 KB stops the linker padding segments for a 2 MB page assumption.
+# Together they pay for the flat-object/arena parser without growing the binary.
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,-z,noexecstack",
+  "-C", "link-arg=-Wl,-z,max-page-size=4096",
+  "-C", "link-arg=-Wl,-z,common-page-size=4096",
+]

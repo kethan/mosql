@@ -391,6 +391,92 @@ impl LineStream {
     }
 }
 
+impl LineStream {
+    /// Read the next line as raw bytes.
+    ///
+    /// Returns a slice into the reader's buffer, valid until the next call. This
+    /// is the hot path for NDJSON: it avoids copying every line into a `String`
+    /// (and the UTF-8 scan `from_utf8_lossy` performs) before the parser copies
+    /// the fields it actually keeps.
+    pub fn next_line(&mut self) -> Result<Option<&[u8]>, String> {
+        loop {
+            match &mut self.inner {
+                #[cfg(unix)]
+                LineSource::Unix { fd, buf, pos, len } => {
+                    return next_line_buffered(buf, pos, len, |b, c| unix::line_read(*fd, b, c));
+                }
+                #[cfg(windows)]
+                LineSource::Windows { handle, buf, pos, len } => {
+                    return next_line_buffered(buf, pos, len, |b, c| windows::line_read(*handle, b, c));
+                }
+                LineSource::Memory { data, pos } => {
+                    if *pos >= data.len() {
+                        return Ok(None);
+                    }
+                    let start = *pos;
+                    let end = match data[start..].iter().position(|b| *b == b'\n') {
+                        Some(i) => start + i,
+                        None => data.len(),
+                    };
+                    *pos = if end < data.len() { end + 1 } else { end };
+                    return Ok(Some(&data[start..end]));
+                }
+            }
+        }
+    }
+}
+
+/// Split the next line out of `buf`, refilling it as needed.
+///
+/// Invariants: `pos <= len`, bytes `buf[0..len]` hold the unconsumed data and
+/// `buf[pos..len]` is the not-yet-returned remainder of the current line.
+fn next_line_buffered<'a, F>(
+    buf: &'a mut Vec<u8>,
+    pos: &mut usize,
+    len: &mut usize,
+    mut fetch: F,
+) -> Result<Option<&'a [u8]>, String>
+where
+    F: FnMut(&mut [u8], usize) -> Result<usize, String>,
+{
+    loop {
+        if *pos < *len {
+            if let Some(i) = buf[*pos..*len].iter().position(|b| *b == b'\n') {
+                let start = *pos;
+                let end = start + i;
+                *pos = end + 1;
+                return Ok(Some(&buf[start..end]));
+            }
+        }
+        // No newline in the buffer: move the partial line to the front so the
+        // refill can append after it.
+        if *pos > 0 {
+            buf.copy_within(*pos..*len, 0);
+            *len -= *pos;
+            *pos = 0;
+        }
+        if *len == buf.len() {
+            let extra = buf.len().max(4096);
+            buf.resize(buf.len() + extra, 0);
+        }
+        let cap = buf.len() - *len;
+        let n = fetch(&mut buf[*len..], cap)?;
+        if n == 0 {
+            if *pos >= *len {
+                return Ok(None);
+            }
+            // Final line without a trailing newline: hand it out and mark the
+            // buffer empty so the next call reports EOF.
+            let start = *pos;
+            let end = *len;
+            *pos = 0;
+            *len = 0;
+            return Ok(Some(&buf[start..end]));
+        }
+        *len += n;
+    }
+}
+
 const LINE_CHUNK: usize = 64 * 1024;
 
 /// Shared buffered line extractor: `fetch` fills `buf` and returns the count.

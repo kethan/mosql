@@ -17,12 +17,11 @@
 //! `doc`, `docs`, `field`, `noId`, `autoId`, `raw`, `noHeader`, `delimiter`,
 //! `dryRun`) map onto the same options the CLI flags set.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::codec::Format;
-use crate::json::{self, Val};
+use crate::json::{self, Obj, Val};
 use crate::store::{self, Request, Target};
 use crate::sys;
 
@@ -136,7 +135,7 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
     Ok(req)
 }
 
-fn flag(obj: &BTreeMap<String, Val>, key: &str) -> bool {
+fn flag(obj: &Obj, key: &str) -> bool {
     match obj.get(key) {
         Some(Val::Bool(b)) => *b,
         Some(Val::Num(n)) => *n != 0.0,

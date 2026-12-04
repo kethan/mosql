@@ -13,7 +13,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::json::{self, Val};
+use crate::json::{self, Obj, Val};
 use crate::pattern;
 
 // ---------------------------------------------------------------------------
@@ -72,10 +72,9 @@ fn set_path_segments(v: &mut Val, segs: &[&str], val: Val) {
             }
             let next_is_index = segs[1].bytes().all(|b| b.is_ascii_digit());
             let entry = map
-                .entry(String::from(seg))
-                .or_insert_with(|| if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(BTreeMap::new()) });
+                .get_or_insert(String::from(seg), || if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(Obj::new()) });
             if !matches!(entry, Val::Obj(_) | Val::Arr(_)) {
-                *entry = if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(BTreeMap::new()) };
+                *entry = if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(Obj::new()) };
             }
             set_path_segments(entry, &segs[1..], val);
         }
@@ -88,14 +87,14 @@ fn set_path_segments(v: &mut Val, segs: &[&str], val: Val) {
                 items[idx] = val;
             } else {
                 if !matches!(items[idx], Val::Obj(_) | Val::Arr(_)) {
-                    items[idx] = Val::Obj(BTreeMap::new());
+                    items[idx] = Val::Obj(Obj::new());
                 }
                 set_path_segments(&mut items[idx], &segs[1..], val);
             }
         }
         other => {
             // Scalar container: replace with an object and continue.
-            *other = Val::Obj(BTreeMap::new());
+            *other = Val::Obj(Obj::new());
             set_path_segments(other, segs, val);
         }
     }
@@ -300,6 +299,23 @@ fn guard_operator(op: &str) -> EngineResult<()> {
     }
 }
 
+/// True when a filter cannot reject anything (`{}`, `null`, `{"$and":[]}`,
+/// `{"$expr":true}` …), so callers may skip per-document matching.
+pub fn is_match_all(query: &Val) -> bool {
+    match query {
+        Val::Null => true,
+        Val::Obj(map) if map.is_empty() => true,
+        Val::Obj(map) if map.len() == 1 => {
+            match map.iter().next() {
+                Some((k, Val::Bool(true))) if k == "$expr" => true,
+                Some((k, Val::Arr(items))) if k == "$and" => items.is_empty(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Evaluate a query against a document.
 pub fn matches(doc: &Val, query: &Val) -> EngineResult<bool> {
     let map = match query {
@@ -366,12 +382,12 @@ pub fn matches(doc: &Val, query: &Val) -> EngineResult<bool> {
 
 /// Convert a query into the `field: value` prefix used by `--upsert`.
 pub fn query_to_doc(query: &Val) -> Val {
-    let mut out = BTreeMap::new();
+    let mut out = Obj::new();
     collect_query_fields(query, &mut out);
     Val::Obj(out)
 }
 
-fn collect_query_fields(query: &Val, out: &mut BTreeMap<String, Val>) {
+fn collect_query_fields(query: &Val, out: &mut Obj) {
     let map = match query.as_obj() {
         Some(m) => m,
         None => return,
@@ -562,7 +578,7 @@ fn type_match(actual: Option<&Val>, arg: &Val) -> bool {
     }
 }
 
-fn regex_match(actual: Option<&Val>, arg: &Val, options: Option<&str>, whole: &BTreeMap<String, Val>) -> EngineResult<bool> {
+fn regex_match(actual: Option<&Val>, arg: &Val, options: Option<&str>, whole: &Obj) -> EngineResult<bool> {
     let ignore_case = match options {
         Some(o) => o.contains('i'),
         None => false,
@@ -606,7 +622,7 @@ pub fn text_of(actual: Option<&Val>) -> String {
 fn eval_expr_cond(doc: &Val, expr: &Val) -> EngineResult<bool> {
     let obj = expr.as_obj().ok_or_else(|| String::from("$expr requires an object"))?;
     let op = obj.keys().next().ok_or_else(|| String::from("$expr requires an operator"))?;
-    let args = &obj[op];
+    let args = match obj.get(op) { Some(v) => v, None => return Err(alloc::format!("unknown operator {}", op)) };
     match op.as_str() {
         "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" => {
             let (a, b) = two_args(args)?;
@@ -668,17 +684,17 @@ pub fn eval_value(doc: &Val, expr: &Val) -> EngineResult<Val> {
         Val::Obj(map) => {
             let key = match map.keys().next() {
                 Some(k) => k,
-                None => return Ok(Val::Obj(BTreeMap::new())),
+                None => return Ok(Val::Obj(Obj::new())),
             };
             if !key.starts_with('$') {
                 // Literal object: evaluate each field.
-                let mut out = BTreeMap::new();
+                let mut out = Obj::new();
                 for (k, v) in map {
                     out.insert(k.clone(), eval_value(doc, v)?);
                 }
                 return Ok(Val::Obj(out));
             }
-            let arg = &map[key];
+            let arg = match map.get(key) { Some(v) => v, None => return Err(alloc::format!("missing key {}", key)) };
             let num = |x: &Val| match x {
                 Val::Num(n) => Some(*n),
                 _ => None,
@@ -831,7 +847,7 @@ fn first_arg(arg: &Val) -> EngineResult<&Val> {
 // ---------------------------------------------------------------------------
 
 /// Copy the value at dotted `path` into `out`, creating nested containers.
-fn copy_path_into(doc: &Val, path: &str, out: &mut BTreeMap<String, Val>) {
+fn copy_path_into(doc: &Val, path: &str, out: &mut Obj) {
     if !path.contains('.') {
         if let Some(found) = get_path(doc, path) {
             out.insert(String::from(path), found.clone());
@@ -845,7 +861,7 @@ fn copy_path_into(doc: &Val, path: &str, out: &mut BTreeMap<String, Val>) {
     };
     let segs: Vec<&str> = path.split('.').collect();
     for seg in segs.iter().rev() {
-        let mut wrapper = BTreeMap::new();
+        let mut wrapper = Obj::new();
         wrapper.insert(String::from(*seg), nested);
         nested = Val::Obj(wrapper);
     }
@@ -855,7 +871,7 @@ fn copy_path_into(doc: &Val, path: &str, out: &mut BTreeMap<String, Val>) {
 }
 
 /// Recursively merge `src` into `dst` (objects only; other values overwrite).
-fn merge_into(dst: &mut BTreeMap<String, Val>, src: &BTreeMap<String, Val>) {
+fn merge_into(dst: &mut Obj, src: &Obj) {
     for (k, v) in src {
         match (dst.get_mut(k), v) {
             (Some(Val::Obj(existing)), Val::Obj(incoming)) => merge_into(existing, incoming),
@@ -911,14 +927,14 @@ pub fn project(doc: &Val, projection: &Val) -> EngineResult<Val> {
                     }
                 }
             }
-            let mut final_map = BTreeMap::new();
+            let mut final_map = Obj::new();
             for (k, v) in ordered {
                 final_map.insert(k, v);
             }
             return Ok(Val::Obj(final_map));
         }
         Val::Str(s) => {
-            let mut m = BTreeMap::new();
+            let mut m = Obj::new();
             for part in s.split(',') {
                 let name = part.trim();
                 if !name.is_empty() {
@@ -955,7 +971,7 @@ pub fn project(doc: &Val, projection: &Val) -> EngineResult<Val> {
         return Ok(out);
     }
 
-    let mut out = BTreeMap::new();
+    let mut out = Obj::new();
     if include_id {
         if let Some(id) = get_path(doc, "_id") {
             out.insert(String::from("_id"), id.clone());
@@ -1024,7 +1040,7 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
             let prev = doc.clone();
             let mut replacement = map.clone();
             if let Some(id) = get_path(&prev, "_id") {
-                replacement.entry(String::from("_id")).or_insert_with(|| id.clone());
+                replacement.get_or_insert(String::from("_id"), || id.clone());
             }
             *doc = Val::Obj(replacement);
             return Ok(*doc != prev);
@@ -1172,7 +1188,7 @@ pub fn build_upsert_doc(query: &Val, update: &Val) -> EngineResult<Val> {
         let mut merged = update.clone();
         if let (Val::Obj(q), Val::Obj(u)) = (&doc, &mut merged) {
             for (k, v) in q {
-                u.entry(k.clone()).or_insert_with(|| v.clone());
+                u.get_or_insert(k.clone(), || v.clone());
             }
         }
         return Ok(merged);
@@ -1391,7 +1407,7 @@ fn group_stage(docs: &[Val], spec: &Val) -> EngineResult<Vec<Val>> {
 
     let mut out = Vec::with_capacity(groups.len());
     for (key, values) in groups {
-        let mut row = BTreeMap::new();
+        let mut row = Obj::new();
         row.insert(String::from("_id"), key);
         for (i, state) in states.iter().enumerate() {
             row.insert(state.name.clone(), state.finish(&values[i]));
@@ -1430,26 +1446,47 @@ impl GroupFolder {
 
     pub fn feed(&mut self, doc: &Val) -> EngineResult<()> {
         let key = eval_value(doc, &self.id_expr)?;
-        let slot = match self.index.get(&key.to_json()) {
-            Some(i) => *i,
-            None => {
-                let i = self.groups.len();
-                self.index.insert(key.to_json(), i);
-                self.groups.push((key, self.states.iter().map(|s| s.initial()).collect()));
-                i
+        // Look up with a borrowed rendering first: existing groups (the common
+        // case after the first few documents) need no allocation at all.
+        if let Some(i) = self.index_get(&key) {
+            let row = &mut self.groups[i].1;
+            for (j, state) in self.states.iter().enumerate() {
+                state.fold(&mut row[j], doc)?;
             }
-        };
-        let row = &mut self.groups[slot].1;
-        for (i, state) in self.states.iter().enumerate() {
-            state.fold(&mut row[i], doc)?;
+            return Ok(());
+        }
+        let rendered = key.to_json();
+        let i = self.groups.len();
+        self.index.insert(rendered, i);
+        self.groups.push((key, self.states.iter().map(|s| s.initial()).collect()));
+        let row = &mut self.groups[i].1;
+        for (j, state) in self.states.iter().enumerate() {
+            state.fold(&mut row[j], doc)?;
         }
         Ok(())
     }
 
+    /// Index lookup without materialising the key when it is a plain string.
+    fn index_get(&self, key: &Val) -> Option<usize> {
+        match key {
+            Val::Str(s) => {
+                let quoted = {
+                    let mut buf = String::with_capacity(s.len() + 2);
+                    crate::json::write_string(&mut buf, s);
+                    buf
+                };
+                self.index.get(&quoted).copied()
+            }
+            _ => self.index.get(&key.to_json()).copied(),
+        }
+    }
+
+
+
     pub fn finish(self) -> EngineResult<Vec<Val>> {
         let mut out = Vec::with_capacity(self.groups.len());
         for (key, values) in self.groups {
-            let mut row = BTreeMap::new();
+            let mut row = Obj::new();
             row.insert(String::from("_id"), key);
             for (i, state) in self.states.iter().enumerate() {
                 row.insert(state.name.clone(), state.finish(&values[i]));

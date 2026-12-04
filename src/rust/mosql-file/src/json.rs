@@ -10,11 +10,206 @@
 //!
 //! Numbers are kept as `f64`; integers are printed back without a fraction.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::sys;
+
+/// Object storage: insertion-ordered, flat, linear lookup.
+///
+/// Documents hold a handful of fields, which is the worst case for the
+/// byte-comparing binary search and node-swapping a tree map performs on every
+/// insert and lookup. A flat `Vec` of pairs is several times faster here.
+pub type Pairs = Vec<(String, Val)>;
+
+#[derive(Clone, Debug, Default)]
+pub struct Obj(pub Pairs);
+
+impl Obj {
+    #[inline]
+    pub fn new() -> Obj {
+        Obj(Vec::new())
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Linear lookup: documents hold few fields, so this beats a tree.
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Val> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    #[inline]
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Val> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+    /// Insert or overwrite, keeping first-insertion order.
+    #[inline]
+    pub fn insert(&mut self, key: String, val: Val) -> Option<Val> {
+        match self.get_mut(&key) {
+            Some(slot) => Some(core::mem::replace(slot, val)),
+            None => {
+                self.0.push((key, val));
+                None
+            }
+        }
+    }
+    #[inline]
+    pub fn get_or_insert<F: FnOnce() -> Val>(&mut self, key: String, make: F) -> &mut Val {
+        let at = match self.0.iter().position(|(k, _)| *k == key) {
+            Some(at) => at,
+            None => {
+                self.0.push((key, make()));
+                self.0.len() - 1
+            }
+        };
+        &mut self.0[at].1
+    }
+    pub fn remove(&mut self, key: &str) -> Option<Val> {
+        let at = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(at).1)
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Val> {
+        self.0.iter().map(|(_, v)| v)
+    }
+    pub fn iter(&self) -> core::slice::Iter<'_, (String, Val)> {
+        self.0.iter()
+    }
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, (String, Val)> {
+        self.0.iter_mut()
+    }
+    pub fn retain(&mut self, mut f: impl FnMut(&String, &mut Val) -> bool) {
+        self.0.retain_mut(|(k, v)| f(k, v));
+    }
+    pub fn sort_by<F: FnMut(&(String, Val), &(String, Val)) -> core::cmp::Ordering>(&mut self, f: F) {
+        self.0.sort_by(f);
+    }
+    /// Field names in output order: requested projection first, then the rest
+    /// alphabetically (the order the map this replaced produced).
+    pub fn ordered_keys(&self, preferred: &[String]) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::with_capacity(self.len());
+        for k in preferred {
+            if self.contains_key(k) && !keys.iter().any(|x| x == k) {
+                keys.push(k.clone());
+            }
+        }
+        let mut rest: Vec<&String> = self.keys().filter(|k| !keys.iter().any(|x| x == *k)).collect();
+        rest.sort_unstable();
+        keys.extend(rest.into_iter().cloned());
+        keys
+    }
+}
+
+impl PartialEq for Obj {
+    fn eq(&self, other: &Obj) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl core::ops::Index<&str> for Obj {
+    type Output = Val;
+    fn index(&self, key: &str) -> &Val {
+        match self.get(key) {
+            Some(v) => v,
+            None => panic!("no field {}", key),
+        }
+    }
+}
+
+impl core::iter::FromIterator<(String, Val)> for Obj {
+    fn from_iter<I: IntoIterator<Item = (String, Val)>>(it: I) -> Obj {
+        let mut o = Obj::new();
+        for (k, v) in it {
+            o.insert(k, v);
+        }
+        o
+    }
+}
+
+impl<'a> IntoIterator for &'a Obj {
+    type Item = &'a (String, Val);
+    type IntoIter = core::slice::Iter<'a, (String, Val)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Obj {
+    type Item = &'a mut (String, Val);
+    type IntoIter = core::slice::IterMut<'a, (String, Val)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl IntoIterator for Obj {
+    type Item = (String, Val);
+    type IntoIter = alloc::vec::IntoIter<(String, Val)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// A string produced by the parser: a slice of the parse arena, or an owned
+/// `String` when escapes forced a rebuild.
+pub enum Key<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl Key<'_> {
+    #[inline]
+    pub fn into_string(self) -> String {
+        match self {
+            Key::Borrowed(s) => String::from(s),
+            Key::Owned(s) => s,
+        }
+    }
+}
+
+/// Bump arena for one document parse.
+///
+/// Every small heap block costs ~100 ns on this allocator, and a document needs
+/// one per field name — more than the parsing itself. The arena hands out
+/// sub-slices of a single `Vec`, and `parse` copies what escapes before the
+/// buffer is dropped.
+pub struct Arena {
+    buf: Vec<u8>,
+    used: usize,
+}
+
+impl Arena {
+    pub fn new(hint: usize) -> Arena {
+        Arena { buf: Vec::with_capacity(hint.max(256)), used: 0 }
+    }
+
+    /// Reserve `len` bytes and copy `src` into them.
+    fn alloc_str(&mut self, src: &[u8]) -> &str {
+        let len = src.len();
+        if self.used + len > self.buf.len() {
+            self.buf.resize((self.used + len).max(self.buf.len() * 2), 0);
+        }
+        let at = self.used;
+        self.buf[at..at + len].copy_from_slice(src);
+        self.used += len;
+        // SAFETY: `src` is valid UTF-8 and the bytes were just copied.
+        unsafe { core::str::from_utf8_unchecked(&self.buf[at..at + len]) }
+    }
+}
 
 /// The unified JSON value used by every layer of the tool.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,7 +219,7 @@ pub enum Val {
     Num(f64),
     Str(String),
     Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
+    Obj(Obj),
 }
 
 impl Val {
@@ -40,12 +235,12 @@ impl Val {
 
     /// Empty object.
     pub fn obj() -> Val {
-        Val::Obj(BTreeMap::new())
+        Val::Obj(Obj::new())
     }
 
     /// Build an object from field/value pairs.
     pub fn object(pairs: Vec<(&str, Val)>) -> Val {
-        let mut m = BTreeMap::new();
+        let mut m = Obj::new();
         for (k, v) in pairs {
             m.insert(String::from(k), v);
         }
@@ -91,14 +286,14 @@ impl Val {
         }
     }
 
-    pub fn as_obj(&self) -> Option<&BTreeMap<String, Val>> {
+    pub fn as_obj(&self) -> Option<&Obj> {
         match self {
             Val::Obj(o) => Some(o),
             _ => None,
         }
     }
 
-    pub fn as_obj_mut(&mut self) -> Option<&mut BTreeMap<String, Val>> {
+    pub fn as_obj_mut(&mut self) -> Option<&mut Obj> {
         match self {
             Val::Obj(o) => Some(o),
             _ => None,
@@ -147,7 +342,8 @@ impl Val {
 
 /// Parse strict or relaxed JSON.
 pub fn parse(text: &str) -> Result<Val, String> {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
+    let mut arena = Arena::new(text.len());
+    let mut p = Parser { s: text.as_bytes(), i: 0, arena: &mut arena as *mut Arena };
     p.skip_ws();
     let v = p.parse_value()?;
     p.skip_ws();
@@ -165,6 +361,7 @@ pub fn parse_labeled(text: &str, label: &str) -> Result<Val, String> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    arena: *mut Arena,
 }
 
 impl<'a> Parser<'a> {
@@ -218,7 +415,10 @@ impl<'a> Parser<'a> {
             None => Err(self.err("unexpected end of input")),
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') | Some(b'\'') => Ok(Val::Str(self.parse_string()?)),
+            Some(b'"') | Some(b'\'') => Ok(Val::Str(
+                // Value strings are copied out: they outlive the arena.
+                self.parse_string()?.into_string()
+            )),
             Some(b't') | Some(b'T') => self.parse_literal("true", Val::Bool(true)),
             Some(b'f') | Some(b'F') => self.parse_literal("false", Val::Bool(false)),
             Some(b'n') | Some(b'N') => self.parse_null(),
@@ -319,7 +519,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self) -> Result<Val, String> {
         self.bump(); // {
-        let mut map: BTreeMap<String, Val> = BTreeMap::new();
+        let mut map: Obj = Obj::new();
         loop {
             self.skip_ws();
             match self.peek() {
@@ -331,7 +531,7 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             let key = match self.peek() {
-                Some(b'"') | Some(b'\'') => self.parse_string()?,
+                Some(b'"') | Some(b'\'') => self.parse_string()?.into_string(),
                 _ => {
                     let w = self.parse_bare_word();
                     if w.is_empty() {
@@ -401,7 +601,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<Key<'static>, String> {
         let quote = self.bump().unwrap_or(b'"');
         let bytes = self.s;
         let start = self.i;
@@ -417,7 +617,14 @@ impl<'a> Parser<'a> {
                     Err(_) => return Err(self.err("invalid UTF-8 in string")),
                 };
                 self.i = i + 1;
-                return Ok(String::from(text));
+                // One bump allocation for the whole document instead of a heap
+                // block per field (see `Arena`).
+                let slot = unsafe { &mut *self.arena }.alloc_str(text.as_bytes());
+                // SAFETY: the arena outlives every value built from this parse
+                // (`parse` copies borrowed strings out before it drops it).
+                return Ok(Key::Borrowed(unsafe {
+                    core::mem::transmute::<&str, &'static str>(slot)
+                }));
             }
             if c == b'\\' || c >= 0x80 {
                 break;
@@ -434,7 +641,7 @@ impl<'a> Parser<'a> {
                 None => return Err(self.err("unterminated string")),
             };
             if c == quote {
-                return Ok(out);
+                return Ok(Key::Owned(out));
             }
             if c == b'\\' {
                 let esc = match self.bump() {
@@ -631,24 +838,9 @@ pub fn set_output_order(order: Vec<String>) {
     crate::sys::with_slot(&OUTPUT_ORDER, |slot| *slot = order);
 }
 
-fn ordered_keys(map: &BTreeMap<String, Val>) -> Vec<String> {
+fn ordered_keys(map: &Obj) -> Vec<String> {
     let preferred = crate::sys::with_slot(&OUTPUT_ORDER, |slot| slot.clone());
-    ordered_keys_with(map, &preferred)
-}
-
-fn ordered_keys_with(map: &BTreeMap<String, Val>, preferred: &[String]) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::with_capacity(map.len());
-    for k in preferred {
-        if map.contains_key(k) && !keys.iter().any(|x| x == k) {
-            keys.push(k.clone());
-        }
-    }
-    for k in map.keys() {
-        if !keys.iter().any(|x| x == k) {
-            keys.push(k.clone());
-        }
-    }
-    keys
+    map.ordered_keys(&preferred)
 }
 
 /// Compact JSON serialization (no whitespace).
@@ -695,7 +887,7 @@ fn write_pretty_ordered(out: &mut String, v: &Val, indent: usize) {
                 push_indent(out, indent + 2);
                 write_string(out, k);
                 out.push_str(": ");
-                write_pretty_ordered(out, &map[k], indent + 2);
+                write_pretty_ordered(out, map.get(k).unwrap_or(&Val::Null), indent + 2);
                 if i + 1 < keys.len() {
                     out.push(',');
                 }
@@ -728,7 +920,7 @@ fn write_ordered(out: &mut String, v: &Val) {
                 }
                 write_string(out, k);
                 out.push(':');
-                write_ordered(out, &map[k]);
+                write_ordered(out, map.get(k).unwrap_or(&Val::Null));
             }
             out.push('}');
         }
@@ -765,13 +957,13 @@ fn write_top_ordered(out: &mut String, v: &Val, order: &[String]) {
         }
         Val::Obj(map) => {
             out.push('{');
-            for (i, k) in ordered_keys_with(map, order).iter().enumerate() {
+            for (i, k) in map.ordered_keys(order).iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 write_string(out, k);
                 out.push(':');
-                write_ordered(out, &map[k]);
+                write_ordered(out, map.get(k).unwrap_or(&Val::Null));
             }
             out.push('}');
         }
@@ -795,13 +987,13 @@ fn write_top_pretty_ordered(out: &mut String, v: &Val, order: &[String], indent:
             out.push(']');
         }
         Val::Obj(map) if !map.is_empty() => {
-            let keys = ordered_keys_with(map, order);
+            let keys = map.ordered_keys(order);
             out.push_str("{\n");
             for (i, k) in keys.iter().enumerate() {
                 push_indent(out, indent + 2);
                 write_string(out, k);
                 out.push_str(": ");
-                write_pretty_ordered(out, &map[k], indent + 2);
+                write_pretty_ordered(out, map.get(k).unwrap_or(&Val::Null), indent + 2);
                 if i + 1 < keys.len() {
                     out.push(',');
                 }
@@ -840,13 +1032,17 @@ fn write_value(out: &mut String, v: &Val) {
         }
         Val::Obj(map) => {
             out.push('{');
-            for (i, (k, val)) in map.iter().enumerate() {
+            // Alphabetical, matching the ordered map this replaced, so output
+            // stays byte-identical to earlier versions.
+            let mut order: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+            order.sort_unstable();
+            for (i, k) in order.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 write_string(out, k);
                 out.push(':');
-                write_value(out, val);
+                write_value(out, map.get(k).unwrap_or(&Val::Null));
             }
             out.push('}');
         }

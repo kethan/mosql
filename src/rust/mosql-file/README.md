@@ -41,7 +41,7 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **268,584 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **272,680 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
 has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
@@ -56,14 +56,14 @@ possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 ```bash
 cd src/rust/mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 262 KB on x86_64-linux (268,584 bytes)
+ls -l target/release/mosql-file          # 266 KB on x86_64-linux (272,680 bytes)
 scripts/check-size.sh                    # enforces < 300 KB + zero deps
 ```
 
 Tests:
 
 ```bash
-cargo test                               # 62 unit tests (incl. the size gate)
+cargo test                               # 72 unit tests (incl. the size gate)
 cargo t                                  # + 11 integration tests
 cargo test --features std-panic          # same thing, spelled out
 ```
@@ -247,29 +247,44 @@ Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
 
 | Operation | Time | Peak RSS |
 | --- | --- | --- |
-| `find --limit 20` (early exit) | 0.83 s | 0.9 MB |
-| `find-one` | 0.85 s | 0.9 MB |
-| `count` with `$gte` filter | 0.83 s | 0.9 MB |
-| `count {}` (full scan) | 0.76 s | 0.9 MB |
-| `distinct city` | 1.03 s | 0.9 MB |
-| `aggregate $group` (sum + avg) | 1.26 s | 0.9 MB |
-| `$group` → `$sort` → `$limit` | 1.01 s | 0.9 MB |
-| `$match` → `$count` | 0.85 s | 0.9 MB |
-| `find --sort … --limit 5` (top-K) | 1.10 s | 2.4 MB |
+| `find --limit 20` (early exit) | 0.21 s | 0.9 MB |
+| `find-one` | 0.21 s | 0.9 MB |
+| `count` with filter | 0.22 s | 0.9 MB |
+| `count {}` (full scan) | 0.10 s | 0.9 MB |
+| `distinct city` | 0.24 s | 0.9 MB |
+| `aggregate $group` | 1.01 s | 0.9 MB |
+| `$match` → `$count` | 0.21 s | 0.9 MB |
+| `find --sort … --limit 5` (top-K) | 1.03 s | 2.4 MB |
 
-Three design choices produce these numbers:
+Filters get the same answers as before but usually never parse the documents:
+the query is compiled into a **prefilter** of literal needles (field names and
+string values), which is tested against raw line bytes in 256 KB windows with an
+SSE2-anchored search. Only lines that can match are framed and decoded — for
+`{"city":"Pune"}` that is 125 k of 1 M rows.
 
-* **Streaming scans.** Flat formats are read line-by-line (`sys::LineStream`) and
-  fed straight into a callback; a document exists only while it is being matched.
+Five design choices produce these numbers:
+
+* **Streaming / windowed scans.** Flat formats are read in large buffers and fed
+  straight into a callback; a document exists only while it is being matched.
   Memory is O(1) in rows instead of ~14× the file size.
+* **Query prefilter.** Impossible lines are rejected on bytes alone, before any
+  JSON work. It is one-sided by construction: a false positive only costs a
+  parse, and a differential test (`prefilter::tests::never_changes_results`)
+  pins that a rejected line never matches.
 * **Early exit.** Without `--sort`/`--distinct`, `find`/`find-one`/`count` stop
   decoding as soon as the requested window is full.
+* **Flat, arena-backed documents.** Objects are a flat `Vec` of pairs (not a
+  tree map: linear beats B-tree search at 4–8 fields), and a whole document's
+  strings come out of one bump allocation instead of one heap block per field.
+  On this allocator a small `malloc` costs ~100 ns, so that is the difference
+  between 1.8 µs and 0.6 µs per parsed row.
 * **Bounded top-K.** `--sort` together with `--limit` keeps a `k`-element heap
   instead of sorting the table, so `--sort … --limit 5` costs 2.4 MB, not 1.6 GB.
 
-A full scan is parse-bound: ~1.3 µs per row, roughly Python `json.loads` speed
-with none of the memory overhead. `sort` *without* a limit still has to hold
-every row (O(n) memory) — that is inherent to sorting.
+`count {}` skips decoding entirely (one pass over line bytes). A full parse is
+~0.6 µs per row; `sort` *without* a limit still has to hold every row (O(n)
+memory) — that is inherent to sorting. `$group` is the slowest path because it
+evaluates the group key and accumulators per row in addition to parsing.
 
 ## Scope: what v1 deliberately does not do
 

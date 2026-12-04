@@ -32,6 +32,7 @@ pub mod codec;
 pub mod engine;
 pub mod json;
 pub mod pattern;
+pub mod prefilter;
 pub mod stdio;
 pub mod store;
 pub mod sys;

@@ -6,12 +6,11 @@
 //! delimiter. Mutating operations persist through [`save_atomic`], which writes
 //! `<path>.tmp.<pid>` and renames it over the target.
 
-use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::json::{self, Val};
+use crate::json::{self, Obj, Val};
 use crate::sys;
 
 /// Flat-file formats understood by the tool.
@@ -207,14 +206,35 @@ pub fn scan_file(
     opts: &ReadOpts,
     max_rows: Option<usize>,
     on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
-) -> Result<(Option<Vec<String>>, usize, bool), String>
-{
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
+    scan_file_filtered(path, format, opts, max_rows, None, on_doc)
+}
+
+/// [`scan_file`] with a query prefilter: lines that provably cannot match are
+/// skipped without being JSON-parsed.
+pub fn scan_file_filtered(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    plan: Option<&crate::prefilter::Plan>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
     if format == Format::Json {
         let bytes = sys::read_file(path)?;
-        return scan_source(sys::FileSource::Memory(bytes), format, opts, max_rows, on_doc);
+        return scan_source_filtered(sys::FileSource::Memory(bytes), format, opts, max_rows, plan, on_doc);
+    }
+    // A full scan of an NDJSON file is dominated by per-chunk read syscalls
+    // (~66 MB at 64 KB per call). One buffered read is ~20 ms and lets the line
+    // splitter run over a flat buffer, so prefer it whenever the scan is not
+    // expected to stop early.
+    if format == Format::Ndjson && max_rows.is_none() {
+        if let Ok(bytes) = sys::read_file(path) {
+            return scan_source_filtered(sys::FileSource::Memory(bytes), format, opts, max_rows, plan, on_doc);
+        }
     }
     let file = sys::open_lines(path)?;
-    scan_source(file, format, opts, max_rows, on_doc)
+    scan_source_filtered(file, format, opts, max_rows, plan, on_doc)
 }
 
 pub fn scan_source(
@@ -222,6 +242,17 @@ pub fn scan_source(
     format: Format,
     opts: &ReadOpts,
     max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
+    scan_source_filtered(source, format, opts, max_rows, None, on_doc)
+}
+
+pub fn scan_source_filtered(
+    source: sys::FileSource,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    plan: Option<&crate::prefilter::Plan>,
     on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String>
 {
@@ -236,6 +267,17 @@ pub fn scan_source(
             return Ok((table.header, total, true));
         }
         return Err(String::from("internal: json streams need a memory source"));
+    }
+
+    if format == Format::Ndjson {
+        if let Some(plan) = plan {
+            // Chunked fast path: one vectorized needle pass per 256 KB window,
+            // then frame the lines inside it by hand.
+            match scan_ndjson_chunked(source, plan, max_rows, on_doc)? {
+                Ok(result) => return Ok(result),
+                Err(_) => return Err(String::from("internal: chunked scan needs a memory source")),
+            }
+        }
     }
 
     let mut lines = sys::LineStream::new(source);
@@ -256,6 +298,42 @@ pub fn scan_source(
         _ => '\t',
     };
 
+    if format == Format::Ndjson {
+        // Fast path: raw line slices, no per-line `String` copy.
+        while let Some(raw) = lines.next_line()? {
+            line_no += 1;
+            let line = match core::str::from_utf8(raw) {
+                Ok(l) => l.trim_matches(|c: char| c == '\r' || c == '\n'),
+                Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
+            };
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(plan) = plan {
+                if !plan.may_match_bytes(line.as_bytes()) {
+                    continue;
+                }
+            }
+            let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+            let doc = normalize_doc(v);
+            if header.is_none() {
+                if let Val::Obj(map) = &doc {
+                    header = Some(map.keys().cloned().collect());
+                }
+            }
+            visited += 1;
+            on_doc(&doc)?;
+            idx += 1;
+            if let Some(cap) = max_rows {
+                if cap > 0 && idx >= cap {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        return Ok((header, visited, !truncated));
+    }
+
     loop {
         let got = lines.read_line(&mut buf)?;
         if !got {
@@ -268,6 +346,12 @@ pub fn scan_source(
         }
         match format {
             Format::Ndjson => {
+                // Window: skip lines that cannot match before paying for JSON.
+                if let Some(plan) = plan {
+                    if !plan.may_match_bytes(line.as_bytes()) {
+                        continue;
+                    }
+                }
                 let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
                 let doc = normalize_doc(v);
                 if header.is_none() {
@@ -320,7 +404,7 @@ pub fn scan_source(
                     if row.len() == 1 && row[0].is_empty() {
                         continue;
                     }
-                    let mut m = BTreeMap::new();
+                    let mut m = Obj::new();
                     for (i, cell) in row.into_iter().enumerate() {
                         let key = match field_names.get(i) {
                             Some(k) => k.clone(),
@@ -340,7 +424,7 @@ pub fn scan_source(
                 }
             }
             Format::Txt => {
-                let mut m = BTreeMap::new();
+                let mut m = Obj::new();
                 m.insert(alloc::string::String::from("$0"), Val::Str(alloc::string::String::from(line)));
                 let fields: Vec<&str> = match opts.delimiter {
                     Some(d) => line.split(d).collect(),
@@ -415,7 +499,7 @@ fn normalize_doc(v: Val) -> Val {
     match v {
         Val::Obj(_) => v,
         other => {
-            let mut m = BTreeMap::new();
+            let mut m = Obj::new();
             m.insert(String::from("$0"), other);
             Val::Obj(m)
         }
@@ -666,7 +750,7 @@ fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
                 }
             }
             // Re-render from the numbered fields.
-            let mut fields: Vec<(&String, &Val)> = map
+            let mut fields: Vec<&(String, Val)> = map
                 .iter()
                 .filter(|(k, _)| k.len() > 1 && k.starts_with('$') && k[1..].bytes().all(|b| b.is_ascii_digit()))
                 .collect();
@@ -836,6 +920,39 @@ mod tests {
         assert_eq!(header, alloc::vec!["age", "city", "name"]);
         let _ = std::fs::remove_file(&path);
     }
+
+    /// `count_records` must agree with decoding for every format — including
+    /// quoted CSV fields containing commas (a header must not be counted, and
+    /// must not be subtracted twice either).
+    #[test]
+    fn count_records_matches_decoding() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &str, Format); 4] = [
+            (
+                "a.csv",
+                "name,age,city\nAnn,30,Chennai\nBob,17,Madurai\n\"Doe, J\",44,Delhi\n",
+                Format::Csv,
+            ),
+            ("b.ndjson", "{\"a\":1}\n\n{\"a\":2}\n{\"a\":3}\n", Format::Ndjson),
+            ("c.tsv", "x\ty\n1\t2\n", Format::Tsv),
+            ("d.txt", "one two\nthree four\n", Format::Txt),
+        ];
+        for (name, body, format) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let p = path.to_str().unwrap();
+            let mut decoded = 0usize;
+            scan_file(p, format, &ReadOpts::default(), None, &mut |_d| {
+                decoded += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count_records(p, format).unwrap(), decoded, "count_records disagrees for {}", name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Stream a pipeline whose leading stages can consume rows one at a time.
@@ -902,12 +1019,18 @@ pub fn stream_aggregate(
         break;
     }
 
+    // One prefilter for every scan below, derived from the combined `$match`.
+    let plan = match &match_stage {
+        Some(q) => crate::prefilter::compile(q),
+        None => crate::prefilter::compile(&Val::Null),
+    };
+
     // `$count` immediately after the match chain: stream and count.
     if idx + 1 == stages.len() {
         if let Some(obj) = stages[idx].as_obj() {
             if obj.keys().next().map(String::as_str) == Some("$count") {
                 let n = core::cell::Cell::new(0i64);
-                scan_file(path, format, opts, None, &mut |doc: &Val| {
+                scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
                     if let Some(query) = &match_stage {
                         if !crate::engine::matches(doc, query)? {
                             return Ok(());
@@ -938,7 +1061,7 @@ pub fn stream_aggregate(
     if let Some(spec) = &group_spec {
         // Fold in one pass; `engine::group_fold` owns the accumulator logic.
         let mut folder = crate::engine::GroupFolder::new(spec)?;
-        scan_file(path, format, opts, None, &mut |doc: &Val| {
+        scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
             if let Some(query) = &match_stage {
                 if !crate::engine::matches(doc, query)? {
                     return Ok(());
@@ -948,7 +1071,7 @@ pub fn stream_aggregate(
         })?;
         grouped = Some(folder.finish()?);
     } else {
-        scan_file(path, format, opts, None, &mut |doc: &Val| {
+        scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
             if let Some(query) = &match_stage {
                 if !crate::engine::matches(doc, query)? {
                     return Ok(());
@@ -998,4 +1121,127 @@ pub fn stream_aggregate(
         idx += 1;
     }
     Ok(Some(current))
+}
+
+
+
+
+/// Number of records in a file, without decoding any of them.
+///
+/// NDJSON/JSON/TXT records are newline-delimited, so this is one buffer pass
+/// (plus a handful of block reads for piped input) and a blank-line filter.
+pub fn count_records(path: &str, format: Format) -> Result<usize, String> {
+    match format {
+        Format::Ndjson | Format::Txt => {
+            if let Ok(data) = sys::read_file(path) {
+                let mut n = 0usize;
+                for line in data.split(|b| *b == b'\n') {
+                    if line.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                        n += 1;
+                    }
+                }
+                return Ok(n);
+            }
+            let mut lines = sys::LineStream::new(sys::open_lines(path)?);
+            let mut n = 0usize;
+            while let Some(raw) = lines.next_line()? {
+                if raw.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        }
+        // CSV/TSV need real parsing (quoted newlines); JSON is one document.
+        _ => {
+            let opts = ReadOpts::default();
+            let mut n = 0usize;
+            scan_file(path, format, &opts, None, &mut |_d| {
+                n += 1;
+                Ok(())
+            })?;
+            // `scan_file` already skips a header row, so this is the record count.
+            Ok(n)
+        }
+    }
+}
+
+/// Scan NDJSON in large windows, filtering whole windows before framing lines.
+///
+/// Returns `Ok(None)` when the source is not an in-memory buffer.
+fn scan_ndjson_chunked(
+    source: sys::FileSource,
+    plan: &crate::prefilter::Plan,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+) -> Result<Result<(Option<Vec<String>>, usize, bool), ()>, String> {
+    let data = match source {
+        sys::FileSource::Memory(d) => d,
+        _ => return Ok(Err(())),
+    };
+    let cap = max_rows.unwrap_or(0);
+    let mut header: Option<Vec<String>> = None;
+    let mut visited = 0usize;
+    let mut idx = 0usize;
+    let mut line_no = 0usize;
+    let mut truncated = false;
+
+    const WINDOW: usize = 256 * 1024;
+    let mut start = 0usize;
+    while start < data.len() {
+        // Window boundary: never split a line, so extend to the next newline.
+        let mut end = (start + WINDOW).min(data.len());
+        if end < data.len() {
+            match data[end..].iter().position(|b| *b == b'\n') {
+                Some(i) => end += i + 1,
+                None => end = data.len(),
+            }
+        }
+        let window = &data[start..end];
+        if plan.chunk_may_match(window) {
+            let mut pos = 0usize;
+            while pos < window.len() {
+                // Vectorized newline search; `.position` is scalar and dominated
+                // the loop before.
+                let at = crate::prefilter::memchr_pub(&window[pos..], b'\n');
+                let (line, next) = match at {
+                    Some(i) => (&window[pos..pos + i], pos + i + 1),
+                    None => (&window[pos..], window.len()),
+                };
+                pos = next;
+                line_no += 1;
+                let text = match core::str::from_utf8(line) {
+                    Ok(t) => t.trim_matches(|c: char| c == '\r'),
+                    Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                if !plan.may_match_bytes(text.as_bytes()) {
+                    continue;
+                }
+                let v = json::parse(text).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let doc = normalize_doc(v);
+                if header.is_none() {
+                    if let Val::Obj(map) = &doc {
+                        header = Some(map.keys().cloned().collect());
+                    }
+                }
+                visited += 1;
+                on_doc(&doc)?;
+                idx += 1;
+                if cap > 0 && idx >= cap {
+                    truncated = true;
+                    break;
+                }
+            }
+        } else {
+            // Count the lines we skipped so error messages keep real line numbers.
+            line_no += window.iter().filter(|b| **b == b'\n').count();
+        }
+        if truncated {
+            break;
+        }
+        start = end;
+    }
+    Ok(Ok((header, visited, !truncated)))
 }

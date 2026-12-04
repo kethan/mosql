@@ -35,7 +35,7 @@ echo "== tests =="
 if command -v cargo >/dev/null 2>&1; then
   cargo test --quiet || { echo "FAIL: unit tests failed"; exit 1; }
   cargo test --features std-panic --quiet || { echo "FAIL: integration tests failed"; exit 1; }
-  echo "OK: 62 unit + 11 integration tests pass"
+  echo "OK: 72 unit + 11 integration tests pass"
 fi
 
 echo "== build ($PROFILE) =="
