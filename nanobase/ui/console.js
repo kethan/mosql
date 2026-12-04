@@ -109,16 +109,22 @@
     keys: [],
     keyApp: "",
     keyApps: [],
+    pubKeys: [],
+    pubKeyApp: "",
   };
 
   var dom = {};
 
   // ----------------------------------------------------------------- api --
 
-  function api(method, path, body) {
+  function api(method, path, body, app) {
     var headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (state.token) headers["authorization"] = "Bearer " + state.token;
+    // The management surface is about one application, and the header
+    // says which one. A request without it is about no application at
+    // all, which is what the platform's own surface is for.
+    if (app) headers["x-nanobase-app"] = app;
     return fetch(path, {
       method: method,
       headers: headers,
@@ -223,6 +229,9 @@
     }
     if (parts[0] === "keys") {
       return { name: "keys", key: null, tab: "overview" };
+    }
+    if (parts[0] === "pubkeys") {
+      return { name: "pubkeys", key: null, tab: "overview" };
     }
     return { name: "apps", key: null, tab: "overview" };
   }
@@ -512,6 +521,314 @@
         if (state.keyApp) app.value = state.keyApp;
       })
       .catch(function () { /* the list is a convenience, not a requirement */ });
+  }
+
+  // ----------------------------------------------------- publishable keys --
+
+  // A publishable key is the credential a browser may hold: it is in
+  // the clear, and it may read the rows of one app and nothing else.
+  // The app's own rules say what a `public` caller may read, so the
+  // console says the same thing rather than leaving it to be guessed.
+
+  function renderPublishableKeys(panel) {
+    panel.appendChild(
+      el("div", { class: "page-head" }, [
+        el("div", {}, [
+          el("h1", { text: "Publishable keys" }),
+          el("p", {
+            text: "The one credential a page may hold: it is in the clear, and it reads.",
+          }),
+        ]),
+        el("div", { class: "spacer" }),
+        el("button", {
+          class: "button primary",
+          type: "button",
+          on: { click: openCreatePublishableKeyDialog },
+        }, [icon(ICONS.plus), "New key"]),
+      ])
+    );
+
+    panel.appendChild(
+      el("div", { class: "section" }, [
+        el("p", {
+          class: "section-note",
+          text:
+            "A publishable key belongs to one app and may only read that app's " +
+            "rows. What it may read is what the app's own rules say a " +
+            "\"public\" caller may read, so a rule may name that role: " +
+            "{\"permissions\": [\"public:products:list\"]}. It may not write, " +
+            "and it may not reach the platform's own surfaces. The key is in " +
+            "the clear, so it is shown again, as often as you like.",
+        }),
+        el("label", { class: "field" }, [
+          el("span", { text: "App" }),
+          el("select", {
+            id: "pubkey-app",
+            on: {
+              change: function (event) {
+                state.pubKeyApp = event.target.value;
+                loadPublishableKeys();
+              },
+            },
+          }),
+        ]),
+        el("div", { id: "pubkey-list" }, [
+          el("p", { class: "muted small", text: "Loading\u2026" }),
+        ]),
+      ])
+    );
+
+    // The apps a publishable key may belong to.
+    api("GET", "/api/apps?perPage=200")
+      .then(function (result) {
+        var picker = document.getElementById("pubkey-app");
+        if (!picker) return;
+        clear(picker);
+        var apps = result.items || [];
+        if (!apps.length) {
+          picker.appendChild(el("option", { value: "", text: "no apps yet" }));
+          state.pubKeyApp = "";
+          clear(document.getElementById("pubkey-list")).appendChild(
+            el("p", {
+              class: "muted small",
+              text: "Make an app first: a publishable key belongs to one.",
+            })
+          );
+          return;
+        }
+        apps.forEach(function (item) {
+          var label =
+            (item.doc && item.doc.app && item.doc.app.name) || item.id;
+          picker.appendChild(el("option", { value: item.id, text: label }));
+        });
+        if (!state.pubKeyApp) state.pubKeyApp = apps[0].id;
+        picker.value = state.pubKeyApp;
+        loadPublishableKeys();
+      })
+      .catch(function (error) {
+        clear(document.getElementById("pubkey-list")).appendChild(
+          el("p", { class: "error", text: error.message })
+        );
+      });
+  }
+
+  /** The publishable keys of the app that is being looked at. */
+  function loadPublishableKeys() {
+    var box = document.getElementById("pubkey-list");
+    if (!box || !state.pubKeyApp) return;
+    api(
+      "GET",
+      "/api/v1/management/publishable-keys",
+      undefined,
+      state.pubKeyApp
+    )
+      .then(function (result) {
+        state.pubKeys = result.items || [];
+        drawPublishableKeys();
+      })
+      .catch(function (error) {
+        clear(document.getElementById("pubkey-list")).appendChild(
+          el("p", { class: "error", text: error.message })
+        );
+      });
+  }
+
+  function drawPublishableKeys() {
+    var box = clear(document.getElementById("pubkey-list"));
+    if (!state.pubKeys.length) {
+      box.appendChild(
+        el("p", {
+          class: "muted small",
+          text:
+            "No publishable keys yet. Make one for the front end that reads " +
+            "this app's rows.",
+        })
+      );
+      return;
+    }
+    state.pubKeys.forEach(function (key) {
+      var expired = key.expiresAt && new Date(key.expiresAt) < new Date();
+      box.appendChild(
+        el("div", { class: "section", style: "background:var(--surface-2);padding:14px" }, [
+          el("div", { class: "row" }, [
+            el("strong", { text: key.name }),
+            el("span", { class: "spacer", style: "flex:1 1 auto" }),
+            key.revoked
+              ? el("span", { class: "tag danger", text: "revoked" })
+              : expired
+              ? el("span", { class: "tag warn", text: "expired" })
+              : el("span", { class: "tag ok", text: "active" }),
+            el("button", {
+              class: "button small ghost",
+              type: "button",
+              title: "Copy the key",
+              on: {
+                click: function () {
+                  if (navigator.clipboard) navigator.clipboard.writeText(key.key);
+                  toast("Copied.");
+                },
+              },
+            }, [icon(ICONS.copy)]),
+            el("button", {
+              class: "button small ghost",
+              type: "button",
+              title: key.revoked ? "Make it good again" : "Revoke it",
+              on: { click: function () { revokePublishableKey(key); } },
+            }, [icon(key.revoked ? ICONS.check : ICONS.trash)]),
+          ]),
+          el("p", { class: "mono small muted", text: key.key }),
+          el("p", {
+            class: "small muted",
+            text:
+              "expires: " + (key.expiresAt || "never") +
+              " \u00b7 last used: " + (key.lastUsedAt || "never") +
+              " \u00b7 version: " + key.version,
+          }),
+        ])
+      );
+    });
+  }
+
+  function revokePublishableKey(key) {
+    var app = key.app || state.pubKeyApp;
+    api(
+      "PATCH",
+      "/api/v1/management/publishable-keys/" + encodeURIComponent(key.id),
+      { revoked: !key.revoked },
+      app
+    )
+      .then(function () {
+        toast(key.revoked ? "The key works again." : "The key is revoked.");
+        loadPublishableKeys();
+      })
+      .catch(function (error) { toast(error.message, true); });
+  }
+
+  function openCreatePublishableKeyDialog() {
+    var name = el("input", { type: "text", placeholder: "the website" });
+    var app = el("select", {}, []);
+    var expires = el("select", {}, [
+      el("option", { value: "30", text: "in 30 days" }),
+      el("option", { value: "7", text: "in 7 days" }),
+      el("option", { value: "1", text: "in a day" }),
+      el("option", { value: "0", text: "never" }),
+    ]);
+
+    var dialog = el("div", { class: "dialog" }, [
+      el("h2", { text: "New publishable key" }),
+      el("label", { class: "field" }, [el("span", { text: "Name" }), name]),
+      el("label", { class: "field" }, [el("span", { text: "App" }), app]),
+      el("label", { class: "field" }, [el("span", { text: "Expires" }), expires]),
+      el("p", {
+        class: "muted small",
+        text:
+          "The key is in the clear, so it is shown again afterwards. Put it in " +
+          "the page, and let the app's rules say what it may read.",
+      }),
+      el("div", { class: "row" }, [
+        el("button", {
+          class: "button primary",
+          type: "button",
+          text: "Create",
+          on: {
+            click: function () {
+              if (!app.value) {
+                toast("A publishable key belongs to an app: choose one", true);
+                return;
+              }
+              if (!name.value.trim()) {
+                toast("A key needs a name", true);
+                return;
+              }
+              var days = parseInt(expires.value, 10) || 0;
+              var body = { name: name.value.trim() };
+              if (days > 0) {
+                body.expiresAt = Math.floor(Date.now() / 1000) + days * 86400;
+              }
+              api(
+                "POST",
+                "/api/v1/management/publishable-keys",
+                body,
+                app.value
+              )
+                .then(function (result) {
+                  closeDialog();
+                  state.pubKeyApp = app.value;
+                  loadPublishableKeys();
+                  showPublishableKey(result.key);
+                })
+                .catch(function (error) { toast(error.message, true); });
+            },
+          },
+        }),
+        el("button", {
+          class: "button",
+          type: "button",
+          text: "Cancel",
+          on: { click: closeDialog },
+        }),
+      ]),
+    ]);
+
+    var backdrop = el("div", { class: "dialog-backdrop" }, [dialog]);
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop) closeDialog();
+    });
+    document.body.appendChild(backdrop);
+
+    // The apps the key may belong to.
+    api("GET", "/api/apps?perPage=200")
+      .then(function (result) {
+        (result.items || []).forEach(function (item) {
+          var label =
+            (item.doc && item.doc.app && item.doc.app.name) || item.id;
+          app.appendChild(el("option", { value: item.id, text: label }));
+        });
+        if (state.pubKeyApp) app.value = state.pubKeyApp;
+      })
+      .catch(function () { /* the list is a convenience, not a requirement */ });
+  }
+
+  /** The key, in the clear, and a way to take it away with it. */
+  function showPublishableKey(key) {
+    var field = el("input", { type: "text", value: key, readonly: true });
+    var backdrop = el("div", { class: "dialog-backdrop" }, [
+      el("div", { class: "dialog" }, [
+        el("h2", { text: "Your new publishable key" }),
+        el("p", {
+          class: "section-note",
+          text:
+            "This key is in the clear: it may be put in a page, and it is shown " +
+            "again whenever you want to see it. It reads, and nothing else.",
+        }),
+        field,
+        el("div", { class: "row" }, [
+          el("button", {
+            class: "button primary",
+            type: "button",
+            text: "Copy",
+            on: {
+              click: function () {
+                if (navigator.clipboard) navigator.clipboard.writeText(key);
+                field.select();
+                toast("Copied.");
+              },
+            },
+          }),
+          el("button", {
+            class: "button",
+            type: "button",
+            text: "Done",
+            on: { click: closeDialog },
+          }),
+        ]),
+      ]),
+    ]);
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop) closeDialog();
+    });
+    document.body.appendChild(backdrop);
+    field.select();
   }
 
   function showSecret(secret) {
@@ -1586,6 +1903,11 @@
 
     if (state.route.name === "keys") {
       renderKeys(clear(dom.panel));
+      return;
+    }
+
+    if (state.route.name === "pubkeys") {
+      renderPublishableKeys(clear(dom.panel));
       return;
     }
 

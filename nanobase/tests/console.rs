@@ -181,6 +181,26 @@ fn the_console_has_an_api_keys_page() {
 }
 
 #[test]
+fn the_console_has_a_publishable_keys_page() {
+    // The page is in the sidebar…
+    let response = nanobase::console::respond(&Request::new("GET", "/")).expect("the console");
+    let body = String::from_utf8(response.body).unwrap();
+    assert!(
+        body.contains("Publishable keys"),
+        "the sidebar names the page"
+    );
+    assert!(body.contains("#pubkeys"), "and it routes to it");
+    // …and the script talks to the publishable-key routes, so a key can
+    // be made, listed and revoked from the browser.
+    let js = nanobase::console::respond(&Request::new("GET", "/console.js")).expect("the script");
+    let script = String::from_utf8(js.body).unwrap();
+    assert!(
+        script.contains("/api/v1/management/publishable-keys"),
+        "the script makes, lists and revokes publishable keys"
+    );
+}
+
+#[test]
 fn the_console_marks_the_page_that_is_open() {
     // One rule, one place: the item whose route is the one being shown is
     // the active one, and the style sheet knows what that looks like.

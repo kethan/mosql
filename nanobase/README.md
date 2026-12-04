@@ -143,6 +143,9 @@ The answer carries the key, and so does every answer after it: the key
 is not a secret, so there is no second chance that it would have to be
 shown once.
 
+The console has a **Publishable keys** page beside its **API keys** one:
+the key is made there, copied out of it, and revoked there.
+
 ### Security
 
 Three things a browser needs and forgets, and the platform has all
