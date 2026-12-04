@@ -47,6 +47,7 @@ each one is allowed to reach for.
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
 | Release size | 2,923,376 bytes (2.79 MiB) | 1,326,528 bytes (1.26 MiB) — **45 % of the full one** |
+| The same on Windows | 3,359,744 bytes (3.20 MiB) | 1,494,016 bytes (1.42 MiB) — the PE format and its import table are larger |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
 | Listener | `nanobase serve`, `nanobase db serve` | **none** — no TCP code in the binary |

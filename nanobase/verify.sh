@@ -193,10 +193,12 @@ if run size; then
   # it is per platform: the same program is a bigger file on Windows,
   # where the format is the PE one and the import table is larger.
   #
-  # The number is written down rather than derived, so that a change
-  # in it is a decision somebody made.
+  # The numbers are written down rather than derived, so that a change
+  # in one is a decision somebody made. They are the measured sizes
+  # with about a tenth in hand: 2,923,376 bytes on Linux and 3,359,744
+  # on Windows.
   if is_windows; then
-    BUDGET=$((4 * 1024 * 1024))
+    BUDGET=$((7 * 512 * 1024))
   else
     BUDGET=$((3 * 1024 * 1024))
   fi
@@ -216,10 +218,12 @@ if run size; then
   SERVERLESS=target/release/nanobase-serverless
   [[ -f "$SERVERLESS" ]] || SERVERLESS=target/release/nanobase-serverless.exe
   SL_SIZE=$(wc -c < "$SERVERLESS")
+  # The same for the serverless one: 1,326,528 bytes on Linux and
+  # 1,494,016 on Windows.
   if is_windows; then
-    SL_BUDGET=$((3 * 1024 * 1024))
+    SL_BUDGET=$((13 * 128 * 1024))
   else
-    SL_BUDGET=$((2 * 1024 * 1024))
+    SL_BUDGET=$((3 * 512 * 1024))
   fi
   echo "serverless binary: ${SL_SIZE} bytes"
   if (( SL_SIZE > SL_BUDGET )); then
