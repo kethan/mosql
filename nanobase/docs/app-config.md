@@ -612,7 +612,7 @@ role:resource:method
 
 | part | values |
 |---|---|
-| role | `owner` · `admin` · `user` · `*` |
+| role | `owner` · `admin` · `user` · `public` · `*` |
 | resource | a collection name, or `*` for all of them |
 | method | `list` · `view` · `create` · `update` · `delete` · `*` |
 
@@ -628,8 +628,10 @@ for a user; `*:todos:*` is every method on one collection for everybody.
 **The roles are the caller's roles.** `owner` is the platform's owner — the
 person who wrote the rules, and who is above them. `admin` is a
 credential with the platform's `admin` scope. `user` is everybody else:
-a person signed in to the app, or a key limited to the app. ◐ `anonymous`
-is a caller with no credential at all.
+a person signed in to the app, or a key limited to the app. `public` is
+a holder of the app's **publishable key** — the key that is in the
+clear and may be put in a front end, which reads the rows and writes
+nothing. ◐ `anonymous` is a caller with no credential at all.
 
 > ✅ **The owner and an admin are above the rules entirely.** They are
 > not "allowed by a rule" — they are not subject to the rules at all,
@@ -657,7 +659,8 @@ it is judged.
 
 > ✅ **Two placeholders, and only two.** `{{user}}` is the caller's
 > identifier — the id of the person signed in, or of the key. `{{role}}`
-> is the caller's role: `owner`, `admin`, `user` or `anonymous`. A
+> is the caller's role: `owner`, `admin`, `user`, `public` or
+> `anonymous`. A
 > placeholder is the *whole* value: `"owner": "{{user}}"` becomes
 > `"owner": "u_42"`, and `"owner": "x{{user}}"` is left alone.
 >

@@ -15,7 +15,9 @@ use std::sync::Arc;
 use mosql::{Object, Value};
 use nanobase::db::memory::MemoryDb;
 use nanobase::db::AppDb;
-use nanobase::platform::{create_owner_with, now_secs, AppRecord, BoxFuture, Platform, PlatformStore};
+use nanobase::platform::{
+    create_owner_with, now_secs, AppRecord, BoxFuture, Platform, PlatformStore,
+};
 use nanobase::{Api, AppDoc, MemoryStore, Request, Response, Service};
 
 /// The header that names the app.
@@ -110,7 +112,7 @@ impl AppDb for NoRemoveDb {
         self.inner.replace(collection, query, document)
     }
 
-    fn remove(&self, collection: &str, query: &Value) -> uflite::error::Result<u64> {
+    fn remove(&self, _collection: &str, _query: &Value) -> uflite::error::Result<u64> {
         Err(uflite::error::Error::internal(
             "the database refuses to remove rows",
         ))
@@ -150,11 +152,12 @@ fn service_with(store: Arc<dyn PlatformStore>, db: Arc<dyn AppDb>) -> Arc<Servic
         store2.save(&p).await.unwrap();
     });
     let db2 = Arc::clone(&db);
-    let svc = Service::new("apps", store)
-        .unwrap()
-        .with_dbs(Arc::new(move |_record: &AppRecord| {
-            Ok(db2.clone() as Arc<dyn AppDb>)
-        }));
+    let svc =
+        Service::new("apps", store)
+            .unwrap()
+            .with_dbs(Arc::new(move |_record: &AppRecord| {
+                Ok(db2.clone() as Arc<dyn AppDb>)
+            }));
     Arc::new(svc)
 }
 
@@ -480,9 +483,7 @@ fn the_revision_of_a_collection_says_what_the_schema_became() {
         .expect("the revisions");
     let id = revisions
         .iter()
-        .find(|r| {
-            r.get("summary").and_then(|v| v.as_str()) == Some("added the collection notes")
-        })
+        .find(|r| r.get("summary").and_then(|v| v.as_str()) == Some("added the collection notes"))
         .and_then(|r| r.get("id"))
         .and_then(|v| v.as_str())
         .expect("the revision of the change")
@@ -586,7 +587,10 @@ fn a_removal_that_cannot_be_written_leaves_the_rows_alone() {
     // nothing was taken away, because the change was never written.
     assert_eq!(collections(&api, &token), vec!["notes".to_string()]);
     let response = api.handle(request("GET", "/api/v1/notes", &token));
-    assert_eq!(response.status, 200, "the rows are still there: {response:?}");
+    assert_eq!(
+        response.status, 200,
+        "the rows are still there: {response:?}"
+    );
     let body = body_of(&response);
     assert_eq!(
         body.get("total").and_then(|v| v.as_f64()).map(|n| n as i64),
@@ -619,17 +623,17 @@ fn a_removal_whose_rows_cannot_go_puts_the_collection_back() {
         request("DELETE", "/api/v1/management/collections/notes", &token)
             .with_json(obj(&[("confirm", Value::str("notes"))])),
     );
-    assert!(
-        response.status >= 400,
-        "the removal failed: {response:?}"
-    );
+    assert!(response.status >= 400, "the removal failed: {response:?}");
 
     // The collection is declared again, and its rows are still there:
     // a collection that is not declared and full is not a state this
     // platform leaves behind.
     assert_eq!(collections(&api, &token), vec!["notes".to_string()]);
     let response = api.handle(request("GET", "/api/v1/notes", &token));
-    assert_eq!(response.status, 200, "the rows are still there: {response:?}");
+    assert_eq!(
+        response.status, 200,
+        "the rows are still there: {response:?}"
+    );
     let body = body_of(&response);
     assert_eq!(
         body.get("total").and_then(|v| v.as_f64()).map(|n| n as i64),

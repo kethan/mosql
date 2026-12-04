@@ -103,6 +103,46 @@ curl http://127.0.0.1:8090/api/apps/todos/db/todos -H "X-Nanobase-Key: nbk_…"
 
 The console has the same thing on its **API keys** page.
 
+### Publishable keys
+
+A **session token** is a person. An **API key** is a program. A
+**publishable key** is a *browser*: it is the one credential a page may
+hold, because it is not a secret.
+
+| | an API key | a publishable key |
+| --- | --- | --- |
+| the value | hashed, shown once | in the clear, shown again |
+| the prefix | `nbk_…` | `nbk_pub_…` |
+| what it may do | what its scopes say | read the rows, and nothing else |
+| where it lives | the app's own rows | the app's own rows |
+
+The value names the application it is for — `nbk_pub_app_…` — so the
+platform knows which application to ask before it reads anything, and a
+key made for one application is no use against another.
+
+What a publishable key may read is what the application's own rules say
+a `public` caller may read. A rule may name that role:
+
+```json
+{ "permissions": ["public:products:list"] }
+```
+
+It may not write, may not read the application's files, and may not
+reach the platform's own surfaces at all: a key that is in the clear
+must not be a key that can do anything, or putting it in a front end is
+handing over the keys to the kingdom.
+
+```
+curl -X POST http://localhost:8090/api/v1/management/publishable-keys \
+  -H 'x-nanobase-app: todos' -H 'authorization: Bearer …' \
+  -H 'content-type: application/json' \
+  -d '{"name":"the website"}'
+```
+
+The answer carries the key, and so does every answer after it: the key
+is not a secret, so there is no second chance that it would have to be
+shown once.
+
 ### Security
 
 Three things a browser needs and forgets, and the platform has all
@@ -539,6 +579,11 @@ The management surface holds one application, the one the header names:
 | `PUT /api/v1/management/collections/{name}` | replace its columns |
 | `PATCH /api/v1/management/collections/{name}` | change some of its columns |
 | `DELETE /api/v1/management/collections/{name}` | remove it, and its rows |
+| `GET /api/v1/management/publishable-keys` | its publishable keys |
+| `POST /api/v1/management/publishable-keys` | make one |
+| `GET /api/v1/management/publishable-keys/{id}` | one publishable key |
+| `PATCH /api/v1/management/publishable-keys/{id}` | change its name or its expiry |
+| `DELETE /api/v1/management/publishable-keys/{id}` | remove it |
 | `GET /api/v1/management/keys` | its keys |
 | `POST /api/v1/management/keys` | make one |
 | `GET /api/v1/management/keys/{id}` | one key |

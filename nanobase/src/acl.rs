@@ -49,7 +49,9 @@ use crate::config::AclConfig;
 ///
 /// The role is what the rules are written against. A platform owner is
 /// `owner`; an API key with the admin scope is `admin`; any other
-/// credential is a `user`.
+/// credential is a `user`; a holder of an application's publishable key
+/// is a `public` caller, which is a role the application may name in
+/// its own rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
     /// The platform owner.
@@ -59,6 +61,15 @@ pub enum Caller {
     /// Any other authenticated caller.
     User {
         /// The caller's identifier, for a rule that checks it.
+        id: String,
+    },
+    /// A holder of an application's publishable key.
+    ///
+    /// A publishable key is in the clear, so the rules are what say
+    /// what it may read: a rule that names the `public` role is a rule
+    /// about everybody holding that key.
+    Public {
+        /// The key's identifier, for a rule that checks it.
         id: String,
     },
     /// Nobody: no credential at all.
@@ -72,6 +83,7 @@ impl Caller {
             Caller::Owner => "owner",
             Caller::Admin => "admin",
             Caller::User { .. } => "user",
+            Caller::Public { .. } => "public",
             Caller::Anonymous => "anonymous",
         }
     }
@@ -80,6 +92,7 @@ impl Caller {
     pub fn id(&self) -> Option<&str> {
         match self {
             Caller::User { id } => Some(id.as_str()),
+            Caller::Public { id } => Some(id.as_str()),
             _ => None,
         }
     }
@@ -408,6 +421,42 @@ mod tests {
         let kept = Policy::filter(Some(&acl), &caller, "todos", "list", rows);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].get("id").and_then(|v| v.as_str()), Some("u1"));
+    }
+
+    #[test]
+    fn a_public_caller_is_judged_by_its_own_role() {
+        let policy = Policy::new(&config(
+            r#"[{"id":"r1","permissions":["public:todos:list"]}]"#,
+        ));
+        let caller = Caller::Public { id: "pk_1".into() };
+        let acl = policy.evaluator(&caller).unwrap().unwrap();
+        assert!(Policy::allows(
+            Some(&acl),
+            &caller,
+            "todos",
+            "list",
+            &row("{}")
+        ));
+        assert!(!Policy::allows(
+            Some(&acl),
+            &caller,
+            "notes",
+            "list",
+            &row("{}")
+        ));
+        // And it is not a `user`: a rule for a user is not a rule for
+        // the public.
+        let policy = Policy::new(&config(
+            r#"[{"id":"r1","permissions":["user:todos:list"]}]"#,
+        ));
+        let acl = policy.evaluator(&caller).unwrap().unwrap();
+        assert!(!Policy::allows(
+            Some(&acl),
+            &caller,
+            "todos",
+            "list",
+            &row("{}")
+        ));
     }
 
     #[test]

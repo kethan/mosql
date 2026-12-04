@@ -47,6 +47,9 @@ pub mod httpclient;
 pub mod jwt;
 pub mod keys;
 pub mod platform;
+/// The keys a browser may hold: in the clear, and naming the
+/// application they are for.
+pub mod pubkey;
 #[cfg(feature = "curl")]
 pub mod s3;
 #[cfg(any(feature = "native", feature = "serverless"))]

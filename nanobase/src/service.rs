@@ -46,7 +46,10 @@ use crate::storage::{AppStorage, StorageResolver};
 /// only way in is through the authentication routes, which never show
 /// the hash either.
 fn refuse_internal(collection: &str) -> Result<()> {
-    if crate::keys::is_internal(collection) || crate::appauth::is_internal(collection) {
+    if crate::keys::is_internal(collection)
+        || crate::appauth::is_internal(collection)
+        || crate::pubkey::is_internal(collection)
+    {
         return Err(Error::not_found("no such collection"));
     }
     Ok(())
@@ -559,6 +562,195 @@ impl Service {
         platform.unregister_key(&key.app, id);
         block_on(self.inner.store.save(&platform))?;
         Ok(crate::keys::to_public_row(&key))
+    }
+
+    // ------------------------------------------------- publishable keys ---
+
+    /// The publishable keys an app has.
+    ///
+    /// They live in the app's own database, and their value is in the
+    /// clear: a publishable key is not a secret, and a list that hid
+    /// it would be a list nobody could use.
+    pub fn list_publishable_keys(&self, app: &str) -> Result<Vec<Value>> {
+        let db = self.db(app)?;
+        let rows = db.rows(crate::pubkey::COLLECTION)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(key) = crate::pubkey::PublishableKey::from_value(&row) {
+                out.push(key.to_value());
+            }
+        }
+        out.sort_by(|a, b| {
+            let name = |v: &Value| {
+                v.get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            };
+            name(a).cmp(&name(b))
+        });
+        Ok(out)
+    }
+
+    /// Make a publishable key for an app.
+    ///
+    /// The value is in the clear and may be shown again: it is not a
+    /// secret, and a key that cannot be read cannot be published. The
+    /// key names the application, so the platform knows which
+    /// application to ask when it is presented.
+    pub fn create_publishable_key(
+        &self,
+        app: &str,
+        name: String,
+        expires_at: Option<i64>,
+    ) -> Result<Value> {
+        // The app must be there: a key belongs to an app, and the
+        // app's database is where the key lives. The key names the app
+        // by its id, because an id cannot be changed and a name can.
+        let record = self.app_record(app)?;
+        let now = crate::platform::now_secs();
+        let key = crate::pubkey::PublishableKey::create(&name, &record.id, expires_at, now);
+        let value = key.to_value();
+        let db = self.db(app)?;
+        db.insert(crate::pubkey::COLLECTION, key.to_stored_value())?;
+        Ok(value)
+    }
+
+    /// One of an app's publishable keys.
+    pub fn find_publishable_key(
+        &self,
+        app: &str,
+        id: &str,
+    ) -> Result<crate::pubkey::PublishableKey> {
+        let db = self.db(app)?;
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        let row = db
+            .find_one(crate::pubkey::COLLECTION, &Value::Object(filter))?
+            .ok_or_else(|| Error::not_found("no such publishable key"))?;
+        crate::pubkey::PublishableKey::from_value(&row)
+            .ok_or_else(|| Error::internal("the publishable key cannot be read"))
+    }
+
+    /// Change a publishable key: its name, its expiry, or whether it is
+    /// revoked.
+    pub fn patch_publishable_key(&self, app: &str, id: &str, changes: &Value) -> Result<Value> {
+        let mut key = self.find_publishable_key(app, id)?;
+        // What the record was before the change, so the version is
+        // moved only when something really changed.
+        let before = (key.name.clone(), key.expires_at, key.revoked);
+        if let Some(name) = changes.get("name").and_then(|v| v.as_str()) {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(Error::bad_request("the name of a key may not be empty"));
+            }
+            key.name = name.to_string();
+        }
+        match changes.get("expiresAt") {
+            Some(Value::Int(seconds)) => key.expires_at = Some(*seconds),
+            Some(Value::Null) => key.expires_at = None,
+            _ => {}
+        }
+        if let Some(Value::Bool(revoked)) = changes.get("revoked") {
+            key.revoked = *revoked;
+        }
+        // The version goes up with the change it describes, in the same
+        // write: the key is in the app's own database, and a reader
+        // that compares the version cannot be told a change that did
+        // not happen, nor miss one that did.
+        if before != (key.name.clone(), key.expires_at, key.revoked) {
+            key.version += 1;
+        }
+        let db = self.db(app)?;
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        let updated = db.update(
+            crate::pubkey::COLLECTION,
+            &Value::Object(filter),
+            &key.to_stored_value(),
+        )?;
+        if updated.is_none() {
+            return Err(Error::not_found("no such publishable key"));
+        }
+        // The answer is the key as the world sees it — the two moments
+        // as dates, not as the seconds they are stored as.
+        Ok(key.to_value())
+    }
+
+    /// Remove a publishable key.
+    pub fn remove_publishable_key(&self, app: &str, id: &str) -> Result<Value> {
+        let key = self.find_publishable_key(app, id)?;
+        let db = self.db(app)?;
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        db.remove(crate::pubkey::COLLECTION, &Value::Object(filter))?;
+        Ok(key.to_value())
+    }
+
+    /// The publishable key a value belongs to, read from the app's own
+    /// database.
+    ///
+    /// The application is named by the value itself, so the platform
+    /// knows which application to ask before it reads anything. The
+    /// comparison is in constant time, and the answer says whether the
+    /// value is this key.
+    pub fn verify_publishable_key(
+        &self,
+        app: &str,
+        secret: &str,
+    ) -> Result<Option<crate::pubkey::PublishableKey>> {
+        let db = match self.db(app) {
+            Ok(db) => db,
+            // An application that is not there is simply not this
+            // key's application. Any other trouble — a database that
+            // will not open — is said out loud, so a broken database
+            // is not mistaken for a wrong key.
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut filter = Object::new();
+        filter.set("key", Value::str(secret));
+        let row = db.find_one(crate::pubkey::COLLECTION, &Value::Object(filter))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let key = crate::pubkey::PublishableKey::from_value(&row)
+            .ok_or_else(|| Error::internal("the publishable key cannot be read"))?;
+        if key.verify(secret) {
+            return Ok(Some(key));
+        }
+        Ok(None)
+    }
+
+    /// Remember that a publishable key was used.
+    ///
+    /// The write is at most one a minute: a key used a thousand times a
+    /// second must not write a thousand times a second, and "when was
+    /// this last used" does not need to be exact to the second.
+    ///
+    /// The version does **not** go up. The time a key was last used is
+    /// not a permission — it is a fact about the past, it is
+    /// approximate, and a reader that cached it would be caching a
+    /// number that is wrong by up to a minute anyway.
+    pub fn touch_publishable_key(&self, app: &str, id: &str, now: i64) -> Result<()> {
+        let Ok(mut key) = self.find_publishable_key(app, id) else {
+            return Ok(());
+        };
+        if let Some(last) = key.last_used_at {
+            if now - last < 60 {
+                return Ok(());
+            }
+        }
+        key.last_used_at = Some(now);
+        let db = self.db(app)?;
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        db.update(
+            crate::pubkey::COLLECTION,
+            &Value::Object(filter),
+            &key.to_stored_value(),
+        )?;
+        Ok(())
     }
 
     /// Move the keys an older platform kept into their apps, once.
@@ -1650,7 +1842,11 @@ impl Service {
         // one of the app's: it is the platform's, and the only way in
         // is through the key routes. The application's own users live in
         // one of their own for the same reason.
-        names.retain(|name| !crate::keys::is_internal(name) && !crate::appauth::is_internal(name));
+        names.retain(|name| {
+            !crate::keys::is_internal(name)
+                && !crate::appauth::is_internal(name)
+                && !crate::pubkey::is_internal(name)
+        });
         Ok(names)
     }
 

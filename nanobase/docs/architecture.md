@@ -531,6 +531,36 @@ half-made state to be found later.
 The plaintext key is shown once, at creation. The stored hash is never
 returned as if it were the key.
 
+**Publishable keys**
+
+| Method | Endpoint | Purpose | |
+|---|---|---|---|
+| `GET` | `/publishable-keys` | List the application's publishable keys | implemented |
+| `POST` | `/publishable-keys` | Create a publishable key | implemented |
+| `GET` | `/publishable-keys/:id` | One publishable key | implemented |
+| `PATCH` | `/publishable-keys/:id` | Change its name, its expiry or its revocation | implemented |
+| `DELETE` | `/publishable-keys/:id` | Remove a publishable key | implemented |
+
+A publishable key is the credential a browser may hold. It is in the
+clear — `nbk_pub_<application id>.<random>` — so it may be shown again,
+and it names the application it is for, so the platform knows which
+application to ask before it reads anything. It may read that
+application's rows and nothing else: the application's own rules decide
+what a `public` caller may read, and it may not write, may not read the
+application's files, and may not reach the platform's own surfaces. The
+key lives in the application's own rows, in a collection of its own that
+the row routes refuse.
+
+The three callers are kept apart, because the three are not the same
+thing:
+
+| caller | credential | role in the rules | may |
+|---|---|---|---|
+| the owner | a session token | `owner` | everything, and is above the rules |
+| a program | an API key | `admin` or `user` | what its scopes say, in its own app |
+| a person | an application's own token | `user` | that application's rows and files |
+| a browser | a publishable key | `public` | that application's rows, and only the ones the rules name |
+
 **Custom methods**
 
 | Method | Endpoint | Purpose | |

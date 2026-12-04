@@ -98,21 +98,31 @@ fn credential_value(principal: &Principal) -> Value {
             c.set("app", Value::str(app.clone()));
             c.set("id", Value::str(user.id.clone()));
         }
+        Principal::Publishable { app, key, .. } => {
+            c.set("type", Value::str("publishableKey"));
+            c.set("app", Value::str(app.clone()));
+            c.set("id", Value::str(key.id.clone()));
+            c.set("name", Value::str(key.name.clone()));
+        }
     }
     Value::Object(c)
 }
 
 /// Who is asking.
 ///
-/// Three kinds of caller reach the platform: a person, who signed in and
-/// holds a session token; a program, which was given an API key; and a
-/// user of an application, who holds a token that application issued.
+/// Four kinds of caller reach the platform: a person, who signed in and
+/// holds a session token; a program, which was given an API key; a user
+/// of an application, who holds a token that application issued; and a
+/// browser, which holds a publishable key.
 ///
-/// The three are kept apart, because the three are not the same thing.
+/// The four are kept apart, because the four are not the same thing.
 /// The owner may do everything. A key may do what its scopes say, and
 /// may only touch the app it was made for. An application's own user may
 /// touch that application's rows and files, and nothing else: the
-/// platform's own surfaces are not the application's to give away.
+/// platform's own surfaces are not the application's to give away. A
+/// publishable key is in the clear, so it grants nothing by itself: it
+/// may read its application's rows, and what it may read is what that
+/// application's own rules say a `public` caller may read.
 #[derive(Debug, Clone)]
 pub enum Principal {
     /// The platform owner, with the platform's session token.
@@ -137,6 +147,19 @@ pub enum Principal {
         app: String,
         /// The user, as that application knows them.
         user: crate::appauth::AppUser,
+    },
+    /// A holder of an application's publishable key.
+    ///
+    /// The key is in the clear and names the application it is for, so
+    /// it may be put in a front end. It may read that application's
+    /// rows and nothing else: the platform's own surfaces, the
+    /// application's own settings and its files are not a public key's
+    /// to reach.
+    Publishable {
+        /// The application the key names.
+        app: String,
+        /// The key itself.
+        key: crate::pubkey::PublishableKey,
     },
 }
 
@@ -163,6 +186,11 @@ impl Principal {
                     | apikey::SCOPE_FILES_READ
                     | apikey::SCOPE_FILES_WRITE
             ),
+            // A publishable key may read the rows and nothing else. It
+            // is in the clear, so it must not be a key that can do
+            // anything: what it may read is what the application's own
+            // rules say a `public` caller may read.
+            Principal::Publishable { .. } => scope == apikey::SCOPE_ROWS_READ,
         }
     }
 
@@ -176,6 +204,7 @@ impl Principal {
             Principal::Owner { .. } => None,
             Principal::Key { key, .. } => Some(key.app.as_str()),
             Principal::AppUser { app, .. } => Some(app.as_str()),
+            Principal::Publishable { app, .. } => Some(app.as_str()),
         }
     }
 
@@ -190,6 +219,9 @@ impl Principal {
         match self {
             Principal::Owner { user } | Principal::Key { user, .. } => user.to_value(),
             Principal::AppUser { user, .. } => user.to_public_value(),
+            // A publishable key is not a person, so there is nobody to
+            // answer with: the answer says what the credential is.
+            Principal::Publishable { key, .. } => key.to_value(),
         }
     }
 
@@ -211,6 +243,10 @@ impl Principal {
             Principal::AppUser { user, .. } => crate::acl::Caller::User {
                 id: user.id.clone(),
             },
+            // A publishable key is a `public` caller: the rules may
+            // name that role, and say what a holder of the key may
+            // read.
+            Principal::Publishable { key, .. } => crate::acl::Caller::Public { id: key.id.clone() },
         }
     }
 
@@ -598,6 +634,16 @@ impl Api {
 
     /// Check a credential and say who it belongs to.
     fn authenticate_secret(&self, secret: &str) -> Result<Principal, ApiError> {
+        // A publishable key is told from an API key by its prefix: they
+        // share one, and the publishable one is the longer name. It is
+        // refused here rather than mistaken for an API key: the
+        // platform's own surfaces are not a public key's to reach.
+        if crate::pubkey::looks_like_a_publishable_key(secret) {
+            return Err(ApiError::forbidden(
+                "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS",
+                "a publishable key may not reach the platform's own surfaces",
+            ));
+        }
         if apikey::looks_like_a_key(secret) {
             return self.authenticate_key(secret);
         }
@@ -616,6 +662,11 @@ impl Api {
             .bearer_token()
             .or_else(|| req.header("x-nanobase-key"))
             .ok_or_else(ApiError::unauthorized_plain)?;
+        // A publishable key is told from an API key by its prefix: they
+        // share one, and the publishable one is the longer name.
+        if crate::pubkey::looks_like_a_publishable_key(secret) {
+            return self.authenticate_publishable_key(secret);
+        }
         if apikey::looks_like_a_key(secret) {
             return self.authenticate_key(secret);
         }
@@ -754,6 +805,56 @@ impl Api {
         // second should not write a thousand times a second.
         self.service.touch_key(&key.app, &key.id, now_secs())?;
         Ok(Principal::Key { user, key })
+    }
+
+    /// Check a publishable key and say what it may do.
+    ///
+    /// The key names the application it is for, so the platform knows
+    /// which application to ask before it reads anything: the key lives
+    /// in that application's own rows, and the row is what says whether
+    /// the key is still good.
+    ///
+    /// A publishable key may read that application's rows and nothing
+    /// else, and what it may read is what the application's own rules
+    /// say a `public` caller may read.
+    fn authenticate_publishable_key(&self, secret: &str) -> Result<Principal, ApiError> {
+        let invalid = || ApiError::unauthorized("INVALID_KEY", "the publishable key is not valid");
+        let Some(app) = crate::pubkey::app_of(secret) else {
+            return Err(invalid());
+        };
+        let record = self
+            .service
+            .find(app)
+            .map_err(|e| platform_error("platform", e))?
+            .ok_or_else(invalid)?;
+        let id = record
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(app)
+            .to_string();
+        let key = self
+            .service
+            .verify_publishable_key(&id, secret)
+            .map_err(db_error)?
+            .ok_or_else(invalid)?;
+        if key.revoked {
+            return Err(ApiError::unauthorized(
+                "REVOKED_KEY",
+                "this publishable key has been revoked",
+            ));
+        }
+        if key.is_expired(now_secs()) {
+            return Err(ApiError::unauthorized(
+                "EXPIRED_KEY",
+                "this publishable key has expired",
+            ));
+        }
+        // Remember that the key was used, so a list can say when. The
+        // write is at most one a minute: a key used a thousand times a
+        // second should not write a thousand times a second.
+        self.service
+            .touch_publishable_key(&id, &key.id, now_secs())?;
+        Ok(Principal::Publishable { app: id, key })
     }
 
     /// Require a valid credential; the value is who is asking.

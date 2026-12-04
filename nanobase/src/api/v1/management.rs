@@ -222,6 +222,27 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 _ => Err(method_not_allowed("GET, PATCH, DELETE")),
             }
         }
+        // The application's publishable keys: the ones a browser may
+        // hold. They are in the clear, so the answer shows them again.
+        ["publishable-keys"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_ADMIN, "manage publishable keys")?;
+            match req.method.as_str() {
+                "GET" => list_publishable_keys(api, &app),
+                "POST" => create_publishable_key(api, req, &app),
+                _ => Err(method_not_allowed("GET, POST")),
+            }
+        }
+        ["publishable-keys", id] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_ADMIN, "manage publishable keys")?;
+            match req.method.as_str() {
+                "GET" => show_publishable_key(api, &app, id),
+                "PATCH" => patch_publishable_key(api, req, &app, id),
+                "DELETE" => remove_publishable_key(api, &app, id),
+                _ => Err(method_not_allowed("GET, PATCH, DELETE")),
+            }
+        }
         ["methods"] => {
             let (app, principal) = selected(api, req)?;
             principal.require(apikey::SCOPE_APPS_READ, "read the app")?;
@@ -391,6 +412,90 @@ fn apply_config(
     out.set("changes", Value::Array(changes));
     out.set("app", record);
     Ok(json(200, &Value::Object(out)))
+}
+
+/// The application's publishable keys.
+///
+/// A publishable key is in the clear — that is what makes it
+/// publishable — so the list shows the value of every one of them: a
+/// key that could not be read could not be put in a front end.
+fn list_publishable_keys(api: &Api, app: &str) -> Result<Response, ApiError> {
+    let items = api.service().list_publishable_keys(app).map_err(db_error)?;
+    let mut body = Object::new();
+    body.set("items", Value::Array(items.clone()));
+    body.set("total", Value::Int(items.len() as i64));
+    Ok(json(200, &Value::Object(body)))
+}
+
+/// Make a publishable key.
+///
+/// The value is in the answer, and in every answer after it: the key is
+/// not a secret, so there is no second chance that it would have to
+/// be shown once.
+fn create_publishable_key(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::invalid_request("a name is required"))?
+        .to_string();
+    let expires_at = match body.get("expiresAt") {
+        Some(Value::Int(seconds)) => Some(*seconds),
+        Some(Value::Str(text)) => match text.trim().parse::<i64>() {
+            Ok(seconds) => Some(seconds),
+            Err(_) => {
+                return Err(ApiError::invalid_request(
+                    "expiresAt must be a number of seconds since the epoch",
+                ))
+            }
+        },
+        _ => None,
+    };
+    let record = api
+        .service()
+        .create_publishable_key(app, name, expires_at)
+        .map_err(db_error)?;
+    Ok(json(201, &record))
+}
+
+/// One of the application's publishable keys.
+fn show_publishable_key(api: &Api, app: &str, id: &str) -> Result<Response, ApiError> {
+    let key = api
+        .service()
+        .find_publishable_key(app, id)
+        .map_err(db_error)?;
+    Ok(json(200, &key.to_value()))
+}
+
+/// Change a publishable key: its name, its expiry, or whether it is
+/// revoked.
+fn patch_publishable_key(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    id: &str,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let updated = api
+        .service()
+        .patch_publishable_key(app, id, &body)
+        .map_err(db_error)?;
+    Ok(json(200, &updated))
+}
+
+/// Remove a publishable key.
+///
+/// The key is gone at once, and a front end that still holds it is
+/// refused from that moment: a publishable key is in the clear, so
+/// there is nothing else to change.
+fn remove_publishable_key(api: &Api, app: &str, id: &str) -> Result<Response, ApiError> {
+    let removed = api
+        .service()
+        .remove_publishable_key(app, id)
+        .map_err(db_error)?;
+    Ok(json(200, &removed))
 }
 
 /// The collection editor: a collection the application declares.
@@ -1363,6 +1468,10 @@ fn author_of(principal: &Principal) -> String {
         // the platform: it may not make one. The name is here anyway,
         // because the shape is the shape.
         Principal::AppUser { user, .. } => format!("user:{}", user.id),
+        // A publishable key is refused at the door of this surface, so
+        // it never gets here: the arm is here because the shape is the
+        // shape.
+        Principal::Publishable { key, .. } => format!("key:{}", key.id),
     }
 }
 
