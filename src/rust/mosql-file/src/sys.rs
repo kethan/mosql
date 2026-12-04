@@ -76,9 +76,12 @@ mod alloc_impl {
     use core::alloc::{GlobalAlloc, Layout};
 
     extern "C" {
-        fn malloc(size: usize) -> *mut u8;
-        fn realloc(ptr: *mut u8, size: usize) -> *mut u8;
-        fn free(ptr: *mut u8);
+        #[link_name = "malloc"]
+        fn c_malloc(size: usize) -> *mut u8;
+        #[link_name = "realloc"]
+        fn c_realloc(ptr: *mut u8, size: usize) -> *mut u8;
+        #[link_name = "free"]
+        fn c_free(ptr: *mut u8);
         fn posix_memalign(out: *mut *mut u8, align: usize, size: usize) -> i32;
     }
 
@@ -90,7 +93,7 @@ mod alloc_impl {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             unsafe {
                 if layout.align() <= 16 {
-                    malloc(layout.size())
+                    c_malloc(layout.size())
                 } else {
                     let mut out: *mut u8 = core::ptr::null_mut();
                     if posix_memalign(&mut out, layout.align(), layout.size()) == 0 {
@@ -114,13 +117,13 @@ mod alloc_impl {
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-            unsafe { free(ptr) }
+            unsafe { c_free(ptr) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             unsafe {
                 if layout.align() <= 16 {
-                    realloc(ptr, new_size)
+                    c_realloc(ptr, new_size)
                 } else {
                     // Over-aligned buffers are rare; allocate + copy + free.
                     let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
@@ -193,9 +196,10 @@ static GLOBAL: alloc_impl::WinHeap = alloc_impl::WinHeap;
 #[allow(dead_code)]
 fn abort_process() -> ! {
     extern "C" {
-        fn abort() -> !;
+        #[link_name = "abort"]
+        fn c_abort() -> !;
     }
-    unsafe { abort() }
+    unsafe { c_abort() }
 }
 
 #[cfg(all(not(test), windows))]
@@ -212,9 +216,10 @@ pub fn exit(code: i32) -> ! {
     #[cfg(unix)]
     {
         extern "C" {
-            fn exit(code: i32) -> !;
+            #[link_name = "exit"]
+            fn c_exit(code: i32) -> !;
         }
-        unsafe { exit(code) }
+        unsafe { c_exit(code) }
     }
     #[cfg(windows)]
     {
@@ -954,10 +959,14 @@ mod unix {
     use alloc::vec::Vec;
 
     extern "C" {
-        fn open(path: *const u8, flags: i32, mode: u32) -> i32;
-        fn close(fd: i32) -> i32;
-        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        #[link_name = "open"]
+        fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
+        #[link_name = "close"]
+        fn c_close(fd: i32) -> i32;
+        #[link_name = "read"]
+        fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        #[link_name = "write"]
+        fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
         fn rename(from: *const u8, to: *const u8) -> i32;
         fn unlink(path: *const u8) -> i32;
@@ -989,7 +998,7 @@ mod unix {
         d_name: [u8; 1024],
     }
 
-    // open(2) flags differ between Linux and the BSDs.
+    // c_open(2) flags differ between Linux and the BSDs.
     #[cfg(target_os = "linux")]
     const O_RDONLY: i32 = 0;
     #[cfg(target_os = "linux")]
@@ -1028,7 +1037,7 @@ mod unix {
 
     pub fn read_fd(fd: i32, chunk: &mut [u8]) -> Result<usize, String> {
         loop {
-            let n = unsafe { read(fd, chunk.as_mut_ptr(), chunk.len()) };
+            let n = unsafe { c_read(fd, chunk.as_mut_ptr(), chunk.len()) };
             if n < 0 {
                 if errno() == EINTR {
                     continue;
@@ -1041,7 +1050,7 @@ mod unix {
 
     pub fn write_fd(fd: i32, mut data: &[u8]) -> Result<(), String> {
         while !data.is_empty() {
-            let n = unsafe { write(fd, data.as_ptr(), data.len()) };
+            let n = unsafe { c_write(fd, data.as_ptr(), data.len()) };
             if n < 0 {
                 if errno() == EINTR {
                     continue;
@@ -1059,7 +1068,7 @@ mod unix {
     fn open_read(path: &str) -> Result<i32, String> {
         let c = cstr(path)?;
         loop {
-            let fd = unsafe { open(c.as_ptr(), O_RDONLY, 0) };
+            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY, 0) };
             if fd < 0 {
                 if errno() == EINTR {
                     continue;
@@ -1080,12 +1089,12 @@ mod unix {
                 Ok(0) => break,
                 Ok(n) => out.extend_from_slice(&chunk[..n]),
                 Err(e) => {
-                    unsafe { close(fd) };
+                    unsafe { c_close(fd) };
                     return Err(e);
                 }
             }
         }
-        unsafe { close(fd) };
+        unsafe { c_close(fd) };
         Ok(out)
     }
 
@@ -1096,7 +1105,7 @@ mod unix {
         if size > 0 {
             unsafe {
                 if lseek(fd, 0, SEEK_SET) < 0 {
-                    close(fd);
+                    c_close(fd);
                     return Err(format_no_std("seek failed"));
                 }
             }
@@ -1108,7 +1117,7 @@ mod unix {
                     Ok(n) => out.extend_from_slice(&chunk[..n]),
                     Err(e) => {
                         unsafe {
-                            close(fd);
+                            c_close(fd);
                         }
                         return Err(e);
                     }
@@ -1116,7 +1125,7 @@ mod unix {
             }
         }
         unsafe {
-            close(fd);
+            c_close(fd);
         }
         Ok(out)
     }
@@ -1126,7 +1135,7 @@ mod unix {
     }
 
     pub fn line_read(fd: i32, buf: &mut [u8], cap: usize) -> Result<usize, String> {
-        let n = unsafe { read(fd, buf.as_mut_ptr(), cap) };
+        let n = unsafe { c_read(fd, buf.as_mut_ptr(), cap) };
         if n < 0 {
             return Err(format_no_std("read failed"));
         }
@@ -1135,13 +1144,13 @@ mod unix {
 
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        let fd = unsafe { open(c.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o666) };
+        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o666) };
         if fd < 0 {
             return Err(format_no_std("cannot create file"));
         }
         let res = write_fd(fd, data);
         unsafe {
-            close(fd);
+            c_close(fd);
         }
         res
     }
@@ -1198,12 +1207,12 @@ mod unix {
             Ok(fd) => fd,
             Err(_) => return false,
         };
-        // Distinguish a directory (open() succeeds on Linux for O_RDONLY dirs).
+        // Distinguish a directory (c_open() succeeds on Linux for O_RDONLY dirs).
         let mut probe = [0u8; 1];
-        let n = unsafe { read(fd, probe.as_mut_ptr(), 1) };
+        let n = unsafe { c_read(fd, probe.as_mut_ptr(), 1) };
         let e = errno();
         unsafe {
-            close(fd);
+            c_close(fd);
         }
         // Directories fail with EISDIR (21) on Linux and macOS.
         n >= 0 || e != 21
