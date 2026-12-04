@@ -1,0 +1,49 @@
+name: mosql-file (rust)
+
+on:
+  push:
+    branches: ["main"]
+    paths: ["src/rust/**", ".github/workflows/rust.yml"]
+  pull_request:
+    branches: ["main"]
+    paths: ["src/rust/**", ".github/workflows/rust.yml"]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        working-directory: src/rust/mosql-file
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Zero dependencies
+        shell: bash
+        run: |
+          deps=$(awk '/^\[dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
+          if [ -n "$deps" ]; then echo "unexpected dependencies: $deps"; exit 1; fi
+
+      - name: Test
+        run: cargo test --features std-panic
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Binary size (< 300 KB)
+        shell: bash
+        run: |
+          bin=target/release/mosql-file
+          [ -f "$bin" ] || bin="$bin.exe"
+          size=$(wc -c < "$bin")
+          echo "$bin: $size bytes ($((size / 1024)) KB)"
+          if [ "$size" -ge 307200 ]; then echo "binary exceeds the 300 KB budget"; exit 1; fi
