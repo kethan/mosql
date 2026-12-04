@@ -265,8 +265,13 @@ fn binary_cli_contract_when_built() {
         .unwrap();
     assert!(allowed.status.success());
 
-    let size = std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
-    assert!(size < 300 * 1024, "binary is {} bytes (limit 300 KB)", size);
+    // Only the release artifact is bound by the budget. `cargo test` on a fresh
+    // checkout produces `target/debug`, which is ~1.5 MB, so measuring whatever
+    // binary happens to exist made this assertion fail for the wrong reason.
+    if bin.components().any(|c| c.as_os_str() == "release") {
+        let size = std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
+        assert!(size < 300 * 1024, "binary is {} bytes (limit 300 KB)", size);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
