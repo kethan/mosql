@@ -163,7 +163,11 @@ fi
 if run size; then
   echo "== size =="
   cargo build --release --quiet
+  # Windows names the executable with an extension, and the gate runs
+  # there too: the binary is the same one, under the name that platform
+  # gives it.
   BIN=target/release/nanobase
+  [[ -f "$BIN" ]] || BIN=target/release/nanobase.exe
   SIZE=$(wc -c < "$BIN")
   # The budget is deliberately loose: this build already carries the query
   # builder, the in-memory engine, ACL evaluation and storage. It is a
@@ -171,10 +175,11 @@ if run size; then
   #
   # What it carries grew, and the measurement below says by how much. The
   # binary was 2,243,120 bytes before the cryptographic primitives, the
-  # request parser and the JSON layer came in; it is 2,336,016 bytes now.
-  # Ninety-three kilobytes for a login that is twenty times faster, a
-  # request head that is parsed in a third of the time and a JSON layer
-  # that is half again as quick.
+  # request parser and the JSON layer came in; it is 2,923,376 bytes now.
+  # Six hundred and eighty kilobytes for a login that is twenty times
+  # faster, a request head that is parsed in a third of the time, a JSON
+  # layer that is half again as quick, and a console of five files that
+  # is compiled in rather than deployed beside it.
   BUDGET=$((3 * 1024 * 1024))
   echo "release binary: ${SIZE} bytes"
   if (( SIZE > BUDGET )); then
@@ -185,11 +190,12 @@ if run size; then
 
   # The serverless edition is the one that ships to a small host, so it
   # gets its own budget: it must be smaller than the full one, and it
-  # must not grow by accident either. It is 1,096,152 bytes: no listener,
+  # must not grow by accident either. It is 1,326,528 bytes: no listener,
   # no local database, and no thread but the one that answers.
   cargo build --release --quiet --no-default-features --features serverless \
     --bin nanobase-serverless
   SERVERLESS=target/release/nanobase-serverless
+  [[ -f "$SERVERLESS" ]] || SERVERLESS=target/release/nanobase-serverless.exe
   SL_SIZE=$(wc -c < "$SERVERLESS")
   SL_BUDGET=$((2 * 1024 * 1024))
   echo "serverless binary: ${SL_SIZE} bytes"

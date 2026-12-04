@@ -245,6 +245,12 @@ jobs:
       - name: dependencies
         shell: bash
         run: ./nanobase/verify.sh deps
+      # The console's own tests: the real page and the real scripts in a
+      # small document of their own, walked page by page and tab by tab.
+      # Node is already on the runner for the rest of the repository.
+      - name: console
+        shell: bash
+        run: ./nanobase/verify.sh ui
       - name: size
         shell: bash
         run: ./nanobase/verify.sh size

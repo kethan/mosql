@@ -2131,7 +2131,35 @@ mod pubkey_tests {
                 }
             }
             *sink.lock().expect("not poisoned") = String::from_utf8_lossy(&head).to_string();
+            // The body, if the request has one, is read before the
+            // answer is written. A client that is still writing when
+            // the other end closes the socket is told the connection
+            // was reset — and Windows says so where Linux does not.
+            let length = String::from_utf8_lossy(&head)
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; length];
+            let mut read = 0;
+            while read < length {
+                match stream.read(&mut body[read..]) {
+                    Ok(0) => break,
+                    Ok(n) => read += n,
+                    Err(_) => break,
+                }
+            }
             let _ = stream.write_all(reply.as_bytes());
+            // The answer is out and the client's half is closed: the
+            // socket is not dropped from under a client that is still
+            // writing.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         });
         (format!("http://{address}"), seen)
     }

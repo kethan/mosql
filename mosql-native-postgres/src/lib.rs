@@ -45,6 +45,18 @@ impl Postgres {
 /// The provider is named rather than looked for, because another crate
 /// in the tree may ask for a different one: a client that cannot say
 /// which provider it wants has no provider at all.
+///
+/// The provider is *ring*, and it is named rather than taken from the
+/// crate's features, because the engine links no C library: rustls'
+/// other provider is `aws-lc-rs`, which is a C library and an
+/// assembler. Since rustls 0.23.48 the call that builds a ring
+/// provider is marked deprecated — *ring* does not offer the
+/// post-quantum key exchange, and rustls would rather say so than
+/// pretend. There is no other way to build a ring provider from
+/// outside: the parts that make one are private. So the deprecation is
+/// allowed here, with the reason written down, and the day rustls
+/// drops the call this becomes a name to change.
+#[allow(deprecated)]
 fn tls_config() -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

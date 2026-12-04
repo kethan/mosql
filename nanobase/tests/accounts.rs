@@ -577,9 +577,11 @@ fn an_application_left_without_a_secret_is_given_one_when_the_platform_opens() {
     create_owner_with(&mut p, "ada@example.com", "correct horse", now_secs(), 1000).unwrap();
     let mut doc = AppDoc::empty("todos");
     doc.config.auth.features.email_password = true;
-    // The secret is taken away again: this is the broken state.
-    doc.config.auth.secret = None;
     p.create_app(doc, now_secs()).expect("an app");
+    // The secret is taken away again, *after* the application was
+    // made: this is the broken state, and it is the state a platform
+    // written before the secret was promised is in.
+    p.apps[0].doc.config.auth.secret = None;
     let store2 = Arc::clone(&store);
     uflite::db::block_on(async move {
         store2.save(&p).await.unwrap();
