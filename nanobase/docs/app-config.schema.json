@@ -1001,7 +1001,7 @@
     "permission": {
       "type": "string",
       "pattern": "^[^:]+:[^:]+:[^:]+$",
-      "description": "role:resource:method. The role is owner, admin, user or *; the resource is a collection or *; the method is list, view, create, update, delete or *."
+      "description": "role:resource:method. The role is owner, admin, user, public or *; the resource is a collection or *; the method is list, view, create, update, delete or *. The public role is a holder of the application's publishable key."
     },
     "filter": {
       "type": "object",

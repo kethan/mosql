@@ -900,7 +900,7 @@ impl Api {
         }
         Err(ApiError::forbidden(
             "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS",
-            "this API key may only be used with the app it was made for",
+            "this credential may only be used with the app it was made for",
         ))
     }
 

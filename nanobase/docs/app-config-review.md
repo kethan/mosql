@@ -77,6 +77,16 @@ fields may be touched — are enforced in `uflite/src/acl.rs`, because that
 is where the rules are evaluated, and a rule that means something in one
 place means it in every place.
 
+**The roles.** A rule is written against the caller's role, and there
+are now five of them: `owner` (the platform's owner, who is above the
+rules), `admin` (a credential with the admin scope), `user` (everybody
+else with a credential), `public` (a holder of the application's
+publishable key — the credential that is in the clear and may be put in
+a front end), and `anonymous` (no credential at all). `public` is the
+role that says what a browser may read: a rule that names it is a rule
+about everybody holding that key, and a key that is in the clear must
+not be a key that can do anything.
+
 **`result`.** A rule's `check` is judged against the row before the
 change and its `result` against the row after it. The row after it is
 the stored row with the changes merged into it, so a `PATCH` that sets
