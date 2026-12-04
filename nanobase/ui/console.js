@@ -1,36 +1,82 @@
 /*
- * The console.
+ * The console — the core.
  *
- * One page, no framework, no build step. The whole thing is a few
- * hundred lines of plain JavaScript that talks to the same HTTP API the
- * command line talks to — the console has no privileged path into the
- * platform, so anything it can do, a script can do.
+ * One page, no framework, no build step: plain JavaScript talking to
+ * the same HTTP API the command line talks to. The console has no
+ * privileged path into the platform, so anything it can do, a script
+ * can do.
+ *
+ * This file is the shell — the helpers, the router, the sign-in — and
+ * the pieces every page shares. The pages themselves live beside it:
+ *
+ *   console.js   this file: helpers, the API client, the router, the
+ *                shell, and the dialogs every page opens
+ *   pages.js     the platform's own pages: the overview, the apps, the
+ *                accounts, the keys, the events
+ *   app.js       the pages about one application: its database, its
+ *                storage, its people, its rows, its rules, its files
+ *
+ * Everything hangs off one name, `window.Nano`, so the three files can
+ * find each other without a module loader and without a bundler.
  *
  * The API it uses:
  *
- *   POST   /api/auth/login                 sign in
- *   GET    /api/auth/me                    who the token belongs to
- *   GET    /api/apps?search=&page=         the apps, filtered and paged
- *   POST   /api/apps                       create one
- *   GET    /api/apps/{id}                  one app's document
- *   PATCH  /api/apps/{id}                  change part of it
- *   DELETE /api/apps/{id}                  remove it
- *   POST   /api/apps/{id}/db/test          try a database configuration
- *   GET    /api/apps/{id}/db               the collections
- *   GET    /api/apps/{id}/db/{collection}  the rows
+ *   POST   /api/auth/login                     sign in
+ *   GET    /api/auth/me                        who the token belongs to
+ *   GET    /api/v1/platform/health             is the platform up
+ *   GET    /api/v1/platform/accounts           the people who may manage it
+ *   POST   /api/v1/platform/accounts           add one
+ *   PATCH  /api/v1/platform/accounts/{id}      change one
+ *   DELETE /api/v1/platform/accounts/{id}      remove one
+ *   GET    /api/events                         the events the platform knows
+ *   GET    /api/apps?search=&page=             the apps, filtered and paged
+ *   POST   /api/apps                           create one
+ *   GET    /api/apps/{id}                      one app's document
+ *   PATCH  /api/apps/{id}                      change part of it
+ *   DELETE /api/apps/{id}                      remove it
+ *   POST   /api/apps/{id}/clone                 clone it
+ *   GET    /api/apps/{id}/keys                 its API keys
+ *   POST   /api/apps/{id}/db/test              try a database configuration
+ *   GET    /api/apps/{id}/db                   its collections
+ *   GET    /api/apps/{id}/db/{collection}      its rows
+ *
+ *   GET    /api/v1/management/app              the app's document
+ *   GET    /api/v1/management/config           its configuration
+ *   POST   /api/v1/management/config/plan      what an apply would change
+ *   POST   /api/v1/management/config/check     will it work?
+ *   POST   /api/v1/management/config/apply     make the change
+ *   POST   /api/v1/management/config/rollback  go back to an earlier one
+ *   GET    /api/v1/management/config-plans     the plans that were kept
+ *   GET    /api/v1/management/config-versions   the history
+ *   GET    /api/v1/management/collections      the collections it declares
+ *   POST   /api/v1/management/collections      declare one
+ *   DELETE /api/v1/management/collections/{n}  undeclare one
+ *   GET    /api/v1/management/users             the app's own people
+ *   POST   /api/v1/management/users             make one
+ *   PATCH  /api/v1/management/users/{id}        change one
+ *   DELETE /api/v1/management/users/{id}        remove one
+ *   GET    /api/v1/management/keys              its API keys
+ *   GET    /api/v1/management/publishable-keys  its publishable keys
+ *   GET    /api/v1/management/methods           the methods it answers
+ *   POST   /api/v1/management/methods/{name}    call one
+ *   GET    /api/v1/storage                     its files
+ *   POST   /api/v1/storage                     put a file there
+ *   DELETE /api/v1/storage/{key}               take a file away
  */
 
 (function () {
   "use strict";
+
+  var Nano = (window.Nano = window.Nano || {});
 
   // ------------------------------------------------------------- helpers --
 
   /**
    * Build an element.
    *
-   * `props` may hold `class`, `text`, `html` (never used with user data),
-   * `on` (event handlers), `attrs` and anything else that goes on the
-   * element. Children are elements or strings.
+   * `props` may hold `class`, `text`, `on` (event handlers), `attrs`,
+   * `value`, `checked`, `disabled`, `hidden` and anything else that goes
+   * on the element. Children are elements or strings.
    */
   function el(tag, props, children) {
     var node = document.createElement(tag);
@@ -51,6 +97,7 @@
       } else if (key === "value") node.value = value;
       else if (key === "checked") node.checked = !!value;
       else if (key === "disabled") node.disabled = !!value;
+      else if (key === "hidden") node.hidden = !!value;
       else node[key] = value;
     });
     (Array.isArray(children) ? children : children ? [children] : []).forEach(
@@ -67,7 +114,7 @@
   }
 
   function clear(node) {
-    while (node.firstChild) node.removeChild(node.firstChild);
+    while (node && node.firstChild) node.removeChild(node.firstChild);
     return node;
   }
 
@@ -90,12 +137,30 @@
 
   var ICONS = {
     plus: ["M12 5v14M5 12h14"],
-    trash: ["M4 7h16", "M9 7V5h6v2", "M6 7l1 13h10l1-13"],
+    trash: ["M4 7h16", "M9 7V5h6v2", "M6 7l1 13h10l-1-13"],
     check: ["M4 12l5 5L20 6"],
     bolt: ["M13 3 5 14h6l-1 7 8-11h-6z"],
     copy: ["M9 9h10v10H9z", "M5 15V5h10"],
     chevronLeft: ["M15 6l-6 6 6 6"],
     chevronRight: ["M9 6l6 6-6 6"],
+    eye: ["M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z", "M12 15a3 3 0 100-6 3 3 0 000 6z"],
+    eyeOff: ["M3 3l18 18", "M10.6 10.6a3 3 0 004.2 4.2", "M9.4 5.3A9.7 9.7 0 0112 5c6 0 10 7 10 7a17 17 0 01-2.7 3.6", "M6.2 6.7A17 17 0 002 12s4 7 10 7a9.8 9.8 0 003.8-.8"],
+    download: ["M12 4v10", "M8 11l4 4 4-4", "M5 19h14"],
+    upload: ["M12 20V10", "M8 13l4-4 4 4", "M5 5h14"],
+    refresh: ["M20 12a8 8 0 11-2.3-5.6", "M20 4v5h-5"],
+    key: ["M14 10a4 4 0 11-3.5 2H8v3H5v3H2v-3l9-9z"],
+    user: ["M12 12a4 4 0 100-8 4 4 0 000 8z", "M4 21a8 8 0 0116 0"],
+    users: ["M9 12a4 4 0 100-8 4 4 0 000 8z", "M2 21a7 7 0 0114 0", "M17 4.5a4 4 0 010 7.5", "M18 21h4a6 6 0 00-4-5.7"],
+    database: ["M12 3c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3z", "M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6", "M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"],
+    folder: ["M3 6h6l2 2h10v10H3z"],
+    table: ["M3 5h18v14H3z", "M3 10h18", "M9 10v9"],
+    shield: ["M12 3l8 3v6c0 5-3.4 8-8 9-4.6-1-8-4-8-9V6z"],
+    mail: ["M3 5h18v14H3z", "M3 6l9 7 9-7"],
+    globe: ["M12 3a9 9 0 100 18 9 9 0 000-18z", "M3 12h18", "M12 3c3 3.5 3 14 0 18-3-4-3-14.5 0-18z"],
+    code: ["M9 7l-5 5 5 5", "M15 7l5 5-5 5"],
+    copy2: ["M8 8h11v11H8z", "M5 16V5h11"],
+    history: ["M12 7v5l3 2", "M3 12a9 9 0 109-9 9 9 0 00-6.4 2.6L3 8", "M3 4v4h4"],
+    puzzle: ["M10 4h4v3a2 2 0 104 0h3v4h-3a2 2 0 100-4v-3z", "M4 10h4a2 2 0 10-4 0z"],
   };
 
   // --------------------------------------------------------------- state --
@@ -103,27 +168,39 @@
   var state = {
     token: null,
     user: null,
-    route: { name: "apps", key: null, tab: "overview" },
+    route: { name: "overview", key: null, tab: "overview" },
     list: { search: "", page: 1, perPage: 12, total: 0, pages: 1 },
     apps: [],
     keys: [],
     keyApp: "",
-    keyApps: [],
     pubKeys: [],
     pubKeyApp: "",
+    version: "",
   };
 
   var dom = {};
 
+  /** The pages that have been registered, by name. */
+  var pages = {};
+
+  /** Register a page. A page is a function of the panel and the route. */
+  function register(name, render) {
+    pages[name] = render;
+  }
+
   // ----------------------------------------------------------------- api --
 
+  /**
+   * Talk to the API.
+   *
+   * `app` names the application the request is about, and it goes in
+   * the header: the header says *which* app, the credential says whether
+   * the caller may touch it.
+   */
   function api(method, path, body, app) {
     var headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (state.token) headers["authorization"] = "Bearer " + state.token;
-    // The management surface is about one application, and the header
-    // says which one. A request without it is about no application at
-    // all, which is what the platform's own surface is for.
     if (app) headers["x-nanobase-app"] = app;
     return fetch(path, {
       method: method,
@@ -140,6 +217,52 @@
           var error = new Error(message);
           error.status = response.status;
           error.code = payload && payload.code;
+          error.payload = payload;
+          throw error;
+        }
+        return payload;
+      });
+    });
+  }
+
+  /** The management surface of one app, named by the header. */
+  function mgmt(method, path, body, app) {
+    return api(method, "/api/v1/management" + path, body, app);
+  }
+
+  /** The runtime surface of one app, named by the header. */
+  function runtime(method, path, body, app) {
+    return api(method, "/api/v1" + path, body, app);
+  }
+
+  /**
+   * Send bytes to the runtime surface of one app.
+   *
+   * The body is not JSON: a file is bytes with a key, and the key and
+   * the type are in the query string. The headers are the ones every
+   * other request carries, plus the type of the bytes.
+   */
+  function upload(path, body, type, app) {
+    var headers = {};
+    if (state.token) headers["authorization"] = "Bearer " + state.token;
+    if (app) headers["x-nanobase-app"] = app;
+    if (type) headers["content-type"] = type;
+    return fetch("/api/v1" + path, {
+      method: "POST",
+      headers: headers,
+      body: body,
+    }).then(function (response) {
+      var isJson = (response.headers.get("content-type") || "").indexOf("json") >= 0;
+      return (isJson ? response.json() : response.text()).then(function (payload) {
+        if (!response.ok) {
+          var message =
+            payload && payload.message
+              ? payload.message
+              : "the server said " + response.status;
+          var error = new Error(message);
+          error.status = response.status;
+          error.code = payload && payload.code;
+          error.payload = payload;
           throw error;
         }
         return payload;
@@ -154,7 +277,7 @@
     clearTimeout(toast.timer);
     toast.timer = setTimeout(function () {
       dom.toast.hidden = true;
-    }, bad ? 6000 : 3000);
+    }, bad ? 7000 : 3000);
   }
 
   function fail(error) {
@@ -163,9 +286,13 @@
 
   // --------------------------------------------------------------- login --
 
-  function showLogin() {
+  function showLogin(message) {
     dom.app.hidden = true;
     dom.login.hidden = false;
+    if (message) {
+      dom.loginError.textContent = message;
+      dom.loginError.hidden = false;
+    }
     setTimeout(function () {
       dom.loginEmail.focus();
     }, 0);
@@ -207,33 +334,40 @@
   }
 
   function signOut() {
-    state.token = null;
-    state.user = null;
-    try {
-      localStorage.removeItem("nanobase.token");
-    } catch (e) {
-      /* nothing to remove */
-    }
-    location.hash = "#apps";
-    showLogin();
+    api("POST", "/api/auth/logout")
+      .catch(function () {
+        /* the token is thrown away by the client either way */
+      })
+      .finally(function () {
+        state.token = null;
+        state.user = null;
+        try {
+          localStorage.removeItem("nanobase.token");
+        } catch (e) {
+          /* nothing to remove */
+        }
+        location.hash = "#overview";
+        showLogin();
+      });
   }
 
   // -------------------------------------------------------------- router --
 
   function parseRoute() {
-    var hash = (location.hash || "#apps").replace(/^#/, "");
+    var hash = (location.hash || "#overview").replace(/^#\/?/, "");
     var parts = hash.split("/").filter(Boolean);
     if (parts[0] === "app" && parts[1]) {
-      var tab = parts[2] || "overview";
-      return { name: "app", key: decodeURIComponent(parts[1]), tab: tab };
+      return {
+        name: "app",
+        key: decodeURIComponent(parts[1]),
+        tab: parts[2] || "overview",
+      };
     }
-    if (parts[0] === "keys") {
-      return { name: "keys", key: null, tab: "overview" };
+    var known = ["overview", "apps", "accounts", "keys", "pubkeys", "events"];
+    if (known.indexOf(parts[0]) >= 0) {
+      return { name: parts[0], key: null, tab: "overview" };
     }
-    if (parts[0] === "pubkeys") {
-      return { name: "pubkeys", key: null, tab: "overview" };
-    }
-    return { name: "apps", key: null, tab: "overview" };
+    return { name: "overview", key: null, tab: "overview" };
   }
 
   function navigate(hash) {
@@ -259,1770 +393,424 @@
     );
   }
 
-  // ---------------------------------------------------------------- keys --
+  // -------------------------------------------------------------- render --
 
-  var SCOPES = [
-    ["rows:read", "Read the rows of an app"],
-    ["rows:write", "Write the rows of an app"],
-    ["files:read", "Read the files of an app"],
-    ["files:write", "Upload and remove the files of an app"],
-    ["apps:read", "Read the apps"],
-    ["apps:write", "Create, change and remove apps"],
-    ["admin", "Everything, including making more keys"],
-  ];
-
-  function renderKeys(panel) {
-    panel.appendChild(
-      el("div", { class: "page-head" }, [
-        el("div", {}, [
-          el("h1", { text: "API keys" }),
-          el("p", {
-            text: "A credential a program holds, instead of the owner's password.",
-          }),
-        ]),
-        el("div", { class: "spacer" }),
-        el("button", {
-          class: "button primary",
-          type: "button",
-          on: { click: openCreateKeyDialog },
-        }, [icon(ICONS.plus), "New key"]),
-      ])
-    );
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("p", {
-          class: "section-note",
-          text:
-            "A key belongs to one app: it may only see that app, it may be " +
-            "limited to what it may do, and it may be made to expire on its " +
-            "own. The key itself is shown once, when it is made.",
-        }),
-        el("label", { class: "field" }, [
-          el("span", { text: "App" }),
-          el("select", {
-            id: "key-app",
-            on: {
-              change: function (event) {
-                state.keyApp = event.target.value;
-                loadKeys();
-              },
-            },
-          }),
-        ]),
-        el("div", { id: "key-list" }, [el("p", { class: "muted small", text: "Loading…" })]),
-      ])
-    );
-
-    // The apps a key may belong to.
-    api("GET", "/api/apps?perPage=200")
-      .then(function (result) {
-        state.keyApps = result.items || [];
-        var picker = document.getElementById("key-app");
-        if (!picker) return;
-        clear(picker);
-        if (!state.keyApps.length) {
-          picker.appendChild(
-            el("option", { value: "", text: "no apps yet" })
-          );
-          state.keyApp = "";
-          clear(document.getElementById("key-list")).appendChild(
-            el("p", {
-              class: "muted small",
-              text: "Make an app first: a key belongs to one.",
-            })
-          );
-          return;
-        }
-        state.keyApps.forEach(function (item) {
-          var label =
-            (item.doc && item.doc.app && item.doc.app.name) || item.id;
-          picker.appendChild(el("option", { value: item.id, text: label }));
-        });
-        if (!state.keyApp) {
-          state.keyApp = state.keyApps[0].id;
-        }
-        picker.value = state.keyApp;
-        loadKeys();
-      })
-      .catch(function (error) {
-        clear(document.getElementById("key-list")).appendChild(
-          el("p", { class: "error", text: error.message })
-        );
-      });
-  }
-
-  /** The keys of the app that is being looked at. */
-  function loadKeys() {
-    var box = document.getElementById("key-list");
-    if (!box || !state.keyApp) return;
-    api("GET", "/api/apps/" + encodeURIComponent(state.keyApp) + "/keys")
-      .then(function (result) {
-        state.keys = result.items || [];
-        drawKeys();
-      })
-      .catch(function (error) {
-        clear(document.getElementById("key-list")).appendChild(
-          el("p", { class: "error", text: error.message })
-        );
-      });
-  }
-
-  function drawKeys() {
-    var box = clear(document.getElementById("key-list"));
-    if (!state.keys.length) {
-      box.appendChild(
-        el("p", {
-          class: "muted small",
-          text: "No keys yet. Make one for the programs that talk to this app.",
-        })
-      );
-      return;
-    }
-    state.keys.forEach(function (key) {
-      var expired = key.expiresAt && new Date(key.expiresAt) < new Date();
-      box.appendChild(
-        el("div", { class: "section", style: "background:var(--surface-2);padding:14px" }, [
-          el("div", { class: "row" }, [
-            el("strong", { text: key.name }),
-            el("span", { class: "mono small muted", text: key.preview }),
-            el("span", { class: "spacer", style: "flex:1 1 auto" }),
-            key.revoked
-              ? el("span", { class: "tag danger", text: "revoked" })
-              : expired
-              ? el("span", { class: "tag warn", text: "expired" })
-              : el("span", { class: "tag ok", text: "active" }),
-            el("button", {
-              class: "button small ghost",
-              type: "button",
-              title: "Remove",
-              on: { click: function () { removeKey(key); } },
-            }, [icon(ICONS.trash)]),
-          ]),
-          el("p", {
-            class: "mono small muted",
-            text: (key.scopes || []).join("  ") || "no scopes",
-          }),
-          el("p", {
-            class: "small muted",
-            text:
-              "expires: " + (key.expiresAt || "never") +
-              " · last used: " + (key.lastUsedAt || "never"),
-          }),
-        ])
-      );
-    });
-  }
-
-  function removeKey(key) {
-    if (!window.confirm('Remove the key "' + key.name + '"?')) return;
-    var app = key.app || state.keyApp;
-    api("DELETE", "/api/apps/" + encodeURIComponent(app) + "/keys/" + encodeURIComponent(key.id))
-      .then(function () {
-        toast("The key is removed.");
-        loadKeys();
-      })
-      .catch(function (error) { toast(error.message, true); });
-  }
-
-  function openCreateKeyDialog() {
-    var name = el("input", { type: "text", placeholder: "the deploy script" });
-    var app = el("select", {}, []);
-    var expires = el("select", {}, [
-      el("option", { value: "30", text: "in 30 days" }),
-      el("option", { value: "7", text: "in 7 days" }),
-      el("option", { value: "1", text: "in a day" }),
-      el("option", { value: "0", text: "never" }),
-    ]);
-    var checks = SCOPES.map(function (scope) {
-      var box = el("input", { type: "checkbox", checked: scope[0] === "rows:read" });
-      return { scope: scope[0], box: box, label: scope[1] };
-    });
-
-    var dialog = el("div", { class: "dialog" }, [
-      el("h2", { text: "New API key" }),
-      el("label", { class: "field" }, [el("span", { text: "Name" }), name]),
-      el("label", { class: "field" }, [el("span", { text: "App" }), app]),
-      el("label", { class: "field" }, [el("span", { text: "Expires" }), expires]),
-      el("div", { class: "field" }, [
-        el("span", { text: "Scopes" }),
-        checks.map(function (entry) {
-          return el("label", { class: "switch" }, [
-            entry.box,
-            el("span", { text: entry.label }),
-          ]);
-        }),
-      ]),
-      el("p", {
-        class: "muted small",
-        text: "The key is shown once, when it is made. Put it in a secret store.",
-      }),
-      el("div", { class: "row" }, [
-        el("button", {
-          class: "button primary",
-          type: "button",
-          text: "Create",
-          on: {
-            click: function () {
-              var scopes = checks
-                .filter(function (entry) { return entry.box.checked; })
-                .map(function (entry) { return entry.scope; });
-              if (!scopes.length) {
-                toast("A key needs at least one scope", true);
-                return;
-              }
-              var days = parseInt(expires.value, 10) || 0;
-              var body = { name: name.value.trim(), scopes: scopes };
-              if (days > 0) {
-                body.expiresAt = Math.floor(Date.now() / 1000) + days * 86400;
-              }
-              if (!app.value) {
-                toast("A key belongs to an app: choose one", true);
-                return;
-              }
-              api(
-                "POST",
-                "/api/apps/" + encodeURIComponent(app.value) + "/keys",
-                body
-              )
-                .then(function (result) {
-                  closeDialog();
-                  showSecret(result.secret);
-                  state.keyApp = app.value;
-                  loadKeys();
-                })
-                .catch(function (error) { toast(error.message, true); });
-            },
-          },
-        }),
-        el("button", {
-          class: "button",
-          type: "button",
-          text: "Cancel",
-          on: { click: closeDialog },
-        }),
-      ]),
-    ]);
-
-    var backdrop = el("div", { class: "dialog-backdrop" }, [dialog]);
-    backdrop.addEventListener("click", function (event) {
-      if (event.target === backdrop) closeDialog();
-    });
-    document.body.appendChild(backdrop);
-
-    // The apps the key may belong to.
-    api("GET", "/api/apps?perPage=200")
-      .then(function (result) {
-        (result.items || []).forEach(function (item) {
-          var label =
-            (item.doc && item.doc.app && item.doc.app.name) || item.id;
-          app.appendChild(el("option", { value: item.id, text: label }));
-        });
-        if (state.keyApp) app.value = state.keyApp;
-      })
-      .catch(function () { /* the list is a convenience, not a requirement */ });
-  }
-
-  // ----------------------------------------------------- publishable keys --
-
-  // A publishable key is the credential a browser may hold: it is in
-  // the clear, and it may read the rows of one app and nothing else.
-  // The app's own rules say what a `public` caller may read, so the
-  // console says the same thing rather than leaving it to be guessed.
-
-  function renderPublishableKeys(panel) {
-    panel.appendChild(
-      el("div", { class: "page-head" }, [
-        el("div", {}, [
-          el("h1", { text: "Publishable keys" }),
-          el("p", {
-            text: "The one credential a page may hold: it is in the clear, and it reads.",
-          }),
-        ]),
-        el("div", { class: "spacer" }),
-        el("button", {
-          class: "button primary",
-          type: "button",
-          on: { click: openCreatePublishableKeyDialog },
-        }, [icon(ICONS.plus), "New key"]),
-      ])
-    );
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("p", {
-          class: "section-note",
-          text:
-            "A publishable key belongs to one app and may only read that app's " +
-            "rows. What it may read is what the app's own rules say a " +
-            "\"public\" caller may read, so a rule may name that role: " +
-            "{\"permissions\": [\"public:products:list\"]}. It may not write, " +
-            "and it may not reach the platform's own surfaces. The key is in " +
-            "the clear, so it is shown again, as often as you like.",
-        }),
-        el("label", { class: "field" }, [
-          el("span", { text: "App" }),
-          el("select", {
-            id: "pubkey-app",
-            on: {
-              change: function (event) {
-                state.pubKeyApp = event.target.value;
-                loadPublishableKeys();
-              },
-            },
-          }),
-        ]),
-        el("div", { id: "pubkey-list" }, [
-          el("p", { class: "muted small", text: "Loading\u2026" }),
-        ]),
-      ])
-    );
-
-    // The apps a publishable key may belong to.
-    api("GET", "/api/apps?perPage=200")
-      .then(function (result) {
-        var picker = document.getElementById("pubkey-app");
-        if (!picker) return;
-        clear(picker);
-        var apps = result.items || [];
-        if (!apps.length) {
-          picker.appendChild(el("option", { value: "", text: "no apps yet" }));
-          state.pubKeyApp = "";
-          clear(document.getElementById("pubkey-list")).appendChild(
-            el("p", {
-              class: "muted small",
-              text: "Make an app first: a publishable key belongs to one.",
-            })
-          );
-          return;
-        }
-        apps.forEach(function (item) {
-          var label =
-            (item.doc && item.doc.app && item.doc.app.name) || item.id;
-          picker.appendChild(el("option", { value: item.id, text: label }));
-        });
-        if (!state.pubKeyApp) state.pubKeyApp = apps[0].id;
-        picker.value = state.pubKeyApp;
-        loadPublishableKeys();
-      })
-      .catch(function (error) {
-        clear(document.getElementById("pubkey-list")).appendChild(
-          el("p", { class: "error", text: error.message })
-        );
-      });
-  }
-
-  /** The publishable keys of the app that is being looked at. */
-  function loadPublishableKeys() {
-    var box = document.getElementById("pubkey-list");
-    if (!box || !state.pubKeyApp) return;
-    api(
-      "GET",
-      "/api/v1/management/publishable-keys",
-      undefined,
-      state.pubKeyApp
-    )
-      .then(function (result) {
-        state.pubKeys = result.items || [];
-        drawPublishableKeys();
-      })
-      .catch(function (error) {
-        clear(document.getElementById("pubkey-list")).appendChild(
-          el("p", { class: "error", text: error.message })
-        );
-      });
-  }
-
-  function drawPublishableKeys() {
-    var box = clear(document.getElementById("pubkey-list"));
-    if (!state.pubKeys.length) {
-      box.appendChild(
-        el("p", {
-          class: "muted small",
-          text:
-            "No publishable keys yet. Make one for the front end that reads " +
-            "this app's rows.",
-        })
-      );
-      return;
-    }
-    state.pubKeys.forEach(function (key) {
-      var expired = key.expiresAt && new Date(key.expiresAt) < new Date();
-      box.appendChild(
-        el("div", { class: "section", style: "background:var(--surface-2);padding:14px" }, [
-          el("div", { class: "row" }, [
-            el("strong", { text: key.name }),
-            el("span", { class: "spacer", style: "flex:1 1 auto" }),
-            key.revoked
-              ? el("span", { class: "tag danger", text: "revoked" })
-              : expired
-              ? el("span", { class: "tag warn", text: "expired" })
-              : el("span", { class: "tag ok", text: "active" }),
-            el("button", {
-              class: "button small ghost",
-              type: "button",
-              title: "Copy the key",
-              on: {
-                click: function () {
-                  if (navigator.clipboard) navigator.clipboard.writeText(key.key);
-                  toast("Copied.");
-                },
-              },
-            }, [icon(ICONS.copy)]),
-            el("button", {
-              class: "button small ghost",
-              type: "button",
-              title: key.revoked ? "Make it good again" : "Revoke it",
-              on: { click: function () { revokePublishableKey(key); } },
-            }, [icon(key.revoked ? ICONS.check : ICONS.trash)]),
-          ]),
-          el("p", { class: "mono small muted", text: key.key }),
-          el("p", {
-            class: "small muted",
-            text:
-              "expires: " + (key.expiresAt || "never") +
-              " \u00b7 last used: " + (key.lastUsedAt || "never") +
-              " \u00b7 version: " + key.version,
-          }),
-        ])
-      );
-    });
-  }
-
-  function revokePublishableKey(key) {
-    var app = key.app || state.pubKeyApp;
-    api(
-      "PATCH",
-      "/api/v1/management/publishable-keys/" + encodeURIComponent(key.id),
-      { revoked: !key.revoked },
-      app
-    )
-      .then(function () {
-        toast(key.revoked ? "The key works again." : "The key is revoked.");
-        loadPublishableKeys();
-      })
-      .catch(function (error) { toast(error.message, true); });
-  }
-
-  function openCreatePublishableKeyDialog() {
-    var name = el("input", { type: "text", placeholder: "the website" });
-    var app = el("select", {}, []);
-    var expires = el("select", {}, [
-      el("option", { value: "30", text: "in 30 days" }),
-      el("option", { value: "7", text: "in 7 days" }),
-      el("option", { value: "1", text: "in a day" }),
-      el("option", { value: "0", text: "never" }),
-    ]);
-
-    var dialog = el("div", { class: "dialog" }, [
-      el("h2", { text: "New publishable key" }),
-      el("label", { class: "field" }, [el("span", { text: "Name" }), name]),
-      el("label", { class: "field" }, [el("span", { text: "App" }), app]),
-      el("label", { class: "field" }, [el("span", { text: "Expires" }), expires]),
-      el("p", {
-        class: "muted small",
-        text:
-          "The key is in the clear, so it is shown again afterwards. Put it in " +
-          "the page, and let the app's rules say what it may read.",
-      }),
-      el("div", { class: "row" }, [
-        el("button", {
-          class: "button primary",
-          type: "button",
-          text: "Create",
-          on: {
-            click: function () {
-              if (!app.value) {
-                toast("A publishable key belongs to an app: choose one", true);
-                return;
-              }
-              if (!name.value.trim()) {
-                toast("A key needs a name", true);
-                return;
-              }
-              var days = parseInt(expires.value, 10) || 0;
-              var body = { name: name.value.trim() };
-              if (days > 0) {
-                body.expiresAt = Math.floor(Date.now() / 1000) + days * 86400;
-              }
-              api(
-                "POST",
-                "/api/v1/management/publishable-keys",
-                body,
-                app.value
-              )
-                .then(function (result) {
-                  closeDialog();
-                  state.pubKeyApp = app.value;
-                  loadPublishableKeys();
-                  showPublishableKey(result.key);
-                })
-                .catch(function (error) { toast(error.message, true); });
-            },
-          },
-        }),
-        el("button", {
-          class: "button",
-          type: "button",
-          text: "Cancel",
-          on: { click: closeDialog },
-        }),
-      ]),
-    ]);
-
-    var backdrop = el("div", { class: "dialog-backdrop" }, [dialog]);
-    backdrop.addEventListener("click", function (event) {
-      if (event.target === backdrop) closeDialog();
-    });
-    document.body.appendChild(backdrop);
-
-    // The apps the key may belong to.
-    api("GET", "/api/apps?perPage=200")
-      .then(function (result) {
-        (result.items || []).forEach(function (item) {
-          var label =
-            (item.doc && item.doc.app && item.doc.app.name) || item.id;
-          app.appendChild(el("option", { value: item.id, text: label }));
-        });
-        if (state.pubKeyApp) app.value = state.pubKeyApp;
-      })
-      .catch(function () { /* the list is a convenience, not a requirement */ });
-  }
-
-  /** The key, in the clear, and a way to take it away with it. */
-  function showPublishableKey(key) {
-    var field = el("input", { type: "text", value: key, readonly: true });
-    var backdrop = el("div", { class: "dialog-backdrop" }, [
-      el("div", { class: "dialog" }, [
-        el("h2", { text: "Your new publishable key" }),
-        el("p", {
-          class: "section-note",
-          text:
-            "This key is in the clear: it may be put in a page, and it is shown " +
-            "again whenever you want to see it. It reads, and nothing else.",
-        }),
-        field,
-        el("div", { class: "row" }, [
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Copy",
-            on: {
-              click: function () {
-                if (navigator.clipboard) navigator.clipboard.writeText(key);
-                field.select();
-                toast("Copied.");
-              },
-            },
-          }),
-          el("button", {
-            class: "button",
-            type: "button",
-            text: "Done",
-            on: { click: closeDialog },
-          }),
-        ]),
-      ]),
-    ]);
-    backdrop.addEventListener("click", function (event) {
-      if (event.target === backdrop) closeDialog();
-    });
-    document.body.appendChild(backdrop);
-    field.select();
-  }
-
-  function showSecret(secret) {
-    var field = el("input", { type: "text", value: secret, readonly: true });
-    var backdrop = el("div", { class: "dialog-backdrop" }, [
-      el("div", { class: "dialog" }, [
-        el("h2", { text: "Your new key" }),
-        el("p", {
-          class: "section-note",
-          text: "This is the only time it is shown. Copy it now.",
-        }),
-        field,
-        el("div", { class: "row" }, [
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Copy",
-            on: {
-              click: function () {
-                if (navigator.clipboard) navigator.clipboard.writeText(secret);
-                field.select();
-                toast("Copied.");
-              },
-            },
-          }),
-          el("button", {
-            class: "button",
-            type: "button",
-            text: "Done",
-            on: { click: closeDialog },
-          }),
-        ]),
-      ]),
-    ]);
-    backdrop.addEventListener("click", function (event) {
-      if (event.target === backdrop) closeDialog();
-    });
-    document.body.appendChild(backdrop);
-    field.select();
-  }
-
-  // ----------------------------------------------------------- app list --
-
-  function loadApps() {
-    var query = new URLSearchParams();
-    if (state.list.search) query.set("search", state.list.search);
-    query.set("page", String(state.list.page));
-    query.set("perPage", String(state.list.perPage));
-    return api("GET", "/api/apps?" + query.toString()).then(function (result) {
-      state.apps = result.items || [];
-      state.list.total = result.total || 0;
-      state.list.pages = result.pages || 1;
-    });
-  }
-
-  function renderApps(panel) {
-    var head = el("div", { class: "page-head" }, [
-      el("div", {}, [
-        el("h1", { text: "Apps" }),
-        el("p", {
-          text: state.list.total
-            ? state.list.total + (state.list.total === 1 ? " app" : " apps")
-            : "No apps yet",
-        }),
-      ]),
-      el("div", { class: "spacer" }),
-      el("button", {
-        class: "button primary",
-        type: "button",
-        on: { click: openCreateDialog },
-      }, [icon(ICONS.plus), "New app"]),
-    ]);
-    panel.appendChild(head);
-
-    if (state.apps.length === 0) {
-      var emptyText = state.list.search
-        ? "Nothing matches “" + state.list.search + "”."
-        : "Create your first app to give it a database, an auth setup and a set of rules.";
+  function render() {
+    var panel = dom.panel;
+    clear(panel);
+    var route = state.route;
+    var page = pages[route.name];
+    if (!page) {
       panel.appendChild(
         el("div", { class: "empty" }, [
-          el("h3", { text: state.list.search ? "No matches" : "No apps yet" }),
-          el("p", { text: emptyText }),
-          state.list.search
-            ? null
-            : el("button", {
-                class: "button primary",
-                type: "button",
-                on: { click: openCreateDialog },
-              }, [icon(ICONS.plus), "New app"]),
+          el("h3", { text: "Nothing here" }),
+          el("p", { text: "That page does not exist." }),
         ])
       );
       return;
     }
+    try {
+      page(panel, route);
+    } catch (error) {
+      clear(panel).appendChild(
+        el("div", { class: "empty" }, [
+          el("h3", { text: "The page could not be drawn" }),
+          el("p", { text: error.message }),
+        ])
+      );
+    }
+  }
 
-    var grid = el("div", { class: "app-grid" });
-    state.apps.forEach(function (app) {
-      grid.appendChild(appCard(app));
+  // ------------------------------------------------------- shared pieces --
+
+  /** The head of a page: a title, a line about it, and some actions. */
+  function pageHead(title, note, actions) {
+    return el("div", { class: "page-head" }, [
+      el("div", {}, [
+        el("h1", { text: title }),
+        note ? el("p", { text: note }) : null,
+      ]),
+      el("div", { class: "spacer" }),
+      el("div", { class: "head-actions" }, actions || []),
+    ]);
+  }
+
+  /** A titled block of content. */
+  function section(title, note, children, extra) {
+    var head = title
+      ? el("div", { class: "section-head" }, [
+          el("h2", { text: title }),
+          extra ? el("div", { class: "head-actions" }, extra) : null,
+        ])
+      : null;
+    return el("section", { class: "section" }, [
+      head,
+      note ? el("p", { class: "section-note", text: note }) : null,
+    ].concat(children || []));
+  }
+
+  /** A labelled form field. */
+  function field(label, control, hint) {
+    return el("label", { class: "field" }, [
+      el("span", { text: label }),
+      control,
+      hint ? el("span", { class: "hint", text: hint }) : null,
+    ]);
+  }
+
+  /** A text input. */
+  function text(value, options) {
+    options = options || {};
+    var input = el("input", {
+      type: options.type || "text",
+      value: value === undefined || value === null ? "" : String(value),
+      placeholder: options.placeholder || "",
+      attrs: {
+        autocomplete: options.autocomplete || "off",
+        spellcheck: "false",
+      },
     });
-    panel.appendChild(grid);
-    panel.appendChild(pager());
+    if (options.disabled) input.disabled = true;
+    if (options.id) input.id = options.id;
+    if (options.on) {
+      Object.keys(options.on).forEach(function (name) {
+        input.addEventListener(name, options.on[name]);
+      });
+    }
+    return input;
   }
 
-  function appCard(app) {
-    var doc = app.doc || {};
-    var config = doc.config || {};
-    var database = config.database || {};
-    var auth = config.auth || {};
-    var acl = config.acl || {};
-    var name = (doc.app && doc.app.name) || "Untitled";
-    var href = "#app/" + encodeURIComponent(app.id);
+  /** A multi-line box. */
+  function textarea(value, options) {
+    options = options || {};
+    var box = el("textarea", {
+      value: value === undefined || value === null ? "" : String(value),
+      attrs: { rows: options.rows || 4, spellcheck: "false" },
+    });
+    if (options.placeholder) box.setAttribute("placeholder", options.placeholder);
+    if (options.id) box.id = options.id;
+    if (options.on) {
+      Object.keys(options.on).forEach(function (name) {
+        box.addEventListener(name, options.on[name]);
+      });
+    }
+    return box;
+  }
 
-    return el("div", { class: "app-card" }, [
-      el("div", { class: "app-card-head" }, [
-        el("div", { style: "min-width:0" }, [
-          el("h3", { text: name }),
-          el("div", { class: "id", text: app.id }),
-        ]),
-      ]),
-      el("div", { class: "row" }, [
-        el("span", {
-          class: "tag accent",
-          text: database.provider
-            ? (database.type || "sqlite") + " \u00b7 " + database.provider
-            : database.type || "sqlite",
-        }),
-        auth.features && auth.features.emailPassword
-          ? el("span", { class: "tag ok", text: "auth on" })
-          : el("span", { class: "tag", text: "no auth" }),
-        acl.enabled ? el("span", { class: "tag warn", text: "acl on" }) : null,
-      ]),
-      el("div", { class: "app-card-foot" }, [
-        el("a", { class: "button small", href: href, text: "Open" }),
-        el("span", { class: "spacer", style: "flex:1 1 auto" }),
-        el("button", {
-          class: "button small ghost",
-          type: "button",
-          title: "Copy the id",
-          on: {
-            click: function () {
-              navigator.clipboard
-                ? navigator.clipboard.writeText(app.id)
-                : toast("The id is " + app.id);
-              toast("Copied " + app.id);
-            },
-          },
-        }, [icon(ICONS.copy)]),
-      ]),
+  /** A drop-down. `options` is a list of `[value, label]` or plain strings. */
+  function select(options, value, onChange) {
+    var box = el("select", {});
+    (options || []).forEach(function (option) {
+      var pair = Array.isArray(option) ? option : [option, option];
+      box.appendChild(el("option", { value: pair[0], text: pair[1] }));
+    });
+    // An empty value is left alone: a drop-down that nobody chose from
+    // shows its first entry, and a browser asked to show an entry that
+    // is not there shows none at all.
+    if (value !== undefined && value !== null && value !== "") {
+      box.value = String(value);
+    }
+    if (onChange) box.addEventListener("change", onChange);
+    return box;
+  }
+
+  /** A switch: a checkbox with a label beside it. */
+  function toggle(label, checked, onChange) {
+    var box = el("input", { type: "checkbox", checked: !!checked });
+    box.addEventListener("change", function () {
+      onChange(box.checked);
+    });
+    return el("label", { class: "switch" }, [box, el("span", { text: label })]);
+  }
+
+  /** A definition list of facts. */
+  function facts(pairs) {
+    var list = el("dl", { class: "kv" });
+    pairs.forEach(function (pair) {
+      if (!pair) return;
+      list.appendChild(el("dt", { text: pair[0] }));
+      list.appendChild(el("dd", {}, [pair[1]]));
+    });
+    return list;
+  }
+
+  /** A table of rows. `columns` is a list of names; `rows` a list of arrays. */
+  function table(columns, rows) {
+    var head = el("tr", {});
+    columns.forEach(function (name) {
+      head.appendChild(el("th", { text: name }));
+    });
+    var body = el("tbody", {});
+    rows.forEach(function (cells) {
+      var tr = el("tr", {});
+      cells.forEach(function (cell) {
+        tr.appendChild(
+          el("td", {}, [
+            cell === null || cell === undefined
+              ? el("span", { class: "muted", text: "—" })
+              : typeof cell === "string" || typeof cell === "number"
+              ? el("span", { text: String(cell) })
+              : cell,
+          ])
+        );
+      });
+      body.appendChild(tr);
+    });
+    return el("div", { class: "table-wrap" }, [
+      el("table", {}, [el("thead", {}, [head]), body]),
     ]);
   }
 
-  function pager() {
-    var list = state.list;
-    var from = list.total === 0 ? 0 : (list.page - 1) * list.perPage + 1;
-    var to = Math.min(list.page * list.perPage, list.total);
-    return el("div", { class: "pager" }, [
-      el("span", {
-        class: "count",
-        text: list.total === 0 ? "No apps" : from + "–" + to + " of " + list.total,
-      }),
-      el("span", { class: "spacer" }),
-      el("button", {
-        class: "button small",
-        type: "button",
-        disabled: list.page <= 1,
-        text: "Previous",
-        on: {
-          click: function () {
-            state.list.page = Math.max(1, list.page - 1);
-            render();
-          },
+  /** The empty state of a list. */
+  function empty(title, note, action) {
+    return el("div", { class: "empty" }, [
+      el("h3", { text: title }),
+      note ? el("p", { text: note }) : null,
+      action || null,
+    ]);
+  }
+
+  /** A small tag saying what something is. */
+  function tag(text, kind) {
+    return el("span", { class: "tag" + (kind ? " " + kind : ""), text: text });
+  }
+
+  /** A button that copies a value to the clipboard. */
+  function copyButton(value, label) {
+    return el("button", {
+      class: "button small ghost",
+      type: "button",
+      title: "Copy",
+      on: {
+        click: function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value);
+            toast("Copied.");
+          } else {
+            toast("The value is " + value);
+          }
         },
-      }),
-      el("span", { class: "count", text: "Page " + list.page + " of " + list.pages }),
-      el("button", {
-        class: "button small",
-        type: "button",
-        disabled: list.page >= list.pages,
-        text: "Next",
-        on: {
-          click: function () {
-            state.list.page = Math.min(list.pages, list.page + 1);
-            render();
-          },
-        },
-      }),
+      },
+    }, [icon(ICONS.copy), label ? label : null]);
+  }
+
+  /**
+   * A secret, shown only when it is asked for.
+   *
+   * The value is in the page either way — it came from the API in the
+   * clear — so the switch is a convenience and not a boundary. It is
+   * still worth having: a shoulder-reader should not be shown a token
+   * because a page happened to be open.
+   */
+  function secretBox(value, label) {
+    var shown = false;
+    var code = el("code", { class: "mono secret" });
+    var button = el("button", {
+      class: "button small ghost",
+      type: "button",
+      on: { click: function () { shown = !shown; draw(); } },
+    });
+
+    function draw() {
+      code.textContent = shown ? value : "•".repeat(Math.min(String(value).length, 24));
+      clear(button).appendChild(icon(shown ? ICONS.eyeOff : ICONS.eye));
+      button.appendChild(document.createTextNode(shown ? " Hide" : " Show"));
+    }
+
+    draw();
+    return el("div", { class: "secret-row" }, [
+      el("div", {}, [label ? el("span", { class: "secret-label", text: label }) : null, code]),
+      el("div", { class: "row" }, [button, copyButton(value)]),
     ]);
   }
 
-  // ------------------------------------------------------- create dialog --
+  // ------------------------------------------------------------- dialogs --
 
-  function openCreateDialog() {
-    var name = el("input", { type: "text", placeholder: "todos", attrs: { maxlength: "60" } });
-    var error = el("p", { class: "error", hidden: true });
-    var submit = el("button", { class: "button primary", type: "submit", text: "Create" });
+  /**
+   * Open a dialog.
+   *
+   * `build` is given the body of the dialog and a `close` function, and
+   * returns the buttons. It is the one place a dialog is made, so every
+   * dialog looks the same and every one of them closes the same way.
+   */
+  function dialog(build) {
+    var backdrop = el("div", { class: "dialog-backdrop" });
+    var body = el("div", { class: "dialog" });
+    var error = el("p", { class: "error", role: "alert", hidden: true });
 
-    var form = el("form", { class: "dialog", on: { submit: create } }, [
-      el("h2", { text: "New app" }),
-      el("p", {
-        text: "An app gets its own database, its own auth setup and its own rules.",
-      }),
-      el("label", { class: "field" }, [
-        el("span", { text: "Name" }),
-        name,
-        el("span", {
-          class: "hint",
-          text: "Letters, digits, spaces, - and _. The name is also its id in the API.",
-        }),
-      ]),
-      error,
-      el("div", { class: "dialog-actions" }, [
-        el("button", {
-          class: "button",
-          type: "button",
-          text: "Cancel",
-          on: { click: closeDialog },
-        }),
-        submit,
-      ]),
-    ]);
+    function close() {
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      document.removeEventListener("keydown", onKey);
+    }
 
-    var backdrop = el("div", { class: "dialog-backdrop", on: { click: backdropClick } }, [
-      form,
-    ]);
+    function onKey(event) {
+      if (event.key === "Escape") close();
+    }
+
+    var buttons = build(body, close, error) || [];
+    body.appendChild(error);
+    body.appendChild(el("div", { class: "dialog-actions" }, buttons));
+    backdrop.appendChild(body);
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop) close();
+    });
+    document.addEventListener("keydown", onKey);
     document.body.appendChild(backdrop);
-    setTimeout(function () {
-      name.focus();
-    }, 0);
-
-    function backdropClick(event) {
-      if (event.target === backdrop) closeDialog();
-    }
-
-    function create(event) {
-      event.preventDefault();
-      error.hidden = true;
-      submit.disabled = true;
-      api("POST", "/api/apps", { name: name.value.trim() })
-        .then(function (app) {
-          closeDialog();
-          toast("Created " + (app.doc && app.doc.app ? app.doc.app.name : "the app"));
-          navigate("#app/" + encodeURIComponent(app.id));
-        })
-        .catch(function (problem) {
-          error.textContent = problem.message;
-          error.hidden = false;
-        })
-        .finally(function () {
-          submit.disabled = false;
-        });
-    }
+    var first = body.querySelector("input, select, textarea");
+    if (first) first.focus();
+    return { close: close, error: error, body: body };
   }
 
-  function closeDialog() {
-    var open = document.querySelector(".dialog-backdrop");
-    if (open) open.remove();
-  }
-
-  // --------------------------------------------------------- app detail --
-
-  var TABS = [
-    { id: "overview", label: "Overview" },
-    { id: "database", label: "Database" },
-    { id: "auth", label: "Auth" },
-    { id: "cors", label: "CORS" },
-    { id: "acl", label: "Access" },
-    { id: "rows", label: "Rows" },
-  ];
-
-  function renderApp(panel, app) {
-    var doc = app.doc || {};
-    var name = (doc.app && doc.app.name) || "Untitled";
-    panel.appendChild(
-      el("div", { class: "breadcrumb" }, [
-        el("a", { href: "#apps", text: "Apps" }),
-        el("span", { text: "/" }),
-        el("span", { text: name }),
-      ])
-    );
-    panel.appendChild(
-      el("div", { class: "page-head" }, [
-        el("div", {}, [
-          el("h1", { text: name }),
-          el("p", { class: "mono", text: app.id }),
-        ]),
-        el("div", { class: "spacer" }),
+  /**
+   * Ask before something that cannot be undone.
+   *
+   * The note says what will happen and what will not, because "are you
+   * sure?" is not a warning.
+   */
+  function confirmDialog(title, note, onYes, yesLabel) {
+    dialog(function (body, close, error) {
+      body.appendChild(el("h2", { text: title }));
+      if (note) body.appendChild(el("p", { text: note }));
+      return [
+        el("button", { class: "button", type: "button", text: "Cancel", on: { click: close } }),
         el("button", {
           class: "button danger",
           type: "button",
-          on: { click: function () { openDeleteDialog(app, name); } },
-        }, [icon(ICONS.trash), "Delete"]),
-      ])
-    );
-
-    var tabs = el("div", { class: "tabs" });
-    TABS.forEach(function (tab) {
-      tabs.appendChild(
-        el("button", {
-          class: "tab" + (state.route.tab === tab.id ? " active" : ""),
-          type: "button",
-          text: tab.label,
+          text: yesLabel || "Remove",
           on: {
             click: function () {
-              navigate("#app/" + encodeURIComponent(app.id) + "/" + tab.id);
+              onYes(close, error);
             },
           },
-        })
-      );
+        }),
+      ];
     });
-    panel.appendChild(tabs);
-
-    var body = el("div", {});
-    panel.appendChild(body);
-    switch (state.route.tab) {
-      case "database":
-        renderDatabaseTab(body, app);
-        break;
-      case "auth":
-        renderAuthTab(body, app);
-        break;
-      case "cors":
-        renderCorsTab(body, app);
-        break;
-      case "acl":
-        renderAclTab(body, app);
-        break;
-      case "rows":
-        renderRowsTab(body, app);
-        break;
-      default:
-        renderOverviewTab(body, app);
-    }
   }
 
-  function renderOverviewTab(panel, app) {
-    var doc = app.doc || {};
-    var config = doc.config || {};
-    var schema = doc.schema || {};
-    var collections = Object.keys(schema);
-
-    var kv = el("dl", { class: "kv" });
-    [
-      ["Id", app.id],
-      ["Name", (doc.app && doc.app.name) || ""],
-      ["Type", (doc.app && doc.app.type) || "local"],
-      ["Created", app.createdAt],
-      ["Database", (config.database && config.database.type) || "sqlite"],
-      [
-        "Storage",
-        (config.storage && config.storage.type) || "local",
-      ],
-      [
-        "Auth",
-        config.auth && config.auth.features && config.auth.features.emailPassword
-          ? "email and password"
-          : "off",
-      ],
-      [
-        "CORS",
-        config.cors && config.cors.enabled
-          ? (config.cors.origins || []).join(", ") || "on, every origin"
-          : "off",
-      ],
-      ["Access rules", config.acl && config.acl.enabled ? "on" : "off"],
-      ["Collections", collections.length ? collections.join(", ") : "none"],
-    ].forEach(function (pair) {
-      kv.appendChild(el("dt", { text: pair[0] }));
-      kv.appendChild(el("dd", { class: "mono", text: String(pair[1]) }));
-    });
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "Overview" }),
-        el("p", {
-          class: "section-note",
-          text: "What this app is, as the platform sees it.",
-        }),
-        kv,
-      ])
-    );
-  }
-
-  // -- the database tab ---------------------------------------------------
-
-  function renderDatabaseTab(panel, app) {
-    var config = (app.doc && app.doc.config) || {};
-    var database = config.database || {};
-    // The platform does not hand out the app's secrets, so the fields
-    // that hold one are named beside the document. A field that is not
-    // changed is not sent: the platform keeps what it has.
-    var secrets = app.secrets || [];
-    var hasToken = secrets.indexOf("config.database.token") >= 0;
-    var hasUrlSecret = secrets.indexOf("config.database.url") >= 0;
-
-    var type = el("select", {}, []);
-    [
-      ["sqlite", "SQLite — a local file"],
-      ["memory", "Memory — in-process, gone on restart"],
-      ["libsql", "libSQL / Turso — SQLite over HTTP"],
-      ["d1", "Cloudflare D1 — over HTTP"],
-      ["postgres", "PostgreSQL — needs a driver"],
-      ["mysql", "MySQL — needs a driver"],
-    ].forEach(function (pair) {
-      type.appendChild(
-        el("option", {
-          value: pair[0],
-          text: pair[1],
-          attrs: { selected: (database.type || "sqlite") === pair[0] ? "selected" : null },
-        })
-      );
-    });
-
-    // Which cloud the rows are in. Left alone, the platform reads it
-    // out of the URL — a URL says a protocol more often than it says a
-    // cloud. Named here, the name is what the platform uses: a Neon
-    // database behind a console URL, a TiDB Cloud behind a proxy, a
-    // MySQL host that is neither TiDB nor PlanetScale.
-    var clouds = [
-      ["", "Automatic \u2014 read from the URL"],
-      ["turso", "Turso \u2014 libSQL over HTTP"],
-      ["d1", "Cloudflare D1"],
-      ["neon", "Neon \u2014 PostgreSQL over HTTP"],
-      ["tidb", "TiDB Cloud \u2014 MySQL over HTTP"],
-      ["planetscale", "PlanetScale \u2014 MySQL over HTTP"],
-    ];
-    // The engine each cloud speaks, so that the two never disagree.
-    var engineOf = {
-      turso: "libsql",
-      d1: "d1",
-      neon: "postgres",
-      tidb: "mysql",
-      planetscale: "mysql",
-    };
-    var provider = el("select", {}, []);
-    clouds.forEach(function (pair) {
-      provider.appendChild(
-        el("option", {
-          value: pair[0],
-          text: pair[1],
-          attrs: {
-            selected: (database.provider || "") === pair[0] ? "selected" : null,
-          },
-        })
-      );
-    });
-
-    var url = el("input", {
-      type: "text",
-      value: database.url || "",
-      placeholder: "http://127.0.0.1:8091",
-    });
-    var token = el("input", {
-      type: "text",
-      value: database.token || "",
-      placeholder: "the bearer token, if the database wants one",
-    });
-    var result = el("div", {});
-
-    // What the fields said when the page was opened. A field that has
-    // not moved is not sent, so a secret the platform holds is not
-    // wiped by a save that did not mean to touch it.
-    var wasUrl = url.value;
-    var wasToken = token.value;
-    var wasProvider = provider.value;
-
-    // Choosing a cloud chooses the engine it speaks, so that the two
-    // never say different things about the same database.
-    provider.addEventListener("change", function () {
-      var engine = engineOf[provider.value];
-      if (engine) type.value = engine;
-    });
-
-    function candidate() {
-      var changes = { type: type.value };
-      if (url.value !== wasUrl) changes.url = url.value.trim() || null;
-      if (token.value !== wasToken) changes.token = token.value.trim() || null;
-      if (provider.value !== wasProvider) {
-        changes.provider = provider.value || null;
-      }
-      return changes;
-    }
-
-    function test() {
-      var box = clear(result);
-      box.appendChild(el("p", { class: "muted small", text: "Testing…" }));
-      api("POST", "/api/apps/" + encodeURIComponent(app.id) + "/db/test", {
-        database: candidate(),
-      })
-        .then(function (answer) {
-          var box = clear(result);
-          if (answer.ok) {
-            box.appendChild(
-              el("p", { class: "notice" }, [
-                el("span", { class: "dot" }),
-                " Connected. " +
-                  (answer.collections && answer.collections.length
-                    ? "Collections: " + answer.collections.join(", ")
-                    : "No collections yet."),
-              ])
-            );
-          } else {
-            box.appendChild(
-              el("p", { class: "error", text: "Not connected: " + answer.error })
-            );
-          }
-        })
-        .catch(function (error) {
-          clear(result).appendChild(el("p", { class: "error", text: error.message }));
-        });
-    }
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "Database" }),
-        el("p", {
-          class: "section-note",
-          text: "Where this app's rows live. Test the connection before you save it.",
-        }),
-        el("label", { class: "field" }, [el("span", { text: "Engine" }), type]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Cloud" }),
-          provider,
-          el("span", {
-            class: "hint",
-            text:
-              "Which cloud the rows are in. Leave it on automatic and the platform reads it from the URL; name it when the URL cannot say \u2014 a console URL, a proxy, or a MySQL host that is neither TiDB nor PlanetScale.",
-          }),
-        ]),
-        el("label", { class: "field" }, [
-          el("span", { text: "URL" }),
-          url,
-          el("span", {
-            class: "hint",
-            text: hasUrlSecret
-              ? "The credentials in this URL are not shown. Leave it alone to keep them; type a whole URL to replace it."
-              : "A local file needs no URL. A remote engine needs one.",
-          }),
-        ]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Token" }),
-          token,
-          el("span", {
-            class: "hint",
-            text: hasToken
-              ? "A token is stored with this app. It is not shown. Type here to replace it."
-              : "Stored with the app. Keep it secret.",
-          }),
-        ]),
-        el("div", { class: "row" }, [
-          el("button", {
-            class: "button",
-            type: "button",
-            text: "Test connection",
-            on: { click: test },
-          }),
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Save",
-            on: {
-              click: function () {
-                patchApp(
-                  app,
-                  { config: { database: candidate() } },
-                  "The database is saved."
-                );
-              },
-            },
-          }),
-        ]),
-        result,
-      ])
-    );
-  }
-
-  // -- the auth tab -------------------------------------------------------
-
-  function renderAuthTab(panel, app) {
-    var config = (app.doc && app.doc.config) || {};
-    var auth = config.auth || {};
-    var features = auth.features || {};
-    var providers = auth.providers || {};
-
-    var emailPassword = el("input", {
-      type: "checkbox",
-      checked: !!features.emailPassword,
-    });
-
-    var providerRows = Object.keys(providers).map(function (name) {
-      var provider = providers[name] || {};
-      return el("div", { class: "field" }, [
-        el("span", { text: name }),
-        el("input", {
-          type: "text",
-          value: provider.clientId || "",
-          placeholder: "client id",
-        }),
-        el("input", {
-          type: "text",
-          value: provider.clientSecret || "",
-          placeholder: "client secret",
-        }),
-      ]);
-    });
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "Authentication" }),
-        el("p", {
-          class: "section-note",
-          text: "How people sign in to this app.",
-        }),
-        el("label", { class: "switch" }, [
-          emailPassword,
-          el("span", { text: "Email and password" }),
-        ]),
-        providerRows.length
-          ? el("div", {}, [
-              el("h2", { text: "Providers", style: "font-size:14px;margin:18px 0 10px" }),
-            ].concat(providerRows))
-          : el("p", {
-              class: "muted small",
-              text: "No identity providers are configured for this app.",
-            }),
-        el("div", { class: "row" }, [
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Save",
-            on: {
-              click: function () {
-                patchApp(
-                  app,
-                  {
-                    config: {
-                      auth: {
-                        features: { emailPassword: emailPassword.checked },
-                      },
-                    },
-                  },
-                  "The auth settings are saved."
-                );
-              },
-            },
-          }),
-        ]),
-      ])
-    );
-  }
-
-  // -- the cors tab -------------------------------------------------------
-
-  function renderCorsTab(panel, app) {
-    var config = (app.doc && app.doc.config) || {};
-    var cors = config.cors || {};
-
-    var enabled = el("input", { type: "checkbox", checked: !!cors.enabled });
-    var origins = el("input", {
-      type: "text",
-      value: (cors.origins || []).join(", "),
-      placeholder: "http://localhost:3000, https://example.com",
-    });
-    var credentials = el("input", {
-      type: "checkbox",
-      checked: !!cors.allowCredentials,
-    });
-    var maxAge = el("input", {
-      type: "number",
-      value: String(cors.maxAge === undefined ? 600 : cors.maxAge),
-      min: "0",
-    });
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "CORS" }),
-        el("p", {
-          class: "section-note",
-          text:
-            "Which browser origins may read this app's answers. An origin " +
-            "that is not on the list gets no allow header, and the browser " +
-            "refuses to hand it the answer.",
-        }),
-        el("label", { class: "switch" }, [
-          enabled,
-          el("span", { text: "Turn CORS on for this app" }),
-        ]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Origins" }),
-          origins,
-          el("span", {
-            class: "hint",
-            text:
-              "Comma separated. A full origin: scheme, host and port. " +
-              "A single * allows every origin.",
-          }),
-        ]),
-        el("label", { class: "switch" }, [
-          credentials,
-          el("span", { text: "Allow credentials (cookies, authorization)" }),
-        ]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Preflight cache (seconds)" }),
-          maxAge,
-          el("span", {
-            class: "hint",
-            text: "How long a browser may keep the preflight answer.",
-          }),
-        ]),
-        el("p", {
-          class: "muted small",
-          text:
-            "An app with CORS of its own uses it. An app without one " +
-            "inherits the platform's list, set when the server was started.",
-        }),
-        el("div", { class: "row" }, [
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Save",
-            on: {
-              click: function () {
-                var list = origins.value
-                  .split(",")
-                  .map(function (origin) { return origin.trim(); })
-                  .filter(Boolean);
-                patchApp(
-                  app,
-                  {
-                    config: {
-                      cors: {
-                        enabled: enabled.checked,
-                        origins: list,
-                        allowCredentials: credentials.checked,
-                        maxAge: parseInt(maxAge.value, 10) || 0,
-                      },
-                    },
-                  },
-                  "The CORS settings are saved."
-                );
-              },
-            },
-          }),
-        ]),
-      ])
-    );
-  }
-
-  // -- the access tab -----------------------------------------------------
-
-  function renderAclTab(panel, app) {
-    var config = (app.doc && app.doc.config) || {};
-    var acl = config.acl || {};
-    var rules = acl.rules || [];
-
-    var enabled = el("input", { type: "checkbox", checked: !!acl.enabled });
-    var list = el("div", {});
-
-    function drawRules(current) {
-      var box = clear(list);
-      if (!current.length) {
-        box.appendChild(
-          el("p", {
-            class: "muted small",
-            text: "No rules. With access control on and no rules, nothing is permitted.",
-          })
-        );
-        return;
-      }
-      current.forEach(function (rule, index) {
-        box.appendChild(
-          el("div", { class: "section", style: "background:var(--surface-2);padding:14px" }, [
-            el("div", { class: "row" }, [
-              el("strong", { text: rule.name || rule.id || "Rule " + (index + 1) }),
-              el("span", {
-                class: "tag " + (rule.effect === "deny" ? "danger" : "ok"),
-                text: rule.effect || "allow",
-              }),
-              el("span", { class: "spacer", style: "flex:1 1 auto" }),
-              el("button", {
-                class: "button small ghost",
-                type: "button",
-                title: "Remove",
-                on: {
-                  click: function () {
-                    var next = current.slice();
-                    next.splice(index, 1);
-                    drawRules(next);
-                  },
-                },
-              }, [icon(ICONS.trash)]),
-            ]),
-            el("p", {
-              class: "mono small muted",
-              text: (rule.permissions || []).join("  "),
-            }),
-            rule.check
-              ? el("pre", {
-                  class: "mono small",
-                  style: "overflow:auto;margin:8px 0 0",
-                  text: JSON.stringify(rule.check, null, 2),
-                })
-              : null,
-          ])
-        );
-      });
-    }
-    drawRules(rules);
-
-    var id = el("input", { type: "text", placeholder: "rule id" });
-    var name = el("input", { type: "text", placeholder: "rule name" });
-    var permissions = el("input", {
-      type: "text",
-      placeholder: "collection:action:resource",
-    });
-    var effect = el("select", {}, [
-      el("option", { value: "allow", text: "allow" }),
-      el("option", { value: "deny", text: "deny" }),
-    ]);
-    var check = el("textarea", { placeholder: '{ "owner": { "$eq": "$auth.id" } }' });
-
-    function addRule() {
-      var rule = {
-        id: id.value.trim() || "rule-" + Date.now(),
-        permissions: permissions.value
-          .split(/[\s,]+/)
-          .filter(Boolean),
-        effect: effect.value,
-      };
-      if (name.value.trim()) rule.name = name.value.trim();
-      if (check.value.trim()) {
-        try {
-          rule.check = JSON.parse(check.value);
-        } catch (e) {
-          toast("The condition is not JSON", true);
-          return;
-        }
-      }
-      if (!rule.permissions.length) {
-        toast("A rule needs at least one permission", true);
-        return;
-      }
-      var next = rules.slice();
-      next.push(rule);
-      drawRules(next);
-      rules = next;
-      id.value = "";
-      name.value = "";
-      permissions.value = "";
-      check.value = "";
-    }
-
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "Access" }),
-        el("p", {
-          class: "section-note",
-          text: "Who may do what. A permission is collection:action:resource, and * matches a part.",
-        }),
-        el("label", { class: "switch" }, [
-          enabled,
-          el("span", { text: "Turn access control on" }),
-        ]),
-        list,
-        el("h2", { text: "Add a rule", style: "font-size:14px;margin:20px 0 10px" }),
-        el("label", { class: "field" }, [el("span", { text: "Id" }), id]),
-        el("label", { class: "field" }, [el("span", { text: "Name" }), name]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Permissions" }),
-          permissions,
-          el("span", { class: "hint", text: "For example: todos:list:* or *:read:*" }),
-        ]),
-        el("label", { class: "field" }, [el("span", { text: "Effect" }), effect]),
-        el("label", { class: "field" }, [
-          el("span", { text: "Condition (JSON, optional)" }),
-          check,
-        ]),
-        el("div", { class: "row" }, [
-          el("button", { class: "button", type: "button", text: "Add rule", on: { click: addRule } }),
-          el("button", {
-            class: "button primary",
-            type: "button",
-            text: "Save",
-            on: {
-              click: function () {
-                patchApp(
-                  app,
-                  { config: { acl: { enabled: enabled.checked, rules: rules } } },
-                  "The rules are saved."
-                );
-              },
-            },
-          }),
-        ]),
-      ])
-    );
-  }
-
-  // -- the rows tab -------------------------------------------------------
-
-  function renderRowsTab(panel, app) {
-    var body = el("div", {});
-    panel.appendChild(
-      el("div", { class: "section" }, [
-        el("h2", { text: "Rows" }),
-        el("p", {
-          class: "section-note",
-          text: "The collections this app has, and the rows in them.",
-        }),
-        body,
-      ])
-    );
-    api("GET", "/api/apps/" + encodeURIComponent(app.id) + "/db")
-      .then(function (result) {
-        var names = result.collections || [];
-        if (!names.length) {
-          clear(body).appendChild(
-            el("p", { class: "muted small", text: "No collections yet." })
-          );
-          return;
-        }
-        var select = el("select", {}, []);
-        names.forEach(function (name) {
-          select.appendChild(el("option", { value: name, text: name }));
-        });
-        var rows = el("div", { style: "margin-top:14px" });
-        function load() {
-          clear(rows).appendChild(el("p", { class: "muted small", text: "Loading…" }));
-          api(
-            "GET",
-            "/api/apps/" +
-              encodeURIComponent(app.id) +
-              "/db/" +
-              encodeURIComponent(select.value) +
-              "?limit=50"
-          )
-            .then(function (page) {
-              var box = clear(rows);
-              if (!page.items || !page.items.length) {
-                box.appendChild(el("p", { class: "muted small", text: "No rows." }));
-                return;
-              }
-              var table = el("table", { class: "stackable" });
-              var head = el("tr", {});
-              Object.keys(page.items[0]).forEach(function (key) {
-                head.appendChild(el("th", { text: key }));
-              });
-              table.appendChild(el("thead", {}, [head]));
-              var tbody = el("tbody", {});
-              page.items.forEach(function (item) {
-                var tr = el("tr", {});
-                Object.keys(page.items[0]).forEach(function (key) {
-                  tr.appendChild(
-                    el("td", {
-                      class: "mono",
-                      text:
-                        item[key] === null || item[key] === undefined
-                          ? "—"
-                          : typeof item[key] === "object"
-                          ? JSON.stringify(item[key])
-                          : String(item[key]),
-                    })
-                  );
-                });
-                tbody.appendChild(tr);
-              });
-              table.appendChild(tbody);
-              box.appendChild(el("div", { class: "table-wrap" }, [table]));
-              box.appendChild(
-                el("p", {
-                  class: "pager count",
-                  text:
-                    "Showing " +
-                    page.items.length +
-                    " of " +
-                    (page.total || 0) +
-                    " rows.",
-                })
-              );
-            })
-            .catch(function (error) {
-              clear(rows).appendChild(el("p", { class: "error", text: error.message }));
-            });
-        }
-        select.addEventListener("change", load);
-        body.appendChild(el("label", { class: "field" }, [
-          el("span", { text: "Collection" }),
-          select,
-        ]));
-        body.appendChild(rows);
-        load();
-      })
-      .catch(function (error) {
-        clear(body).appendChild(el("p", { class: "error", text: error.message }));
-      });
-  }
-
-  // -- delete dialog ------------------------------------------------------
-
-  function openDeleteDialog(app, name) {
-    var confirm = el("input", { type: "text", placeholder: name });
-    var error = el("p", { class: "error", hidden: true });
-    var submit = el("button", {
-      class: "button danger",
-      type: "submit",
-      text: "Delete",
-    });
-
-    var form = el("form", { class: "dialog", on: { submit: remove } }, [
-      el("h2", { text: "Delete " + name }),
-      el("p", {
-        text: "The app and its document go. Type the name to confirm.",
-      }),
-      el("label", { class: "field" }, [el("span", { text: "Name" }), confirm]),
-      error,
-      el("div", { class: "dialog-actions" }, [
-        el("button", {
-          class: "button",
-          type: "button",
-          text: "Cancel",
-          on: { click: closeDialog },
-        }),
-        submit,
-      ]),
-    ]);
-    document.body.appendChild(el("div", { class: "dialog-backdrop" }, [form]));
-    setTimeout(function () {
-      confirm.focus();
-    }, 0);
-
-    function remove(event) {
-      event.preventDefault();
-      error.hidden = true;
-      submit.disabled = true;
-      api("DELETE", "/api/apps/" + encodeURIComponent(app.id), {
-        confirm: confirm.value.trim(),
-      })
-        .then(function () {
-          closeDialog();
-          toast("Deleted " + name);
-          navigate("#apps");
-        })
-        .catch(function (problem) {
-          error.textContent = problem.message;
-          error.hidden = false;
-        })
-        .finally(function () {
-          submit.disabled = false;
-        });
-    }
-  }
-
-  // -- patching an app ----------------------------------------------------
-
-  function patchApp(app, changes, message) {
-    api("PATCH", "/api/apps/" + encodeURIComponent(app.id), changes)
-      .then(function () {
-        toast(message);
-        render();
-      })
-      .catch(fail);
-  }
-
-  // --------------------------------------------------------------- render --
-
-  function render() {
-    if (!state.token) {
-      showLogin();
-      return;
-    }
-    var panel = clear(dom.panel);
-    state.route = parseRoute();
-    markNav();
-
-    if (state.route.name === "keys") {
-      renderKeys(clear(dom.panel));
-      return;
-    }
-
-    if (state.route.name === "pubkeys") {
-      renderPublishableKeys(clear(dom.panel));
-      return;
-    }
-
-    if (state.route.name === "app") {
-      api("GET", "/api/apps/" + encodeURIComponent(state.route.key))
-        .then(function (app) {
-          renderApp(clear(dom.panel), app);
-        })
-        .catch(function (error) {
-          if (error.status === 401) {
-            signOut();
-            return;
-          }
-          clear(dom.panel).appendChild(
-            el("div", { class: "empty" }, [
-              el("h3", { text: "That app is not here" }),
-              el("p", { text: error.message }),
-              el("a", { class: "button", href: "#apps", text: "Back to the apps" }),
-            ])
-          );
-        });
-      return;
-    }
-
-    loadApps()
-      .then(function () {
-        renderApps(clear(dom.panel));
-      })
-      .catch(function (error) {
-        if (error.status === 401) {
-          signOut();
-          return;
-        }
-        clear(dom.panel).appendChild(
-          el("div", { class: "empty" }, [
-            el("h3", { text: "The apps could not be loaded" }),
-            el("p", { text: error.message }),
-          ])
-        );
-      });
-  }
-
-  // ---------------------------------------------------------------- shell --
+  // --------------------------------------------------------------- shell --
 
   function closeNav() {
-    dom.app.classList.remove("nav-open");
+    document.body.classList.remove("nav-open");
     dom.menuToggle.setAttribute("aria-expanded", "false");
   }
 
   function toggleNav() {
-    var open = dom.app.classList.toggle("nav-open");
+    var open = document.body.classList.toggle("nav-open");
     dom.menuToggle.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
   function start() {
     dom.app = document.getElementById("app");
-    dom.panel = document.getElementById("panel");
     dom.login = document.getElementById("login");
-    dom.loginForm = document.getElementById("login-form");
+    dom.panel = document.getElementById("panel");
+    dom.toast = document.getElementById("toast");
+    dom.who = document.getElementById("who");
+    dom.version = document.getElementById("version");
     dom.loginEmail = document.getElementById("login-email");
     dom.loginPassword = document.getElementById("login-password");
     dom.loginError = document.getElementById("login-error");
     dom.loginSubmit = document.getElementById("login-submit");
-    dom.who = document.getElementById("who");
-    dom.toast = document.getElementById("toast");
     dom.menuToggle = document.getElementById("menu-toggle");
-    dom.version = document.getElementById("version");
+    dom.scrim = document.getElementById("scrim");
+    dom.search = document.getElementById("global-search");
     dom.searchInput = document.getElementById("search-input");
 
-    dom.version.textContent = "Nanobase console";
-
-    dom.loginForm.addEventListener("submit", signIn);
+    document.getElementById("login-form").addEventListener("submit", signIn);
     document.getElementById("logout").addEventListener("click", signOut);
-    document.getElementById("new-app").addEventListener("click", openCreateDialog);
+    document.getElementById("new-app").addEventListener("click", function () {
+      navigate("#apps");
+      setTimeout(function () {
+        // The dialog is written in the platform's own pages, which are
+        // a separate file with a scope of their own. It is reached
+        // through `Nano`, the name the files share.
+        Nano.openCreateAppDialog();
+      }, 0);
+    });
     dom.menuToggle.addEventListener("click", toggleNav);
-    document.getElementById("scrim").addEventListener("click", closeNav);
+    dom.scrim.addEventListener("click", closeNav);
 
+    // The search box filters the apps. It is the one thing a person
+    // reaches for first, so it works from anywhere.
     var searchTimer = null;
+    dom.search.addEventListener("submit", function (event) {
+      event.preventDefault();
+      state.list.search = dom.searchInput.value.trim();
+      state.list.page = 1;
+      navigate("#apps");
+      render();
+    });
     dom.searchInput.addEventListener("input", function () {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(function () {
         state.list.search = dom.searchInput.value.trim();
         state.list.page = 1;
-        if (state.route.name !== "apps") {
-          navigate("#apps");
-          return;
-        }
-        render();
-      }, 220);
+        if (state.route.name === "apps") render();
+      }, 200);
     });
 
     window.addEventListener("hashchange", onRouteChanged);
 
-    // A token from an earlier session, if there is one.
+    // The token, if there is one.
     var saved = null;
     try {
       saved = localStorage.getItem("nanobase.token");
     } catch (e) {
       saved = null;
     }
-    if (saved) {
-      state.token = saved;
-      api("GET", "/api/auth/me")
-        .then(function (result) {
-          state.user = result.user;
-          showConsole();
-        })
-        .catch(function () {
-          state.token = null;
-          showLogin();
-        });
-    } else {
+    if (!saved) {
       showLogin();
+      return;
     }
+    state.token = saved;
+    api("GET", "/api/auth/me")
+      .then(function (result) {
+        state.user = result.user || result;
+        showConsole();
+      })
+      .catch(function () {
+        state.token = null;
+        try {
+          localStorage.removeItem("nanobase.token");
+        } catch (e) {
+          /* nothing to remove */
+        }
+        showLogin();
+      });
   }
+
+  // ---------------------------------------------------------- the exports --
+
+  Nano.el = el;
+  Nano.clear = clear;
+  Nano.icon = icon;
+  Nano.ICONS = ICONS;
+  Nano.state = state;
+  Nano.pages = pages;
+  Nano.register = register;
+  Nano.api = api;
+  Nano.mgmt = mgmt;
+  Nano.runtime = runtime;
+  Nano.upload = upload;
+  Nano.toast = toast;
+  Nano.fail = fail;
+  Nano.navigate = navigate;
+  Nano.render = render;
+  Nano.pageHead = pageHead;
+  Nano.section = section;
+  Nano.field = field;
+  Nano.text = text;
+  Nano.textarea = textarea;
+  Nano.select = select;
+  Nano.toggle = toggle;
+  Nano.facts = facts;
+  Nano.table = table;
+  Nano.empty = empty;
+  Nano.tag = tag;
+  Nano.copyButton = copyButton;
+  Nano.secretBox = secretBox;
+  Nano.dialog = dialog;
+  Nano.confirmDialog = confirmDialog;
+  Nano.openCreateAppDialog = function () {};
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", start);

@@ -219,6 +219,107 @@ fn the_console_marks_the_page_that_is_open() {
     );
 }
 
+// ------------------------------------------------------ what the console --
+
+/// The whole of the console: the page, the styles and the three scripts.
+fn console() -> String {
+    let mut out = String::new();
+    for path in ["/", "/console.css", "/console.js", "/pages.js", "/app.js"] {
+        let response = nanobase::console::respond(&Request::new("GET", path)).expect(path);
+        out.push_str(&String::from_utf8(response.body).unwrap());
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn the_console_has_a_page_for_every_part_of_the_platform() {
+    let console = console();
+    // The sidebar names each one, and the script registers each one.
+    for page in [
+        "#overview",
+        "#apps",
+        "#accounts",
+        "#keys",
+        "#pubkeys",
+        "#events",
+    ] {
+        assert!(console.contains(page), "the console has a page at {page}");
+    }
+    // The accounts are the platform's own people, and the events are
+    // what the platform knows about happening.
+    assert!(
+        console.contains("/api/v1/platform/accounts"),
+        "the people who may manage the platform are managed"
+    );
+    assert!(console.contains("/api/events"), "the events are shown");
+}
+
+#[test]
+fn the_console_has_a_tab_for_every_part_of_an_application() {
+    let console = console();
+    for tab in [
+        "overview",
+        "database",
+        "storage",
+        "auth",
+        "users",
+        "collections",
+        "rows",
+        "access",
+        "cors",
+        "email",
+        "keys",
+        "pubkeys",
+        "methods",
+        "files",
+        "config",
+        "clone",
+    ] {
+        assert!(
+            console.contains(&format!("\"{tab}\"")),
+            "the console has a tab called {tab}"
+        );
+    }
+}
+
+#[test]
+fn the_console_talks_to_every_management_route_that_matters() {
+    let console = console();
+    for route in [
+        "/api/v1/management/config",
+        "/api/v1/management/collections",
+        "/api/v1/management/users",
+        "/api/v1/management/keys",
+        "/api/v1/management/publishable-keys",
+        "/api/v1/management/methods",
+        "/api/v1/storage",
+    ] {
+        assert!(console.contains(route), "the console talks to {route}");
+    }
+    // The application's own sign-in: the runtime's own surface, named
+    // by the header rather than by the path.
+    assert!(
+        console.contains("\"/auth/login\""),
+        "the console tries the application's own sign-in"
+    );
+}
+
+#[test]
+fn the_console_may_make_and_change_an_application() {
+    let console = console();
+    // The clone, with its two answers: the rows, and the credentials.
+    assert!(console.contains("/clone"), "the clone is offered");
+    assert!(
+        console.contains("inheritCredentials"),
+        "and the credentials are a choice"
+    );
+    assert!(
+        console.contains("\"copy\"") && console.contains("\"share\""),
+        "and so is what happens to the rows"
+    );
+}
+
 #[test]
 fn the_console_answers_nothing_else() {
     assert!(nanobase::console::respond(&Request::new("GET", "/api/apps")).is_none());

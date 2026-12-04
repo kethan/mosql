@@ -913,6 +913,21 @@ impl Platform {
         self.users.first()
     }
 
+    /// One of the platform's people, by id.
+    ///
+    /// The people are the people who may manage the platform: each one
+    /// signs in with their own email and password, and each one may
+    /// change their own.
+    pub fn user_by_id(&self, id: &str) -> Option<&User> {
+        self.users.iter().find(|user| user.id == id)
+    }
+
+    /// One of the platform's people, by email.
+    pub fn user_by_email(&self, email: &str) -> Option<&User> {
+        let normalized = normalize_email(email);
+        self.users.iter().find(|user| user.email == normalized)
+    }
+
     /// Make sure a signing key exists, generating one if it does not.
     ///
     /// Returns whether a new key was created, so a caller can tell a first run
@@ -1126,6 +1141,68 @@ pub fn create_owner(
     now: i64,
 ) -> Result<User> {
     create_owner_with(platform, email, password, now, ARGON2_COST)
+}
+
+/// Add another person who may manage the platform.
+///
+/// The platform is not one person's account: it is theirs. A second
+/// person signs in with their own email and password, and their own
+/// session token says who they are.
+///
+/// The address must be one nobody has: two people with one address
+/// would be two people with one password.
+pub fn add_user_with(
+    platform: &mut Platform,
+    email: &str,
+    password: &str,
+    now: i64,
+    cost: impl Into<PasswordCost>,
+) -> Result<User> {
+    let email = check_email(email)?;
+    check_password(password)?;
+    if platform.user_by_email(&email).is_some() {
+        return Err(Error::conflict("that address already has an account"));
+    }
+    let user = User {
+        id: random_id(),
+        email,
+        password: PasswordHash::hash_with(password, cost),
+        created_at: iso8601(now),
+    };
+    platform.users.push(user.clone());
+    Ok(user)
+}
+
+/// Change a person's email.
+///
+/// The address must be one nobody has, and it must be an address: a
+/// person who cannot be reached cannot be asked for anything.
+pub fn set_user_email(platform: &mut Platform, id: &str, email: &str) -> Result<User> {
+    let email = check_email(email)?;
+    if let Some(other) = platform.user_by_email(&email) {
+        if other.id != id {
+            return Err(Error::conflict("that address already has an account"));
+        }
+    }
+    let Some(index) = platform.users.iter().position(|user| user.id == id) else {
+        return Err(Error::not_found("no such person"));
+    };
+    platform.users[index].email = email;
+    Ok(platform.users[index].clone())
+}
+
+/// Change a person's password.
+///
+/// The old password is not asked for here: the caller has already
+/// checked it — the person asking is signed in, and a session token is
+/// the proof.
+pub fn set_user_password(platform: &mut Platform, id: &str, password: &str) -> Result<User> {
+    check_password(password)?;
+    let Some(index) = platform.users.iter().position(|user| user.id == id) else {
+        return Err(Error::not_found("no such person"));
+    };
+    platform.users[index].password = PasswordHash::hash(password);
+    Ok(platform.users[index].clone())
 }
 
 /// [`create_owner`](create_owner) at an explicit cost.
@@ -1483,6 +1560,13 @@ impl Platform {
                 )));
             }
         }
+        // An application that has auth and no secret of its own is given
+        // one here, wherever the change came from: an application that
+        // takes an email and a password and cannot sign anybody in is
+        // broken, and the way it was broken must not depend on which
+        // route the change arrived by.
+        let mut doc = doc;
+        doc.ensure_secret();
         self.apps[index].doc = doc;
         Ok(&self.apps[index])
     }

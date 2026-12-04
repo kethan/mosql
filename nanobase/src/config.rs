@@ -2788,6 +2788,18 @@ fn check_operator(operator: &str, value: &Value, path: &str, issues: &mut Vec<Is
     }
 }
 
+/// The id of a rule that has none.
+///
+/// The name says which rule it is, so it must not change from one read
+/// to the next: the same document read twice gives the same ids, and
+/// the same rule keeps its id when it is moved. It is made of the
+/// rule's own contents and its place in the list, so two rules that
+/// say different things do not share one.
+fn new_rule_id(rule: &Value, at: usize) -> String {
+    let digest = checksum_of(rule);
+    format!("r{at}_{}", &digest[..16])
+}
+
 fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
     let mut a = AclConfig::default();
     let Some(x) = v.filter(|x| !x.is_null()) else {
@@ -2807,9 +2819,31 @@ fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
                 // that quietly allows more than it looks like it allows,
                 // so it is refused here — at the door, where the person
                 // who wrote the document is still listening.
+                let mut named_rules: Vec<Value> = Vec::with_capacity(list.len());
                 for (i, rule) in list.iter().enumerate() {
-                    let Some(ro) = rule.as_object() else { continue };
+                    let Some(ro) = rule.as_object() else {
+                        named_rules.push(rule.clone());
+                        continue;
+                    };
                     let path = format!("config.acl.rules[{i}]");
+                    // A rule without an id is given one here. The
+                    // evaluator refuses a rule it cannot name, and a
+                    // rule it cannot name is a rule that breaks the
+                    // whole application the moment access control is
+                    // turned on. The id is filled in rather than the
+                    // rule refused: the rule is what the person meant.
+                    let named = ro
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| !id.is_empty())
+                        .unwrap_or(false);
+                    if !named {
+                        let mut with_id = ro.clone();
+                        with_id.set("id", Value::str(new_rule_id(rule, i)));
+                        named_rules.push(Value::Object(with_id));
+                    } else {
+                        named_rules.push(rule.clone());
+                    }
                     for key in ro.keys() {
                         if !uflite::acl::RULE_KEYS.contains(&key) {
                             issues.push(Issue::new(
@@ -2836,7 +2870,7 @@ fn read_acl(v: Option<&Value>, issues: &mut Vec<Issue>) -> AclConfig {
                         }
                     }
                 }
-                a.rules = list.clone();
+                a.rules = named_rules;
             }
             None => issues.push(Issue::new("config.acl.rules", "must be an array")),
         }

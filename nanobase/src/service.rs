@@ -258,7 +258,15 @@ impl Service {
     /// A service over a store. The name is what the events and the hooks
     /// are filed under — `apps`, say.
     pub fn new(name: impl Into<String>, store: Arc<dyn PlatformStore>) -> Result<Self> {
-        let platform = block_on(store.load())?;
+        let mut platform = block_on(store.load())?;
+        // An application that takes an email and a password and has no
+        // signing secret of its own cannot sign anybody in: the secret
+        // signs its tokens, and there is nowhere else to get one. Such
+        // an application is given one here, so that a platform written
+        // before the secret was promised still works.
+        if repair_secrets(&mut platform) {
+            block_on(store.save(&platform))?;
+        }
         Ok(Service {
             inner: Arc::new(Inner {
                 name: name.into(),
@@ -1919,6 +1927,156 @@ impl Service {
         Ok(AppUser::from_row(&row).unwrap_or(user))
     }
 
+    /// The people an application has.
+    ///
+    /// They are in the application's own database, in the collection
+    /// that is the platform's own business, and they are listed the
+    /// way the world sees them: no password, and no hash.
+    pub fn list_app_users(&self, app: &str) -> Result<Vec<Value>> {
+        let db = self.auth_db(app)?;
+        let rows = db.rows(crate::appauth::COLLECTION)?;
+        let mut users: Vec<AppUser> = rows.iter().filter_map(AppUser::from_row).collect();
+        // Newest first, and the id breaks a tie: the order is the
+        // same every time it is asked for.
+        users.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(users.iter().map(|user| user.to_public_value()).collect())
+    }
+
+    /// Change one of an application's people: their email, their
+    /// password, their role, or whether their address is verified.
+    ///
+    /// The password is hashed here and nowhere else, and the hash never
+    /// leaves the application's database.
+    pub fn update_app_user(&self, app: &str, id: &str, changes: &Value) -> Result<Value> {
+        let db = self.auth_db(app)?;
+        let Some(user) = self.find_app_user_by_id(app, id)? else {
+            return Err(Error::not_found("no such user"));
+        };
+        let mut updated = user;
+        if let Some(email) = changes.get("email").and_then(Value::as_str) {
+            let email = crate::platform::check_email(email)?;
+            if let Some(other) = self.find_app_user(app, &email)? {
+                if other.id != id {
+                    return Err(Error::conflict("that address already has an account"));
+                }
+            }
+            updated.email = email;
+        }
+        if let Some(password) = changes.get("password").and_then(Value::as_str) {
+            crate::platform::check_password(password)?;
+            updated.password = PasswordHash::hash(password);
+        }
+        if let Some(role) = changes.get("role").and_then(Value::as_str) {
+            let role = role.trim();
+            if role.is_empty() {
+                return Err(Error::unprocessable("the role may not be empty"));
+            }
+            updated.role = role.to_string();
+        }
+        if let Some(verified) = changes.get("verified").and_then(Value::as_bool) {
+            updated.verified = verified;
+        }
+        updated.updated_at = crate::platform::iso8601(crate::platform::now_secs());
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        let row = db
+            .replace(
+                crate::appauth::COLLECTION,
+                &Value::Object(filter),
+                &updated.to_row(),
+            )?
+            .ok_or_else(|| Error::not_found("no such user"))?;
+        Ok(AppUser::from_row(&row).unwrap_or(updated).to_public_value())
+    }
+
+    /// Remove one of an application's people.
+    ///
+    /// The row goes and the token they were holding stops working: the
+    /// token says who the user is and the row says whether they still
+    /// are.
+    pub fn remove_app_user(&self, app: &str, id: &str) -> Result<Value> {
+        let db = self.auth_db(app)?;
+        let Some(user) = self.find_app_user_by_id(app, id)? else {
+            return Err(Error::not_found("no such user"));
+        };
+        let mut filter = Object::new();
+        filter.set("id", Value::str(id));
+        db.remove(crate::appauth::COLLECTION, &Value::Object(filter))?;
+        Ok(user.to_public_value())
+    }
+
+    // ------------------------------------------------------ platform people ---
+
+    /// The people who may manage the platform.
+    ///
+    /// The platform is not one person's account: it is theirs. Each of
+    /// them signs in with their own email and password, and each of
+    /// them may change their own.
+    pub fn list_users(&self) -> Result<Vec<Value>> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        Ok(platform.users.iter().map(|user| user.to_value()).collect())
+    }
+
+    /// Add a person who may manage the platform.
+    pub fn add_user(&self, email: &str, password: &str) -> Result<Value> {
+        let mut platform = self.inner.platform.lock().expect("not poisoned");
+        let user = crate::platform::add_user_with(
+            &mut platform,
+            email,
+            password,
+            crate::platform::now_secs(),
+            crate::platform::ARGON2_COST,
+        )?;
+        block_on(self.inner.store.save(&platform))?;
+        Ok(user.to_value())
+    }
+
+    /// Change a person: their email, their password, or both.
+    ///
+    /// The password is hashed here and nowhere else, and the hash never
+    /// leaves the platform.
+    pub fn patch_user(&self, id: &str, changes: &Value) -> Result<Value> {
+        let mut platform = self.inner.platform.lock().expect("not poisoned");
+        if changes.get("email").and_then(Value::as_str).is_some() {
+            let email = changes
+                .get("email")
+                .and_then(Value::as_str)
+                .expect("the email is there");
+            crate::platform::set_user_email(&mut platform, id, email)?;
+        }
+        if let Some(password) = changes.get("password").and_then(Value::as_str) {
+            crate::platform::set_user_password(&mut platform, id, password)?;
+        }
+        block_on(self.inner.store.save(&platform))?;
+        let user = platform
+            .user_by_id(id)
+            .ok_or_else(|| Error::not_found("no such person"))?;
+        Ok(user.to_value())
+    }
+
+    /// Remove a person.
+    ///
+    /// The last person may not be removed: a platform with nobody in
+    /// it cannot be signed into, and cannot be made to answer either.
+    pub fn remove_user(&self, id: &str) -> Result<Value> {
+        let mut platform = self.inner.platform.lock().expect("not poisoned");
+        let Some(user) = platform.user_by_id(id).cloned() else {
+            return Err(Error::not_found("no such person"));
+        };
+        if platform.users.len() <= 1 {
+            return Err(Error::conflict(
+                "this is the last account: the platform would have nobody to sign in",
+            ));
+        }
+        platform.users.retain(|other| other.id != id);
+        block_on(self.inner.store.save(&platform))?;
+        Ok(user.to_value())
+    }
+
     /// The collections an app has.
     pub fn collections(&self, app: &str) -> Result<Vec<String>> {
         let mut names = self.db(app)?.collections()?;
@@ -2447,6 +2605,21 @@ fn id_filter(id: &str) -> Value {
 /// password, the token, the storage keys. The list of the fields that
 /// hold one is beside it, so an editor can say "there is a token here"
 /// without being told the token.
+/// Give every application that has auth and no signing secret of its own
+/// one.
+///
+/// The answer is whether anything changed, so the caller knows whether
+/// the platform has to be written down again.
+fn repair_secrets(platform: &mut crate::platform::Platform) -> bool {
+    let mut changed = false;
+    for app in platform.apps.iter_mut() {
+        if app.doc.ensure_secret() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn record_value(record: &AppRecord) -> Value {
     let mut o = Object::new();
     o.set("id", Value::str(record.id.clone()));

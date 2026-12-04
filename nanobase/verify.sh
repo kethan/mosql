@@ -7,7 +7,7 @@
 #   ./verify.sh --quick      every stage except the publish dry-run
 #   ./verify.sh <stage>      just that stage
 #
-# Stages: fmt, clippy, test, serverless, deps, publish, size
+# Stages: fmt, clippy, test, serverless, ui, deps, publish, size
 #
 # The stages are separately addressable so CI can give each one its own step:
 # a red X next to "clippy" is worth more than one next to "verify", and the
@@ -19,14 +19,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-STAGES=(fmt clippy test serverless deps publish size)
+STAGES=(fmt clippy test serverless ui deps publish size)
 QUICK=0
 ONLY=()
 
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=1 ;;
-    fmt|clippy|test|serverless|deps|publish|size) ONLY+=("$arg") ;;
+    fmt|clippy|test|serverless|ui|deps|publish|size) ONLY+=("$arg") ;;
     *) echo "verify: unknown argument '$arg'" >&2; exit 2 ;;
   esac
 done
@@ -90,6 +90,24 @@ if run serverless; then
     -- -D warnings
   stage serverless-test \
     cargo test --no-default-features --features serverless
+fi
+
+if run ui; then
+  echo "== ui =="
+  # The console is the platform's own web interface, and it is the one
+  # part of it that nothing else checks. These tests load the real page
+  # and the real scripts into a small document of their own, sign in,
+  # and walk every page and every tab: a page that throws throws here.
+  #
+  # There is no dependency to install and no browser to have: the
+  # document is in `ui/testdom.mjs` and the API is a model in the test
+  # itself. Node is the only thing needed, and Node is already here for
+  # the rest of the repository.
+  if ! command -v node > /dev/null 2>&1; then
+    echo "ui: node is not installed, so the console's tests cannot run"
+    exit 1
+  fi
+  stage ui node --test ui/console.test.mjs
 fi
 
 if run deps; then

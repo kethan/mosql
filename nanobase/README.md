@@ -44,26 +44,51 @@ nanobase 0.1.0 serving on http://127.0.0.1:8090
   ui:   http://127.0.0.1:8090/
 ```
 
-It is three files compiled into the binary — `ui/index.html`,
-`ui/console.css` and `ui/console.js` — so there is nothing to install
-and nothing to deploy beside the executable. There is no framework and no
-build step: the console is a few hundred lines of plain JavaScript that
-talks to the same HTTP API the command line talks to, so anything it can
-do a script can do.
+It is five files compiled into the binary — `ui/index.html`,
+`ui/console.css`, `ui/console.js`, `ui/pages.js` and `ui/app.js` — so
+there is nothing to install and nothing to deploy beside the
+executable. There is no framework and no build step: the console is
+plain JavaScript that talks to the same HTTP API the command line talks
+to, so anything it can do a script can do.
+
+**The platform's own pages:**
 
 | page | what it does |
 | --- | --- |
+| **Overview** | is the platform up, who is signed in, and how much it holds |
 | **Apps** | the apps, searched by name or id, paged, with a card each |
 | **New app** | creates an app and opens it |
-| **Overview** | what the app is, as the platform sees it |
-| **Database** | the engine, the URL and the token — with a **Test connection** button that tries the configuration before it is saved |
-| **Auth** | email and password, and the identity providers |
-| **CORS** | the origins allowed to read this app's answers, and the preflight cache |
-| **Access** | the rules: permissions, an effect, and an optional condition |
-| **Rows** | the collections an app has and the rows in them |
+| **Accounts** | the people who may sign in and manage the platform: make one, change the address or the password, remove one |
+| **API keys** | make a key, limit it to an app and to what it may do, make it expire, and remove it |
+| **Publishable keys** | the keys a browser may hold, and what they may read |
+| **Events** | what the platform knows about happening |
 
-There is also an **API keys** page in the sidebar: make a key, limit it
-to an app and to what it may do, make it expire, and remove it.
+**An application's own tabs**, sixteen of them, one for each thing the
+platform can do to an app:
+
+| tab | what it does |
+| --- | --- |
+| **Overview** | what the app is, as the platform sees it, and the collections it declares |
+| **Database** | the engine, the URL and the token — with a **Test connection** button that tries the configuration before it is saved |
+| **Storage** | the disk or the bucket the app's files live in |
+| **Auth** | email and password, the identity providers, and the app's own signing secret |
+| **Users** | the app's own people: make one, change the role or the password, remove one — and try the app's own sign-in and sign-up |
+| **Collections** | the collections the app declares, and the columns of each |
+| **Rows** | the rows, paged, with the ability to add, change and remove them |
+| **Access** | the rules: permissions, an effect, and an optional condition |
+| **CORS** | the origins allowed to read this app's answers, and the preflight cache |
+| **Email** | the mail provider, and the fields that provider has |
+| **Keys** | the app's API keys |
+| **Publishable** | the app's publishable keys |
+| **Methods** | the methods the app answers, and a way to call one |
+| **Files** | the app's files: upload one, take one away |
+| **Config** | the whole configuration as JSON, with **Validate**, **Plan**, **Check**, **Apply**, the history and the plans |
+| **Clone** | a copy of the app: the rows omitted, copied or shared, and whether it inherits the source's credentials |
+
+The console's own tests live in `nanobase/ui/console.test.mjs` and run
+with `node --test`. They load the real page and the real scripts into a
+small document of their own, sign in, and walk every page and every
+tab: a page that throws throws there. `./verify.sh ui` runs them.
 
 ### API keys
 
@@ -283,7 +308,7 @@ a serverless deployment points at.
 | HTTP API and the server | done — 19 tests |
 | Command line as an API client | done |
 | Two editions: full (TCP, local SQLite) and serverless (no TCP, no file) | done — one command line, two binaries |
-| The console: create, search, page, configure and test apps | done — three files inside the binary |
+| The console: accounts, apps, and sixteen tabs per app | done — five files inside the binary, and 14 tests of its own |
 | Security headers, CORS (platform and per app), rate limit | done |
 | API keys with a scope, an app and an expiry | done — the command line and the console |
 | App database: memory, SQLite, HTTP, TCP | done — 6 tests |
@@ -610,6 +635,11 @@ The platform's surface holds the owner and the applications:
 | `DELETE /api/v1/platform/apps/{id}` | remove it |
 | `GET /api/v1/platform/health` | is the platform up |
 | `GET /api/v1/platform/events` | the events a successful change fires |
+| `GET /api/v1/platform/accounts` | the people who may manage the platform |
+| `POST /api/v1/platform/accounts` | make one |
+| `GET /api/v1/platform/accounts/{id}` | one of them |
+| `PATCH /api/v1/platform/accounts/{id}` | change the address or the password |
+| `DELETE /api/v1/platform/accounts/{id}` | remove one — but not the last one |
 
 The management surface holds one application, the one the header names:
 
@@ -649,12 +679,28 @@ The management surface holds one application, the one the header names:
 | `DELETE /api/v1/management/keys/{id}` | revoke it |
 | `GET /api/v1/management/methods` | its custom methods |
 | `POST /api/v1/management/methods/{name}` | call one |
+| `GET /api/v1/management/users` | the application's own people |
+| `POST /api/v1/management/users` | make one — the owner may, whether the application takes sign-ups or not |
+| `GET /api/v1/management/users/{id}` | one of them |
+| `PATCH /api/v1/management/users/{id}` | change the address, the password, the role or the verified mark |
+| `DELETE /api/v1/management/users/{id}` | remove one |
 | `GET /api/v1/management/health` | the services it runs |
 | `GET /api/v1/management/status` | how it stands |
 
 The header names the application; it does not authorize it. The name is
 resolved to the application's own id, and the credential is checked
 against that — so a key made for one application cannot reach another.
+
+**Two sets of people, and they do not mix.** The platform's own
+accounts may manage the platform: each signs in with its own email and
+password, and the last one may not be removed. An application's own
+people are the application's: they sign in to the application and not to
+the platform, and the token they are given is signed by the
+application's **own** secret — so another application refuses it, and so
+does the platform. The password is hashed with Argon2id, and the hash
+never leaves the application's own database, nor the answer: what comes
+back is the id, the address, the role, whether the address is verified,
+and the two times.
 
 A configuration is applied, not swapped in: the sections it names are
 the caller's, and the ones it does not name are still there — the

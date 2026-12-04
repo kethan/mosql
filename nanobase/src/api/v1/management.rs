@@ -150,6 +150,30 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
             }
             api.test_database(req, &app)
         }
+        ["users"] => {
+            let (app, principal) = selected(api, req)?;
+            match req.method.as_str() {
+                "GET" => {
+                    principal.require(apikey::SCOPE_ADMIN, "manage the app's users")?;
+                    list_users(api, &app)
+                }
+                "POST" => {
+                    principal.require(apikey::SCOPE_ADMIN, "manage the app's users")?;
+                    create_user(api, req, &app)
+                }
+                _ => Err(method_not_allowed("GET, POST")),
+            }
+        }
+        ["users", id] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_ADMIN, "manage the app's users")?;
+            match req.method.as_str() {
+                "GET" => show_user(api, &app, id),
+                "PATCH" => patch_user(api, req, &app, id),
+                "DELETE" => remove_user(api, &app, id),
+                _ => Err(method_not_allowed("GET, PATCH, DELETE")),
+            }
+        }
         ["collections"] => {
             let (app, principal) = selected(api, req)?;
             match req.method.as_str() {
@@ -316,6 +340,111 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
             Ok(json(200, &Value::Object(body)))
         }
         _ => Err(ApiError::not_found("NOT_FOUND", "no such route")),
+    }
+}
+
+/// The application's own people.
+///
+/// They live in the application's own database, in a collection that is
+/// the platform's own business, and the list is the list the owner
+/// sees: an address, a role, and whether the address is verified. The
+/// password is a hash and it is not in the answer.
+fn list_users(api: &Api, app: &str) -> Result<Response, ApiError> {
+    let users = api.service().list_app_users(app).map_err(db_error)?;
+    let mut body = Object::new();
+    body.set("items", Value::Array(users.clone()));
+    body.set("total", Value::Int(users.len() as i64));
+    Ok(json(200, &Value::Object(body)))
+}
+
+/// Make a person for the application.
+///
+/// The owner may make one whether the application takes sign-ups or
+/// not: a sign-up is an invitation, and the owner may invite.
+fn create_user(api: &Api, req: &Request, app: &str) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let email = body
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .ok_or_else(|| ApiError::invalid_request("email is required"))?
+        .to_string();
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::invalid_request("password is required"))?
+        .to_string();
+    let email = crate::platform::check_email(&email)
+        .map_err(|e| ApiError::new(422, "INVALID_EMAIL", e.to_string()))?;
+    crate::platform::check_password(&password)
+        .map_err(|e| ApiError::new(422, "INVALID_PASSWORD", e.to_string()))?;
+    if api
+        .service
+        .find_app_user(app, &email)
+        .map_err(|e| ApiError::internal(format!("the identities cannot be read: {e}")))?
+        .is_some()
+    {
+        return Err(ApiError::new(
+            409,
+            "EMAIL_TAKEN",
+            "there is already a user with that address",
+        ));
+    }
+    let user = api
+        .service()
+        .create_app_user(app, &email, &password)
+        .map_err(user_error)?;
+    Ok(json(201, &user.to_public_value()))
+}
+
+/// One of the application's own people.
+fn show_user(api: &Api, app: &str, id: &str) -> Result<Response, ApiError> {
+    let user = api
+        .service()
+        .find_app_user_by_id(app, id)
+        .map_err(|e| ApiError::internal(format!("the identities cannot be read: {e}")))?
+        .ok_or_else(|| ApiError::not_found("NOT_FOUND", "no such user"))?;
+    Ok(json(200, &user.to_public_value()))
+}
+
+/// Change one of the application's own people: their address, their
+/// password, their role, or whether their address is verified.
+fn patch_user(api: &Api, req: &Request, app: &str, id: &str) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let user = api
+        .service()
+        .update_app_user(app, id, &body)
+        .map_err(user_error)?;
+    Ok(json(200, &user))
+}
+
+/// Remove one of the application's own people.
+///
+/// The token they were holding stops working at once: the token says
+/// who the user is and the row says whether they still are.
+fn remove_user(api: &Api, app: &str, id: &str) -> Result<Response, ApiError> {
+    let user = api.service().remove_app_user(app, id).map_err(user_error)?;
+    Ok(json(200, &user))
+}
+
+/// What went wrong with one of the application's own people.
+///
+/// A person who is not there is a 404, an address that is taken is a
+/// 409, and an address or a password that breaks a rule is a 422. The
+/// caller can do something about each of them, and a 500 would tell
+/// them nothing at all.
+fn user_error(e: uflite::error::Error) -> ApiError {
+    match e {
+        uflite::error::Error::NotFound(message) => ApiError::not_found("NOT_FOUND", message),
+        uflite::error::Error::Conflict(message) => ApiError::new(409, "CONFLICT", message),
+        uflite::error::Error::BadRequest(message) => {
+            ApiError::bad_request("INVALID_REQUEST", message)
+        }
+        uflite::error::Error::Unprocessable(message) => {
+            ApiError::new(422, "INVALID_DOCUMENT", message)
+        }
+        other => ApiError::internal(other.to_string()),
     }
 }
 

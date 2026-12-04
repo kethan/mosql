@@ -18,8 +18,13 @@ use crate::http::{Request, Response};
 const INDEX: &str = include_str!("../ui/index.html");
 /// The console's stylesheet.
 const CSS: &str = include_str!("../ui/console.css");
-/// The console's script.
+/// The console's core: the helpers, the API client, the router and the
+/// shell.
 const JS: &str = include_str!("../ui/console.js");
+/// The console's platform pages.
+const PAGES: &str = include_str!("../ui/pages.js");
+/// The console's application pages.
+const APP: &str = include_str!("../ui/app.js");
 
 /// The console's file for a path.
 ///
@@ -33,6 +38,8 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", INDEX, "no-store")),
         "/console.css" => Some(("text/css; charset=utf-8", CSS, "no-cache")),
         "/console.js" => Some(("text/javascript; charset=utf-8", JS, "no-cache")),
+        "/pages.js" => Some(("text/javascript; charset=utf-8", PAGES, "no-cache")),
+        "/app.js" => Some(("text/javascript; charset=utf-8", APP, "no-cache")),
         _ => None,
     }
 }
@@ -73,6 +80,26 @@ mod tests {
         let (kind, body, _) = asset("/console.css").expect("the stylesheet");
         assert!(kind.starts_with("text/css"));
         assert!(body.contains("@media"));
+    }
+
+    #[test]
+    fn the_console_is_three_scripts() {
+        // The core, the platform's pages, and the pages about one
+        // application. The page loads all three, in that order.
+        let (kind, body, _) = asset("/pages.js").expect("the platform's pages");
+        assert!(kind.starts_with("text/javascript"));
+        assert!(body.contains("/api/v1/platform/accounts"));
+        let (kind, body, _) = asset("/app.js").expect("the app's pages");
+        assert!(kind.starts_with("text/javascript"));
+        // The management surface is named by the header, so the paths
+        // are the ones under it.
+        assert!(body.contains("\"/collections\""));
+        assert!(body.contains("\"/users\""));
+
+        let (_, page, _) = asset("/").expect("the page");
+        assert!(page.contains("/console.js"));
+        assert!(page.contains("/pages.js"));
+        assert!(page.contains("/app.js"));
     }
 
     #[test]

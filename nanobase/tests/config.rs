@@ -656,6 +656,68 @@ fn an_empty_app_can_be_shaped_by_hand() {
 }
 
 #[test]
+fn a_rule_without_an_id_is_given_one_and_keeps_it() {
+    // The evaluator refuses a rule it cannot name, and a rule it
+    // cannot name breaks the whole application the moment access
+    // control is turned on. The id is filled in at the door, and it
+    // does not change from one read to the next.
+    let json = r#"{
+        "app": { "name": "notes", "type": "local" },
+        "config": {
+            "acl": {
+                "enabled": true,
+                "rules": [
+                    { "name": "a page may read the list",
+                      "permissions": ["user:notes:list"], "effect": "allow" }
+                ]
+            }
+        }
+    }"#;
+    let doc = AppDoc::parse(json).expect("the document is read");
+    let id = doc.config.acl.rules[0]
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("the rule has an id");
+    assert!(!id.is_empty(), "the id is not empty");
+
+    // The same document read twice gives the same id.
+    let again = AppDoc::parse(json).expect("the document is read again");
+    assert_eq!(
+        again.config.acl.rules[0].get("id").and_then(|v| v.as_str()),
+        Some(id)
+    );
+
+    // And the rule is one the evaluator will take.
+    let policy = mosql::parse_json(&format!(
+        r#"{{ "enabled": true, "rules": [{}] }}"#,
+        mosql::to_json(&doc.config.acl.rules[0])
+    ))
+    .expect("the policy is read");
+    uflite::acl::Acl::new(&policy).expect("the evaluator takes the rule");
+}
+
+#[test]
+fn a_rule_that_has_an_id_keeps_it() {
+    let json = r#"{
+        "app": { "name": "notes", "type": "local" },
+        "config": {
+            "acl": {
+                "enabled": true,
+                "rules": [
+                    { "id": "own", "name": "a page may read the list",
+                      "permissions": ["user:notes:list"], "effect": "allow" }
+                ]
+            }
+        }
+    }"#;
+    let doc = AppDoc::parse(json).expect("the document is read");
+    assert_eq!(
+        doc.config.acl.rules[0].get("id").and_then(|v| v.as_str()),
+        Some("own")
+    );
+}
+
+#[test]
 fn config_error_is_a_std_error() {
     let err: Box<dyn std::error::Error> = Box::new(ConfigError::one("x", "y"));
     assert_eq!(err.to_string(), "x: y");
