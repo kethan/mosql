@@ -69,6 +69,15 @@ fn error_response(id: &Val, message: &str) -> String {
 /// Translate one JSON object into a [`Request`].
 pub fn build_request(v: &Val) -> Result<Request, String> {
     let obj = v.as_obj().ok_or_else(|| String::from("request must be a JSON object"))?;
+    let op = obj
+        .get("op")
+        .and_then(|o| o.as_str())
+        .map(String::from)
+        .or_else(|| obj.get("command").and_then(|o| o.as_str()).map(String::from))
+        .ok_or_else(|| String::from("request requires \"op\""))?;
+    // Directory-level commands address the database, not a document in it, so
+    // `collection` is optional for them (it names the collection to drop).
+    let dir_level = op == "collections" || op == "drop";
     let target = match obj.get("file").and_then(|f| f.as_str()) {
         Some(path) => Target::File { path: String::from(path) },
         None => {
@@ -76,19 +85,14 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
                 .get("db")
                 .and_then(|d| d.as_str())
                 .ok_or_else(|| String::from("request requires \"db\" + \"collection\" or \"file\""))?;
-            let collection = obj
-                .get("collection")
-                .and_then(|c| c.as_str())
-                .ok_or_else(|| String::from("request requires \"collection\" when \"db\" is set"))?;
-            Target::Db { dir: String::from(dir), collection: String::from(collection) }
+            let collection = match obj.get("collection").and_then(|c| c.as_str()) {
+                Some(c) => String::from(c),
+                None if dir_level => String::new(),
+                None => return Err(String::from("request requires \"collection\" when \"db\" is set")),
+            };
+            Target::Db { dir: String::from(dir), collection }
         }
     };
-    let op = obj
-        .get("op")
-        .and_then(|o| o.as_str())
-        .map(String::from)
-        .or_else(|| obj.get("command").and_then(|o| o.as_str()).map(String::from))
-        .ok_or_else(|| String::from("request requires \"op\""))?;
     let mut req = Request::new(target, &op);
     if let Some(q) = obj.get("query") {
         req.query = q.clone();
@@ -228,6 +232,34 @@ mod tests {
         let count = alloc::format!(r#"{{"id":"c","file":"{}","op":"count","query":{{}}}}"#, file_str);
         let v = parse(&handle_line(&count)).unwrap();
         assert_eq!(v.as_obj().unwrap()["data"].as_i64(), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collections_and_drop_need_no_collection_field() {
+        // Both address the database directory rather than a document in it, so
+        // `collection` must stay optional or they are unreachable over stdio.
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-stdio-dirlvl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("things.ndjson");
+        std::fs::write(&file, "{\"_id\":\"a\"}\n").unwrap();
+
+        let listing = alloc::format!(r#"{{"id":"l","db":"{}","op":"collections"}}"#, dir.to_string_lossy().replace('\\', "\\\\"));
+        let v = parse(&handle_line(&listing)).unwrap();
+        let obj = v.as_obj().unwrap();
+        assert_eq!(obj["ok"], Val::Bool(true));
+        assert_eq!(obj["data"].to_json(), r#"["things"]"#);
+
+        let drop = alloc::format!(
+            r#"{{"id":"d","db":"{}","collection":"things","op":"drop"}}"#,
+            dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        let v = parse(&handle_line(&drop)).unwrap();
+        let obj = v.as_obj().unwrap();
+        assert_eq!(obj["ok"], Val::Bool(true));
+        assert_eq!(obj["data"].to_json(), r#"{"dropped":true}"#);
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
