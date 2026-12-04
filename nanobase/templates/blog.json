@@ -1,0 +1,76 @@
+{
+  "meta": {
+    "nanobaseVersion": "1.0.0",
+    "configVersion": 1,
+    "includesData": true,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "blog",
+    "type": "local",
+    "description": "Posts anyone may read, and only an admin may write. A deny rule, so that the admin is not the only one who can."
+  },
+  "config": {
+    "auth": {
+      "features": { "emailPassword": true },
+      "providers": {
+        "google": { "enabled": true }
+      }
+    },
+    "database": { "type": "sqlite" },
+    "storage": { "type": "local" },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "read-anyone",
+          "name": "Anyone may read a published post",
+          "permissions": ["*:posts:list", "*:posts:view"],
+          "check": { "published": true }
+        },
+        {
+          "id": "write-admin",
+          "name": "Only an admin may write",
+          "permissions": ["admin:posts:*"]
+        },
+        {
+          "id": "no-delete",
+          "name": "Nobody may delete a post",
+          "permissions": ["*:posts:delete"],
+          "effect": "deny"
+        }
+      ]
+    },
+    "cors": {
+      "enabled": true,
+      "origins": ["https://your-site.example.com"]
+    }
+  },
+  "schema": {
+    "posts": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "body": { "type": "text" },
+        "published": { "type": "boolean", "default": false },
+        "author": { "type": "text" },
+        "publishedAt": { "type": "datetime" }
+      }
+    }
+  },
+  "data": {
+    "posts": [
+      {
+        "title": "Hello",
+        "body": "The first post. Everything else is a copy of this one.",
+        "published": true,
+        "author": "ada"
+      },
+      {
+        "title": "A draft",
+        "body": "Not for readers yet.",
+        "published": false,
+        "author": "ada"
+      }
+    ]
+  }
+}

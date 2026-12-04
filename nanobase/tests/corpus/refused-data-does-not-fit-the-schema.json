@@ -1,0 +1,10 @@
+{
+  "app": { "name": "corpus-data-mismatch" },
+  "config": { "database": { "type": "memory" } },
+  "schema": {
+    "todos": { "columns": { "title": { "type": "text" } } }
+  },
+  "data": {
+    "todos": [ { "title": "one", "done": false } ]
+  }
+}

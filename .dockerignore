@@ -1,0 +1,17 @@
+# The build context is the repository root, and only four directories
+# are in it: the platform crate and the three it depends on by path.
+# Nothing else in this repository belongs in the image, and the context
+# is sent to the daemon before the build starts — so what is left out
+# here is what is not uploaded.
+*
+!rust
+!uflite
+!mosql-core
+!nanobase
+
+# And, inside those, nothing that is a build product or a copy.
+**/target
+**/.git
+**/.github
+**/node_modules
+**/*.rs.bk
