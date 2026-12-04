@@ -593,6 +593,46 @@ fn the_time_a_key_was_last_used_is_remembered() {
 }
 
 #[test]
+fn the_rules_cannot_open_the_internal_collections() {
+    let api = api();
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    make_collection(&api, &token, &app, "notes");
+    let key = make_key(&api, &token, &app, "the website");
+
+    // The rules say the public caller may read everything.
+    set_rules(
+        &api,
+        &token,
+        &app,
+        Value::Array(vec![obj(&[
+            ("id", Value::str("r1")),
+            ("permissions", Value::Array(vec![Value::str("public:*:*")])),
+        ])]),
+    );
+
+    // The platform's own collections are not the app's, whatever the
+    // rules say: a rule that named them would be a rule that read the
+    // keys' hashes and the people's.
+    for collection in ["_pub_keys", "_api_keys", "_nanobase_users"] {
+        let response = api.handle(with_key(
+            "GET",
+            &format!("/api/v1/{collection}"),
+            &app,
+            &key,
+        ));
+        assert_eq!(
+            response.status, 404,
+            "the {collection} collection is refused: {response:?}"
+        );
+    }
+
+    // And the app's own collection is still there, which is the point.
+    let response = api.handle(with_key("GET", "/api/v1/notes", &app, &key));
+    assert_eq!(response.status, 200, "the rows came back: {response:?}");
+}
+
+#[test]
 fn the_publishable_keys_are_not_one_of_the_apps_collections() {
     let api = api();
     let token = token(&api);

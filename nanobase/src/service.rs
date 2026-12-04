@@ -1875,6 +1875,10 @@ impl Service {
         limit: Option<u64>,
         offset: Option<u64>,
     ) -> Result<Vec<Value>> {
+        // The platform's own collections are not the app's, whatever the
+        // app's rules say: a rule that named them would be a rule that
+        // read the keys' hashes and the people's.
+        refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
             return self.find_rows(app, collection, query, limit, offset);
@@ -1905,6 +1909,7 @@ impl Service {
         collection: &str,
         id: &str,
     ) -> Result<Option<Value>> {
+        refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
             return self.find_row(app, collection, id);
@@ -1931,6 +1936,7 @@ impl Service {
         collection: &str,
         query: &Value,
     ) -> Result<u64> {
+        refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
             return self.count_rows(app, collection, query);
@@ -1951,6 +1957,7 @@ impl Service {
         collection: &str,
         row: &Value,
     ) -> Result<Value> {
+        refuse_internal(collection)?;
         if let Some(acl) = self.policy_for(app, caller)? {
             if !Policy::allows_write(Some(&acl), caller, collection, "create", row, row) {
                 return Err(Error::forbidden(
@@ -1974,6 +1981,7 @@ impl Service {
         query: &Value,
         changes: &Value,
     ) -> Result<Value> {
+        refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
             return self.update_row(app, collection, query, changes);
@@ -2061,6 +2069,7 @@ impl Service {
         collection: &str,
         query: &Value,
     ) -> Result<u64> {
+        refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
             return self.remove_rows(app, collection, query);
