@@ -175,19 +175,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Only the binaries. The image job leaves a build cache behind as
+      # an artifact too, and downloading every artifact in the run means
+      # downloading that — which is big, and which is not what the
+      # release is made of. The first run of this workflow failed on it:
+      # the download was refused after five tries.
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          merge-multiple: false
+          pattern: nanobase-*
+          merge-multiple: true
 
       - name: Gather the assets
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p assets
-          find dist -mindepth 2 -maxdepth 2 \
+          find dist -maxdepth 1 \
             \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} assets/ \;
           ls -l assets
+          test "$(find assets -type f | wc -l)" -eq 5
 
       - name: The checksums
         shell: bash
