@@ -29,9 +29,9 @@ a third of the time the hand-written one did. The JSON layer brings
 `serde_json` along behind it. `verify.sh` writes the list down, so that adding
 one of them is a deliberate act.
 
-Release binary today: **~1.9 MB** (SQLite is ~0.9 MB of it, the console
-~0.1 MB), against a 3 MB budget that [`verify.sh`](verify.sh) enforces.
-The serverless edition is **~0.8 MB**: no SQLite, no listener, no local
+Release binary today: **~2.8 MB** (SQLite is ~0.9 MB of it, the console
+~0.2 MB), against a 3 MB budget that [`verify.sh`](verify.sh) enforces.
+The serverless edition is **~1.3 MB**: no SQLite, no listener, no local
 file, and no console.
 
 ## The console

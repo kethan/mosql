@@ -46,13 +46,13 @@ each one is allowed to reach for.
 
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
-| Release size | 2,336,016 bytes (2.23 MiB) | 1,096,152 bytes (1.05 MiB) — **47 % of the full one** |
+| Release size | 2,923,376 bytes (2.79 MiB) | 1,326,528 bytes (1.26 MiB) — **45 % of the full one** |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
 | Listener | `nanobase serve`, `nanobase db serve` | **none** — no TCP code in the binary |
 | Local database | SQLite, vendored and compiled in | **none** |
 | Build | `cargo build --release` | `cargo build --release --no-default-features --features serverless` |
-| Tests | 396 | 163 (a second, separate suite) |
+| Tests | 723 | 265 (a second, separate suite) |
 
 The split is enforced by Cargo features, not by convention:
 
