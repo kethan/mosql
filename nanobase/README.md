@@ -863,6 +863,10 @@ nanobase init   [--email E] [--password P]   create the owner (prompts if omitte
 nanobase login  <email> [--password P]       print a session token
 nanobase me     [--token T]                  show who a token belongs to
 nanobase status                            setup state, app count
+nanobase account list                     the people who may manage the platform
+nanobase account create <email>           make one
+nanobase account show <id>                one of them
+nanobase account remove <id>              remove one
 nanobase app new <name>                    create an empty app
 nanobase app import <file>                 create an app from a document
 nanobase app list                          id, name, engine
@@ -876,6 +880,14 @@ nanobase app rows <id|name> <collection> [--filter JSON] [--limit N]
 nanobase app insert <id|name> <collection> --json ROW
 nanobase app update <id|name> <collection> --filter JSON --json CHANGES
 nanobase app delete-rows <id|name> <collection> [--filter JSON]
+nanobase key list <app>                   an app's API keys
+nanobase key create <app> --name N        make a key
+nanobase key show <app> <id>              one key
+nanobase key remove <app> <id>            remove a key
+nanobase pubkey list <app>                an app's publishable keys
+nanobase pubkey create <app> --name N     make one
+nanobase pubkey show <app> <id>           one publishable key
+nanobase pubkey remove <app> <id>         remove one
 nanobase new <name> [--out <file>]           write a new, empty app document
 nanobase validate <file>                     check a document, list every problem
 nanobase redact <file> [--out <file>]        copy a document without its secrets

@@ -50,6 +50,12 @@ USAGE:
     nanobase me     [--token T]                                 show who a token belongs to
     nanobase status                                                setup state, app count
 
+ACCOUNTS:
+    nanobase account list                                         the people who may manage it
+    nanobase account create <email> [--password P]               make one
+    nanobase account show <id>                                    one of them
+    nanobase account remove <id>                                  remove one
+
 "#,
     );
     if cfg!(all(feature = "native", feature = "sqlite")) {
@@ -200,6 +206,7 @@ pub fn run(args: Vec<String>) -> u8 {
         "app" => cmd_app(rest),
         "key" => cmd_key(rest),
         "pubkey" => cmd_pubkey(rest),
+        "account" => cmd_account(rest),
         "new" => cmd_new(rest),
         "validate" => cmd_validate(rest),
         "redact" => cmd_redact(rest),
@@ -1519,6 +1526,287 @@ fn expiry_of(parsed: &Parsed) -> Result<Option<i64>, String> {
 /// secret store. What the key may read is the application's own
 /// business: the rules say what a `public` caller may read, and the
 /// key may read that and nothing else.
+/// The people who may manage the platform.
+///
+/// The same four answers as the console and the API give: the list,
+/// one of them, one made, and one taken away. The password is asked
+/// for only when it is needed, and it is never printed.
+fn cmd_account(rest: &[String]) -> u8 {
+    let mut out: Vec<u8> = Vec::new();
+    cmd_account_to(rest, &mut out)
+}
+
+/// The command, with somewhere to write what it has to say.
+///
+/// The output goes to a writer rather than straight to the screen, so
+/// that what the command says can be read by a test.
+fn cmd_account_to(rest: &[String], out: &mut dyn Write) -> u8 {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        eprintln!("nanobase account: what should it do?\n");
+        eprintln!("  nanobase account list");
+        eprintln!("  nanobase account create EMAIL [--password P]");
+        eprintln!("  nanobase account show ID");
+        eprintln!("  nanobase account remove ID");
+        return 2;
+    };
+    let parsed = parse_args(
+        &rest[1..],
+        &[
+            "password",
+            "data",
+            "url",
+            "token",
+            "db-url",
+            "db-provider",
+            "db-token",
+        ],
+        &[],
+    );
+    if let Some(e) = parsed.error {
+        eprintln!("nanobase account: {e}");
+        return 2;
+    }
+    // The server holds the state when the command is talking to one,
+    // and the local file holds it otherwise. Only one of the two is
+    // opened: a command that asks a server about its people must not
+    // touch this machine's platform file at all.
+    let client = api_client(&parsed);
+    if client.is_none() {
+        let catalog = match Catalog::open(&parsed) {
+            Ok(catalog) => catalog,
+            Err(code) => return code,
+        };
+        let platform = match catalog.load() {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        if platform.needs_setup() {
+            eprintln!("nanobase: this platform has no owner yet; run `nanobase init` first.");
+            return 1;
+        }
+    }
+
+    match sub {
+        "list" => {
+            if let Some(client) = &client {
+                let value = match client.request("GET", "/api/v1/platform/accounts", None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("nanobase: {e}");
+                        return 1;
+                    }
+                };
+                return print_accounts(&value, out);
+            }
+            let Some(service) = service_or_exit(&parsed) else {
+                return 1;
+            };
+            let accounts = match service.list_users() {
+                Ok(accounts) => accounts,
+                Err(e) => {
+                    eprintln!("nanobase: {e}");
+                    return 1;
+                }
+            };
+            print_account_rows(&accounts, out)
+        }
+        "create" => {
+            let Some(email) = parsed.first().map(str::to_string) else {
+                eprintln!("nanobase account create: an email address is required");
+                return 2;
+            };
+            let password = match password_of(&parsed, "nanobase account create") {
+                Some(password) => password,
+                None => return 2,
+            };
+            if let Some(client) = &client {
+                let mut body = mosql::Object::new();
+                body.set("email", Value::str(email.clone()));
+                body.set("password", Value::str(password));
+                let value = match client.request(
+                    "POST",
+                    "/api/v1/platform/accounts",
+                    Some(&Value::Object(body)),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("nanobase: {e}");
+                        return 1;
+                    }
+                };
+                return print_one_account(&value, out);
+            }
+            let Some(service) = service_or_exit(&parsed) else {
+                return 1;
+            };
+            let account = match service.add_user(&email, &password) {
+                Ok(account) => account,
+                Err(e) => {
+                    eprintln!("nanobase: {e}");
+                    return 1;
+                }
+            };
+            print_one_account(&account, out)
+        }
+        "show" => {
+            let Some(id) = parsed.first().map(str::to_string) else {
+                eprintln!("nanobase account show: an id is required");
+                return 2;
+            };
+            if let Some(client) = &client {
+                let value =
+                    match client.request("GET", &format!("/api/v1/platform/accounts/{id}"), None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("nanobase: {e}");
+                            return 1;
+                        }
+                    };
+                return print_one_account(&value, out);
+            }
+            let Some(service) = service_or_exit(&parsed) else {
+                return 1;
+            };
+            let accounts = match service.list_users() {
+                Ok(accounts) => accounts,
+                Err(e) => {
+                    eprintln!("nanobase: {e}");
+                    return 1;
+                }
+            };
+            let Some(account) = accounts
+                .iter()
+                .find(|account| account.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            else {
+                eprintln!("nanobase: no such account");
+                return 1;
+            };
+            print_one_account(account, out)
+        }
+        "remove" => {
+            let Some(id) = parsed.first().map(str::to_string) else {
+                eprintln!("nanobase account remove: an id is required");
+                return 2;
+            };
+            if let Some(client) = &client {
+                let value = match client.request(
+                    "DELETE",
+                    &format!("/api/v1/platform/accounts/{id}"),
+                    None,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("nanobase: {e}");
+                        return 1;
+                    }
+                };
+                let email = value
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                writeln!(out, "removed: {email}").ok();
+                return 0;
+            }
+            let Some(service) = service_or_exit(&parsed) else {
+                return 1;
+            };
+            let account = match service.remove_user(&id) {
+                Ok(account) => account,
+                Err(e) => {
+                    eprintln!("nanobase: {e}");
+                    return 1;
+                }
+            };
+            let email = account
+                .get("email")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            writeln!(out, "removed: {email}").ok();
+            0
+        }
+        other => {
+            eprintln!("nanobase account: {other:?} is not something it does\n");
+            eprintln!("  nanobase account list");
+            eprintln!("  nanobase account create EMAIL [--password P]");
+            eprintln!("  nanobase account show ID");
+            eprintln!("  nanobase account remove ID");
+            2
+        }
+    }
+}
+
+/// The password, asked for once.
+///
+/// The flag and the environment come first: a password in a shell
+/// history is a password that has been written down somewhere else.
+fn password_of(parsed: &Parsed, command: &str) -> Option<String> {
+    if let Some(password) = parsed.get("password") {
+        return Some(password.to_string());
+    }
+    if let Ok(password) = std::env::var("NANOBASE_PASSWORD") {
+        if !password.is_empty() {
+            return Some(password);
+        }
+    }
+    // There is no portable way to stop a terminal echoing in `std`, so
+    // say so rather than let someone type a password believing it is
+    // hidden.
+    eprintln!("(the password is shown as you type it; use --password or");
+    eprintln!(" NANOBASE_PASSWORD to avoid that)");
+    match prompt("Password: ") {
+        Some(password) => Some(password),
+        None => {
+            eprintln!("{command}: no password given and nothing to read");
+            None
+        }
+    }
+}
+
+/// The people, as the commands print them.
+fn print_accounts(value: &Value, out: &mut dyn Write) -> u8 {
+    let accounts = value
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    print_account_rows(&accounts, out)
+}
+
+fn print_account_rows(accounts: &[Value], out: &mut dyn Write) -> u8 {
+    if accounts.is_empty() {
+        writeln!(out, "no accounts").ok();
+        return 0;
+    }
+    for account in accounts {
+        let text = |name: &str| {
+            account
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        writeln!(out, "{:<24}  {}", text("email"), text("id")).ok();
+    }
+    0
+}
+
+/// One person, in words.
+fn print_one_account(account: &Value, out: &mut dyn Write) -> u8 {
+    let text = |name: &str| {
+        account
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    writeln!(out, "id:        {}", text("id")).ok();
+    writeln!(out, "email:     {}", text("email")).ok();
+    writeln!(out, "created:   {}", text("createdAt")).ok();
+    0
+}
+
 fn cmd_pubkey(rest: &[String]) -> u8 {
     let mut out = std::io::stdout();
     cmd_pubkey_to(rest, &mut out)
@@ -2216,6 +2504,148 @@ mod pubkey_tests {
             head.to_lowercase().contains("x-nanobase-app: todos"),
             "{head}"
         );
+    }
+}
+
+/// The command for the platform's own people, on this machine.
+#[cfg(all(test, feature = "curl", feature = "sqlite"))]
+mod account_file_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A platform on this machine, in a directory of its own.
+    fn platform_file(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nanobase-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the directory");
+        root.join("data").join("nanobase.db")
+    }
+
+    /// A platform with one owner on it.
+    fn platform_with_owner(data: &Path) -> String {
+        let store = SqliteStore::new(data.to_path_buf());
+        let mut platform = load_platform(&store).expect("the platform");
+        crate::platform::create_owner_with(
+            &mut platform,
+            "ada@example.com",
+            "correct horse",
+            now_secs(),
+            1,
+        )
+        .expect("the owner");
+        block_on(store.save(&platform)).expect("the save");
+        data.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn the_command_says_what_it_should_do() {
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(&[], &mut out);
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn a_person_may_be_made_and_may_then_be_removed() {
+        let data = platform_file("account");
+        let flag = platform_with_owner(&data);
+
+        // The list holds the owner and nobody else.
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[String::from("list"), String::from("--data"), flag.clone()],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        let spoken = String::from_utf8(out).expect("text");
+        assert!(spoken.contains("ada@example.com"), "{spoken}");
+        assert_eq!(spoken.lines().count(), 1, "{spoken}");
+
+        // A person is made.
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[
+                String::from("create"),
+                String::from("grace@example.com"),
+                String::from("--password"),
+                String::from("correct horse battery"),
+                String::from("--data"),
+                flag.clone(),
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        let spoken = String::from_utf8(out).expect("text");
+        assert!(spoken.contains("grace@example.com"), "{spoken}");
+        // The password is never said back.
+        assert!(!spoken.contains("correct horse"), "{spoken}");
+
+        // The list holds both of them now.
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[String::from("list"), String::from("--data"), flag.clone()],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        let spoken = String::from_utf8(out).expect("text");
+        assert!(spoken.contains("grace@example.com"), "{spoken}");
+        assert_eq!(spoken.lines().count(), 2, "{spoken}");
+
+        // And the person may be removed.
+        let id = spoken
+            .lines()
+            .find(|line| line.contains("grace@example.com"))
+            .and_then(|line| line.split_whitespace().last())
+            .expect("an id")
+            .to_string();
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[
+                String::from("remove"),
+                id,
+                String::from("--data"),
+                flag.clone(),
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        let spoken = String::from_utf8(out).expect("text");
+        assert!(spoken.contains("removed: grace@example.com"), "{spoken}");
+    }
+
+    #[test]
+    fn the_last_person_may_not_be_removed() {
+        let data = platform_file("account-last");
+        let flag = platform_with_owner(&data);
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[
+                String::from("remove"),
+                String::from("whoever"),
+                String::from("--data"),
+                flag,
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn an_address_may_not_be_taken_twice() {
+        let data = platform_file("account-twice");
+        let flag = platform_with_owner(&data);
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_account_to(
+            &[
+                String::from("create"),
+                String::from("ada@example.com"),
+                String::from("--password"),
+                String::from("correct horse battery"),
+                String::from("--data"),
+                flag,
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 1);
     }
 }
 
