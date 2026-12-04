@@ -35,3 +35,23 @@ pub mod pattern;
 pub mod stdio;
 pub mod store;
 pub mod sys;
+
+#[cfg(test)]
+mod size_gate {
+    use std::path::Path;
+
+    /// The 300 KB budget depends on the binary not linking `std`: an empty
+    /// `std` program is ~300 KB with the same release profile, and this crate
+    /// with `--features std-panic` is ~529 KB. Keep `cargo build --release`
+    /// (no features) as the supported artifact.
+    #[test]
+    fn release_binary_is_under_300kb() {
+        let exe = if cfg!(windows) { "mosql-file.exe" } else { "mosql-file" };
+        let bin = Path::new("target/release").join(exe);
+        if !bin.exists() {
+            return; // `cargo build --release` has not run yet
+        }
+        let size = std::fs::metadata(&bin).unwrap().len();
+        assert!(size < 300 * 1024, "release binary is {} bytes (limit 300 KB)", size);
+    }
+}

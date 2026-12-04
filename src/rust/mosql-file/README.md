@@ -34,9 +34,20 @@ Two hard constraints shaped the design:
 | `[dependencies]` completely empty | Pure `core` + `alloc`; every OS call is a handful of `extern "C"` declarations in `src/sys.rs`. |
 | Release binary `< 300 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
 
-`std` alone adds ~290 KB of panic/backtrace machinery to a Linux binary — more than
-the whole budget — which is why the crate is `no_std`: JSON, CSV, regex-ish matching,
-Rust's own `alloc` and the CLI all live in ~250 KB.
+`std` alone blows the budget before a single line of our code is linked:
+
+| Build | Size |
+| --- | --- |
+| `fn main() {}` with `std` (same release profile) | 299,680 B |
+| `std` + `TcpListener` echo server | 316,064 B |
+| this crate, linked against `std` (`--features std-panic`) | 529,088 B |
+| **this crate, `no_std` + `alloc` (shipped)** | **256,296 B** |
+
+So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
+has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
+regex-ish matching, the allocator and the CLI all fit in 250 KB. Deeper cuts are
+possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
+`scripts/smallest.sh`), which is optional and not required by the size gate.
 
 ---
 
@@ -52,8 +63,9 @@ scripts/check-size.sh                    # enforces < 300 KB + zero deps
 Tests:
 
 ```bash
-cargo t                                  # alias for `cargo test --features std-panic`
-cargo test --features std-panic          # 58 unit + 11 integration tests
+cargo test                               # 59 unit tests (incl. the size gate)
+cargo t                                  # + 11 integration tests
+cargo test --features std-panic          # same thing, spelled out
 ```
 
 (The `std-panic` feature only affects *test* builds: integration tests link
@@ -74,6 +86,7 @@ mosql-file <file | -> <command> [args...] [flags...]
 mosql-file --db <dir> <collection> <command> [args...] [flags...]
 mosql-file --db <dir> collections
 mosql-file --db <dir> drop <collection>
+mosql-file --db <dir> <collection> drop          # same thing
 mosql-file --stdio
 ```
 
@@ -226,6 +239,25 @@ printf '%s\n' \
 ```
 
 ---
+
+## Scope: what v1 deliberately does not do
+
+These were considered and are **out of scope for v1** — the engine, CLI and
+`--stdio` modes are unaffected, and nothing here is a stub in the code:
+
+* **No `--serve` HTTP/REST mode.** An HTTP/1.1 server is the one piece of the
+  larger design that is not implemented. If it lands it will be a
+  single-threaded `accept` loop (no per-connection threads, no worker pool):
+  requests are serialized, which matches the single-process write model, and
+  file mutations are already atomic per file, so no extra lock is needed.
+  Planned shape: `--serve [addr]` defaulting to `127.0.0.1:8080`, `GET /health`,
+  `POST /rpc`, `POST /:collection/:op`, `GET /collections`, with `--token` checked
+  as `Authorization: Bearer <secret>` on every non-health route and request bodies
+  capped (4 MB) so a single client cannot exhaust memory.
+* **No BSON, no S3, no remote storage.** Local paths and `-` (stdin) only.
+* **No heavy regex engine.** `$regex` is the wildcard/anchored matcher in
+  `pattern.rs`; `^ $ . * ? [...]` and the `i` option, nothing more.
+* **No concurrent writers.** Two processes writing the same file last-write-wins.
 
 ## Architecture
 

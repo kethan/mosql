@@ -12,6 +12,11 @@ categories = ["command-line-utilities", "database"]
 # ZERO dependencies — pure Rust `core` + `alloc` only. Do not add crates here.
 [dependencies]
 
+[[test]]
+name = "spec"
+path = "tests/spec.rs"
+required-features = ["std-panic"]
+
 [features]
 # Compile the binary against the standard library instead of the crate's own
 # `#[panic_handler]`. Only needed for `cargo test` (integration tests link std)

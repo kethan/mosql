@@ -5,7 +5,7 @@
 //!
 //! Run with `cargo t` (alias for `cargo test --features std-panic`): the
 //! integration-test crate links `std`, so the library's own `#[panic_handler]`
-//! must be off.
+//! must be off. `cargo test` alone works for the unit tests in `src/`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
