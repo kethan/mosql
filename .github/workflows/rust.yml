@@ -36,6 +36,9 @@ jobs:
       - name: Test
         run: cargo test --features std-panic
 
+      - name: Test (std-linked, enforces the size gate)
+        run: cargo test
+
       - name: Build release
         run: cargo build --release
 
