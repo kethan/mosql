@@ -33,8 +33,24 @@ jobs:
           deps=$(awk '/^\[dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
           if [ -n "$deps" ]; then echo "unexpected dependencies: $deps"; exit 1; fi
 
+      - name: Toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
       - name: Test
-        run: cargo test --features std-panic
+        shell: bash
+        # Surface the real compiler/cargo error as a step annotation: the job
+        # log is not reachable from every environment, but annotations are.
+        run: |
+          set -o pipefail
+          cargo test --features std-panic 2>&1 | tee /tmp/test.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=cargo test failed::$(grep -m1 -E '^error' /tmp/test.log | head -c 300)"
+            grep -E '^error|^  -->|^ *=[^=]' /tmp/test.log | head -20
+          fi
+          exit "$rc"
 
       - name: Test (std-linked, enforces the size gate)
         run: cargo test
