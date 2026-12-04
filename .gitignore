@@ -35,3 +35,7 @@ bench/bin/
 rust/bench/compare/*/target/
 rust/bench/compare/*/target-*/
 rust/bench/compare/*/Cargo.lock
+
+# The toolchain `scripts/fetch-toolchain.py` lays out: a copy of the
+# published Rust components, and the crates they are built against.
+.toolchain/

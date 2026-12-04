@@ -190,6 +190,33 @@ and the date, and nothing else.
 nanobase serve --host 127.0.0.1 --port 8090 --cors "http://localhost:3000" --rate-limit 120
 ```
 
+## Building it
+
+The crate is a normal Cargo crate:
+
+```
+cd nanobase
+cargo build --release
+cargo test
+```
+
+A machine with no route to crates.io — the sandbox this crate is
+developed in, for one — cannot fetch the dependencies or the toolchain
+by the usual road. The crates come from the `Fetch crates` workflow,
+which leaves them in `.bench-scratch/artifacts`, and the toolchain
+comes from npm, which publishes the components of a Rust toolchain as
+ordinary packages:
+
+```
+scripts/fetch-toolchain.py       # the latest stable, into .toolchain
+. .toolchain/env.sh              # PATH, CARGO_HOME, offline
+cd nanobase && cargo test
+```
+
+The script lays the toolchain out the way rustup does and the crates
+out as a vendored source, so Cargo resolves and builds with no network
+at all.
+
 ## Two editions
 
 The platform ships as two binaries built from the same crate. They share one
