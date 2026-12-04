@@ -12,6 +12,15 @@
 //! In `cargo test` builds (`cfg(test)`) the few environment-dependent helpers
 //! fall back to `std` so unit tests behave like a normal Rust library.
 
+// `read`, `write`, `open`, `close`, `malloc`, `free`, `abort` and friends are
+// declared here exactly as libc defines them, because this module *is* the C
+// runtime seam for a `no_std` crate. rustc 1.90+ warns that these names clash
+// with symbols the Rust runtime may also define
+// (`suspicious_runtime_symbol_definitions`); the clash is intended and the
+// signatures are the real ones, so the lint is noise for this file.
+#![allow(unknown_lints)]
+#![allow(suspicious_runtime_symbol_definitions)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -178,7 +187,10 @@ static GLOBAL: alloc_impl::WinHeap = alloc_impl::WinHeap;
 // Panic handling & process exit
 // ---------------------------------------------------------------------------
 
+// Only reachable from the release `#[panic_handler]`, which is compiled out of
+// test builds — hence "never used" there.
 #[cfg(all(not(test), unix))]
+#[allow(dead_code)]
 fn abort_process() -> ! {
     extern "C" {
         fn abort() -> !;
