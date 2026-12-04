@@ -551,6 +551,11 @@ application's files, and may not reach the platform's own surfaces. The
 key lives in the application's own rows, in a collection of its own that
 the row routes refuse.
 
+The command line has the same thing: `nanobase pubkey
+list|create|show|remove <app>`. `create` prints the value and nothing
+else — no "shown only once", and nothing to read around it — because
+the value is in the clear and a script takes it as it is.
+
 The three callers are kept apart, because the three are not the same
 thing:
 

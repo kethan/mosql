@@ -15,6 +15,7 @@
 //! same commands.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -69,6 +70,21 @@ USAGE:
     nanobase key show <app> <id>                              one key, in detail
     nanobase key remove <app> <id>                            remove a key
     nanobase key bind <app> <id>                              give an old key an app
+
+"#,
+    );
+    text.push_str(
+        r#"PUBLISHABLE KEYS:
+    nanobase pubkey list <app>                                an app's publishable keys
+    nanobase pubkey create <app> --name N [--expires-in 30d]  make one
+    nanobase pubkey show <app> <id>                           one key, in detail
+    nanobase pubkey remove <app> <id>                         remove a key
+
+    A publishable key is in the clear: it is the one credential a page
+    may hold. It is shown again, as often as anybody likes, and
+    `pubkey create` prints the value and nothing else, so a script can
+    take it:
+        KEY=$(nanobase pubkey create todos --name "the website")
 
 "#,
     );
@@ -183,6 +199,7 @@ pub fn run(args: Vec<String>) -> u8 {
         "status" => cmd_status(rest),
         "app" => cmd_app(rest),
         "key" => cmd_key(rest),
+        "pubkey" => cmd_pubkey(rest),
         "new" => cmd_new(rest),
         "validate" => cmd_validate(rest),
         "redact" => cmd_redact(rest),
@@ -1471,6 +1488,746 @@ fn expiry_of(parsed: &Parsed) -> Result<Option<i64>, String> {
         other => return Err(format!("--expires-in: unknown unit {other:?}")),
     };
     Ok(Some(now_secs() + seconds))
+}
+
+// ------------------------------------------------------- publishable keys ---
+
+/// The publishable keys of an app: `nanobase pubkey list|create|show|remove`.
+///
+/// A publishable key is the credential a browser may hold. It is in
+/// the clear — that is what makes it publishable — so it is shown
+/// again, as often as anybody likes, and the command that makes one
+/// prints the value and nothing else:
+///
+/// ```sh
+/// KEY=$(nanobase pubkey create todos --name "the website")
+/// ```
+///
+/// There is no "shown only once" here and no secret to put in a
+/// secret store. What the key may read is the application's own
+/// business: the rules say what a `public` caller may read, and the
+/// key may read that and nothing else.
+fn cmd_pubkey(rest: &[String]) -> u8 {
+    let mut out = std::io::stdout();
+    cmd_pubkey_to(rest, &mut out)
+}
+
+/// The command, with somewhere to write what it has to say.
+///
+/// The output goes to a writer rather than straight to the screen, so
+/// that what the command says can be read by a test — and so that the
+/// value a script takes is the value, and nothing but the value.
+fn cmd_pubkey_to(rest: &[String], out: &mut dyn Write) -> u8 {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        eprintln!("nanobase pubkey: what should it do?\n");
+        eprintln!("  nanobase pubkey list APP");
+        eprintln!("  nanobase pubkey create APP --name NAME [--expires-in 30d]");
+        eprintln!("  nanobase pubkey show APP ID");
+        eprintln!("  nanobase pubkey remove APP ID");
+        return 2;
+    };
+    let parsed = parse_args(
+        &rest[1..],
+        &[
+            "name",
+            "expires-in",
+            "expires-at",
+            "data",
+            "url",
+            "token",
+            "db-url",
+            "db-provider",
+            "db-token",
+        ],
+        &[],
+    );
+    if let Some(e) = parsed.error {
+        eprintln!("nanobase pubkey: {e}");
+        return 2;
+    }
+    // The arguments are read before anything is opened: a command that
+    // is missing something says so without touching the platform.
+    let plan = match pubkey_plan(sub, &parsed) {
+        Ok(plan) => plan,
+        Err(message) => {
+            eprintln!("{message}");
+            return 2;
+        }
+    };
+    // The server holds the state when the command is talking to one,
+    // and the local file holds it otherwise. Only one of the two is
+    // opened: a command that asks a server about its keys must not
+    // touch this machine's platform file at all.
+    if let Some(client) = api_client(&parsed) {
+        return match pubkey_remote(&client, &plan, out) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("nanobase: {e}");
+                1
+            }
+        };
+    }
+    let catalog = match Catalog::open(&parsed) {
+        Ok(catalog) => catalog,
+        Err(code) => return code,
+    };
+    let platform = match catalog.load() {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    if platform.needs_setup() {
+        eprintln!("nanobase: this platform has no owner yet; run `nanobase init` first.");
+        return 1;
+    }
+    let service = match service_or_exit(&parsed) {
+        Some(service) => service,
+        None => return 1,
+    };
+    match pubkey_local(&service, &plan, out) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("nanobase: {e}");
+            1
+        }
+    }
+}
+
+/// What a `nanobase pubkey` command is asking for.
+#[derive(Debug, PartialEq)]
+enum PubkeyOp {
+    /// Every publishable key the app has.
+    List,
+    /// A new one, with a name and an optional expiry.
+    Create {
+        name: String,
+        expires_at: Option<i64>,
+    },
+    /// One of them, in detail.
+    Show { id: String },
+    /// One of them, gone.
+    Remove { id: String },
+}
+
+/// The command, read from the arguments.
+#[derive(Debug, PartialEq)]
+struct PubkeyPlan {
+    /// What is being asked for.
+    op: PubkeyOp,
+    /// The application the keys belong to, by its id or by its name.
+    app: String,
+}
+
+/// The command, read from the arguments.
+///
+/// The refusal names the subcommand, the way the other commands do:
+/// `nanobase pubkey create: --name is required`.
+fn pubkey_plan(sub: &str, parsed: &Parsed) -> Result<PubkeyPlan, String> {
+    // The subcommand is read first: a command nobody knows is said so
+    // before anything else is asked of it.
+    let known = matches!(sub, "list" | "create" | "show" | "remove");
+    if !known {
+        return Err(format!(
+            "nanobase pubkey: unknown subcommand {sub:?}\n\n  \
+             nanobase pubkey list APP\n  \
+             nanobase pubkey create APP --name NAME [--expires-in 30d]\n  \
+             nanobase pubkey show APP ID\n  \
+             nanobase pubkey remove APP ID"
+        ));
+    }
+    let app = parsed
+        .first()
+        .map(str::to_string)
+        .ok_or_else(|| format!("nanobase pubkey {sub}: an app is required"))?;
+    let op = match sub {
+        "list" => PubkeyOp::List,
+        "create" => {
+            let name = parsed
+                .get("name")
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "nanobase pubkey create: --name is required".to_string())?;
+            let expires_at =
+                expiry_of(parsed).map_err(|e| format!("nanobase pubkey create: {e}"))?;
+            PubkeyOp::Create { name, expires_at }
+        }
+        "show" => PubkeyOp::Show {
+            id: parsed
+                .second()
+                .map(str::to_string)
+                .ok_or_else(|| "nanobase pubkey show: a key id is required".to_string())?,
+        },
+        "remove" => PubkeyOp::Remove {
+            id: parsed
+                .second()
+                .map(str::to_string)
+                .ok_or_else(|| "nanobase pubkey remove: a key id is required".to_string())?,
+        },
+        // Every other subcommand was refused above.
+        _ => PubkeyOp::List,
+    };
+    Ok(PubkeyPlan { op, app })
+}
+
+/// The publishable keys of an app, from the platform on this machine.
+///
+/// The service is asked directly: the keys live in the app's own
+/// rows, and the command that made them is the command that reads
+/// them.
+fn pubkey_local(service: &Service, plan: &PubkeyPlan, out: &mut dyn Write) -> Result<u8, String> {
+    match &plan.op {
+        PubkeyOp::List => {
+            let keys = service
+                .list_publishable_keys(&plan.app)
+                .map_err(|e| e.to_string())?;
+            print_pubkey_rows(&keys, out)
+        }
+        PubkeyOp::Create { name, expires_at } => {
+            let record = service
+                .create_publishable_key(&plan.app, name.clone(), *expires_at)
+                .map_err(|e| e.to_string())?;
+            print_pubkey_value(&record, out)
+        }
+        PubkeyOp::Show { id } => {
+            let key = service
+                .find_publishable_key(&plan.app, id)
+                .map_err(|e| e.to_string())?;
+            print_one_pubkey(&key.to_value(), out)
+        }
+        PubkeyOp::Remove { id } => {
+            let removed = service
+                .remove_publishable_key(&plan.app, id)
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "removed {}", text_of(&removed, "name")).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+    }
+}
+
+/// The publishable keys of an app, from a running platform.
+///
+/// The management surface is asked, with the header that says which
+/// app the request is about: the same routes the console uses, so a
+/// script and the console reach one implementation.
+fn pubkey_remote(client: &ApiClient, plan: &PubkeyPlan, out: &mut dyn Write) -> Result<u8, String> {
+    let app = plan.app.as_str();
+    let base = "/api/v1/management/publishable-keys";
+    match &plan.op {
+        PubkeyOp::List => {
+            let value = client.request_for_app(app, "GET", base, None)?;
+            let items = value
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            print_pubkey_rows(&items, out)
+        }
+        PubkeyOp::Create { name, expires_at } => {
+            let mut body = mosql::Object::new();
+            body.set("name", Value::str(name.clone()));
+            if let Some(at) = expires_at {
+                body.set("expiresAt", Value::Int(*at));
+            }
+            let value = client.request_for_app(app, "POST", base, Some(&Value::Object(body)))?;
+            print_pubkey_value(&value, out)
+        }
+        PubkeyOp::Show { id } => {
+            let value = client.request_for_app(app, "GET", &format!("{base}/{id}"), None)?;
+            print_one_pubkey(&value, out)
+        }
+        PubkeyOp::Remove { id } => {
+            let value = client.request_for_app(app, "DELETE", &format!("{base}/{id}"), None)?;
+            writeln!(out, "removed {}", text_of(&value, "name")).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+    }
+}
+
+/// The key itself, and nothing else.
+///
+/// A publishable key is not a secret: it is shown again, as often as
+/// anybody likes. So the command that makes one prints the value and
+/// stops — a script takes the value as it is, and there is nothing
+/// around it to read past.
+fn print_pubkey_value(record: &Value, out: &mut dyn Write) -> Result<u8, String> {
+    let key = text_of(record, "key");
+    if key.is_empty() {
+        return Err("the platform did not return the key".to_string());
+    }
+    writeln!(out, "{key}").map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+/// The publishable keys of an app, as a list.
+///
+/// The value is in the list, because a publishable key is in the
+/// clear: a list that hid it would be a list nobody could use.
+fn print_pubkey_rows(keys: &[Value], out: &mut dyn Write) -> Result<u8, String> {
+    if keys.is_empty() {
+        writeln!(out, "no publishable keys yet").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    for key in keys {
+        writeln!(out, "{}  {}", text_of(key, "id"), text_of(key, "name"))
+            .map_err(|e| e.to_string())?;
+        writeln!(out, "  {}", text_of(key, "key")).map_err(|e| e.to_string())?;
+        writeln!(
+            out,
+            "  expires: {} · last used: {} · {} · version {}",
+            moment_of(key, "expiresAt"),
+            moment_of(key, "lastUsedAt"),
+            state_of(key),
+            text_of(key, "version"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(0)
+}
+
+/// One publishable key, in words.
+fn print_one_pubkey(key: &Value, out: &mut dyn Write) -> Result<u8, String> {
+    let rows: [(&str, String); 9] = [
+        ("id:", text_of(key, "id")),
+        ("name:", text_of(key, "name")),
+        ("key:", text_of(key, "key")),
+        ("app:", text_of(key, "app")),
+        ("created:", text_of(key, "createdAt")),
+        ("expires:", moment_of(key, "expiresAt")),
+        ("last used:", moment_of(key, "lastUsedAt")),
+        ("state:", state_of(key).to_string()),
+        ("version:", text_of(key, "version")),
+    ];
+    for (label, value) in rows {
+        writeln!(out, "{label:<11}{value}").map_err(|e| e.to_string())?;
+    }
+    Ok(0)
+}
+
+/// One field of a record, as text.
+fn text_of(record: &Value, name: &str) -> String {
+    match record.get(name) {
+        Some(Value::Str(text)) => text.clone(),
+        Some(Value::Int(number)) => number.to_string(),
+        Some(Value::Float(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A moment, as it is written down — or "never".
+fn moment_of(record: &Value, name: &str) -> String {
+    match record.get(name).and_then(|v| v.as_str()) {
+        Some(text) if !text.is_empty() => text.to_string(),
+        _ => "never".to_string(),
+    }
+}
+
+/// Whether a key works: active, revoked, or expired.
+///
+/// The expiry is a moment, and the moments are all written in one
+/// way — UTC, to the second — so they can be compared as they are.
+fn state_of(record: &Value) -> &'static str {
+    if matches!(record.get("revoked"), Some(Value::Bool(true))) {
+        return "revoked";
+    }
+    let expires = record
+        .get("expiresAt")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if !expires.is_empty() && expires <= crate::platform::iso8601(now_secs()).as_str() {
+        return "expired";
+    }
+    "active"
+}
+
+#[cfg(all(test, feature = "curl"))]
+mod pubkey_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// A service with one app in it, and that app's rows in memory.
+    fn service() -> Service {
+        let store = Arc::new(crate::platform::MemoryStore::new());
+        // The handles are kept: an app's rows live in one database, and
+        // a second handle would be a second database.
+        let dbs: Arc<Mutex<BTreeMap<String, Arc<crate::db::memory::MemoryDb>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let opened = Arc::clone(&dbs);
+        let service = Service::new("apps", store as Arc<dyn crate::platform::PlatformStore>)
+            .expect("a service")
+            .with_dbs(Arc::new(move |record: &crate::platform::AppRecord| {
+                let mut dbs = opened.lock().expect("not poisoned");
+                let db = dbs
+                    .entry(record.id.clone())
+                    .or_insert_with(|| Arc::new(crate::db::memory::MemoryDb::new()))
+                    .clone();
+                Ok(db as Arc<dyn crate::db::AppDb>)
+            }));
+        service
+            .create(AppDoc::empty("todos".to_string()))
+            .expect("an app");
+        service
+    }
+
+    /// The plan of a command, from the arguments it was given.
+    fn plan(args: &[&str]) -> Result<PubkeyPlan, String> {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let sub = owned.first().map(String::as_str).unwrap_or("list");
+        let parsed = parse_args(&owned[1..], &["name", "expires-in", "expires-at"], &[]);
+        pubkey_plan(sub, &parsed)
+    }
+
+    /// What a command said, as text.
+    fn said(out: Vec<u8>) -> String {
+        String::from_utf8(out).expect("text")
+    }
+
+    #[test]
+    fn the_help_says_what_the_command_does() {
+        let help = usage();
+        assert!(help.contains("nanobase pubkey list"), "{help}");
+        assert!(help.contains("nanobase pubkey create"), "{help}");
+        assert!(help.contains("nanobase pubkey show"), "{help}");
+        assert!(help.contains("nanobase pubkey remove"), "{help}");
+        // The help says the key is in the clear, and does not say it is
+        // a secret.
+        assert!(help.contains("in the clear"), "{help}");
+    }
+
+    #[test]
+    fn the_command_is_read_from_its_arguments() {
+        assert_eq!(plan(&["list", "todos"]).expect("a plan").op, PubkeyOp::List);
+        assert_eq!(
+            plan(&["create", "todos", "--name", "the website"])
+                .expect("a plan")
+                .op,
+            PubkeyOp::Create {
+                name: "the website".to_string(),
+                expires_at: None
+            }
+        );
+        assert_eq!(
+            plan(&["show", "todos", "pk_1"]).expect("a plan").op,
+            PubkeyOp::Show {
+                id: "pk_1".to_string()
+            }
+        );
+        assert_eq!(
+            plan(&["remove", "todos", "pk_1"]).expect("a plan").op,
+            PubkeyOp::Remove {
+                id: "pk_1".to_string()
+            }
+        );
+        // The app is the one the command was given.
+        assert_eq!(plan(&["list", "todos"]).expect("a plan").app, "todos");
+    }
+
+    #[test]
+    fn an_expiry_is_read_from_the_arguments() {
+        let plan =
+            plan(&["create", "todos", "--name", "web", "--expires-in", "30d"]).expect("a plan");
+        match plan.op {
+            PubkeyOp::Create { expires_at, .. } => {
+                let at = expires_at.expect("an expiry");
+                assert!(at > now_secs(), "the expiry is in the future: {at}");
+                assert!(at <= now_secs() + 30 * 86_400, "thirty days: {at}");
+            }
+            other => panic!("the command is not a creation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_command_that_is_missing_something_says_so() {
+        assert!(plan(&["list"])
+            .expect_err("a refusal")
+            .contains("an app is required"));
+        assert!(plan(&["create", "todos"])
+            .expect_err("a refusal")
+            .contains("--name is required"));
+        assert!(plan(&["show", "todos"])
+            .expect_err("a refusal")
+            .contains("a key id is required"));
+        assert!(plan(&["remove", "todos"])
+            .expect_err("a refusal")
+            .contains("a key id is required"));
+        assert!(plan(&["frobnicate", "todos"])
+            .expect_err("a refusal")
+            .contains("unknown subcommand"));
+    }
+
+    #[test]
+    fn the_credential_is_the_only_thing_the_command_says() {
+        let service = service();
+        let mut out: Vec<u8> = Vec::new();
+        let code = pubkey_local(
+            &service,
+            &plan(&["create", "todos", "--name", "the website"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a key");
+        assert_eq!(code, 0);
+        let said = said(out);
+        // The value is in the clear, and it names the app it is for.
+        let key = said.trim();
+        assert!(key.starts_with(crate::pubkey::KEY_PREFIX), "{said}");
+        let app = crate::pubkey::app_of(key).expect("the app it names");
+        assert!(app.starts_with("app_"), "{said}");
+        // And there is nothing else: a script takes the value as it is,
+        // and there is nothing to read around it.
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.ends_with('\n'), "{said}");
+    }
+
+    #[test]
+    fn a_publishable_key_is_made_and_read_back_and_removed() {
+        let service = service();
+        let mut out: Vec<u8> = Vec::new();
+        pubkey_local(
+            &service,
+            &plan(&["create", "todos", "--name", "the website"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a key");
+        let key = said(out).trim().to_string();
+
+        // The list shows the value, because the value is in the clear.
+        let mut out: Vec<u8> = Vec::new();
+        pubkey_local(
+            &service,
+            &plan(&["list", "todos"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a list");
+        let list = said(out);
+        assert!(list.contains(&key), "{list}");
+        assert!(list.contains("the website"), "{list}");
+        assert!(list.contains("active"), "{list}");
+
+        // The id is what a removal takes.
+        let keys = service.list_publishable_keys("todos").expect("the keys");
+        let id = keys[0]
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("an id")
+            .to_string();
+
+        let mut out: Vec<u8> = Vec::new();
+        pubkey_local(
+            &service,
+            &plan(&["show", "todos", id.as_str()]).expect("a plan"),
+            &mut out,
+        )
+        .expect("the key");
+        let shown = said(out);
+        assert!(shown.contains(&key), "{shown}");
+        assert!(shown.contains("state:"), "{shown}");
+        assert!(shown.contains("version:"), "{shown}");
+
+        let mut out: Vec<u8> = Vec::new();
+        pubkey_local(
+            &service,
+            &plan(&["remove", "todos", id.as_str()]).expect("a plan"),
+            &mut out,
+        )
+        .expect("the removal");
+        assert!(said(out).contains("removed the website"));
+        assert!(service
+            .list_publishable_keys("todos")
+            .expect("the keys")
+            .is_empty());
+    }
+
+    #[test]
+    fn an_app_with_no_publishable_keys_says_so() {
+        let service = service();
+        let mut out: Vec<u8> = Vec::new();
+        pubkey_local(
+            &service,
+            &plan(&["list", "todos"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a list");
+        assert!(said(out).contains("no publishable keys yet"));
+    }
+
+    #[test]
+    fn a_command_with_nothing_to_do_says_what_it_could_do() {
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(cmd_pubkey_to(&[], &mut out), 2);
+        assert_eq!(
+            cmd_pubkey_to(&[String::from("frobnicate")], &mut out),
+            2,
+            "a subcommand nobody knows"
+        );
+    }
+
+    /// A server that answers one request, and remembers what it was
+    /// asked.
+    fn one_shot(reply: &str) -> (String, Arc<Mutex<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("the address");
+        let seen = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&seen);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{}",
+            reply.len(),
+            reply
+        );
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head: Vec<u8> = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *sink.lock().expect("not poisoned") = String::from_utf8_lossy(&head).to_string();
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    #[test]
+    fn the_remote_command_says_which_app_it_is_about() {
+        let (url, seen) = one_shot(r#"{"items":[]}"#);
+        let client = ApiClient::from_options(Some(&url), Some("tok")).expect("a client");
+        let mut out: Vec<u8> = Vec::new();
+        let code = pubkey_remote(
+            &client,
+            &plan(&["list", "todos"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a list");
+        assert_eq!(code, 0);
+        let head = seen.lock().expect("not poisoned").clone();
+        assert!(
+            head.starts_with("GET /api/v1/management/publishable-keys HTTP/1.1"),
+            "{head}"
+        );
+        assert!(
+            head.to_lowercase().contains("x-nanobase-app: todos"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn the_remote_command_asks_for_the_key_it_made() {
+        let (url, seen) = one_shot(
+            r#"{"id":"pk_1","name":"the website","key":"nbk_pub_app_1.abcdefghijklmnopqrstuv","app":"app_1","expiresAt":null,"createdAt":"2026-01-01T00:00:00Z","lastUsedAt":null,"revoked":false,"version":0}"#,
+        );
+        let client = ApiClient::from_options(Some(&url), Some("tok")).expect("a client");
+        let mut out: Vec<u8> = Vec::new();
+        let code = pubkey_remote(
+            &client,
+            &plan(&["create", "todos", "--name", "the website"]).expect("a plan"),
+            &mut out,
+        )
+        .expect("a key");
+        assert_eq!(code, 0);
+        // The value is on its own, and it is the whole of what was said.
+        assert_eq!(
+            said(out),
+            "nbk_pub_app_1.abcdefghijklmnopqrstuv\n",
+            "the value and nothing else"
+        );
+        let head = seen.lock().expect("not poisoned").clone();
+        assert!(
+            head.starts_with("POST /api/v1/management/publishable-keys HTTP/1.1"),
+            "{head}"
+        );
+        assert!(
+            head.to_lowercase().contains("x-nanobase-app: todos"),
+            "{head}"
+        );
+    }
+}
+
+/// The command on the platform on this machine, in a file of its own.
+///
+/// The edition with a local file is the one that has one, so this is
+/// where the whole path is walked: a platform file, an owner, an app,
+/// and a publishable key made through the command line and found again
+/// through it.
+#[cfg(all(test, feature = "curl", feature = "sqlite"))]
+mod pubkey_file_tests {
+    use super::*;
+
+    /// A platform on this machine, in a directory of its own.
+    fn platform_file(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nanobase-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the directory");
+        root.join("data").join("nanobase.db")
+    }
+
+    #[test]
+    fn the_command_works_on_the_platform_on_this_machine() {
+        let data = platform_file("pubkey");
+        // The owner first: a platform with no owner is waiting for one,
+        // and the command says so rather than making a key.
+        let store = SqliteStore::new(data.clone());
+        let mut platform = load_platform(&store).expect("the platform");
+        crate::platform::create_owner_with(
+            &mut platform,
+            "ada@example.com",
+            "correct horse",
+            now_secs(),
+            1,
+        )
+        .expect("the owner");
+        block_on(store.save(&platform)).expect("the save");
+
+        let flag = data.to_string_lossy().to_string();
+        let parsed = parse_args(&[String::from("--data"), flag.clone()], &["data"], &[]);
+        let service = service_or_exit(&parsed).expect("a service");
+        service
+            .create(AppDoc::empty("todos".to_string()))
+            .expect("an app");
+
+        // The command makes a key, and says the value and nothing else.
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_pubkey_to(
+            &[
+                String::from("create"),
+                String::from("todos"),
+                String::from("--name"),
+                String::from("the website"),
+                String::from("--data"),
+                flag.clone(),
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        let spoken = String::from_utf8(out).expect("text");
+        let key = spoken.trim().to_string();
+        assert!(key.starts_with(crate::pubkey::KEY_PREFIX), "{spoken}");
+        assert_eq!(spoken.lines().count(), 1, "{spoken}");
+
+        // And the list finds it again, in the same file.
+        let mut out: Vec<u8> = Vec::new();
+        let code = cmd_pubkey_to(
+            &[
+                String::from("list"),
+                String::from("todos"),
+                String::from("--data"),
+                flag.clone(),
+            ],
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        assert!(String::from_utf8(out).expect("text").contains(&key));
+
+        let _ = std::fs::remove_dir_all(
+            data.parent()
+                .and_then(|p| p.parent())
+                .unwrap_or(data.parent().unwrap_or(&data)),
+        );
+    }
 }
 
 fn cmd_new(rest: &[String]) -> u8 {

@@ -60,7 +60,11 @@ mod management;
 mod platform;
 
 /// The header that names the app.
-pub const APP_HEADER: &str = "x-nanobase-app";
+///
+/// It is the same header the command line sends, and it is not a
+/// credential: it says *which* application the request is about, and
+/// the credential says whether the caller may touch it.
+pub const APP_HEADER: &str = crate::client::APP_HEADER;
 
 /// The names the platform keeps for itself. A collection may not have one.
 ///

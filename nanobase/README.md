@@ -143,6 +143,21 @@ The answer carries the key, and so does every answer after it: the key
 is not a secret, so there is no second chance that it would have to be
 shown once.
 
+The command line has the same thing, and `create` prints the value and
+nothing else — no "shown only once", and nothing to read around it, so
+a script can take the value as it is:
+
+```
+nanobase pubkey create todos --name "the website"
+nanobase pubkey list todos
+nanobase pubkey show todos pk_djf2qK9rsqIK
+nanobase pubkey remove todos pk_djf2qK9rsqIK
+```
+
+```
+KEY=$(nanobase pubkey create todos --name "the website")
+```
+
 The console has a **Publishable keys** page beside its **API keys** one:
 the key is made there, copied out of it, and revoked there.
 

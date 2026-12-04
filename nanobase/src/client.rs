@@ -11,6 +11,13 @@ use crate::httpclient::PlainHttpClient;
 use crate::httpclient::{CurlHttpClient, HttpClient, HttpRequest};
 use mosql::Value;
 
+/// The header that says which application a request is about.
+///
+/// It is not a credential. It says *which* application the request is
+/// about; the credential says whether the caller may touch it, and a
+/// key made for one application may not touch another.
+pub const APP_HEADER: &str = "x-nanobase-app";
+
 /// A client for a running platform.
 pub struct ApiClient {
     base: String,
@@ -44,10 +51,45 @@ impl ApiClient {
 
     /// Send a request and return the reply's JSON.
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.request_with_headers(method, path, body, &[])
+    }
+
+    /// Send a request about one application, and return the reply's
+    /// JSON.
+    ///
+    /// The header says which application the request is about — by its
+    /// id or by its name, whichever the caller has — and the credential
+    /// says whether the caller may touch it.
+    pub fn request_for_app(
+        &self,
+        app: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.request_with_headers(method, path, body, &[(APP_HEADER, app)])
+    }
+
+    /// Send a request with headers of the caller's own, and return the
+    /// reply's JSON.
+    ///
+    /// The headers the client always sends — the type it will accept,
+    /// and the credential it holds — are sent as well; these are added
+    /// beside them.
+    pub fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        extra: &[(&str, &str)],
+    ) -> Result<Value, String> {
         let url = format!("{}{}", self.base, path);
         let mut headers = vec![("accept".to_string(), "application/json".to_string())];
         if let Some(token) = &self.token {
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        }
+        for (name, value) in extra {
+            headers.push((name.to_string(), value.to_string()));
         }
         let mut payload = Vec::new();
         if let Some(body) = body {
