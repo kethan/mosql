@@ -43,12 +43,16 @@ jobs:
         # Surface the real compiler/cargo error as a step annotation: the job
         # log is not reachable from every environment, but annotations are.
         run: |
+          # `shell: bash` runs with `-e`, which would abort at the pipeline and
+          # skip the reporting below. Disable it so the failure is captured.
+          set +e
           set -o pipefail
           cargo test --features std-panic 2>&1 | tee /tmp/test.log
           rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "::error title=cargo test failed::$(grep -m1 -E '^error' /tmp/test.log | head -c 300)"
-            grep -E '^error|^  -->|^ *=[^=]' /tmp/test.log | head -20
+            msg=$(grep -E '^(error|warning: unused)' /tmp/test.log | head -3 | tr '\n' ' | ')
+            [ -z "$msg" ] && msg=$(tail -c 600 /tmp/test.log | tr '\n' ' | ')
+            echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
           fi
           exit "$rc"
 
