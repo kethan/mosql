@@ -8,6 +8,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::json::{self, Val};
@@ -78,13 +79,15 @@ pub struct ReadOpts {
     pub no_header: bool,
     pub raw: bool,
     /// `--raw` only applies to input: numbers added by updates must still be
-    /// written as numbers even though loaded cells stay strings.
+    /// written as numbers even though loaded cells remain strings.
     pub raw_input_only: bool,
+    /// Upper bound on decoded rows (`Some(n)` lets flat-file scans stop early).
+    pub max_rows: Option<usize>,
 }
 
 impl Default for ReadOpts {
     fn default() -> Self {
-        ReadOpts { delimiter: None, no_header: false, raw: false, raw_input_only: true }
+        ReadOpts { delimiter: None, no_header: false, raw: false, raw_input_only: true, max_rows: None }
     }
 }
 
@@ -130,34 +133,258 @@ pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, St
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     match format {
-        Format::Ndjson => decode_ndjson(text),
+        Format::Ndjson => {
+            let mut docs: Vec<Val> = Vec::new();
+            let (header, _, _) =
+                scan_source(crate::sys::FileSource::Memory(text.as_bytes().to_vec()), format, opts, None, &mut |doc: &Val| {
+                    docs.push(doc.clone());
+                    Ok(())
+                })?;
+            Ok(Table { docs, header, format })
+        }
         Format::Json => decode_json(text),
-        Format::Csv => decode_delimited(text, ',', opts),
-        Format::Tsv => decode_delimited(text, '\t', opts),
-        Format::Txt => decode_txt(text, opts),
+        Format::Csv | Format::Tsv | Format::Txt => {
+            // There is exactly one CSV/TSV/TXT reader: it streams from a file or
+            // from an in-memory buffer.
+            let mut docs: Vec<Val> = Vec::new();
+            let source = crate::sys::FileSource::Memory(text.as_bytes().to_vec());
+            let (header, _, _) = scan_source(source, format, opts, None, &mut |doc: &Val| {
+                docs.push(doc.clone());
+                Ok(())
+            })?;
+            Ok(Table { docs, header, format })
+        }
     }
 }
 
-fn decode_ndjson(text: &str) -> Result<Table, String> {
-    let mut docs: Vec<Val> = Vec::new();
-    let mut order: Vec<String> = Vec::new();
-    for (idx, line) in text.split('\n').enumerate() {
-        let line = line.trim_matches(|c: char| c == '\r' || c.is_whitespace());
+/// Read only the header/metadata of a file without decoding its rows.
+///
+/// Returns `None` when the format carries its header in the first parsed
+/// document (`json`, or `ndjson` whose rows all start on line 1).
+pub fn header_of(path: &str, format: Format, opts: &ReadOpts) -> Result<Option<Vec<String>>, String> {
+    match format {
+        Format::Csv | Format::Tsv => {
+            // The header is known after the very first record.
+            let mut header: Option<Vec<String>> = None;
+            if let Ok((scanned, _, _)) = scan_file(path, format, opts, Some(1), &mut |_doc: &Val| Ok(())) {
+                header = scanned;
+            }
+            if header.is_none() {
+                let bytes = sys::read_file_prefix(path, 64 * 1024)?;
+                header = ctx_header(format, &bytes, opts)?.or_else(|| decode(&bytes, format, opts).ok().and_then(|t| t.header));
+            }
+            Ok(header)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn ctx_header(format: Format, bytes: &[u8], opts: &ReadOpts) -> Result<Option<Vec<String>>, String> {
+    match format {
+        Format::Csv | Format::Tsv => {
+            let text = String::from_utf8_lossy(bytes);
+            let delimiter = if format == Format::Tsv { '\t' } else { opts.delimiter.unwrap_or(',') };
+            let mut rows = parse_delimited(&text, delimiter).into_iter();
+            let header = if opts.no_header { None } else { rows.next() };
+            Ok(match header {
+                Some(h) => Some(h),
+                None => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Stream a file, calling `on_doc` for each decoded document.
+///
+/// Flat formats (NDJSON/CSV/TSV/TXT) are read line-by-line so peak memory stays
+/// proportional to one row rather than the whole table. Returns the header (for
+/// flat formats), the number of documents visited and whether the file was read
+/// to the end.
+pub fn scan_file(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String>
+{
+    if format == Format::Json {
+        let bytes = sys::read_file(path)?;
+        return scan_source(sys::FileSource::Memory(bytes), format, opts, max_rows, on_doc);
+    }
+    let file = sys::open_lines(path)?;
+    scan_source(file, format, opts, max_rows, on_doc)
+}
+
+pub fn scan_source(
+    source: sys::FileSource,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String>
+{
+    // `.json` is a single value: decode it whole (only reachable from a file).
+    if format == Format::Json {
+        if let sys::FileSource::Memory(bytes) = source {
+            let table = decode(&bytes, format, opts)?;
+            let total = table.docs.len();
+            for doc in &table.docs {
+                on_doc(doc)?;
+            }
+            return Ok((table.header, total, true));
+        }
+        return Err(String::from("internal: json streams need a memory source"));
+    }
+
+    let mut lines = sys::LineStream::new(source);
+    let mut header: Option<Vec<String>> = None;
+    let mut buf = String::new();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut line_no = 0usize;
+    let mut idx = 0usize;
+
+    // Delimited state
+    let mut field_names: Vec<String> = Vec::new();
+    let mut pending: Vec<Vec<String>> = Vec::new();
+    let mut pending_width: usize = 0;
+    let delimiter = match format {
+        Format::Tsv => '\t',
+        Format::Csv => opts.delimiter.unwrap_or(','),
+        _ => '\t',
+    };
+
+    loop {
+        let got = lines.read_line(&mut buf)?;
+        if !got {
+            break;
+        }
+        line_no += 1;
+        let line = buf.trim_matches(|c: char| c == '\r' || c == '\n');
         if line.is_empty() {
             continue;
         }
-        let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", idx + 1, e))?;
-        let doc = normalize_doc(v);
-        if let Val::Obj(map) = &doc {
-            for k in map.keys() {
-                if !order.iter().any(|x| x == k) {
-                    order.push(k.clone());
+        match format {
+            Format::Ndjson => {
+                let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let doc = normalize_doc(v);
+                if header.is_none() {
+                    if let Val::Obj(map) = &doc {
+                        header = Some(map.keys().cloned().collect());
+                    }
+                }
+                visited += 1;
+                on_doc(&doc)?;
+                idx += 1;
+            }
+            Format::Csv | Format::Tsv => {
+                // Use the same RFC-4180 reader by re-parsing this chunk; a
+                // quoted cell containing a newline is stitched until balanced.
+                let mut chunk = alloc::string::String::from(line);
+                while !quotes_balanced(&chunk) {
+                    let mut more = alloc::string::String::new();
+                    if !lines.read_line(&mut more)? {
+                        break;
+                    }
+                    chunk.push('\n');
+                    chunk.push_str(more.trim_end_matches(|c| c == '\r' || c == '\n'));
+                }
+                let mut rows_now = parse_delimited(&chunk, delimiter);
+                pending_width = pending_width.max(rows_now.len());
+                pending.append(&mut rows_now);
+                // First record is the header unless --no-header.
+                if header.is_none() {
+                    let first = pending.first().cloned();
+                    match first {
+                        Some(h) if !opts.no_header => {
+                            field_names = h;
+                            pending.remove(0);
+                        }
+                        Some(_) => {
+                            let width = pending.iter().map(|r| r.len()).max().unwrap_or(0);
+                            field_names = (1..=width)
+                                .map(|i| {
+                                    let mut s = alloc::string::String::from("$");
+                                    sys::push_u64(&mut s, i as u64);
+                                    s
+                                })
+                                .collect();
+                        }
+                        None => {}
+                    }
+                    header = Some(field_names.clone());
+                }
+                for row in pending.drain(..) {
+                    if row.len() == 1 && row[0].is_empty() {
+                        continue;
+                    }
+                    let mut m = BTreeMap::new();
+                    for (i, cell) in row.into_iter().enumerate() {
+                        let key = match field_names.get(i) {
+                            Some(k) => k.clone(),
+                            None => {
+                                let mut s = alloc::string::String::from("$");
+                                sys::push_u64(&mut s, (i + 1) as u64);
+                                s
+                            }
+                        };
+                        let val = if opts.raw { Val::Str(cell) } else { coerce_cell(&cell) };
+                        m.insert(key, val);
+                    }
+                    let doc = Val::Obj(m);
+                    visited += 1;
+                    on_doc(&doc)?;
+                    idx += 1;
                 }
             }
+            Format::Txt => {
+                let mut m = BTreeMap::new();
+                m.insert(alloc::string::String::from("$0"), Val::Str(alloc::string::String::from(line)));
+                let fields: Vec<&str> = match opts.delimiter {
+                    Some(d) => line.split(d).collect(),
+                    None => line.split_whitespace().collect(),
+                };
+                for (i, cell) in fields.iter().enumerate() {
+                    let mut key = alloc::string::String::from("$");
+                    sys::push_u64(&mut key, (i + 1) as u64);
+                    let val = if opts.raw { Val::Str(alloc::string::String::from(*cell)) } else { coerce_cell(cell) };
+                    m.insert(key, val);
+                }
+                let doc = Val::Obj(m);
+                visited += 1;
+                on_doc(&doc)?;
+                idx += 1;
+            }
+            Format::Json => unreachable!(),
         }
-        docs.push(doc);
+        if let Some(cap) = max_rows {
+            if cap > 0 && idx >= cap {
+                truncated = true;
+                break;
+            }
+        }
+        let _ = line_no;
     }
-    Ok(Table::with_header(docs, order, Format::Ndjson))
+    Ok((header, visited, !truncated))
+}
+
+fn quotes_balanced(text: &str) -> bool {
+    let mut quoted = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            quoted = !quoted;
+        }
+        i += 1;
+    }
+    !quoted
 }
 
 fn decode_json(text: &str) -> Result<Table, String> {
@@ -195,69 +422,6 @@ fn normalize_doc(v: Val) -> Val {
     }
 }
 
-fn decode_delimited(text: &str, delimiter: char, opts: &ReadOpts) -> Result<Table, String> {
-    let format = if delimiter == '\t' { Format::Tsv } else { Format::Csv };
-    let rows = parse_delimited(text, delimiter);
-    let mut rows = rows.into_iter();
-    let header = if opts.no_header {
-        match rows.next() {
-            Some(first) => {
-                // Still consume the first record to know the column count.
-                rows = {
-                    let rest: Vec<Vec<String>> = rows.collect();
-                    let mut all = Vec::with_capacity(rest.len() + 1);
-                    all.push(first);
-                    all.extend(rest);
-                    all.into_iter()
-                };
-                None
-            }
-            None => None,
-        }
-    } else {
-        rows.next()
-    };
-
-    let mut docs = Vec::new();
-    let mut collected: Vec<Vec<String>> = Vec::new();
-    for row in rows {
-        if row.len() == 1 && row[0].is_empty() {
-            continue; // blank line
-        }
-        collected.push(row);
-    }
-
-    let field_names: Vec<String> = match &header {
-        Some(h) => h.clone(),
-        None => {
-            let width = collected.iter().map(|r| r.len()).max().unwrap_or(0);
-            (1..=width).map(|i| {
-                let mut s = String::from("$");
-                sys::push_u64(&mut s, i as u64);
-                s
-            }).collect()
-        }
-    };
-
-    for row in collected {
-        let mut m = BTreeMap::new();
-        for (i, cell) in row.into_iter().enumerate() {
-            let key = match field_names.get(i) {
-                Some(k) => k.clone(),
-                None => {
-                    let mut s = String::from("$");
-                    sys::push_u64(&mut s, (i + 1) as u64);
-                    s
-                }
-            };
-            let val = if opts.raw { Val::Str(cell) } else { coerce_cell(&cell) };
-            m.insert(key, val);
-        }
-        docs.push(Val::Obj(m));
-    }
-    Ok(Table { docs, header: Some(field_names), format })
-}
-
 /// Type coercion for CSV/TSV/TXT cells (disabled by `--raw`).
 pub fn coerce_cell(cell: &str) -> Val {
     let t = cell.trim();
@@ -279,33 +443,6 @@ pub fn coerce_cell(cell: &str) -> Val {
     Val::Str(String::from(t))
 }
 
-fn decode_txt(text: &str, opts: &ReadOpts) -> Result<Table, String> {
-    let mut docs = Vec::new();
-    for raw in text.split('\n') {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let mut m = BTreeMap::new();
-        m.insert(String::from("$0"), Val::Str(String::from(line)));
-        let fields: Vec<&str> = match opts.delimiter {
-            Some(d) => line.split(d).collect(),
-            None => line.split_whitespace().collect(),
-        };
-        for (i, cell) in fields.iter().enumerate() {
-            let mut key = String::from("$");
-            sys::push_u64(&mut key, (i + 1) as u64);
-            let val = if opts.raw {
-                Val::Str(String::from(*cell))
-            } else {
-                coerce_cell(cell)
-            };
-            m.insert(key, val);
-        }
-        docs.push(Val::Obj(m));
-    }
-    Ok(Table::docs_only(docs, Format::Txt))
-}
 
 /// RFC-4180 record splitter. Returns rows of raw cell text.
 pub fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
@@ -699,4 +836,166 @@ mod tests {
         assert_eq!(header, alloc::vec!["age", "city", "name"]);
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Stream a pipeline whose leading stages can consume rows one at a time.
+///
+/// Returns `Ok(None)` when the pipeline starts with a stage that needs the whole
+/// input in memory (`$sort`, `$group` without a preceding `$match`, `$unwind`
+/// chains, …); the caller then falls back to [`decode`] + `engine::aggregate`.
+///
+/// The supported shape is: `$match`* `$group`? (`$sort`|`$skip`|`$limit`|
+/// `$count`|`$project`)*. `$group` folds straight into accumulators, so peak
+/// memory is the group count rather than the row count.
+pub fn stream_aggregate(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    pipeline: &Val,
+) -> Result<Option<Vec<Val>>, String> {
+    let stages = match pipeline.as_arr() {
+        Some(s) => s,
+        None => return Err(String::from("pipeline must be a JSON array")),
+    };
+    if stages.is_empty() {
+        return Ok(None);
+    }
+    // Reject shapes the streaming path does not implement, up front.
+    let mut seen_group = false;
+    for stage in stages {
+        let obj = match stage.as_obj() {
+            Some(o) => o,
+            None => return Err(String::from("each pipeline stage must be an object")),
+        };
+        if obj.len() != 1 {
+            return Ok(None);
+        }
+        let op = obj.keys().next().map(String::as_str).unwrap_or("");
+        match op {
+            "$match" if !seen_group => {}
+            "$group" if !seen_group => seen_group = true,
+            "$sort" | "$skip" | "$limit" | "$count" | "$project" => {}
+            _ => return Ok(None),
+        }
+    }
+
+    // Collect matches (first `$match` chain) and fold `$group` incrementally.
+    let mut hits: Vec<Val> = Vec::new();
+    let mut grouped: Option<Vec<Val>> = None;
+    let mut idx = 0usize;
+    let mut match_stage: Option<Val> = None;
+    while idx < stages.len() {
+        let obj = stages[idx].as_obj().unwrap();
+        let (op, arg) = obj.iter().next().unwrap();
+        if op == "$match" {
+            let combined = match match_stage.take() {
+                None => arg.clone(),
+                Some(prev) => Val::object(vec![(
+                    "$and",
+                    Val::Arr(vec![prev, arg.clone()]),
+                )]),
+            };
+            match_stage = Some(combined);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    // `$count` immediately after the match chain: stream and count.
+    if idx + 1 == stages.len() {
+        if let Some(obj) = stages[idx].as_obj() {
+            if obj.keys().next().map(String::as_str) == Some("$count") {
+                let n = core::cell::Cell::new(0i64);
+                scan_file(path, format, opts, None, &mut |doc: &Val| {
+                    if let Some(query) = &match_stage {
+                        if !crate::engine::matches(doc, query)? {
+                            return Ok(());
+                        }
+                    }
+                    n.set(n.get() + 1);
+                    Ok(())
+                })?;
+                let field = obj.get("$count").and_then(|v| v.as_str()).unwrap_or("count").to_string();
+                let out = if n.get() == 0 {
+                    Vec::new()
+                } else {
+                    vec![Val::object(vec![(field.as_str(), Val::int(n.get()))])]
+                };
+                return Ok(Some(out));
+            }
+        }
+    }
+
+    let group_spec = if idx < stages.len() && stages[idx].as_obj().unwrap().keys().next().unwrap() == "$group" {
+        let spec = stages[idx].as_obj().unwrap().get("$group").unwrap().clone();
+        idx += 1;
+        Some(spec)
+    } else {
+        None
+    };
+
+    if let Some(spec) = &group_spec {
+        // Fold in one pass; `engine::group_fold` owns the accumulator logic.
+        let mut folder = crate::engine::GroupFolder::new(spec)?;
+        scan_file(path, format, opts, None, &mut |doc: &Val| {
+            if let Some(query) = &match_stage {
+                if !crate::engine::matches(doc, query)? {
+                    return Ok(());
+                }
+            }
+            folder.feed(doc)
+        })?;
+        grouped = Some(folder.finish()?);
+    } else {
+        scan_file(path, format, opts, None, &mut |doc: &Val| {
+            if let Some(query) = &match_stage {
+                if !crate::engine::matches(doc, query)? {
+                    return Ok(());
+                }
+            }
+            hits.push(doc.clone());
+            Ok(())
+        })?;
+    }
+
+    let mut current = grouped.unwrap_or(hits);
+    while idx < stages.len() {
+        let obj = stages[idx].as_obj().unwrap();
+        let (op, arg) = obj.iter().next().unwrap();
+        current = match op.as_str() {
+            "$project" => {
+                let mut out = Vec::with_capacity(current.len());
+                for doc in &current {
+                    out.push(crate::engine::project(doc, arg)?);
+                }
+                out
+            }
+            "$sort" => {
+                let keys = crate::engine::parse_sort(arg)?;
+                crate::engine::sort_docs(&mut current, &keys);
+                current
+            }
+            "$skip" => {
+                let n = arg.as_i64().unwrap_or(0).max(0) as usize;
+                current.into_iter().skip(n).collect()
+            }
+            "$limit" => {
+                let n = arg.as_i64().unwrap_or(0).max(0) as usize;
+                current.truncate(n);
+                current
+            }
+            "$count" => {
+                let field = arg.as_str().unwrap_or("count").to_string();
+                if current.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Val::object(vec![(field.as_str(), Val::int(current.len() as i64))])]
+                }
+            }
+            other => return Err(alloc::format!("unsupported pipeline stage {}", other)),
+        };
+        idx += 1;
+    }
+    Ok(Some(current))
 }

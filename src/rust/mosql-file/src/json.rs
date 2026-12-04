@@ -11,7 +11,7 @@
 //! Numbers are kept as `f64`; integers are printed back without a fraction.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::sys;
@@ -333,13 +333,13 @@ impl<'a> Parser<'a> {
             let key = match self.peek() {
                 Some(b'"') | Some(b'\'') => self.parse_string()?,
                 _ => {
-                    let mut w = self.parse_bare_word();
+                    let w = self.parse_bare_word();
                     if w.is_empty() {
                         return Err(self.err("expected object key"));
                     }
                     // `1` or `true` used as a key still works as text.
-                    w = w.trim().to_string();
-                    w
+                    let t = w.trim();
+                    if t.len() == w.len() { w } else { String::from(t) }
                 }
             };
             self.skip_ws();
@@ -403,7 +403,31 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<String, String> {
         let quote = self.bump().unwrap_or(b'"');
-        let mut out = String::new();
+        let bytes = self.s;
+        let start = self.i;
+        let mut i = start;
+        // Fast path: scan to the closing quote; anything without escapes or
+        // multibyte characters becomes a single copy + single allocation.
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == quote {
+                let raw = &bytes[start..i];
+                let text = match core::str::from_utf8(raw) {
+                    Ok(t) => t,
+                    Err(_) => return Err(self.err("invalid UTF-8 in string")),
+                };
+                self.i = i + 1;
+                return Ok(String::from(text));
+            }
+            if c == b'\\' || c >= 0x80 {
+                break;
+            }
+            i += 1;
+        }
+        // Slow path: escapes and/or multi-byte UTF-8. Keep the prefix already
+        // scanned, then fall back to byte-wise decoding.
+        self.i = i;
+        let mut out = String::from_utf8_lossy(&bytes[start..i]).into_owned();
         loop {
             let c = match self.bump() {
                 Some(c) => c,

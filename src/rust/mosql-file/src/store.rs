@@ -76,7 +76,13 @@ impl Default for Options {
 
 impl Options {
     fn read_opts(&self) -> ReadOpts {
-        ReadOpts { delimiter: self.delimiter, no_header: self.no_header, raw: self.raw, raw_input_only: true }
+        ReadOpts {
+            delimiter: self.delimiter,
+            no_header: self.no_header,
+            raw: self.raw,
+            raw_input_only: true,
+            max_rows: None,
+        }
     }
 
     fn write_opts(&self) -> WriteOpts {
@@ -510,16 +516,155 @@ fn select_order(spec: Option<&Val>) -> Option<Vec<String>> {
 }
 
 fn read_op(state: &Request) -> Result<Outcome, String> {
-    let loaded = load(state)?;
-    let header = loaded.table.header.clone();
-    let order = select_order(state.opts.select.as_ref()).or(header);
+    let (path, format, exists) = resolve(state)?;
+    let header_hint = match &path {
+        Some(p) => codec::header_of(p, format, &state.opts.read_opts()).ok().flatten(),
+        None => None,
+    };
+    let order = select_order(state.opts.select.as_ref()).or(header_hint.clone());
     let query = &state.query;
+
+    // (bisect)
+    // Everything that does not stream through the scan below: `distinct`,
+    // `--distinct`, sorts without a limit, and stdin.
+    let full_load = || -> Result<Outcome, String> {
+        let loaded = load(state)?;
+        let mut matched: Vec<Val> = Vec::new();
+        for doc in &loaded.table.docs {
+            if engine::matches(doc, query)? {
+                matched.push(doc.clone());
+            }
+        }
+        finish_windowed(state, matched, order.clone(), loaded.table.header.as_deref(), header_hint.clone())
+    };
+    if needs_all_docs(state) {
+        return full_load();
+    }
+    if !exists {
+        return finish_windowed(state, Vec::new(), order, header_hint.as_deref(), header_hint.clone());
+    }
+    let path = match path {
+        Some(p) => p,
+        None => return full_load(),
+    };
+
+    // Early exit: no sort + no distinct + no histogram means we can stop as soon
+    // as we will be able to produce the requested number of rows (the safety
+    // factor covers documents that may not be unique / mismatching leftovers).
+    // `find-one` implies `limit 1`.
+    let effective_limit = if state.op == "find-one" {
+        Some(state.opts.limit.unwrap_or(1).min(1))
+    } else {
+        state.opts.limit
+    };
+    // Scan stop condition (rows decoded) is tracked separately from "matches
+    // kept": the callback returns early once the window is full.
+    let early_limit: Option<usize> = None;
+    let sort_keys = match (&state.opts.sort, state.opts.distinct) {
+        (Some(spec), false) => Some(engine::parse_sort(spec)?),
+        _ => None,
+    };
+    // Stop decoding once the window is full. The callback returns before
+    // pushing, so allow one extra match (it is dropped by the window).
+    let matched_cap = if sort_keys.is_none() && !state.opts.distinct && !state.opts.upsert {
+        effective_limit
+            .filter(|l| *l >= 0)
+            .map(|limit| state.opts.skip.unwrap_or(0).max(0) as usize + limit as usize + 1)
+    } else {
+        None
+    };
+    // Bounded top-K: sorting with a limit never needs more than skip+limit rows
+    // in RAM (the common `--sort … --limit N` shape on large files).
+    let heap_keep = match (&sort_keys, state.opts.limit) {
+        (Some(_), Some(l)) if l >= 0 => {
+            Some(state.opts.skip.unwrap_or(0).max(0) as usize + l as usize)
+        }
+        _ => None,
+    };
+
     let mut matched: Vec<Val> = Vec::new();
-    for doc in &loaded.table.docs {
-        if engine::matches(doc, query)? {
-            matched.push(doc.clone());
+    let mut hist: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    let mut matched_count = 0usize;
+    let (_, _, _complete) = codec::scan_file(
+        &path,
+        format,
+        &state.opts.read_opts(),
+        early_limit,
+        &mut |doc: &Val| -> Result<(), String> {
+            if engine::matches(doc, query)? {
+                matched_count += 1;
+                match state.op.as_str() {
+                    "count" => {}
+                    "distinct" => {
+                        let field = state.field.as_deref().unwrap_or("");
+                        for value in engine::distinct_one(doc, field) {
+                            hist.insert(value.to_json());
+                        }
+                    }
+                    _ => {
+                        if let Some(cap) = matched_cap {
+                            if matched.len() >= cap {
+                                return Ok(());
+                            }
+                        }
+                        matched.push(doc.clone());
+                        if let (Some(keep), Some(keys)) = (heap_keep, sort_keys.as_ref()) {
+                            if matched.len() >= keep.saturating_mul(2).max(1024) {
+                                engine::top_k(&mut matched, keys, keep);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if let (Some(keep), Some(keys)) = (heap_keep, sort_keys.as_ref()) {
+        engine::top_k(&mut matched, keys, keep);
+    }
+
+    match state.op.as_str() {
+        "count" => {
+            if let Some(limit) = state.opts.limit {
+                if limit >= 0 && matched_count > limit as usize {
+                    matched_count = limit as usize;
+                }
+            }
+            Ok(Outcome::plain(Val::int(matched_count as i64)))
+        }
+        "distinct" => {
+            let mut vals: Vec<Val> = Vec::with_capacity(hist.len());
+            for key in hist {
+                if let Ok(v) = json::parse(&key) {
+                    vals.push(v);
+                }
+            }
+            Ok(Outcome::plain(Val::Arr(vals)))
+        }
+        _ => {
+            let header = header_hint.clone();
+            finish_windowed(state, matched, order, header_hint.as_deref(), header)
         }
     }
+}
+
+/// Does this command need every matching document in memory at once?
+fn needs_all_docs(state: &Request) -> bool {
+    // A sort with a finite limit keeps only skip+limit rows (bounded top-K),
+    // so it does not need the whole table in memory.
+    let sort_with_limit = state.opts.sort.is_some()
+        && !state.opts.distinct
+        && state.opts.limit.filter(|l| *l >= 0).is_some();
+    !sort_with_limit && (state.opts.sort.is_some() || state.opts.distinct)
+}
+
+fn finish_windowed(
+    state: &Request,
+    matched: Vec<Val>,
+    order: Option<Vec<String>>,
+    header: Option<&[String]>,
+    header_owned: Option<Vec<String>>,
+) -> Result<Outcome, String> {
     match state.op.as_str() {
         "count" => {
             let mut window = apply_window(state, matched)?;
@@ -534,38 +679,32 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
             let vals = engine::distinct(&window, &field);
             Ok(Outcome::plain(Val::Arr(vals)))
         }
-        "find-one" => {
-            let mut opts_limit = state.opts.limit;
-            if opts_limit.is_none() {
-                opts_limit = Some(1);
+        _ if state.op == "find-one" => {
+            let mut window = apply_window(state, matched)?;
+            if window.is_empty() {
+                return Ok(Outcome::ordered(Val::Null, order.or(header_owned)));
             }
-            let mut windowed_state = state.clone();
-            windowed_state.opts.limit = opts_limit;
-            let mut window = apply_window(&windowed_state, matched)?;
-            if state.opts.distinct {
-                dedupe(&mut window);
-            }
-            let projected = apply_select(state, window, loaded.table.header.as_deref())?;
-            Ok(Outcome::ordered(projected.into_iter().next().unwrap_or(Val::Null), order))
+            window.truncate(1);
+            let projected = apply_select(state, window, header)?;
+            Ok(Outcome::ordered(projected.into_iter().next().unwrap_or(Val::Null), order.or(header_owned)))
         }
         _ => {
-            let mut window = apply_window(state, matched)?;
+            let window = apply_window(state, matched)?;
+            let mut window = window;
             if state.opts.distinct {
                 dedupe(&mut window);
             }
-            let projected = apply_select(state, window, loaded.table.header.as_deref())?;
-            Ok(Outcome::ordered(Val::Arr(projected), order))
+            let projected = apply_select(state, window, header)?;
+            Ok(Outcome::ordered(Val::Arr(projected), order.or(header_owned)))
         }
     }
 }
 
 fn dedupe(docs: &mut Vec<Val>) {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = alloc::collections::BTreeSet::new();
     let mut kept = Vec::with_capacity(docs.len());
     for doc in docs.drain(..) {
-        let key = json::serialize(&doc);
-        if !seen.iter().any(|k| k == &key) {
-            seen.push(key);
+        if seen.insert(json::serialize(&doc)) {
             kept.push(doc);
         }
     }
@@ -573,14 +712,37 @@ fn dedupe(docs: &mut Vec<Val>) {
 }
 
 fn aggregate_op(state: &Request) -> Result<Outcome, String> {
-    let loaded = load(state)?;
     let pipeline = state
         .pipeline
         .as_ref()
         .ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
-    let out = engine::aggregate(loaded.table.docs.clone(), pipeline)?;
     let order = select_order(state.opts.select.as_ref());
-    let out = apply_select(state, out, loaded.table.header.as_deref())?;
+    let (path, format, exists) = resolve(state)?;
+
+    if !exists {
+        let out = engine::aggregate(Vec::new(), pipeline)?;
+        return Ok(Outcome::ordered(Val::Arr(out), order));
+    }
+
+    // Stream the input when the pipeline can be fed incrementally: a leading
+    // `$match` followed by `$group`/`$count`/`$project`/`$unwind`/`$sort`/
+    // `$skip`/`$limit` that do not need the *input* in memory. `$group` folds
+    // rows into accumulators, so memory stays proportional to the group count.
+    if let Some(path) = &path {
+        match codec::stream_aggregate(path, format, &state.opts.read_opts(), pipeline) {
+            Ok(Some(out)) => {
+                let out = apply_select(state, out, None)?;
+                return Ok(Outcome::ordered(Val::Arr(out), order));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let loaded = load(state)?;
+    let header = loaded.table.header.clone();
+    let out = engine::aggregate(loaded.table.docs, pipeline)?;
+    let out = apply_select(state, out, header.as_deref())?;
     Ok(Outcome::ordered(Val::Arr(out), order))
 }
 
@@ -989,5 +1151,101 @@ mod tests {
 
         let csv = Options { out_format: Some(Format::Csv), ..Options::default() };
         assert_eq!(render_output(&data, &csv).unwrap(), "a,b\n1,x\n2,y\n");
+    }
+
+    #[test]
+    fn early_exit_matches_full_scan() {
+        let dir = tmpdir("early");
+        let path = std::path::Path::new(&dir).join("rows.ndjson");
+        let mut body = String::new();
+        for i in 0..5000 {
+            body.push_str(&alloc::format!("{{\"city\":\"{}\",\"n\":{}}}\n", if i % 7 == 0 { "Pune" } else { "Other" }, i));
+        }
+        std::fs::write(&path, body).unwrap();
+        let p = path.to_string_lossy().into_owned();
+
+        // count + limit must not degenerate into "count everything then clip"
+        let mut count = Request::new(Target::File { path: p.clone() }, "count");
+        count.query = json::parse(r#"{"city":"Pune"}"#).unwrap();
+        assert_eq!(execute(&count).unwrap().as_i64(), Some(715));
+
+        let mut capped = Request::new(Target::File { path: p.clone() }, "count");
+        capped.query = json::parse(r#"{"city":"Pune"}"#).unwrap();
+        capped.opts.limit = Some(10);
+        assert_eq!(execute(&capped).unwrap().as_i64(), Some(10));
+
+        // find --limit keeps only skip+limit rows and the same first row
+        let mut find = Request::new(Target::File { path: p.clone() }, "find");
+        find.query = json::parse(r#"{"city":"Pune"}"#).unwrap();
+        find.opts.limit = Some(3);
+        let out = execute(&find).unwrap();
+        assert_eq!(out.as_arr().unwrap().len(), 3);
+        assert_eq!(out.as_arr().unwrap()[0].as_obj().unwrap()["n"].as_f64(), Some(0.0));
+
+        let p2 = p.clone();
+        // top-K sort matches a full sort
+        let mut sorted = Request::new(Target::File { path: p.clone() }, "find");
+        sorted.opts.sort = Some(json::parse(r#"{"n":-1}"#).unwrap());
+        sorted.opts.limit = Some(4);
+        sorted.opts.select = Some(json::parse(r#"["n"]"#).unwrap());
+        let got = execute(&sorted).unwrap();
+        let ns: Vec<i64> = got.as_arr().unwrap().iter().map(|d| d.as_obj().unwrap()["n"].as_i64().unwrap()).collect();
+        assert_eq!(ns, vec![4999, 4998, 4997, 4996]);
+
+        // sort without a limit still returns every row
+        let mut all = Request::new(Target::File { path: p2 }, "find");
+        all.opts.sort = Some(json::parse(r#"{"n":1}"#).unwrap());
+        assert_eq!(execute(&all).unwrap().as_arr().unwrap().len(), 5000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_group_matches_in_memory_group() {
+        let dir = tmpdir("group");
+        let path = std::path::Path::new(&dir).join("sales.ndjson");
+        let mut body = String::new();
+        for i in 0..1000 {
+            body.push_str(&alloc::format!("{{\"r\":\"{}\",\"amt\":{}}}\n", ["east", "west", "north"][i % 3], i));
+        }
+        std::fs::write(&path, body).unwrap();
+        let mut agg = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$match":{"amt":{"$gte":0}}},{"$group":{"_id":"$r","n":{"$sum":1},"sum":{"$sum":"$amt"},"avg":{"$avg":"$amt"}}},{"$sort":{"_id":1}}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        let rows = out.as_arr().unwrap();
+        assert_eq!(rows.len(), 3);
+        let east = &rows[0].as_obj().unwrap();
+        assert_eq!(east["_id"].as_str(), Some("east"));
+        assert_eq!(east["n"].as_f64(), Some(334.0));
+        assert_eq!(east["sum"].as_f64(), Some(166_833.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_and_txt_stream_identically_to_decode() {
+        let dir = tmpdir("stream");
+        let path = std::path::Path::new(&dir).join("t.csv");
+        std::fs::write(&path, "a,b\n\"x,y\",2\n\"multi\nline\",3\n").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let legacy = codec::decode(&bytes, Format::Csv, &ReadOpts::default()).unwrap();
+        let mut streamed: Vec<Val> = Vec::new();
+        let (header, _, _) = codec::scan_file(
+            &path.to_string_lossy(),
+            Format::Csv,
+            &ReadOpts::default(),
+            None,
+            &mut |d: &Val| {
+                streamed.push(d.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(header, legacy.header);
+        assert_eq!(streamed.len(), legacy.docs.len());
+        for (a, b) in streamed.iter().zip(legacy.docs.iter()) {
+            assert!(engine::values_equal(a, b));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

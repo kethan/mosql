@@ -41,7 +41,9 @@ bench = false
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+# No debuginfo anywhere (incl. dependencies built for build-scripts).
+
+strip = true
 panic = "abort"
 overflow-checks = false
 debug = false
@@ -55,4 +57,4 @@ incremental = false
 [profile.dev]
 panic = "abort"
 overflow-checks = true
-debug = true
+debug = false

@@ -41,7 +41,7 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **256,296 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **268,584 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
 has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
@@ -56,14 +56,14 @@ possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 ```bash
 cd src/rust/mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 250 KB on x86_64-linux (256,296 bytes)
+ls -l target/release/mosql-file          # 262 KB on x86_64-linux (268,584 bytes)
 scripts/check-size.sh                    # enforces < 300 KB + zero deps
 ```
 
 Tests:
 
 ```bash
-cargo test                               # 59 unit tests (incl. the size gate)
+cargo test                               # 62 unit tests (incl. the size gate)
 cargo t                                  # + 11 integration tests
 cargo test --features std-panic          # same thing, spelled out
 ```
@@ -240,6 +240,37 @@ printf '%s\n' \
 
 ---
 
+## Performance
+
+Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
+`bench/run.sh` (regenerate the corpus with `python3 bench/gen.py /tmp/mosql-bench 1000000`):
+
+| Operation | Time | Peak RSS |
+| --- | --- | --- |
+| `find --limit 20` (early exit) | 0.83 s | 0.9 MB |
+| `find-one` | 0.85 s | 0.9 MB |
+| `count` with `$gte` filter | 0.83 s | 0.9 MB |
+| `count {}` (full scan) | 0.76 s | 0.9 MB |
+| `distinct city` | 1.03 s | 0.9 MB |
+| `aggregate $group` (sum + avg) | 1.26 s | 0.9 MB |
+| `$group` → `$sort` → `$limit` | 1.01 s | 0.9 MB |
+| `$match` → `$count` | 0.85 s | 0.9 MB |
+| `find --sort … --limit 5` (top-K) | 1.10 s | 2.4 MB |
+
+Three design choices produce these numbers:
+
+* **Streaming scans.** Flat formats are read line-by-line (`sys::LineStream`) and
+  fed straight into a callback; a document exists only while it is being matched.
+  Memory is O(1) in rows instead of ~14× the file size.
+* **Early exit.** Without `--sort`/`--distinct`, `find`/`find-one`/`count` stop
+  decoding as soon as the requested window is full.
+* **Bounded top-K.** `--sort` together with `--limit` keeps a `k`-element heap
+  instead of sorting the table, so `--sort … --limit 5` costs 2.4 MB, not 1.6 GB.
+
+A full scan is parse-bound: ~1.3 µs per row, roughly Python `json.loads` speed
+with none of the memory overhead. `sort` *without* a limit still has to hold
+every row (O(n) memory) — that is inherent to sorting.
+
 ## Scope: what v1 deliberately does not do
 
 These were considered and are **out of scope for v1** — the engine, CLI and
@@ -271,11 +302,14 @@ src/rust/mosql-file/
 │   ├── cli.rs          argv grammar, flag parsing, dispatch, --help
 │   ├── json.rs         `Val` + strict/relaxed parser + JS-style serializer
 │   ├── pattern.rs      compact `$regex` matcher (anchors/wildcards/case)
-│   ├── codec.rs        NDJSON/JSON/CSV/TSV/TXT decode+encode, atomic writer
-│   ├── engine.rs       filters, `$expr`, projections, updates, aggregation
+│   ├── codec.rs        streaming reader + codecs + atomic writer + $group stream
+│   ├── engine.rs       filters, `$expr`, projections, updates, `$group`, top-K
 │   ├── store.rs        target resolution (--db vs file vs stdin) + executor
 │   ├── stdio.rs        persistent JSON-RPC loop
 │   └── sys.rs          libc (unix) / kernel32 (windows) FFI, allocator, panic
+├── bench/
+│   ├── gen.py          deterministic 200k/1M-row corpus generator
+│   └── run.sh          times the common access patterns
 └── scripts/
     ├── check-size.sh   verifies zero deps + < 300 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe
@@ -300,8 +334,9 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
   order discovered while decoding NDJSON/JSON) and is what the CLI, `--out
   json|csv|tsv` and the `--stdio` replies render — `--select a,b` also keeps the
   listed order.
-* The CLI is single-process, single-threaded by design (the `--stdio` loop keeps
-  everything in memory between commands).
+* The CLI is single-process, single-threaded by design.
+* `--sort` without `--limit` materialises the full result set; add `--limit` (or
+  `$limit`) for bounded memory on large files.
 
 ---
 

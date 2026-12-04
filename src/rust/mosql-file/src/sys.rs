@@ -23,7 +23,6 @@ use alloc::vec::Vec;
 // own handler, so the block is compiled out for the whole `cfg(test)` family.
 #[cfg(all(not(any(test, doctest)), not(feature = "std-panic"), any(unix, windows)))]
 mod runtime {
-    use alloc::string::String;
 
     #[cfg(unix)]
     #[link(name = "c")]
@@ -41,17 +40,12 @@ mod runtime {
     pub extern "C" fn rust_eh_personality() {}
 
     #[cfg(unix)]
+    /// Deliberately minimal: formatting `PanicInfo` (file, line, message) pulls
+    /// in the location machinery and costs ~32 KB of binary. Callers should
+    /// return `Err(String)` instead of panicking for user-facing failures.
     #[panic_handler]
-    fn panic(info: &core::panic::PanicInfo) -> ! {
-        let mut msg = String::from("mosql-file: internal error");
-        if let Some(loc) = info.location() {
-            msg.push_str(" at ");
-            msg.push_str(loc.file());
-            msg.push(':');
-            super::push_u64(&mut msg, loc.line() as u64);
-        }
-        msg.push('\n');
-        super::stderr_write(msg.as_bytes());
+    fn panic(_info: &core::panic::PanicInfo) -> ! {
+        super::stderr_write(b"mosql-file: internal error\n");
         super::abort_process()
     }
 
@@ -341,6 +335,141 @@ pub fn pid() -> u32 {
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
+
+/// Buffered line source used by the streaming scan path.
+pub struct LineStream {
+    inner: LineSource,
+}
+
+enum LineSource {
+    #[cfg(unix)]
+    Unix { fd: i32, buf: Vec<u8>, pos: usize, len: usize },
+    #[cfg(windows)]
+    Windows { handle: isize, buf: Vec<u8>, pos: usize, len: usize },
+    Memory { data: Vec<u8>, pos: usize },
+}
+
+impl LineStream {
+    pub fn new(source: FileSource) -> LineStream {
+        match source {
+            #[cfg(unix)]
+            FileSource::Fd(fd) => LineStream {
+                inner: LineSource::Unix { fd, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+            },
+            #[cfg(windows)]
+            FileSource::Handle(handle) => LineStream {
+                inner: LineSource::Windows { handle, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+            },
+            FileSource::Memory(data) => LineStream { inner: LineSource::Memory { data, pos: 0 } },
+        }
+    }
+
+    /// Append the next line (without `\n`) to `out`. Returns `false` at EOF.
+    pub fn read_line(&mut self, out: &mut String) -> Result<bool, String> {
+        out.clear();
+        match &mut self.inner {
+            #[cfg(unix)]
+            LineSource::Unix { fd, buf, pos, len } => read_line_buffered(buf, pos, len, out, |buf, cap| unix::line_read(*fd, buf, cap)),
+            #[cfg(windows)]
+            LineSource::Windows { handle, buf, pos, len } => {
+                read_line_buffered(buf, pos, len, out, |buf, cap| windows::line_read(*handle, buf, cap))
+            }
+            LineSource::Memory { data, pos } => {
+                if *pos >= data.len() {
+                    return Ok(false);
+                }
+                let start = *pos;
+                let end = match data[start..].iter().position(|b| *b == b'\n') {
+                    Some(i) => start + i,
+                    None => data.len(),
+                };
+                out.push_str(&String::from_utf8_lossy(&data[start..end]));
+                *pos = if end < data.len() { end + 1 } else { end };
+                Ok(true)
+            }
+        }
+    }
+}
+
+const LINE_CHUNK: usize = 64 * 1024;
+
+/// Shared buffered line extractor: `fetch` fills `buf` and returns the count.
+fn read_line_buffered<F>(
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    len: &mut usize,
+    out: &mut String,
+    mut fetch: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut [u8], usize) -> Result<usize, String>,
+{
+    loop {
+        if let Some(i) = buf[*pos..*len].iter().position(|b| *b == b'\n') {
+            let end = *pos + i;
+            out.push_str(&String::from_utf8_lossy(&buf[*pos..end]));
+            *pos = end + 1;
+            return Ok(true);
+        }
+        if *len > 0 {
+            out.push_str(&String::from_utf8_lossy(&buf[*pos..*len]));
+        }
+        // refill
+        buf.resize(LINE_CHUNK, 0);
+        match fetch(buf, LINE_CHUNK) {
+            Ok(0) => return if out.is_empty() { Ok(false) } else { Ok(true) },
+            Ok(n) => {
+                *pos = 0;
+                *len = n;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Read at most `limit` bytes from the front of a file.
+pub fn read_file_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        return unix::read_prefix(path, limit);
+    }
+    #[cfg(windows)]
+    {
+        return windows::read_prefix(path, limit);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, limit);
+        Err(String::from(unsupported()))
+    }
+}
+
+/// Open a file for line-oriented reading.
+pub fn open_lines(path: &str) -> Result<FileSource, String> {
+    #[cfg(unix)]
+    {
+        unix::open_lines(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::open_lines(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Handle to a file opened for streaming reads.
+pub enum FileSource {
+    #[cfg(unix)]
+    Fd(i32),
+    #[cfg(windows)]
+    Handle(isize),
+    #[allow(dead_code)]
+    Memory(Vec<u8>),
+}
 
 /// Read an entire file into memory.
 pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -843,6 +972,25 @@ mod unix {
         }
     }
 
+    pub fn read_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let fd = open_read(path)?;
+        let mut out: Vec<u8> = Vec::with_capacity(limit.min(64 * 1024));
+        let mut chunk = [0u8; 16 * 1024];
+        while out.len() < limit {
+            let want = (limit - out.len()).min(chunk.len());
+            match read_fd(fd, &mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    unsafe { close(fd) };
+                    return Err(e);
+                }
+            }
+        }
+        unsafe { close(fd) };
+        Ok(out)
+    }
+
     pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
         let fd = open_read(path)?;
         let size = unsafe { lseek(fd, 0, SEEK_END) };
@@ -873,6 +1021,18 @@ mod unix {
             close(fd);
         }
         Ok(out)
+    }
+
+    pub fn open_lines(path: &str) -> Result<crate::sys::FileSource, String> {
+        open_read(path).map(crate::sys::FileSource::Fd)
+    }
+
+    pub fn line_read(fd: i32, buf: &mut [u8], cap: usize) -> Result<usize, String> {
+        let n = unsafe { read(fd, buf.as_mut_ptr(), cap) };
+        if n < 0 {
+            return Err(format_no_std("read failed"));
+        }
+        Ok(n as usize)
     }
 
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
@@ -1104,6 +1264,23 @@ mod windows {
         }
     }
 
+    pub fn read_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
+        let mut out: Vec<u8> = Vec::with_capacity(limit.min(64 * 1024));
+        let mut chunk = [0u8; 16 * 1024];
+        while out.len() < limit {
+            let want = (limit - out.len()).min(chunk.len());
+            let mut got: u32 = 0;
+            let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), want as u32, &mut got, core::ptr::null()) };
+            if ok == 0 || got == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+        }
+        unsafe { CloseHandle(h) };
+        Ok(out)
+    }
+
     pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
         let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
         let mut size: i64 = 0;
@@ -1124,6 +1301,20 @@ mod windows {
             CloseHandle(h);
         }
         Ok(out)
+    }
+
+    pub fn open_lines(path: &str) -> Result<crate::sys::FileSource, String> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
+        Ok(crate::sys::FileSource::Handle(h))
+    }
+
+    pub fn line_read(handle: isize, buf: &mut [u8], cap: usize) -> Result<usize, String> {
+        let mut got: u32 = 0;
+        let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), cap as u32, &mut got, core::ptr::null()) };
+        if ok == 0 {
+            return Err(String::from("read failed"));
+        }
+        Ok(got as usize)
     }
 
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {

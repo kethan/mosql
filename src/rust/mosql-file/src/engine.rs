@@ -39,6 +39,19 @@ pub fn get_path<'a>(v: &'a Val, path: &str) -> Option<&'a Val> {
     Some(cur)
 }
 
+/// `get_path` for an already-split path (used by the sort comparator).
+fn get_segments<'a>(v: &'a Val, segs: &[String]) -> Option<&'a Val> {
+    let mut cur = v;
+    for seg in segs {
+        cur = match cur {
+            Val::Obj(map) => map.get(seg.as_str())?,
+            Val::Arr(items) => items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 /// Write `val` at `path`, creating intermediate objects/arrays as needed.
 pub fn set_path(v: &mut Val, path: &str, val: Val) {
     let segs: Vec<&str> = path.split('.').collect();
@@ -130,6 +143,90 @@ pub fn values_equal(a: &Val, b: &Val) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Compare two documents on pre-split sort keys (shared by sort and top-k).
+fn cmp_docs(a: &Val, b: &Val, key_paths: &[(Vec<String>, bool)]) -> core::cmp::Ordering {
+    for (segs, desc) in key_paths {
+        let av = get_segments(a, segs);
+        let bv = get_segments(b, segs);
+        let ord = match (av, bv) {
+            (None, None) => core::cmp::Ordering::Equal,
+            (None, Some(_)) => core::cmp::Ordering::Greater,
+            (Some(_), None) => core::cmp::Ordering::Less,
+            (Some(x), Some(y)) => compare_values(x, y),
+        };
+        if ord != core::cmp::Ordering::Equal {
+            return if *desc { ord.reverse() } else { ord };
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+/// Keep only the first `k` documents under `keys`, in sorted order.
+///
+/// A bounded max-heap of size `k` turns "sort everything, keep 5" from
+/// O(n log n) comparisons plus O(n) retained documents into O(n log k) and
+/// O(k) memory — the common `--sort … --limit N` shape on large files.
+pub fn top_k(docs: &mut Vec<Val>, keys: &[(String, bool)], k: usize) {
+    if keys.is_empty() || docs.len() <= k {
+        sort_docs(docs, keys);
+        if docs.len() > k {
+            docs.truncate(k);
+        }
+        return;
+    }
+    let key_paths: Vec<(Vec<String>, bool)> = keys
+        .iter()
+        .map(|(field, desc)| (field.split('.').map(String::from).collect(), *desc))
+        .collect();
+
+    // `heap` is a max-heap by sort order: its root is the worst document kept.
+    // `heap_filled` tracks how much of the first `k` slots is a valid heap, so
+    // repeated calls on a partially filled buffer (the streaming path shrinks
+    // `rows` to `k` after every batch) cannot read uninitialised entries.
+    let heap_filled = docs.len().min(k);
+    let mut heap: Vec<Val> = Vec::with_capacity(k + 1);
+    let sift = |heap: &mut Vec<Val>| {
+        let mut i = 0usize;
+        while 2 * i + 1 < heap.len() {
+            let mut child = 2 * i + 1;
+            if child + 1 < heap.len()
+                && cmp_docs(&heap[child + 1], &heap[child], &key_paths) == core::cmp::Ordering::Greater
+            {
+                child += 1;
+            }
+            if cmp_docs(&heap[child], &heap[i], &key_paths) == core::cmp::Ordering::Greater {
+                heap.swap(i, child);
+                i = child;
+            } else {
+                break;
+            }
+        }
+    };
+    for doc in docs.drain(..) {
+        if heap.len() < heap_filled {
+            heap.push(doc);
+            // bubble up
+            let mut i = heap.len() - 1;
+            while i > 0 {
+                let parent = (i - 1) / 2;
+                if cmp_docs(&heap[i], &heap[parent], &key_paths) == core::cmp::Ordering::Greater {
+                    heap.swap(i, parent);
+                    i = parent;
+                } else {
+                    break;
+                }
+            }
+        } else if let Some(root) = heap.first() {
+            if cmp_docs(&doc, root, &key_paths) == core::cmp::Ordering::Less {
+                heap[0] = doc;
+                sift(&mut heap);
+            }
+        }
+    }
+    heap.sort_by(|a, b| cmp_docs(a, b, &key_paths));
+    *docs = heap;
 }
 
 /// Ordering used by `$sort` / `$min` / `$max`: numbers, then strings, then
@@ -1148,23 +1245,14 @@ pub fn sort_docs(docs: &mut [Val], keys: &[(String, bool)]) {
     if keys.is_empty() {
         return;
     }
-    docs.sort_by(|a, b| {
-        for (field, desc) in keys {
-            let av = get_path(a, field);
-            let bv = get_path(b, field);
-            let ord = match (av, bv) {
-                (None, None) => core::cmp::Ordering::Equal,
-                (None, Some(_)) => core::cmp::Ordering::Greater,
-                (Some(_), None) => core::cmp::Ordering::Less,
-                (Some(x), Some(y)) => compare_values(x, y),
-            };
-            if ord != core::cmp::Ordering::Equal {
-                return if *desc { ord.reverse() } else { ord };
-            }
-        }
-        core::cmp::Ordering::Equal
-    });
+    let key_paths: Vec<(Vec<String>, bool)> = keys
+        .iter()
+        .map(|(field, desc)| (field.split('.').map(String::from).collect(), *desc))
+        .collect();
+    docs.sort_by(|a, b| cmp_docs(a, b, &key_paths));
 }
+
+/// Stable multi-key sort.
 
 // ---------------------------------------------------------------------------
 // Aggregation
@@ -1264,32 +1352,68 @@ fn group_stage(docs: &[Val], spec: &Val) -> EngineResult<Vec<Val>> {
     let spec = spec.as_obj().ok_or_else(|| String::from("$group requires an object"))?;
     let id_expr = spec.get("_id").ok_or_else(|| String::from("$group requires an _id"))?;
 
+    // Accumulators are validated once, then folded document by document: the
+    // previous implementation kept every input document alive and rescanned the
+    // group list for each row (O(docs × groups)).
+    let mut states: Vec<AccState> = Vec::new();
+    for (name, acc) in spec {
+        if name == "_id" {
+            continue;
+        }
+        let acc_obj = acc.as_obj().ok_or_else(|| alloc::format!("accumulator '{}' must be an object", name))?;
+        if acc_obj.is_empty() {
+            return Err(alloc::format!("accumulator '{}' is empty", name));
+        }
+        let (op, arg) = acc_obj.iter().next().unwrap();
+        states.push(AccState::new(name.clone(), op, arg)?);
+    }
+
     // Preserve first-seen group order (MongoDB does not guarantee order, but
     // stable output makes CLI use pleasant).
-    let mut groups: Vec<(Val, Vec<&Val>)> = Vec::new();
+    let mut groups: Vec<(Val, Vec<Val>)> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
     for doc in docs {
         let key = eval_value(doc, id_expr)?;
-        let mut found = false;
-        for (existing, items) in groups.iter_mut() {
-            if values_equal(existing, &key) {
-                items.push(doc);
-                found = true;
-                break;
+        let slot = match index.get(&key.to_json()) {
+            Some(i) => *i,
+            None => {
+                let i = groups.len();
+                index.insert(key.to_json(), i);
+                groups.push((key, states.iter().map(|s| s.initial()).collect()));
+                i
             }
+        };
+        let row = &mut groups[slot].1;
+        for (i, state) in states.iter().enumerate() {
+            state.fold(&mut row[i], doc)?;
         }
-        if !found {
-            groups.push((key, vec![doc]));
-        }
-    }
-    if groups.is_empty() && id_expr.is_null() {
-        // Global aggregation with no input still yields one (empty) row in Mongo
-        // only when there are documents; stay faithful and return nothing.
     }
 
     let mut out = Vec::with_capacity(groups.len());
-    for (key, items) in groups {
+    for (key, values) in groups {
         let mut row = BTreeMap::new();
         row.insert(String::from("_id"), key);
+        for (i, state) in states.iter().enumerate() {
+            row.insert(state.name.clone(), state.finish(&values[i]));
+        }
+        out.push(Val::Obj(row));
+    }
+    Ok(out)
+}
+
+/// Incremental `$group` executor used by the streaming scan path.
+pub struct GroupFolder {
+    id_expr: Val,
+    states: Vec<AccState>,
+    groups: Vec<(Val, Vec<Val>)>,
+    index: BTreeMap<String, usize>,
+}
+
+impl GroupFolder {
+    pub fn new(spec: &Val) -> EngineResult<GroupFolder> {
+        let spec = spec.as_obj().ok_or_else(|| String::from("$group requires an object"))?;
+        let id_expr = spec.get("_id").ok_or_else(|| String::from("$group requires an _id"))?.clone();
+        let mut states: Vec<AccState> = Vec::new();
         for (name, acc) in spec {
             if name == "_id" {
                 continue;
@@ -1299,89 +1423,155 @@ fn group_stage(docs: &[Val], spec: &Val) -> EngineResult<Vec<Val>> {
                 return Err(alloc::format!("accumulator '{}' is empty", name));
             }
             let (op, arg) = acc_obj.iter().next().unwrap();
-            let value = run_accumulator(op, arg, &items)?;
-            row.insert(name.clone(), value);
+            states.push(AccState::new(name.clone(), op, arg)?);
         }
-        out.push(Val::Obj(row));
+        Ok(GroupFolder { id_expr, states, groups: Vec::new(), index: BTreeMap::new() })
     }
-    Ok(out)
+
+    pub fn feed(&mut self, doc: &Val) -> EngineResult<()> {
+        let key = eval_value(doc, &self.id_expr)?;
+        let slot = match self.index.get(&key.to_json()) {
+            Some(i) => *i,
+            None => {
+                let i = self.groups.len();
+                self.index.insert(key.to_json(), i);
+                self.groups.push((key, self.states.iter().map(|s| s.initial()).collect()));
+                i
+            }
+        };
+        let row = &mut self.groups[slot].1;
+        for (i, state) in self.states.iter().enumerate() {
+            state.fold(&mut row[i], doc)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> EngineResult<Vec<Val>> {
+        let mut out = Vec::with_capacity(self.groups.len());
+        for (key, values) in self.groups {
+            let mut row = BTreeMap::new();
+            row.insert(String::from("_id"), key);
+            for (i, state) in self.states.iter().enumerate() {
+                row.insert(state.name.clone(), state.finish(&values[i]));
+            }
+            out.push(Val::Obj(row));
+        }
+        Ok(out)
+    }
 }
 
-fn run_accumulator(op: &str, arg: &Val, items: &[&Val]) -> EngineResult<Val> {
-    match op {
-        "$sum" => {
-            let mut total = 0.0;
-            for doc in items {
-                let v = eval_value(doc, arg)?;
-                total += v.as_f64().unwrap_or(0.0);
-            }
-            Ok(Val::Num(total))
+/// Accumulator state carried while a `$group` stage folds its input.
+struct AccState {
+    name: String,
+    op: String,
+    arg: Val,
+}
+
+impl AccState {
+    fn new(name: String, op: &str, arg: &Val) -> EngineResult<AccState> {
+        match op {
+            "$sum" | "$avg" | "$min" | "$max" | "$count" | "$first" | "$last" | "$push" | "$addToSet" => {}
+            other => return Err(alloc::format!("unsupported accumulator {}", other)),
         }
-        "$avg" => {
-            let mut total = 0.0;
-            let mut count = 0usize;
-            for doc in items {
-                let v = eval_value(doc, arg)?;
+        Ok(AccState { name, op: String::from(op), arg: arg.clone() })
+    }
+
+    fn initial(&self) -> Val {
+        match self.op.as_str() {
+            "$sum" => Val::Num(0.0),
+            "$avg" => Val::object(vec![("sum", Val::Num(0.0)), ("count", Val::int(0))]),
+            "$count" => Val::int(0),
+            "$push" | "$addToSet" => Val::Arr(Vec::new()),
+            _ => Val::Null,
+        }
+    }
+
+    fn fold(&self, state: &mut Val, doc: &Val) -> EngineResult<()> {
+        match self.op.as_str() {
+            "$sum" => {
+                let n = eval_value(doc, &self.arg)?.as_f64().unwrap_or(0.0);
+                *state = Val::Num(state.as_f64().unwrap_or(0.0) + n);
+            }
+            "$avg" => {
+                let v = eval_value(doc, &self.arg)?;
                 if let Some(n) = v.as_f64() {
-                    total += n;
-                    count += 1;
+                    let mut sum = 0.0;
+                    let mut count = 0i64;
+                    if let Val::Obj(map) = &*state {
+                        sum = map.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        count = map.get("count").and_then(|x| x.as_i64()).unwrap_or(0);
+                    }
+                    *state = Val::object(vec![("sum", Val::Num(sum + n)), ("count", Val::int(count + 1))]);
                 }
             }
-            if count == 0 {
-                Ok(Val::Null)
-            } else {
-                Ok(Val::Num(total / count as f64))
-            }
-        }
-        "$min" | "$max" => {
-            let mut best: Option<Val> = None;
-            for doc in items {
-                let v = eval_value(doc, arg)?;
+            "$min" | "$max" => {
+                let v = eval_value(doc, &self.arg)?;
                 if v.is_null() {
-                    continue;
+                    return Ok(());
                 }
-                best = match best {
-                    None => Some(v),
-                    Some(current) => {
-                        let ord = compare_values(&v, &current);
-                        let replace = if op == "$min" {
+                let replace = match &*state {
+                    Val::Null => true,
+                    current => {
+                        let ord = compare_values(&v, current);
+                        if self.op == "$min" {
                             ord == core::cmp::Ordering::Less
                         } else {
                             ord == core::cmp::Ordering::Greater
-                        };
-                        Some(if replace { v } else { current })
+                        }
                     }
                 };
-            }
-            Ok(best.unwrap_or(Val::Null))
-        }
-        "$count" => Ok(Val::int(items.len() as i64)),
-        "$first" => match items.first() {
-            Some(doc) => eval_value(doc, arg),
-            None => Ok(Val::Null),
-        },
-        "$last" => match items.last() {
-            Some(doc) => eval_value(doc, arg),
-            None => Ok(Val::Null),
-        },
-        "$push" => {
-            let mut out = Vec::with_capacity(items.len());
-            for doc in items {
-                out.push(eval_value(doc, arg)?);
-            }
-            Ok(Val::Arr(out))
-        }
-        "$addToSet" => {
-            let mut out: Vec<Val> = Vec::new();
-            for doc in items {
-                let v = eval_value(doc, arg)?;
-                if !out.iter().any(|x| values_equal(x, &v)) {
-                    out.push(v);
+                if replace {
+                    *state = v;
                 }
             }
-            Ok(Val::Arr(out))
+            "$count" => {
+                *state = Val::int(state.as_i64().unwrap_or(0) + 1);
+            }
+            "$first" => {
+                if state.is_null() {
+                    *state = eval_value(doc, &self.arg)?;
+                }
+            }
+            "$last" => {
+                *state = eval_value(doc, &self.arg)?;
+            }
+            "$push" => {
+                let v = eval_value(doc, &self.arg)?;
+                if let Val::Arr(items) = state {
+                    items.push(v);
+                }
+            }
+            "$addToSet" => {
+                let v = eval_value(doc, &self.arg)?;
+                if let Val::Arr(items) = state {
+                    if !items.iter().any(|x| values_equal(x, &v)) {
+                        items.push(v);
+                    }
+                }
+            }
+            _ => {}
         }
-        other => Err(alloc::format!("unsupported accumulator {}", other)),
+        Ok(())
+    }
+
+    fn finish(&self, state: &Val) -> Val {
+        match self.op.as_str() {
+            "$avg" => {
+                let (sum, count) = match state {
+                    Val::Obj(map) => (
+                        map.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        map.get("count").and_then(|x| x.as_i64()).unwrap_or(0),
+                    ),
+                    _ => (0.0, 0),
+                };
+                if count == 0 {
+                    Val::Null
+                } else {
+                    Val::Num(sum / count as f64)
+                }
+            }
+            _ => state.clone(),
+        }
     }
 }
 
@@ -1436,6 +1626,17 @@ fn unwind_stage(docs: &[Val], arg: &Val) -> EngineResult<Vec<Val>> {
 // ---------------------------------------------------------------------------
 
 /// Flattened distinct values for `field` (array values contribute elements).
+/// Values contributed by a single document for `distinct` (arrays flattened).
+pub fn distinct_one(doc: &Val, field: &str) -> Vec<Val> {
+    let mut out: Vec<Val> = Vec::new();
+    match get_path(doc, field) {
+        Some(Val::Arr(items)) => out.extend(items.iter().cloned()),
+        Some(v) => out.push(v.clone()),
+        None => {}
+    }
+    out
+}
+
 pub fn distinct(docs: &[Val], field: &str) -> Vec<Val> {
     let mut out: Vec<Val> = Vec::new();
     for doc in docs {
