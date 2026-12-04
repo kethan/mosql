@@ -227,6 +227,23 @@ The crates.io publication is a separate step and comes first: the platform
 crate depends on two sibling crates by path, and `cargo publish` will not
 publish a crate whose dependencies are not on the registry yet.
 
+```bash
+./scripts/publish-all.sh              # every crate, in order
+./scripts/publish-all.sh --dry-run    # what cargo would do
+./scripts/publish-all.sh --skip-taken # the crates whose names are free
+```
+
+The order is the point: each crate waits for the registry to say the one
+before it is there, because the next one will not resolve until it is.
+The credential is the one cargo already has — `~/.cargo/credentials.toml`
+or `CARGO_REGISTRY_TOKEN`.
+
+One crate cannot be published under its own name: `better-auth-core`
+belongs to somebody else. `mosql-auth` is free, and the rename changes
+the package name and every `use better_auth_core::` — so it is the
+decision to make, not one to make here. `--skip-taken` publishes the
+five crates that do not depend on it.
+
 The image is built before the tag as well: the image workflow builds it,
 starts it, and asks it for its health — so a Dockerfile that does not
 build, or a binary that does not start, is caught while it can still be
