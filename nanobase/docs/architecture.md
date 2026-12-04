@@ -400,6 +400,36 @@ unless a revocation mechanism is deliberately introduced.
 Application *configuration* is managed through the management API, not
 mixed into platform metadata.
 
+**Cloning**
+
+`POST /api/apps/:id/clone` makes another application out of one. The
+body names the clone and says what happens to the rows: `omit` (the
+default), `copy` or `share`. The command line is the same thing:
+`nanobase app clone <id|name> <new-name> [--data omit|copy|share]
+[--database URL] [--inherit-credentials]`.
+
+A clone carries the source's *shape* — its schema, its rules, its
+configuration — and not the source's *credentials*. The source's
+signing secret, its bucket keys, its OAuth client's secret, its mail
+provider's key, its API keys, its publishable keys and its people are
+the source's own, and a clone is very often the application that is
+deployed where anybody can reach it. So the clone is given a signing
+secret of its own, it is given no keys and no accounts, and the
+operator who means the clone to speak as the source says so with
+`inheritCredentials` — and the answer says which of the two happened.
+
+Two applications that share a database — which is what `share` means —
+keep their credentials apart even so: a key belongs to an application,
+and each application is shown only its own keys and may change or
+remove only its own.
+
+The rows are copied *before* the clone is announced. A copy that fails
+takes its rows back out, and the clone was never in the platform, so a
+failure leaves no app behind; and a process that stops in the middle
+leaves an application that was never announced rather than one whose
+rows are missing. What such a crash leaves on disk is a directory that
+belongs to no application, and the platform says so when it starts.
+
 **Other platform resources**
 
 | Method | Endpoint | Purpose | |

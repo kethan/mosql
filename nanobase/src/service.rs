@@ -418,17 +418,34 @@ impl Service {
 
     // -------------------------------------------------------------- keys ---
 
+    /// Does a key belong to this app?
+    ///
+    /// A key names the app it was made for. The id is what is written
+    /// down; the name is what an older platform wrote, and a key is
+    /// still that app's key when it names the app either way.
+    fn key_belongs_to(record: &crate::platform::AppRecord, key_app: &str) -> bool {
+        key_app == record.id || key_app == record.doc.app.name
+    }
+
     /// The keys an app has.
     ///
     /// The keys live in the app's own database, so this reads them from
     /// there. The hash is never shown: a list is for seeing which keys
     /// exist, not what they are.
+    ///
+    /// A key belongs to one app. When two apps share a database — a
+    /// clone that shares the source's rows — the collection holds both
+    /// apps' keys, and each app is shown only its own.
     pub fn list_keys(&self, app: &str) -> Result<Vec<Value>> {
+        let record = self.app_record(app)?;
         let db = self.db(app)?;
         let rows = db.rows(crate::keys::COLLECTION)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(key) = crate::keys::from_row(&row) {
+                if !Self::key_belongs_to(&record, &key.app) {
+                    continue;
+                }
                 out.push(crate::keys::to_public_row(&key));
             }
         }
@@ -571,12 +588,20 @@ impl Service {
     /// They live in the app's own database, and their value is in the
     /// clear: a publishable key is not a secret, and a list that hid
     /// it would be a list nobody could use.
+    ///
+    /// A key belongs to one app. When two apps share a database — a
+    /// clone that shares the source's rows — the collection holds both
+    /// apps' keys, and each app is shown only its own.
     pub fn list_publishable_keys(&self, app: &str) -> Result<Vec<Value>> {
+        let record = self.app_record(app)?;
         let db = self.db(app)?;
         let rows = db.rows(crate::pubkey::COLLECTION)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(key) = crate::pubkey::PublishableKey::from_value(&row) {
+                if !Self::key_belongs_to(&record, &key.app) {
+                    continue;
+                }
                 out.push(key.to_value());
             }
         }
@@ -617,19 +642,28 @@ impl Service {
     }
 
     /// One of an app's publishable keys.
+    ///
+    /// A key belongs to one app. A database shared with another app
+    /// holds that app's keys too, and they are not this app's to read,
+    /// change or remove.
     pub fn find_publishable_key(
         &self,
         app: &str,
         id: &str,
     ) -> Result<crate::pubkey::PublishableKey> {
+        let record = self.app_record(app)?;
         let db = self.db(app)?;
         let mut filter = Object::new();
         filter.set("id", Value::str(id));
         let row = db
             .find_one(crate::pubkey::COLLECTION, &Value::Object(filter))?
             .ok_or_else(|| Error::not_found("no such publishable key"))?;
-        crate::pubkey::PublishableKey::from_value(&row)
-            .ok_or_else(|| Error::internal("the publishable key cannot be read"))
+        let key = crate::pubkey::PublishableKey::from_value(&row)
+            .ok_or_else(|| Error::internal("the publishable key cannot be read"))?;
+        if !Self::key_belongs_to(&record, &key.app) {
+            return Err(Error::not_found("no such publishable key"));
+        }
+        Ok(key)
     }
 
     /// Change a publishable key: its name, its expiry, or whether it is
@@ -716,6 +750,11 @@ impl Service {
         };
         let key = crate::pubkey::PublishableKey::from_value(&row)
             .ok_or_else(|| Error::internal("the publishable key cannot be read"))?;
+        // A key belongs to one app. A database shared with another app
+        // holds that app's keys too, and they are not this app's.
+        if key.app != app {
+            return Ok(None);
+        }
         if key.verify(secret) {
             return Ok(Some(key));
         }
@@ -883,13 +922,22 @@ impl Service {
 
     /// One of an app's keys, by id.
     pub fn find_key(&self, app: &str, id: &str) -> Result<crate::apikey::ApiKey> {
+        let record = self.app_record(app)?;
         let db = self.db(app)?;
         let mut filter = Object::new();
         filter.set("id", Value::str(id));
         let row = db
             .find_one(crate::keys::COLLECTION, &Value::Object(filter))?
             .ok_or_else(|| Error::not_found("no such API key"))?;
-        crate::keys::from_row(&row).ok_or_else(|| Error::internal("the API key cannot be read"))
+        let key = crate::keys::from_row(&row)
+            .ok_or_else(|| Error::internal("the API key cannot be read"))?;
+        // A key belongs to one app. A database shared with another app
+        // holds that app's keys too, and they are not this app's to
+        // read, change or remove.
+        if !Self::key_belongs_to(&record, &key.app) {
+            return Err(Error::not_found("no such API key"));
+        }
+        Ok(key)
     }
 
     /// Remember that a key was used.
@@ -1355,42 +1403,85 @@ impl Service {
     /// own database, the source's, or none yet — is worked out by
     /// [`crate::clone`] before anything is written.
     ///
+    /// The clone is announced when it is whole. The rows are copied
+    /// first, and the app is put in the platform afterwards, so a clone
+    /// that cannot be finished leaves nothing behind: the person who
+    /// asked for it gets an error and no app, rather than an app that
+    /// is quietly incomplete — and a crash in the middle leaves an app
+    /// that was never announced rather than one whose rows are
+    /// missing.
+    ///
     /// Fires [`Event::Created`] for the clone.
     pub fn clone_app(&self, key: &str, request: &CloneRequest) -> Result<CloneSummary> {
         let ctx = self.context("clone", Some(key));
         self.run_before(&ctx);
         let now = crate::platform::now_secs();
+        // The plan, and the id the clone will have. Nothing is written
+        // yet: the platform does not hold the clone until the clone is
+        // whole.
         let (record, plan) = {
-            let mut platform = self.inner.platform.lock().expect("not poisoned");
-            let (record, plan) = platform.clone_app(key, request, now)?;
-            block_on(self.inner.store.save(&platform))?;
-            (record, plan)
+            let platform = self.inner.platform.lock().expect("not poisoned");
+            platform.plan_clone(key, request, now)?
         };
         // The rows, when they are asked for. The catalog is not held
         // here: opening a database asks it for an app.
         let mut copied = 0usize;
+        let mut undo: Option<(Arc<dyn AppDb>, crate::clone::Copied)> = None;
         if plan.copy_rows {
             let source = self.db(&plan.source_id)?;
-            let destination = self.db(&record.id)?;
+            let destination = self.db_for(&record)?;
             match crate::clone::copy_rows(source.as_ref(), destination.as_ref()) {
-                Ok(count) => copied = count,
+                Ok(written) => {
+                    copied = written.count;
+                    undo = Some((destination.clone(), written));
+                }
                 Err(e) => {
-                    // The copy did not work. The clone is taken back
-                    // out, so a failure leaves no half-made app behind:
-                    // the person who asked for the clone gets an error
-                    // and no app, rather than an app that is quietly
-                    // incomplete.
-                    self.unmake_app(&record.id);
+                    // The copy did not work, and the rows it wrote
+                    // were taken back out. The clone was never
+                    // announced, so there is nothing else to undo: the
+                    // person who asked for the clone gets an error and
+                    // no app.
                     return Err(e);
                 }
             }
         }
+        // The clone is whole: now the platform holds it.
+        let record = {
+            let mut platform = self.inner.platform.lock().expect("not poisoned");
+            match platform.announce_app(record) {
+                Ok(record) => {
+                    let record = record.clone();
+                    if let Err(e) = block_on(self.inner.store.save(&platform)) {
+                        // The platform could not be written, so the
+                        // clone is not really there: it is taken back
+                        // out, and the rows that were copied go with
+                        // it.
+                        platform.forget_app(&record.id);
+                        if let Some((destination, written)) = undo {
+                            written.undo(destination.as_ref());
+                        }
+                        return Err(e);
+                    }
+                    record
+                }
+                Err(e) => {
+                    // The platform would not take it — the name was
+                    // taken while the rows were being copied. The rows
+                    // go back out, so the destination is as it was.
+                    if let Some((destination, written)) = undo {
+                        written.undo(destination.as_ref());
+                    }
+                    return Err(e);
+                }
+            }
+        };
         let summary = CloneSummary {
             id: record.id.clone(),
             name: record.doc.app.name.clone(),
             rows_copied: copied,
             shares_database: plan.shares_database,
             has_database: record.doc.config.database.is_configured(),
+            inherits_credentials: plan.inherits_credentials,
         };
         let ctx = EventContext {
             id: Some(summary.id.clone()),
@@ -1400,23 +1491,6 @@ impl Service {
         self.run_after(&ctx);
         self.fire(Event::Created, &ctx);
         Ok(summary)
-    }
-
-    /// Take an app back out of the platform.
-    ///
-    /// Used when a clone could not be finished: the app is removed, its
-    /// keys are forgotten, and the platform is written. The rows that
-    /// were copied into the destination are taken out by the copy
-    /// itself, so nothing is left behind.
-    fn unmake_app(&self, id: &str) {
-        let mut platform = self.inner.platform.lock().expect("not poisoned");
-        let index = match platform.apps.iter().position(|app| app.id == id) {
-            Some(index) => index,
-            None => return,
-        };
-        platform.apps.remove(index);
-        platform.forget_app_keys(id);
-        let _ = block_on(self.inner.store.save(&platform));
     }
 
     /// Replace an app's document. Fires [`Event::Updated`].
@@ -1711,6 +1785,16 @@ impl Service {
     /// The database an app's rows live in.
     pub fn db(&self, app: &str) -> Result<Arc<dyn AppDb>> {
         let record = self.app_record(app)?;
+        self.db_for(&record)
+    }
+
+    /// The database an app's rows live in, for an app the platform does
+    /// not hold yet.
+    ///
+    /// A clone's rows are copied into the clone's own database before
+    /// the clone is announced, so the database is opened for the record
+    /// the clone will have rather than for one it already has.
+    fn db_for(&self, record: &crate::platform::AppRecord) -> Result<Arc<dyn AppDb>> {
         let resolver = self
             .inner
             .dbs
@@ -1718,7 +1802,7 @@ impl Service {
             .expect("not poisoned")
             .clone()
             .ok_or_else(|| Error::internal("no database resolver is configured"))?;
-        resolver(&record)
+        resolver(record)
     }
 
     /// Where an app's files live.

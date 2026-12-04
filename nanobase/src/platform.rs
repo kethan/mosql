@@ -1319,14 +1319,25 @@ impl Platform {
     /// in code, or handed over by a future API route, has to pass the same gate
     /// as one read from a file.
     pub fn create_app(&mut self, doc: AppDoc, now: i64) -> Result<&AppRecord> {
+        let record = self.prepare_app(doc, now, new_app_id())?;
+        self.apps.push(record);
+        Ok(self.apps.last().expect("just pushed an app"))
+    }
+
+    /// The record an app will have.
+    ///
+    /// The document is checked, the name is checked, and an app that
+    /// has auth and no secret of its own is given one — so that two
+    /// apps made from the same document do not share a key.
+    ///
+    /// The id is given here rather than made here, because a clone's
+    /// rows are copied into its database before the clone is announced:
+    /// the copy needs the id the clone will have.
+    fn prepare_app(&self, mut doc: AppDoc, now: i64, id: String) -> Result<AppRecord> {
         doc.validate()?;
         if let Some(problem) = crate::config::check_app_name(&doc.app.name) {
             return Err(Error::unprocessable(format!("app name {problem}")));
         }
-        // An app that has auth and no secret of its own gets one here,
-        // so that two apps made from the same document do not share a
-        // key.
-        let mut doc = doc;
         doc.ensure_secret();
         let name = doc.app.name.trim().to_string();
         if let Some(existing) = self.app_by_name(&name) {
@@ -1335,11 +1346,28 @@ impl Platform {
                 existing.doc.app.name, existing.id
             )));
         }
-        self.apps.push(AppRecord {
-            id: new_app_id(),
+        Ok(AppRecord {
+            id,
             created_at: iso8601(now),
             doc,
-        });
+        })
+    }
+
+    /// Put an app that was prepared into the platform.
+    ///
+    /// The last step of making an app: the name is checked again here,
+    /// because the platform is the only place that knows which names
+    /// are taken, and a clone spends time between its plan and its
+    /// announcement.
+    pub fn announce_app(&mut self, record: AppRecord) -> Result<&AppRecord> {
+        let name = record.doc.app.name.trim().to_string();
+        if let Some(existing) = self.app_by_name(&name) {
+            return Err(Error::conflict(format!(
+                "an app named {:?} already exists ({})",
+                existing.doc.app.name, existing.id
+            )));
+        }
+        self.apps.push(record);
         Ok(self.apps.last().expect("just pushed an app"))
     }
 
@@ -1380,13 +1408,31 @@ impl Platform {
         request: &CloneRequest,
         now: i64,
     ) -> Result<(AppRecord, ClonePlan)> {
+        let (record, plan) = self.plan_clone(key, request, now)?;
+        let created = self.announce_app(record)?.clone();
+        Ok((created, plan))
+    }
+
+    /// The clone, ready to be made: its document, its id, and the plan.
+    ///
+    /// Nothing is written. The id is reserved here so that the rows
+    /// can be copied into the clone's own database before the clone is
+    /// announced — a clone that cannot be finished leaves nothing
+    /// behind, and a crash in the middle leaves an app that was never
+    /// there rather than one whose rows are missing.
+    pub fn plan_clone(
+        &self,
+        key: &str,
+        request: &CloneRequest,
+        now: i64,
+    ) -> Result<(AppRecord, ClonePlan)> {
         let source = self
             .find_app(key)
             .ok_or_else(|| Error::not_found(format!("no app for {key:?}")))?
             .clone();
         let plan = crate::clone::plan(&source, request)?;
-        let created = self.create_app(plan.doc.clone(), now)?.clone();
-        Ok((created, plan))
+        let record = self.prepare_app(plan.doc.clone(), now, new_app_id())?;
+        Ok((record, plan))
     }
 
     /// Delete an app.

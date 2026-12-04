@@ -206,21 +206,14 @@ fn cloning_copies_the_shape_but_not_the_rows() {
 }
 
 #[test]
-fn cloning_copies_the_document_as_written() {
+fn a_clone_gets_a_signing_secret_of_its_own() {
     // The clone's *document* is the source's document: the same schema,
-    // the same rules, the same auth settings — and the same signing
-    // secret, because the secret is in the document and the document is
-    // what is copied.
+    // the same rules, the same auth settings.
     //
-    // The database is the exception: it is chosen by the clone's own
-    // policy (omit, copy or share), and a clone that does not share the
-    // source's database does not inherit its database token.
-    //
-    // Whether a clone should have a secret *of its own* is a question
-    // about what a clone is for, and it is not answered here: a clone
-    // that shares the source's database is the same app under a second
-    // name, and a clone that does not is a new app — and the two may
-    // want different answers.
+    // The credentials are the exception. A clone is another
+    // application, and the source's signing secret is the source's
+    // own: a clone that kept it would be a way to write as the source.
+    // So the clone is given a secret of its own, and the plan says so.
     let mut p = signed_up();
     let mut doc = todos();
     doc.config.auth.secret = Some("0123456789abcdef".to_string());
@@ -228,14 +221,99 @@ fn cloning_copies_the_document_as_written() {
     // The document carries a secret, and it says so.
     doc.meta.includes_secrets = true;
     let id = p.create_app(doc, NOW).unwrap().id.clone();
+    let (clone, plan) = p
+        .clone_app(&id, &CloneRequest::named("todos-staging"), NOW)
+        .unwrap();
+    let secret = clone.doc.config.auth.secret.as_deref().expect("a secret");
+    assert_ne!(
+        secret, "0123456789abcdef",
+        "the clone does not sign with the source's secret"
+    );
+    assert_eq!(secret.len(), 64, "a secret of its own, of the usual shape");
+    assert!(!plan.inherits_credentials, "the default is its own");
+    // The source is untouched.
+    assert_eq!(
+        p.find_app(&id).unwrap().doc.config.auth.secret.as_deref(),
+        Some("0123456789abcdef")
+    );
+}
+
+#[test]
+fn a_clone_can_keep_the_source_credentials_on_purpose() {
+    // The operator who means the clone to speak as the source says so,
+    // and the answer says that is what happened.
+    let mut p = signed_up();
+    let mut doc = todos();
+    doc.config.auth.secret = Some("0123456789abcdef".to_string());
+    doc.config.auth.features.email_password = true;
+    doc.meta.includes_secrets = true;
+    let id = p.create_app(doc, NOW).unwrap().id.clone();
+    let (clone, plan) = p
+        .clone_app(
+            &id,
+            &CloneRequest::named("todos-staging").with_credentials(),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        clone.doc.config.auth.secret.as_deref(),
+        Some("0123456789abcdef"),
+        "the clone signs with the source's secret, as asked"
+    );
+    assert!(plan.inherits_credentials, "and the plan says so");
+}
+
+#[test]
+fn a_clone_does_not_carry_the_source_credentials() {
+    // Everything the document holds that lets the app in: the OAuth
+    // client's secret, the bucket's keys, the mail provider's key.
+    // A clone is very often the app that is deployed where anybody can
+    // reach it, and it should not be holding the source's accounts.
+    let mut p = signed_up();
+    let mut doc = todos();
+    doc.config.auth.features.email_password = true;
+    doc.config.auth.secret = Some("0123456789abcdef".to_string());
+    let provider = nanobase::config::Provider {
+        enabled: true,
+        client_id: Some("client".to_string()),
+        client_secret: Some("the-client-secret".to_string()),
+    };
+    doc.config
+        .auth
+        .providers
+        .insert("github".to_string(), provider);
+    doc.config.storage.kind = nanobase::config::StorageKind::S3;
+    doc.config.storage.s3 = Some(nanobase::config::S3Storage {
+        endpoint: Some("https://s3.example".to_string()),
+        bucket: Some("bucket".to_string()),
+        region: None,
+        access_key: Some("AKIA".to_string()),
+        secret_key: Some("the-bucket-secret".to_string()),
+        force_path_style: false,
+    });
+    doc.meta.includes_secrets = true;
+    let id = p.create_app(doc, NOW).unwrap().id.clone();
     let clone = p
         .clone_app(&id, &CloneRequest::named("todos-staging"), NOW)
         .unwrap()
         .0;
     assert_eq!(
-        clone.doc.config.auth.secret.as_deref(),
-        Some("0123456789abcdef"),
-        "the document is copied as written; secrets are not synthesised"
+        clone.doc.config.auth.providers["github"].client_secret, None,
+        "the OAuth client secret is the source's"
+    );
+    let s3 = clone
+        .doc
+        .config
+        .storage
+        .s3
+        .as_ref()
+        .expect("the bucket stays");
+    assert_eq!(s3.access_key, None, "the bucket's key is the source's");
+    assert_eq!(s3.secret_key, None, "and so is its secret");
+    assert_eq!(
+        s3.bucket.as_deref(),
+        Some("bucket"),
+        "the shape of the storage is still the source's"
     );
 }
 

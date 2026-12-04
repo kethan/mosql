@@ -98,6 +98,18 @@ pub struct CloneRequest {
     /// Neon database, a proxy, a host that looks like nothing in
     /// particular. The name is what settles it.
     pub provider: Option<DbProvider>,
+    /// Whether the clone inherits the source's credentials.
+    ///
+    /// The default is no. A clone is another application — another id,
+    /// another audience, another set of rows — and the credentials are
+    /// the source's own: its signing secret, its bucket keys, its
+    /// OAuth client, its people. A clone that quietly carried them
+    /// would be a way to write to production by accident, which is
+    /// the same accident a clone that shared the rows would be.
+    ///
+    /// The operator who means the clone to speak as the source says so
+    /// here, and the answer says it out loud.
+    pub inherit_credentials: bool,
 }
 
 impl CloneRequest {
@@ -110,7 +122,17 @@ impl CloneRequest {
             database: None,
             token: None,
             provider: None,
+            inherit_credentials: false,
         }
+    }
+
+    /// The same clone, carrying the source's credentials.
+    ///
+    /// For the operator who means it: a staging app that talks to the
+    /// same bucket, or the same OAuth client, on purpose.
+    pub fn with_credentials(mut self) -> CloneRequest {
+        self.inherit_credentials = true;
+        self
     }
 
     /// The same clone, with the rows.
@@ -146,6 +168,11 @@ pub struct ClonePlan {
     pub copy_rows: bool,
     /// Whether the clone and the source are one database.
     pub shares_database: bool,
+    /// Whether the clone keeps the source's credentials.
+    ///
+    /// The default is no: the clone signs its own tokens and speaks to
+    /// its own bucket.
+    pub inherits_credentials: bool,
 }
 
 /// What a clone turned out to be.
@@ -168,6 +195,12 @@ pub struct CloneSummary {
     /// A clone of an app in a serverless database does not, until
     /// somebody names one.
     pub has_database: bool,
+    /// Whether the clone keeps the source's credentials.
+    ///
+    /// The default is no: the clone has a signing secret of its own,
+    /// and it does not carry the source's bucket keys, its OAuth
+    /// client's secret or its mail provider's key.
+    pub inherits_credentials: bool,
 }
 
 impl CloneSummary {
@@ -179,6 +212,10 @@ impl CloneSummary {
         o.set("rowsCopied", mosql::Value::Int(self.rows_copied as i64));
         o.set("sharesDatabase", mosql::Value::Bool(self.shares_database));
         o.set("hasDatabase", mosql::Value::Bool(self.has_database));
+        o.set(
+            "inheritsCredentials",
+            mosql::Value::Bool(self.inherits_credentials),
+        );
         mosql::Value::Object(o)
     }
 }
@@ -228,12 +265,72 @@ pub fn plan(source: &AppRecord, request: &CloneRequest) -> Result<ClonePlan> {
         }
     }
 
+    // The credentials: the clone's own, unless the operator said
+    // otherwise.
+    if !request.inherit_credentials {
+        rotate_credentials(&mut doc);
+    }
+
     Ok(ClonePlan {
         doc,
         source_id: source.id.clone(),
         copy_rows,
         shares_database,
+        inherits_credentials: request.inherit_credentials,
     })
+}
+
+/// Give the clone credentials of its own.
+///
+/// The source's document is copied, and the document holds the
+/// credentials: the secret the app signs its tokens with, the OAuth
+/// client's secret, the bucket's keys, the mail provider's key. A
+/// clone that kept them would be a second door into the source's
+/// accounts — and a clone is very often the app that is deployed
+/// where anybody can reach it.
+///
+/// So the clone is given a signing secret of its own, and the rest are
+/// taken away rather than copied. The operator who means the clone to
+/// speak as the source asks for that with
+/// [`CloneRequest::with_credentials`], and the answer says that is
+/// what happened.
+///
+/// The signing secret is *left out* rather than replaced: the platform
+/// gives an app a secret of its own when the app is made, and a clone
+/// is made like any other app.
+fn rotate_credentials(doc: &mut AppDoc) {
+    // The signing secret: the clone signs its own tokens, and the
+    // platform gives it one when the app is made.
+    doc.config.auth.secret = None;
+    // The people: an application's users live in its own database
+    // unless the document names another one. A clone's people are the
+    // clone's people — the source's identity database is the source's
+    // own, and a clone that wrote to it would be writing to the
+    // source's accounts.
+    doc.config.auth.database = None;
+    // The OAuth clients: the client secret is the client's own.
+    for provider in doc.config.auth.providers.values_mut() {
+        provider.client_secret = None;
+    }
+    // The bucket: the keys are the bucket's owner's, not the app's.
+    if let Some(s3) = doc.config.storage.s3.as_mut() {
+        s3.access_key = None;
+        s3.secret_key = None;
+    }
+    // The mail provider: the key is the account's.
+    if let Some(mosql::Value::Object(email)) = doc.config.email.as_mut() {
+        for field in crate::config::EMAIL_SECRET_FIELDS {
+            email.remove(field);
+        }
+    }
+    // The session cache: a shared one is shared with the source, and
+    // the clone's sessions are its own.
+    doc.config.auth.redis.url = None;
+    doc.config.auth.redis.enabled = false;
+    // The promise follows the truth: the document says whether it
+    // carries secrets, and now it carries only the ones that are its
+    // own.
+    doc.meta.includes_secrets = !doc.secret_paths().is_empty();
 }
 
 /// The database a clone's rows go in.
@@ -284,17 +381,59 @@ fn destination(
     }
 }
 
+/// Is this collection the app's credentials rather than its data?
+///
+/// The internal collections hold the things that let somebody in: the
+/// API keys a program holds, the publishable keys a browser holds, and
+/// the accounts the people sign in with. A copy takes the app's *data*,
+/// not the app's *credentials* — a copied password hash is the source's
+/// password sitting in somebody else's rows, and a copied key is a
+/// key made for another application.
+fn is_credential_collection(collection: &str) -> bool {
+    crate::keys::is_internal(collection)
+        || crate::pubkey::is_internal(collection)
+        || crate::appauth::is_internal(collection)
+}
+
+/// The rows a copy wrote, and where they went.
+///
+/// The list is what makes the copy undoable: a clone that cannot be
+/// finished takes its rows back out, and what is left behind is the
+/// destination as it was.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Copied {
+    /// How many rows went in.
+    pub count: usize,
+    /// What went in, and where: the collection, and the row's id.
+    pub written: Vec<(String, String)>,
+}
+
+impl Copied {
+    /// Take the rows back out.
+    ///
+    /// The last one first, so that a row that refers to another goes
+    /// before the row it refers to.
+    pub fn undo(self, destination: &dyn AppDb) {
+        for (collection, id) in self.written.iter().rev() {
+            let mut filter = mosql::Object::new();
+            filter.set("id", mosql::Value::str(id.clone()));
+            let _ = destination.remove(collection, &mosql::Value::Object(filter));
+        }
+    }
+}
+
 /// Copy every row of one database into another.
 ///
 /// The rows go in with the identifiers they had, so a clone's rows refer
 /// to each other the way the original's did.
-pub fn copy_rows(source: &dyn AppDb, destination: &dyn AppDb) -> Result<usize> {
-    let mut copied = 0usize;
-    // What has been put in the destination so far, so that a failure
-    // part way through can be undone: a copy that failed must not
-    // leave half a copy behind.
-    let mut written: Vec<(String, String)> = Vec::new();
+///
+/// The credentials are not copied: see [`is_credential_collection`].
+pub fn copy_rows(source: &dyn AppDb, destination: &dyn AppDb) -> Result<Copied> {
+    let mut copied = Copied::default();
     for collection in source.collections()? {
+        if is_credential_collection(&collection) {
+            continue;
+        }
         for row in source.rows(&collection)? {
             let id = row
                 .get("id")
@@ -303,15 +442,13 @@ pub fn copy_rows(source: &dyn AppDb, destination: &dyn AppDb) -> Result<usize> {
                 .to_string();
             match destination.insert(&collection, row) {
                 Ok(_) => {
-                    written.push((collection.clone(), id));
-                    copied += 1;
+                    copied.written.push((collection.clone(), id));
+                    copied.count += 1;
                 }
                 Err(e) => {
-                    for (collection, id) in written.iter().rev() {
-                        let mut filter = mosql::Object::new();
-                        filter.set("id", mosql::Value::str(id.clone()));
-                        let _ = destination.remove(collection, &mosql::Value::Object(filter));
-                    }
+                    // A copy that failed must not leave half a copy
+                    // behind: what went in is taken back out.
+                    copied.undo(destination);
                     return Err(e);
                 }
             }

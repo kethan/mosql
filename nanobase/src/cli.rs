@@ -255,6 +255,18 @@ fn cmd_serve(rest: &[String]) -> u8 {
             return 1;
         }
     };
+    // The directories that belong to no app are said out loud. A
+    // clone's rows are copied before the clone is announced, so a
+    // process that stopped in the middle of one leaves a directory
+    // that no app claims. It is not a half-made app — the platform
+    // never held one — but it is a directory nobody knows what to do
+    // with, and the operator is told which one it is.
+    for orphan in orphan_app_dirs(&catalog, &service) {
+        eprintln!(
+            "nanobase: the directory {orphan} belongs to no app; it is what a\n\
+             clone that did not finish left behind, and it may be removed."
+        );
+    }
     // The keys of an older platform are moved into the apps they belong
     // to before anybody asks for one. The ones that cannot be moved are
     // said out loud, and wait for somebody to say which app they are
@@ -2038,6 +2050,38 @@ mod pubkey_tests {
     }
 
     #[test]
+    fn a_clone_says_whether_it_keeps_the_source_credentials() {
+        // The clone has a signing secret of its own, and the answer
+        // says so: the operator is told what happened to the
+        // credentials.
+        let service = service();
+        let summary = service
+            .clone_app("todos", &crate::clone::CloneRequest::named("todos-staging"))
+            .expect("a clone");
+        assert!(!summary.inherits_credentials, "the default is its own");
+        let mut out: Vec<u8> = Vec::new();
+        print_clone_summary(&summary.to_value(), &mut out);
+        let spoken = said(out);
+        assert!(spoken.contains("signing secret of its own"), "{spoken}");
+
+        // And the operator who means it asks for it.
+        let summary = service
+            .clone_app(
+                "todos",
+                &crate::clone::CloneRequest::named("todos-staging-2").with_credentials(),
+            )
+            .expect("a clone");
+        assert!(summary.inherits_credentials, "as asked");
+        let mut out: Vec<u8> = Vec::new();
+        print_clone_summary(&summary.to_value(), &mut out);
+        let spoken = said(out);
+        assert!(
+            spoken.contains("keeps the source's credentials"),
+            "{spoken}"
+        );
+    }
+
+    #[test]
     fn an_app_with_no_publishable_keys_says_so() {
         let service = service();
         let mut out: Vec<u8> = Vec::new();
@@ -2474,6 +2518,53 @@ fn db_resolver(_parsed: &Parsed, catalog: &Catalog) -> crate::service::DbResolve
         open.insert(record.id.clone(), (settings, db.clone()));
         Ok(db)
     })
+}
+
+/// The app directories that belong to no app.
+///
+/// The catalog is the list of apps, and an app's directory is named
+/// after the app it belongs to. A directory that no app claims is what
+/// a clone that did not finish left behind: the rows were copied into
+/// it, and the clone was never announced.
+///
+/// The directories are named, not removed: the platform does not throw
+/// an app's data away when the app goes, and a directory nobody
+/// remembers is not a thing to delete on a guess.
+#[cfg(all(feature = "native", feature = "sqlite"))]
+fn orphan_app_dirs(catalog: &Catalog, service: &Arc<Service>) -> Vec<String> {
+    let Some(root) = catalog.root() else {
+        return Vec::new();
+    };
+    let apps = match service.platform() {
+        Ok(platform) => platform,
+        Err(_) => return Vec::new(),
+    };
+    let known: std::collections::BTreeSet<String> =
+        apps.apps.iter().map(|app| app.id.clone()).collect();
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root.join("apps")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !known.contains(&name) && looks_like_an_app_id(&name) {
+            out.push(entry.path().to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Is this the name an app's directory has?
+///
+/// The id is `app_` and twenty-four hexadecimal digits, so a
+/// directory that is named any other way is not the platform's.
+#[cfg(all(feature = "native", feature = "sqlite"))]
+fn looks_like_an_app_id(name: &str) -> bool {
+    let Some(digits) = name.strip_prefix("app_") else {
+        return false;
+    };
+    digits.len() == 24 && digits.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// How an app's files are reached.
@@ -3591,7 +3682,7 @@ fn app_clone(rest: &[String]) -> u8 {
             "database-token",
             "provider",
         ],
-        &["copy-data", "share-database"],
+        &["copy-data", "share-database", "inherit-credentials"],
     );
     if let Some(e) = parsed.error {
         eprintln!("nanobase app clone: {e}");
@@ -3639,6 +3730,10 @@ fn app_clone(rest: &[String]) -> u8 {
         database: parsed.get("database").map(str::to_string),
         token: parsed.get("database-token").map(str::to_string),
         provider,
+        // The credentials: the clone has a signing secret of its own,
+        // and it does not carry the source's bucket keys or its OAuth
+        // client's secret, unless the operator says it should.
+        inherit_credentials: parsed.has("inherit-credentials"),
     };
     if let Some(client) = api_client(&parsed) {
         let mut body = mosql::Object::new();
@@ -3653,6 +3748,9 @@ fn app_clone(rest: &[String]) -> u8 {
         if let Some(provider) = request.provider {
             body.set("provider", Value::str(provider.as_str()));
         }
+        if request.inherit_credentials {
+            body.set("inheritCredentials", Value::Bool(true));
+        }
         let value = match client.request(
             "POST",
             &format!("/api/apps/{key}/clone"),
@@ -3664,7 +3762,8 @@ fn app_clone(rest: &[String]) -> u8 {
                 return 1;
             }
         };
-        print_clone_summary(&value);
+        let mut out = std::io::stdout();
+        print_clone_summary(&value, &mut out);
         return 0;
     }
     let service = match service_or_exit(&parsed) {
@@ -3678,7 +3777,8 @@ fn app_clone(rest: &[String]) -> u8 {
             return 1;
         }
     };
-    print_clone_summary(&summary.to_value());
+    let mut out = std::io::stdout();
+    print_clone_summary(&summary.to_value(), &mut out);
     0
 }
 
@@ -3686,7 +3786,7 @@ fn app_clone(rest: &[String]) -> u8 {
 ///
 /// The last line is the one that matters: whether the clone's rows live
 /// in a database of their own, in the source's database, or nowhere yet.
-fn print_clone_summary(summary: &Value) {
+fn print_clone_summary(summary: &Value, out: &mut dyn Write) {
     let id = summary.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let name = summary.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let rows = summary
@@ -3701,17 +3801,36 @@ fn print_clone_summary(summary: &Value) {
         .get("hasDatabase")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    println!("Cloned to {name} ({id})");
+    let inherits = summary
+        .get("inheritsCredentials")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let _ = writeln!(out, "Cloned to {name} ({id})");
     if shares {
-        println!("  the clone and the source share one database");
+        let _ = writeln!(out, "  the clone and the source share one database");
     } else if rows > 0 {
-        println!("  copied {rows} row(s) into the clone's own database");
+        let _ = writeln!(out, "  copied {rows} row(s) into the clone's own database");
     } else {
-        println!("  configuration and schema only; the rows were not copied");
+        let _ = writeln!(
+            out,
+            "  configuration and schema only; the rows were not copied"
+        );
+    }
+    if inherits {
+        let _ = writeln!(out, "  the clone keeps the source's credentials");
+    } else {
+        let _ = writeln!(
+            out,
+            "  the clone has a signing secret of its own; the source's"
+        );
+        let _ = writeln!(
+            out,
+            "    keys, bucket and OAuth client were not carried over"
+        );
     }
     if !has {
-        println!("  the clone has no database yet; give it one with");
-        println!("    nanobase app update {name} --database URL");
+        let _ = writeln!(out, "  the clone has no database yet; give it one with");
+        let _ = writeln!(out, "    nanobase app update {name} --database URL");
     }
 }
 

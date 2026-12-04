@@ -276,7 +276,8 @@ a serverless deployment points at.
 | App documents (read, validate, write) | done — 44 tests |
 | Secret handling (`SECRET_*`, redaction) | done |
 | Owner account: first run, sign in, tokens | done — 43 tests |
-| Creating apps: new, import, list, show, export, rename, clone, remove | done — 26 tests |
+| Creating apps: new, import, list, show, export, rename, clone, remove | done — 28 tests |
+| A clone's isolation: its own secret, no keys, no people | done — 7 tests |
 | Platform store (SQLite: owner, apps, signing key) | done — 27 tests |
 | Service layer: events, hooks, custom methods | done — 7 tests |
 | HTTP API and the server | done — 19 tests |
@@ -446,6 +447,18 @@ case-insensitive: `Todos` and `todos` are one app.
 **`clone` copies the shape, not the rows.** It is for trying a schema change or
 standing up a staging copy of the structure; duplicating a live table is the
 surprise, not the expectation.
+
+**A clone gets credentials of its own.** The source's signing secret, its
+bucket keys, its OAuth client's secret, its mail provider's key, its API keys,
+its publishable keys and its people are the source's, and a clone is very often
+the app that is deployed where anybody can reach it. So the clone signs its own
+tokens, and it starts with no keys and no accounts of its own. `--inherit-
+credentials` says otherwise, for the operator who means the clone to speak as
+the source, and the answer says which happened.
+
+**A clone that cannot be finished is not there at all.** The rows are copied
+before the clone is announced, so a failure — or a crash — leaves an app that
+was never there rather than one whose rows are missing.
 
 **Deleting needs the id, not the name.** Deleting removes data, and a name is
 something a person types by accident — an id is not.
@@ -810,7 +823,8 @@ nanobase app list                          id, name, engine
 nanobase app show <id|name>                everything about one app
 nanobase app export <id|name> [--out F] [--redact]
 nanobase app rename <id|name> <new-name>
-nanobase app clone <id|name> <new-name>
+nanobase app clone <id|name> <new-name> [--data omit|copy|share]
+                         [--database URL] [--inherit-credentials]
 nanobase app remove <id|name> --confirm <id>
 nanobase app rows <id|name> <collection> [--filter JSON] [--limit N]
 nanobase app insert <id|name> <collection> --json ROW

@@ -1403,6 +1403,12 @@ impl Api {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             provider,
+            // The credentials: a clone has a signing secret of its own
+            // unless the operator says it should speak as the source.
+            inherit_credentials: body
+                .get("inheritCredentials")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         };
         let summary = self
             .service

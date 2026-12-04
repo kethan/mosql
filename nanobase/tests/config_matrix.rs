@@ -972,15 +972,30 @@ fn properties(factors: &[Factor], row: &[String], tag: &str) -> Result<(), Strin
                     "{name}: the clone's rules differ from its source's"
                 ));
             }
-            if doc.config.auth != plan.doc.config.auth {
+            // The configuration comes along whole, apart from the
+            // credentials: the clone signs its own tokens, and it does
+            // not carry the source's bucket keys, its OAuth client's
+            // secret or its mail provider's key. The people are the
+            // source's too, so the source's identity database and the
+            // session cache it shared are not carried over.
+            let mut source_shape = doc.config.clone();
+            source_shape.redact();
+            source_shape.auth.database = None;
+            source_shape.auth.redis.url = None;
+            source_shape.auth.redis.enabled = false;
+            let mut clone_shape = plan.doc.config.clone();
+            clone_shape.redact();
+            // The database is the clone's own business: a clone of a
+            // serverless app has no database until one is named, and
+            // that is the clone's policy rather than the source's.
+            source_shape.database = clone_shape.database.clone();
+            if source_shape != clone_shape {
                 return Err(format!(
-                    "{name}: the clone's auth differs from its source's"
+                    "{name}: the clone's configuration differs from its source's"
                 ));
             }
-            if doc.config.storage != plan.doc.config.storage {
-                return Err(format!(
-                    "{name}: the clone's storage differs from its source's"
-                ));
+            if plan.doc.config.auth.secret.is_some() {
+                return Err(format!("{name}: the clone carries the source's secret"));
             }
             if doc.config.cors != plan.doc.config.cors {
                 return Err(format!(
@@ -1869,8 +1884,12 @@ fn a_clone_is_the_same_app_under_another_name() {
         "the clone's tables differ from the source's"
     );
     assert_eq!(
-        plan.doc.config.auth.secret, source.config.auth.secret,
-        "the clone's auth differs from the source's"
+        plan.doc.config.auth.secret, None,
+        "the clone has no secret of the source's; the platform gives it one"
+    );
+    assert_eq!(
+        plan.doc.config.auth.features, source.config.auth.features,
+        "but the sign-in settings are the source's"
     );
 
     // And the clone's rows are not the source's declaration of rows.
