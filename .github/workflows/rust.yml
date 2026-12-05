@@ -69,6 +69,10 @@ jobs:
             grep '^DIAG' /tmp/plain.log | head -20 | while IFS= read -r line; do
               echo "::warning::$line"
             done || true
+            # Assertion detail lives in the panic block, not in the summary.
+            grep -A6 'panicked at' /tmp/plain.log | head -16 | tr '\n' ' ' | while IFS= read -r line; do
+              echo "::warning title=assertion::$line"
+            done || true
           fi
           exit "$rc"
 
