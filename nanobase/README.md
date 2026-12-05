@@ -926,8 +926,9 @@ POST /api/v1/management/webhooks/test        ask the endpoint whether it answers
 ```
 
 A URL the platform may not reach — one that is not HTTPS, one that names
-the machine the platform is on, one that resolves to a private or
-loopback address — is refused before the request is made.
+the machine the platform is on, one that is a private or loopback address,
+or one whose name resolves to such an address — is refused before the
+request is made.
 
 In a Worker the host decides *when* the news is carried and the Worker
 carries it: `POST /_nanobase/webhooks/deliver`, signed with the

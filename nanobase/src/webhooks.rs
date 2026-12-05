@@ -392,7 +392,10 @@ impl Webhooks {
         now: i64,
     ) -> Delivery {
         let mut delivery = self.begin(endpoint, event, app, now);
-        if let Err(reason) = guard_url(&endpoint.url) {
+        // The host is looked up before the request is made: a name that
+        // resolves to an address the platform may not reach is refused,
+        // and the request never leaves the process.
+        if let Err(reason) = guard_url_resolved(&endpoint.url) {
             delivery.error = Some(reason);
             return delivery;
         }
@@ -421,6 +424,10 @@ impl Webhooks {
         now: i64,
     ) -> Delivery {
         let mut delivery = self.begin(endpoint, event, app, now);
+        // The host is not looked up here: a Worker has no resolver of
+        // its own, and the host's `fetch` is the sandbox the request is
+        // made in. The name and the address written down in the URL are
+        // still checked.
         if let Err(reason) = guard_url(&endpoint.url) {
             delivery.error = Some(reason);
             return delivery;
@@ -614,8 +621,9 @@ pub fn guard_url(url: &str) -> Result<(), String> {
 /// A name that resolves to an address the platform may not reach is as
 /// forbidden as that address written down: `https://localhost.example`
 /// is only a name until somebody resolves it. A name that does not
-/// resolve at all is refused too — there is nothing to fetch, and a
-/// receiver that is not there is better named than half-tried.
+/// resolve at all is not this function's business — there is no address
+/// to forbid, and the request will say that the receiver cannot be
+/// reached.
 pub fn guard_url_resolved(url: &str) -> Result<(), String> {
     guard_url(url)?;
     let host = host_of(url);
@@ -625,22 +633,27 @@ pub fn guard_url_resolved(url: &str) -> Result<(), String> {
         return Ok(());
     }
     let port = port_of(url);
-    let addresses: Vec<std::net::SocketAddr> = match (host, port) {
-        (host, 0) => std::net::ToSocketAddrs::to_socket_addrs(&(host, 0))
+    let addresses: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
             .map(|it| it.collect())
-            .unwrap_or_default(),
-        (host, port) => std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-            .map(|it| it.collect())
-            .unwrap_or_default(),
-    };
-    if addresses.is_empty() {
-        return Err(format!("the host {host} does not resolve"));
-    }
+            .unwrap_or_default();
+    // A name that does not resolve has no address to be forbidden: the
+    // request itself will say that the receiver cannot be reached, and
+    // saying so here would be a second, worse answer.
+    let addresses: Vec<std::net::IpAddr> = addresses.iter().map(|a| a.ip()).collect();
+    guard_addresses(host, &addresses)
+}
+
+/// Whether a host's addresses are ones a webhook may reach.
+///
+/// A name that resolves to a forbidden address is as forbidden as that
+/// address written down: `https://internal.example` is only a name
+/// until somebody resolves it.
+pub fn guard_addresses(host: &str, addresses: &[std::net::IpAddr]) -> Result<(), String> {
     for address in addresses {
-        if forbidden_address(address.ip()) {
+        if forbidden_address(*address) {
             return Err(format!(
-                "the host {host} resolves to {}, which is not one a webhook may reach",
-                address.ip()
+                "the host {host} resolves to {address}, which is not one a webhook may reach"
             ));
         }
     }
@@ -823,6 +836,34 @@ mod tests {
         assert!(guard_url("https://example.com/hook").is_ok());
         assert!(guard_url("https://hooks.example.com/a/b?c=d").is_ok());
         assert!(guard_url("https://8.8.8.8/hook").is_ok());
+    }
+
+    #[test]
+    fn a_name_that_resolves_to_a_forbidden_address_is_refused() {
+        use std::net::{IpAddr, Ipv4Addr};
+        // `localhost` is refused by its name, so a name that only
+        // *resolves* to a forbidden address is the interesting case.
+        assert!(guard_addresses(
+            "internal.example",
+            &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]
+        )
+        .is_err());
+        assert!(guard_addresses(
+            "internal.example",
+            &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]
+        )
+        .is_err());
+        // An address the platform may reach is allowed.
+        assert!(guard_addresses(
+            "example.com",
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_name_that_resolves_nowhere_is_not_this_guards_business() {
+        assert!(guard_url_resolved("https://this-name-does-not-exist.invalid/hook").is_ok());
     }
 
     #[test]

@@ -1165,7 +1165,7 @@ half is not.
 | part | where | state |
 |---|---|---|
 | the unified outbound adapter | `nanobase/src/adapter.rs` | ✅ bearer, basic and header credentials; the standard, hex and base64 signatures; the caller's own headers |
-| the webhook service | `nanobase/src/webhooks.rs` | ✅ the events, the envelope, the delivery, the delivery log, the guard |
+| the webhook service | `nanobase/src/webhooks.rs` | ✅ the events, the envelope, the delivery, the delivery log, the guard — the scheme, the host, the address written down, and the addresses the host resolves to |
 | the configuration | `nanobase/src/config.rs` (`config.webhooks`) | ✅ the endpoints, the events, the credential, the secret reference, the redaction |
 | the routes | `/api/v1/management/webhooks`, `…/deliveries`, `…/test` | ✅ |
 | the console | the **Webhooks** tab of an application | ✅ |
@@ -1197,6 +1197,13 @@ receiver:
 The endpoint's own block is the same shape the unified adapter uses, so a
 receiver that wants another signature style or another credential is a
 different value and not a different client.
+
+The guard is applied before the request is made, and the host is looked
+up first: a name that resolves to a loopback, private, link-local or
+unique-local address is refused the same way an address written down is.
+The lookup is the server edition's — a Worker has no resolver of its own,
+and the host's `fetch` is the sandbox the request is made in — so there
+the name and the written-down address are what is checked.
 
 ---
 
