@@ -352,6 +352,8 @@ fn auto_id_enabled(state: &Request, loaded: &Loaded) -> bool {
     }
     match loaded.table.format {
         Format::Ndjson | Format::Json => true,
+        // Tabular formats have no `_id` unless the file declares one. TXT never
+        // does: it is positional, so there is nowhere to put the field.
         Format::Csv | Format::Tsv => loaded
             .table
             .header

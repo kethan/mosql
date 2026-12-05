@@ -435,9 +435,44 @@ fn every_format_compares_numbers_not_strings() {
 // TXT is the one format with no field names: each line is a raw string (`$0`)
 // plus its split cells (`$1`, `$2`, ...). It therefore cannot take part in the
 // named-field matrix above, but it must still be covered on its own terms --
-// it is a documented format (`is_flat`, `auto_id_default`) and the only one
-// whose rows can be edited in place without a header.
+// it is a documented format (`is_flat`) and the only one whose rows can be
+// edited in place without a header.
 // ---------------------------------------------------------------------------
+
+/// Which formats inject `_id` on insert is part of the contract, and it used
+/// to be declared in two places that disagreed: `Format::auto_id_default()`
+/// claimed txt does, while `store::auto_id_enabled` (the code that runs) said
+/// it does not. The stray definition is gone; this pins the behaviour.
+#[test]
+fn auto_id_is_injected_only_for_document_formats() {
+    let cases: &[(&str, &str, Format, bool)] = &[
+        // document formats always carry _id
+        ("a", r#"[{"name":"Ann"}]"#, Format::Ndjson, true),
+        ("b", r#"[{"name":"Ann"}]"#, Format::Json, true),
+        // tabular formats only when the file declares an _id column
+        ("c", "", Format::Csv, false),
+        ("d", "", Format::Tsv, false),
+        // txt is positional: there is no field to put an _id in
+        ("e", "", Format::Txt, false),
+    ];
+    for &(tag, body, format, expect_id) in cases {
+        let dir = temp_dir(&format!("auto-id-{tag}"));
+        let path = dir.join(format!("t.{}", format.extension()));
+        std::fs::write(&path, body).unwrap();
+        let mut insert = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "insert");
+        // Positional fields keep the txt write guard from rejecting the insert.
+        insert.doc = Some(match format {
+            Format::Ndjson | Format::Json => parse(r#"{"name":"Ann"}"#),
+            _ => parse(r#"{"$1":"Ann"}"#),
+        });
+        insert.opts.returning = Some(Val::str("*"));
+        let out = store::execute(&insert).unwrap();
+        let doc = out.as_obj().unwrap()["documents"].as_arr().unwrap()[0].clone();
+        let has_id = doc.as_obj().unwrap().get("_id").is_some();
+        assert_eq!(has_id, expect_id, "{:?} injected _id = {}", format, has_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 /// A TXT file survives a mutate-and-persist cycle.
 ///

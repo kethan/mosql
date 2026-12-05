@@ -64,11 +64,6 @@ impl Format {
     pub fn is_flat(self) -> bool {
         matches!(self, Format::Csv | Format::Tsv | Format::Txt)
     }
-
-    /// Auto-inject `_id` on insert (opt-in for tabular formats).
-    pub fn auto_id_default(self) -> bool {
-        matches!(self, Format::Ndjson | Format::Json | Format::Txt)
-    }
 }
 
 /// Decoder options shared by the CLI and the `--stdio` engine.
@@ -777,18 +772,32 @@ fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
     out
 }
 
-/// The `$1..$n` cells of a TXT row, in field order, rendered as text.
+/// The `$1..$n` values of a TXT row, in field order.
 ///
 /// `$0` is deliberately excluded: it is the whole line, and `is_positional_key`
 /// accepts it (`$` followed by a digit). Including it would make it both the
 /// first cell and the line, duplicating the row.
-fn txt_cells(map: &Obj) -> Vec<String> {
+fn txt_field_values(map: &Obj) -> Vec<&Val> {
     let mut fields: Vec<&(String, Val)> = map
         .iter()
         .filter(|(k, _)| k.as_str() != "$0" && is_positional_key(k))
         .collect();
     fields.sort_by_key(|(k, _)| k[1..].parse::<u64>().unwrap_or(0));
-    fields.iter().map(|(_, v)| cell_text(Some(v))).collect()
+    fields.into_iter().map(|(_, v)| v).collect()
+}
+
+/// The `$1..$n` cells of a TXT row, in field order, rendered as text.
+fn txt_cells(map: &Obj) -> Vec<String> {
+    txt_field_values(map).into_iter().map(|v| cell_text(Some(v))).collect()
+}
+
+/// Split a raw TXT line the same way the reader does.
+fn split_line(line: &str, delim: char, explicit: bool) -> Vec<String> {
+    if explicit {
+        line.split(delim).map(String::from).collect()
+    } else {
+        line.split_whitespace().map(String::from).collect()
+    }
 }
 
 /// Rebuild a TXT row's `$0` line from its `$1..$n` cells after a mutation.
@@ -801,17 +810,33 @@ fn txt_cells(map: &Obj) -> Vec<String> {
 pub fn sync_txt_row(doc: &mut Val, delimiter: Option<char>) {
     let delim = delimiter.unwrap_or(' ');
     if let Val::Obj(map) = doc {
-        if !matches!(map.get("$0"), Some(Val::Str(_))) {
+        let raw_line = match map.get("$0") {
             // No raw line to keep in step with (a caller-built document).
-            return;
-        }
-        let cells = txt_cells(map);
-        if cells.is_empty() {
-            // A row with only `$0`: nothing to rebuild the line from, and
-            // overwriting it with "" would blank the line.
-            return;
-        }
-        let line = cells.join(&delim.to_string());
+            Some(Val::Str(s)) => s.clone(),
+            _ => return,
+        };
+        let line = {
+            let values = txt_field_values(map);
+            if values.is_empty() {
+                // A row with only `$0`: nothing to rebuild the line from, and
+                // overwriting it with "" would blank the line.
+                return;
+            }
+            // `$0` is also the record of how each cell was *written*, which a
+            // value alone cannot reproduce: the file's "250.00" coerces to
+            // 250, and re-rendering it would silently rewrite the row as
+            // "250". Keep the original text for every cell whose value did not
+            // change, so editing one field does not reformat the others.
+            let original = split_line(&raw_line, delim, delimiter.is_some());
+            let mut cells: Vec<String> = Vec::with_capacity(values.len());
+            for (i, v) in values.iter().enumerate() {
+                match original.get(i) {
+                    Some(raw) if &coerce_cell(raw) == *v => cells.push(raw.clone()),
+                    _ => cells.push(cell_text(Some(*v))),
+                }
+            }
+            cells.join(&delim.to_string())
+        };
         map.insert(String::from("$0"), Val::Str(line));
     }
 }
@@ -1015,6 +1040,31 @@ mod tests {
         sync_txt_row(&mut table.docs[0], None);
         let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
         assert_eq!(out, "a 9 x\nb 2 y\n", "the edited cell must reach the output");
+    }
+
+    /// Editing one cell must not reformat the others. `250.00` and `007` are
+    /// distinct *values* from `250` and `7`, and their text is only recoverable
+    /// from `$0`, so the untouched cells keep their original spelling.
+    #[test]
+    fn txt_edit_keeps_other_cells_verbatim() {
+        let mut table = decode(b"TXN902|2026-12-02|UPI|250.00|FAILED\n", Format::Txt,
+                               &ReadOpts { delimiter: Some('|'), ..ReadOpts::default() }).unwrap();
+        if let Val::Obj(map) = &mut table.docs[0] {
+            map.insert(String::from("$5"), Val::str("RETRY"));
+        }
+        sync_txt_row(&mut table.docs[0], Some('|'));
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out, "TXN902|2026-12-02|UPI|250.00|RETRY\n",
+                   "250.00 must not be rewritten as 250");
+
+        // Same for a leading-zero code someone changed a *different* cell on.
+        let mut table = decode(b"a 007 b\n", Format::Txt, &ReadOpts::default()).unwrap();
+        if let Val::Obj(map) = &mut table.docs[0] {
+            map.insert(String::from("$3"), Val::str("c"));
+        }
+        sync_txt_row(&mut table.docs[0], None);
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out, "a 007 c\n", "007 must survive an unrelated edit");
     }
 
     /// An untouched row still round-trips byte-identically -- the line is kept

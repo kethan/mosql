@@ -229,7 +229,18 @@ $ mosql-file access.txt find '{"$2":"ERROR"}'
 ```
 
 Cells are type-coerced on read (`503` → number, `true`/`false` → bool, empty →
-`null`); pass `--raw` to keep them as strings. Because `$1`, `$2` are ordinary
+`null`); pass `--raw` to keep them as strings. Because `-d` takes a single
+character, colon- and pipe-separated exports (`/etc/passwd`, ledger dumps) work
+with `-d ':'` or `-d '|'`.
+
+A file whose name has no extension — `.env`, `Makefile`, `/etc/passwd` — cannot
+infer a format from its name, so name it explicitly:
+
+```sh
+mosql-file .env --format txt -d '=' find '{"$1":"MAX_RETRIES"}'
+```
+
+(`.env` is a dotfile, not an extension: the leading dot is part of the name.) Because `$1`, `$2` are ordinary
 document keys, the filter operators, `--select`, `--sort`, `$set`, and `$unset`
 all work on them without any special syntax. The same applies to CSV/TSV read
 with `--no-header`.
@@ -257,6 +268,11 @@ quoting is literal, so `{"$3":{"$gte":500}}` is correct — no doubling needed.
 step. An update that changes a cell rebuilds `$0` from the cells; a row nobody
 touched keeps its original line byte-for-byte (including spacing that would not
 survive a re-split).
+
+When a row is rebuilt, only the cell you edited is re-rendered — the others keep
+their original spelling. This matters because a value cannot reproduce how it was
+written: `250.00` reads as the number 250, and `007` as 7, so re-rendering every
+cell would quietly reformat the row. Edit `$5` and `250.00` stays `250.00`.
 
 TXT is positional, so a row can only be written back from cells that came out of
 the file. Inserting documents with *named* fields into a `.txt` target is
