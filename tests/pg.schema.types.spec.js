@@ -143,10 +143,18 @@ const main = async () => {
         try {
           await adapter.execute(`ALTER TABLE pg_schema_types ADD COLUMN ${name} ${type}`);
         } catch (error) {
+          // A 42701 here is the interesting case: the column DOES exist, and
+          // only a case-folding mismatch made it look missing. That used to
+          // happen for every camelCase column, every run, and it printed a
+          // wall of "already exists" while the suite still passed. Report it
+          // on the annotation channel (the only one CI exposes) so a
+          // regression is visible instead of being read past.
+          const detail = `${name}: ${error?.code || ''} ${error?.message || ''}`.trim();
           log(`ensure ${name}: ALTER TABLE failed`, {
             message: error?.message,
             code: error?.code,
           });
+          console.log(`::error::pg.schema.types ensure failed :: ${detail}`);
         }
       }
 
