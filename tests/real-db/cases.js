@@ -20,7 +20,10 @@ export const FILTER_CASES = [
   ['$nilike', { name: { $nilike: 'a%' } }, ids(2, 3, 4, 5)],
   ['$between', { n: { $between: [5, 10] } }, ids(1, 2, 5)],
   ['$mod', { id: { $mod: [2, 0] } }, ids(2, 4)],
-  ['$exists', { n: { $exists: true } }, ids(1, 2, 4, 5)],
+  // $exists is "the field is present", which is true for a null value too --
+  // row 3 has n = NULL but the column exists. This previously expected 1,2,4,5
+  // because the operator was mapped to IS NOT NULL.
+  ['$exists', { n: { $exists: true } }, ids(1, 2, 3, 4, 5)],
   ['$and', { $and: [{ grp: 'a' }, { n: { $gt: 5 } }] }, ids(1)],
   ['$or', { $or: [{ grp: 'c' }, { n: 20 }] }, ids(4, 5)],
   ['$nor', { $nor: [{ grp: 'a' }, { grp: 'b' }] }, ids(5)],

@@ -298,6 +298,15 @@ const main = async () => {
     console.log('No real database engines available.');
     process.exit(1);
   }
+  // A server the caller explicitly named (MYSQL_HOST) but that could not be
+  // used must not be reported as "all passed": that is how a broken column
+  // ships unnoticed.
+  const requested = process.env.MYSQL_HOST ? 'mysql' : null;
+  const missing = requested && !summary.engines.some((e) => e.label === requested);
+  if (missing) {
+    console.log(`\n${requested.toUpperCase()} was requested via ${requested.toUpperCase()}_HOST but did not run.`);
+    process.exit(1);
+  }
   console.log(summary.failed
     ? `\nFAILED: ${summary.failed} conformance failure(s)`
     : '\nAll real-database conformance checks passed.');

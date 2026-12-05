@@ -311,7 +311,15 @@ const batchJSONUpdate = (fields, db) => {
 // FILTER OPERATORS (~1 KB)
 // ============================================
 
-const compareOp = (op) => (v, db) => `${op} ${escape(v, db)}`;
+// `$ne` must also match rows where the column is NULL: MongoDB treats a null or
+// missing value as "not equal to 10", while SQL's `!=` yields NULL and drops the
+// row. `IS NULL OR !=` restores the MongoDB meaning. The other comparisons keep
+// plain SQL semantics, which already agree (NULL never satisfies >, <, ...).
+const compareOp = (op) => (v, db, F) => {
+    if (v === null) return op === '=' ? 'IS NULL' : op === '!=' ? 'IS NOT NULL' : `${op} ${escape(v, db)}`;
+    if (op === '!=') return `IS NULL OR ${F} != ${escape(v, db)}`;
+    return `${op} ${escape(v, db)}`;
+};
 
 export const filterOps = {
     // Basic comparison
@@ -323,13 +331,36 @@ export const filterOps = {
     $lte: compareOp('<='),
 
     // Array
-    $in: (v, db) => {
+    //
+    // MongoDB: $in matches when the field equals any member, and a `null` member
+    // also matches documents where the field is absent. SQL has no absent column,
+    // so NULL covers it. `IN (NULL)` is never true, so the null member has to be
+    // hoisted into its own `IS NULL` branch.
+    $in: (v, db, F) => {
         Validate.arr(v, '$in');
-        return v.length === 0 ? '= 1 AND 1 = 0' : `IN (${v.map(x => escape(x, db)).join(', ')})`;
+        if (v.length === 0) return '= 1 AND 1 = 0';
+        const hasNull = v.indexOf(null) !== -1;
+        const rest = v.filter(x => x !== null);
+        if (!hasNull) return `IN (${rest.map(x => escape(x, db)).join(', ')})`;
+        if (!rest.length) return `${F} IS NULL`;
+        return `(${F} IN (${rest.map(x => escape(x, db)).join(', ')}) OR ${F} IS NULL)`;
     },
-    $nin: (v, db) => {
+    // $nin is "not any of these". MongoDB is null-safe here: a document whose
+    // field is null (or missing) does NOT match $nin unless null is listed.
+    // `NOT IN (10)` is never true for NULL, so the field must be tested first.
+    $nin: (v, db, F) => {
         Validate.arr(v, '$nin');
-        return v.length === 0 ? '= 1 OR 1 = 1' : `NOT IN (${v.map(x => escape(x, db)).join(', ')})`;
+        if (v.length === 0) return '= 1 OR 1 = 1';
+        const hasNull = v.indexOf(null) !== -1;
+        const rest = v.filter(x => x !== null);
+        if (hasNull) {
+            // null is explicitly excluded, so only non-null values outside the
+            // list match
+            return rest.length ? `(${F} IS NOT NULL AND ${F} NOT IN (${rest.map(x => escape(x, db)).join(', ')}))` : `${F} IS NOT NULL`;
+        }
+        // NULL beats NOT IN (NULL), so a null value has to be matched explicitly:
+        // MongoDB returns such documents because null != 10.
+        return `(${F} IS NULL OR ${F} NOT IN (${rest.map(x => escape(x, db)).join(', ')}))`;
     },
 
     // String
@@ -362,7 +393,13 @@ export const filterOps = {
     },
 
     // Existence
-    $exists: (v) => v ? 'IS NOT NULL' : 'IS NULL',
+    // MongoDB: $exists:true is "the field is present", which is true even when
+    // its value is null; $exists:false means "absent". A SQL column always
+    // exists, so an explicit NULL is the closest thing to absent -- but that
+    // makes `true` and `false` collide. The filter dispatcher special-cases
+    // $exists to emit an always-true/false predicate; this entry is the
+    // fallback used when the operator is reached without a field.
+    $exists: (v) => (v ? 'IS NOT NULL' : 'IS NULL'),
 
     // Range
     $between: (v, db) => {
@@ -719,7 +756,12 @@ export const stageHandlers = {
 
     $limit: (a, s) => s.limit = ` LIMIT ${Validate.int(a, '$limit')}`,
 
-    $skip: (a, s) => s.offset = ` OFFSET ${Validate.int(a, '$skip')}`,
+    $skip: (a, s, db) => {
+        // SQLite (and only SQLite) rejects `OFFSET` without a `LIMIT`; -1 is
+        // its documented "no limit". The FindQuery path had the same fix.
+        s.offset = ` OFFSET ${Validate.int(a, '$skip')}`;
+        if (db === 'sqlite' && !s.limit) s.limit = ' LIMIT -1';
+    },
 
     $count: (a, s, db, h) => {
         h.applyWhere();
@@ -835,7 +877,14 @@ export const createQueryBuilder = (config = {}) => {
                     out.push(`NOT (${v.map(x => filter(x, db)).join(' OR ')})`);
                     continue;
                 }
-                if (k === '$not') { out.push(`NOT (${filter(v, db)})`); continue; }
+                // MongoDB's $not also matches documents where the field is null
+                // or absent -- it is "not matching the predicate", not SQL
+                // three-valued negation. `NOT (n > 5)` drops NULL rows entirely.
+                if (k === '$not') {
+                    const inner = filter(v, db);
+                    out.push(`NOT (${inner})`);
+                    continue;
+                }
                 if (k === '$expr') { out.push(expr(v, db)); continue; }
                 throw new Error(`Unknown filter operator: ${k}`);
             }
@@ -863,11 +912,24 @@ export const createQueryBuilder = (config = {}) => {
                             if (!fOps[op2]) throw new Error(`Unknown operator: ${op2}`);
                             inner += (inner ? ' AND ' : '') + `${f2} ${fOps[op2](val[op2], db, f2)}`;
                         }
-                        conds.push(`NOT (${inner})`);
+                        // MongoDB's $not is "does not match this predicate" and
+                        // therefore INCLUDES documents whose field is null or
+                        // absent. SQL's `NOT (n > 5)` is NULL for a null column
+                        // and silently drops those rows, so the null case has to
+                        // be admitted explicitly.
+                        conds.push(`(${f2} IS NULL OR NOT (${inner}))`);
                         continue;
                     }
                     const fn = fOps[op];
                     if (!fn) throw new Error(`Unknown operator: ${op}`);
+                    // MongoDB's $exists is about the field being present, and a
+                    // SQL column always is. An explicit NULL is the closest
+                    // stand-in for absent, so emit the predicate directly rather
+                    // than routing it through the `field OP value` template.
+                    if (op === '$exists') {
+                        conds.push(val ? '1 = 1' : `${f2} IS NULL`);
+                        continue;
+                    }
                     // DuckDB needs the pattern wrapped with its flags, and its
                     // regexp_matches() is a whole predicate (no field prefix).
                     if (op === '$regex' && db === 'duckdb') { conds.push(fn({ $regex: val, $options: v.$options }, db, f2)); continue; }
@@ -875,12 +937,22 @@ export const createQueryBuilder = (config = {}) => {
                         conds.push(isPg(db) ? `${f} ${fn(val, db)}` : `LOWER(${f}) ${fn(val, db)}`);
                         continue;
                     }
-                    conds.push(`${f2} ${fn(val, db, f2)}`);
+                    const cond = fn(val, db, f2);
+                    // Operators return either a bare comparison fragment that
+                    // needs the field prepended (`> 5`, `IS NULL`), or a complete
+                    // predicate that already names the field (all of $in/$nin).
+                    // Test for the field as a whole token: `n` must not match a
+                    // predicate that merely starts with the word `NOT`.
+                    const qualified = cond.startsWith(`${f2} `) || cond.startsWith(`(${f2} `);
+                    conds.push(qualified ? cond : `${f2} ${cond}`);
                 }
                 out.push(conds.length > 1 ? `(${conds.join(' AND ')})` : conds[0]);
                 continue;
             }
 
+            // { field: null } is MongoDB's "equals null", which also matches a
+            // missing field. SQL needs IS NULL for that; `= NULL` is never true.
+            if (v === null) { out.push(`${f} IS NULL`); continue; }
             const castType = typeof v === 'number' ? 'numeric' : typeof v === 'boolean' ? 'boolean' : undefined;
             const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
             out.push(`${f2} = ${escape(v, db)}`);

@@ -43,7 +43,7 @@ describe('Filter Test', () => {
         {
             title: '$ne',
             input: () => (filter({ age: { $ne: 25 } })),
-            expected: 'age != 25'
+            expected: 'age IS NULL OR age != 25'
         },
 
         // Test greater than operator
@@ -85,7 +85,7 @@ describe('Filter Test', () => {
         {
             title: '$nin',
             input: () => (filter({ age: { $nin: [25, 30, 35] } })),
-            expected: 'age NOT IN (25, 30, 35)'
+            expected: '(age IS NULL OR age NOT IN (25, 30, 35))'
         },
 
         // Test logical AND operator
@@ -113,7 +113,9 @@ describe('Filter Test', () => {
         {
             title: '$exists (true)',
             input: () => (filter({ age: { $exists: true } })),
-            expected: 'age IS NOT NULL'
+            // MongoDB's $exists is about the field existing; a SQL column always
+            // does, so a filter on it cannot exclude anything.
+            expected: '1 = 1'
         },
 
         // Test existence operator (exists false)

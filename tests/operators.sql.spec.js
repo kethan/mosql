@@ -17,21 +17,27 @@ const dbs = ['sqlite', 'pg', 'mysql'];
 
 const filterCases = [
   { title: '$eq', make: (db) => qb.filter({ age: { $eq: 25 } }, db), expect: (db) => 'age = 25' },
-  { title: '$ne', make: (db) => qb.filter({ age: { $ne: 25 } }, db), expect: (db) => 'age != 25' },
+  // MongoDB's $ne also matches a null/missing field, which SQL's `!=` drops:
+  // `NULL != 25` is NULL, not true. The generated SQL admits the null case.
+  { title: '$ne', make: (db) => qb.filter({ age: { $ne: 25 } }, db), expect: (db) => 'age IS NULL OR age != 25' },
   { title: '$gt', make: (db) => qb.filter({ age: { $gt: 25 } }, db), expect: (db) => 'age > 25' },
   { title: '$gte', make: (db) => qb.filter({ age: { $gte: 25 } }, db), expect: (db) => 'age >= 25' },
   { title: '$lt', make: (db) => qb.filter({ age: { $lt: 25 } }, db), expect: (db) => 'age < 25' },
   { title: '$lte', make: (db) => qb.filter({ age: { $lte: 25 } }, db), expect: (db) => 'age <= 25' },
   { title: '$in', make: (db) => qb.filter({ age: { $in: [25, 30] } }, db), expect: (db) => 'age IN (25, 30)' },
   { title: '$in empty', make: (db) => qb.filter({ age: { $in: [] } }, db), expect: (db) => 'age = 1 AND 1 = 0' },
-  { title: '$nin', make: (db) => qb.filter({ age: { $nin: [25, 30] } }, db), expect: (db) => 'age NOT IN (25, 30)' },
+  // Like $ne: a null field is "not in" the list under MongoDB rules, but
+  // `NULL NOT IN (...)` is NULL in SQL, so the null rows are admitted.
+  { title: '$nin', make: (db) => qb.filter({ age: { $nin: [25, 30] } }, db), expect: (db) => '(age IS NULL OR age NOT IN (25, 30))' },
   { title: '$nin empty', make: (db) => qb.filter({ age: { $nin: [] } }, db), expect: (db) => 'age = 1 OR 1 = 1' },
   { title: '$like', make: (db) => qb.filter({ name: { $like: '%li%' } }, db), expect: (db) => "name LIKE '%li%'" },
   { title: '$ilike', make: (db) => qb.filter({ name: { $ilike: '%x%' } }, db), expect: (db) => db==='pg' ? "name ILIKE '%x%'" : "LOWER(name) LIKE LOWER('%x%')" },
   { title: '$nlike', make: (db) => qb.filter({ name: { $nlike: '%x%' } }, db), expect: (db) => "name NOT LIKE '%x%'" },
   { title: '$nilike', make: (db) => qb.filter({ name: { $nilike: '%x%' } }, db), expect: (db) => db==='pg' ? "name NOT ILIKE '%x%'" : "LOWER(name) NOT LIKE LOWER('%x%')" },
   { title: '$regex', make: (db) => qb.filter({ name: { $regex: '^A' } }, db), expect: (db) => db==='pg' ? "name ~ '^A'" : (db==='sqlite' ? "name LIKE 'A%'" : "name REGEXP '^A'") },
-  { title: '$exists true', make: (db) => qb.filter({ age: { $exists: true } }, db), expect: (db) => 'age IS NOT NULL' },
+  // A filter $exists is "field present", and a column is always present, so it
+  // cannot narrow anything. (The EXPRESSION form below still means NOT NULL.)
+  { title: '$exists true', make: (db) => qb.filter({ age: { $exists: true } }, db), expect: (db) => '1 = 1' },
   { title: '$exists false', make: (db) => qb.filter({ age: { $exists: false } }, db), expect: (db) => 'age IS NULL' },
   { title: '$between', make: (db) => qb.filter({ age: { $between: [20,40] } }, db), expect: (db) => 'age BETWEEN 20 AND 40' },
   { title: '$mod', make: (db) => qb.filter({ age: { $mod: [10,0] } }, db), expect: (db) => 'age % 10 = 0' },
@@ -111,7 +117,9 @@ const stageCases = [
   { title: '$group', make: (db) => qb.aggregate([ { $group: { _id: '$city', avgAge: { $avg: '$age' } } } ])('users', db), expect: (db) => `SELECT city AS _id, ${db==='mysql' ? 'CAST(AVG(age) AS DOUBLE)' : 'AVG(age)'} AS avgAge FROM (SELECT * FROM users) AS t1 GROUP BY city` },
   { title: '$sort', make: (db) => qb.aggregate([ { $group: { _id: '$city', avgAge: { $avg: '$age' } } }, { $sort: { avgAge: 1 } } ])('users', db), expect: (db) => new RegExp(`^SELECT city AS _id, ${db==='mysql' ? 'CAST\\(AVG\\(age\\) AS DOUBLE\\)' : 'AVG\\(age\\)'} AS avgAge FROM \\(SELECT \\* FROM users\\) AS t1 GROUP BY city ORDER BY (avgAge|AVG\\(age\\)|CAST\\(AVG\\(age\\) AS DOUBLE\\)) ASC$`) },
   { title: '$limit', make: (db) => qb.aggregate([ { $limit: 5 } ])('users', db), expect: (db) => 'SELECT * FROM users LIMIT 5' },
-  { title: '$skip', make: (db) => qb.aggregate([ { $skip: 2 } ])('users', db), expect: (db) => 'SELECT * FROM users OFFSET 2' },
+  // SQLite is the one engine that rejects OFFSET without LIMIT; -1 means "no
+  // limit". This expectation used to demand the bare form for every dialect.
+  { title: '$skip', make: (db) => qb.aggregate([ { $skip: 2 } ])('users', db), expect: (db) => db === 'sqlite' ? 'SELECT * FROM users LIMIT -1 OFFSET 2' : 'SELECT * FROM users OFFSET 2' },
   { title: '$count', make: (db) => qb.aggregate([ { $count: 'total' } ])('users', db), expect: (db) => 'SELECT COUNT(*) AS total FROM (SELECT * FROM users) AS t1' },
   { title: '$sample', make: (db) => qb.aggregate([ { $sample: { size: 3 } } ])('users', db), expect: (db) => `SELECT * FROM (SELECT * FROM users) AS t1 ORDER BY ${db==='mysql' ? 'RAND()' : 'RANDOM()'} LIMIT 3` },
   { title: '$sortByCount', make: (db) => qb.aggregate([ { $sortByCount: '$city' } ])('users', db), expect: (db) => 'SELECT city AS _id, COUNT(*) AS count FROM (SELECT * FROM users) AS t1 GROUP BY city ORDER BY count DESC' },

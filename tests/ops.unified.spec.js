@@ -11,8 +11,11 @@ for (const db of DBs) {
   runStringTest(`ops/${db} filter gt/gte`, () => qb.collection('users', db).find({ score: { $gt: 10, $gte: 5 } }).toSQL(), `SELECT * FROM users WHERE (score > 10 AND score >= 5)`);
   runStringTest(`ops/${db} filter lt/lte`, () => qb.collection('users', db).find({ score: { $lt: 10, $lte: 5 } }).toSQL(), `SELECT * FROM users WHERE (score < 10 AND score <= 5)`);
   runStringTest(`ops/${db} filter in`, () => qb.collection('users', db).find({ city: { $in: ['Paris','London'] } }).toSQL(), `SELECT * FROM users WHERE city IN ('Paris', 'London')`);
-  runStringTest(`ops/${db} filter nin`, () => qb.collection('users', db).find({ city: { $nin: ['Paris','London'] } }).toSQL(), `SELECT * FROM users WHERE city NOT IN ('Paris', 'London')`);
-  runStringTest(`ops/${db} filter exists true`, () => qb.collection('users', db).find({ nickname: { $exists: true } }).toSQL(), `SELECT * FROM users WHERE nickname IS NOT NULL`);
+  runStringTest(`ops/${db} filter nin`, () => qb.collection('users', db).find({ city: { $nin: ['Paris','London'] } }).toSQL(), `SELECT * FROM users WHERE (city IS NULL OR city NOT IN ('Paris', 'London'))`);
+  // $exists is about the field being PRESENT, not non-null: MongoDB matches
+  // { nickname: null } for $exists:true. A SQL column always exists, so the
+  // predicate is trivially true.
+  runStringTest(`ops/${db} filter exists true`, () => qb.collection('users', db).find({ nickname: { $exists: true } }).toSQL(), `SELECT * FROM users WHERE 1 = 1`);
   runStringTest(`ops/${db} filter exists false`, () => qb.collection('users', db).find({ nickname: { $exists: false } }).toSQL(), `SELECT * FROM users WHERE nickname IS NULL`);
   runStringTest(`ops/${db} filter like`, () => qb.collection('users', db).find({ name: { $like: 'A%' } }).toSQL(), `SELECT * FROM users WHERE name LIKE 'A%'`);
   runStringTest(`ops/${db} filter between`, () => qb.collection('users', db).find({ age: { $between: [18, 30] } }).toSQL(), `SELECT * FROM users WHERE age BETWEEN 18 AND 30`);
