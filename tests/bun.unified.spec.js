@@ -198,12 +198,17 @@ for (const db of ['sqlite','mysql','pg','duckdb','mongodb','memory']) {
       return arr.map(x => ({ name: x.name })).sort((a,b)=>a.name.localeCompare(b.name));
     }), [ { name: 'Alice' }, { name: 'Bob' } ]);
 
+    // `nullable` is present-with-value-null in all three fixture docs. The SQL
+    // dialects and the memory adapter treat $exists:false as a NOT NULL test, so
+    // it matches all three and we take the first. MongoDB's $exists:false means
+    // "key absent from the document", which matches none of them -- so the same
+    // query is a genuine assertion on both, with different expected answers.
     await runTest(`Unified ${db} null exists`, exec(async (ctx) => {
       if (ctx.db === 'memory') return ctx.coll.find({ nullable: { $exists: false } }).toArray().map(x => ({ name: x.name })).slice(0,1);
       const rows = await ctx.coll.find({ nullable: { $exists: false } });
       const arr = await rows.toArray();
       return arr.map(x => ({ name: x.name })).slice(0,1);
-    }), [ { name: 'Alice' } ]);
+    }), db === 'mongodb' ? [] : [ { name: 'Alice' } ]);
 
     await runTest(`Unified ${db} JSON inc`, exec(async (ctx) => {
       if (ctx.db === 'memory') ctx.coll.updateOne({ name: 'Alice' }, { $inc: { 'profile.score': 5 } });
@@ -254,6 +259,8 @@ for (const db of ['sqlite','mysql','pg','duckdb','mongodb','memory']) {
       return names.map(n => ({ name: n }));
     }), [ { name: 'Alice' }, { name: 'Bob' }, { name: 'Charlie' } ]);
 
+    // sqlite has no DROP COLUMN; mongodb is schemaless and its adapter exposes no
+    // dropColumn at all. Both degrade to ok:false, the others succeed.
     await runTest(`Unified ${db} drop column behavior`, exec(async (ctx) => {
       let ok = true;
       try {
@@ -261,7 +268,7 @@ for (const db of ['sqlite','mysql','pg','duckdb','mongodb','memory']) {
         else await ctx.coll.dropColumn('age');
       } catch (e) { ok = false; }
       return [ { ok } ];
-    }), [ { ok: (db === 'sqlite' ? false : true) } ]);
+    }), [ { ok: (db === 'sqlite' || db === 'mongodb') ? false : true } ]);
   } finally {
     await ctx?.close().catch?.(() => {});
   }

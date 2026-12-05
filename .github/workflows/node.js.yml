@@ -203,9 +203,13 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/db.log > /tmp/dbplain.log
             grep -A8 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -50
-            msg=$(grep -A7 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -16 | tr '\n' ' ')
-            msg="$msg >>> $(grep 'Import failed' /tmp/dbplain.log | head -4 | tr '\n' ' ')"
-            echo "::error title=full suite failed::$msg"
+            # runTest failures bubble out of the spec's import, so the failing
+            # assertion is only identifiable by the diff plus the enclosing
+            # "PASS <title>" line before it. Include both, and name the spec.
+            spec=$(grep -o 'tests/[a-z.-]*spec\.js' /tmp/dbplain.log | head -1)
+            lastpass=$(grep '^PASS' /tmp/dbplain.log | tail -1)
+            diff=$(grep -A10 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -22 | tr '\n' ' ')
+            echo "::error title=full suite failed [$spec]::last passed test: $lastpass | $diff"
           fi
           exit "$rc"
 
