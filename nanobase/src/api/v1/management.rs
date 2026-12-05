@@ -611,6 +611,11 @@ fn apply_webhooks(
 /// name of one that is there is that endpoint, changed — a name is
 /// how an endpoint is told from another, and two endpoints with one
 /// name are one endpoint.
+///
+/// The body is the endpoint, and it may say whether the webhooks are
+/// on:
+/// `{"endpoint": { … }, "enabled": true}`. What it does not say is
+/// left as it was.
 fn add_webhook_endpoint(
     api: &Api,
     req: &Request,
@@ -633,6 +638,12 @@ fn add_webhook_endpoint(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    // Whether the webhooks are on is the caller's to say: an endpoint
+    // that is added to an application whose webhooks are turned off
+    // waits for them to be turned on, and the configuration says so.
+    if let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) {
+        webhooks.set("enabled", Value::Bool(enabled));
+    }
     let name = endpoint
         .get("id")
         .and_then(|v| v.as_str())

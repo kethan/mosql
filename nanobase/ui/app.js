@@ -2298,7 +2298,12 @@
                 signature: signature.value,
                 events: chosen,
               };
-              mgmt("POST", "/webhooks/endpoints", { endpoint: endpoint }, record.id)
+              mgmt(
+                "POST",
+                "/webhooks/endpoints",
+                { endpoint: endpoint, enabled: true },
+                record.id
+              )
                 .then(function () {
                   close();
                   toast("The endpoint is saved.");

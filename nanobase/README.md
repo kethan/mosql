@@ -935,8 +935,10 @@ POST /api/v1/management/webhooks/test        ask the endpoint whether it answers
 
 `POST …/endpoints` adds one endpoint and keeps the ones that are there,
 secrets and all: a caller that adds an endpoint does not thereby change
-the others. `PUT …/webhooks` is the whole block, and what it does not
-name is gone.
+the others. The body is the endpoint, and it may say whether the
+webhooks are on — `{"endpoint": { … }, "enabled": true}`. What it does
+not say is left as it was. `PUT …/webhooks` is the whole block, and what
+it does not name is gone.
 
 A URL the platform may not reach — one that is not HTTPS, one that names
 the machine the platform is on, one that is a private or loopback address,

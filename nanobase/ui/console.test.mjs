@@ -451,6 +451,7 @@ function api(world, state) {
           const at = endpoints.findIndex((one) => one.id === endpoint.id);
           if (at >= 0) endpoints[at] = endpoint;
           else endpoints.push(endpoint);
+          if (typeof body.enabled === "boolean") webhooks.enabled = body.enabled;
           return reply(200, {
             revision: world.revisions[0],
             changes: [],
@@ -848,6 +849,11 @@ test("an endpoint that is added does not take the others away", async () => {
   assert.equal(endpoints[0].id, "primary", "the endpoint that was there is still there");
   assert.equal(endpoints[1].id, "secondary", "and the new one is beside it");
   assert.equal(endpoints[0].secret, "hook-secret", "and its secret is still there");
+  assert.equal(
+    console_.world.apps[0].doc.config.webhooks.enabled,
+    true,
+    "and the webhooks are on"
+  );
 });
 
 test("a request that reads carries no body", async () => {

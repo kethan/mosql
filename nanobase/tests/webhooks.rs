@@ -741,3 +741,110 @@ fn an_endpoint_that_is_added_is_the_one_it_names() {
     assert_eq!(endpoints.len(), 1, "there is still one of it");
     assert_eq!(endpoints[0].url, "https://example.com/moved");
 }
+
+#[test]
+fn an_endpoint_added_to_an_application_that_has_none_may_turn_them_on() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+
+    let body = obj(&[
+        (
+            "endpoint",
+            obj(&[
+                ("id", Value::str("primary")),
+                ("url", Value::str("https://example.com/hook")),
+                ("secret", Value::str("s3cret")),
+            ]),
+        ),
+        ("enabled", Value::Bool(true)),
+    ]);
+    let response = api.handle(
+        for_app(
+            "POST",
+            "/api/v1/management/webhooks/endpoints",
+            &app,
+            &token,
+        )
+        .with_json(body),
+    );
+    assert_eq!(response.status, 200, "the endpoint was added");
+
+    let held = api
+        .service()
+        .webhooks_for(&app)
+        .expect("the webhooks")
+        .config;
+    assert!(held.enabled, "the webhooks are on");
+    assert_eq!(held.endpoints.len(), 1);
+
+    // And the news goes there.
+    put(
+        &api,
+        &token,
+        &app,
+        "notes",
+        obj(&[("title", Value::str("hello"))]),
+    );
+    assert_eq!(types(&recorder), vec!["record.created"]);
+}
+
+#[test]
+fn an_endpoint_added_to_an_application_that_turned_them_off_stays_off() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    let body = obj(&[
+        ("enabled", Value::Bool(false)),
+        (
+            "endpoints",
+            Value::Array(vec![obj(&[
+                ("id", Value::str("primary")),
+                ("url", Value::str("https://example.com/hook")),
+                ("secret", Value::str("s3cret")),
+            ])]),
+        ),
+    ]);
+    api.handle(for_app("PUT", "/api/v1/management/webhooks", &app, &token).with_json(body));
+
+    let body = obj(&[(
+        "endpoint",
+        obj(&[
+            ("id", Value::str("secondary")),
+            ("url", Value::str("https://example.com/other")),
+            ("secret", Value::str("other-secret")),
+        ]),
+    )]);
+    let response = api.handle(
+        for_app(
+            "POST",
+            "/api/v1/management/webhooks/endpoints",
+            &app,
+            &token,
+        )
+        .with_json(body),
+    );
+    assert_eq!(response.status, 200, "the endpoint was added");
+
+    let held = api
+        .service()
+        .webhooks_for(&app)
+        .expect("the webhooks")
+        .config;
+    assert!(!held.enabled, "the webhooks are still off");
+    assert_eq!(held.endpoints.len(), 2);
+
+    put(
+        &api,
+        &token,
+        &app,
+        "notes",
+        obj(&[("title", Value::str("hello"))]),
+    );
+    assert!(
+        recorder.requests.lock().expect("not poisoned").is_empty(),
+        "nothing was carried out"
+    );
+}
