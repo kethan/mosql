@@ -158,7 +158,12 @@ mosql-file users.ndjson find @query.json
 | `.json` | array, or a single object (wrapped) | array | auto (24-hex) |
 | `.csv` | RFC-4180 (quoted commas, `""`, embedded newlines) | RFC-4180, header auto-expands for new fields | only if `_id` column exists or `--auto-id` |
 | `.tsv` | same, tab-separated | same | same as CSV |
-| `.txt` | split on `-d <char>` or whitespace → `$0` (raw line), `$1`, `$2`, … | re-joined | never |
+| `.txt` | split on `-d <char>` or whitespace → `$0` (raw line), `$1`, `$2`, … | re-joined from `$0` | never |
+
+TXT is positional, so a mutated TXT collection can only be re-written from
+rows that were read out of it. Inserting documents with named fields into a
+`.txt` target is refused rather than written as empty lines; use ndjson, json,
+csv or tsv for data with field names.
 
 CSV/TSV/TXT cells are type-coerced on read: `1` → number, `true`/`false` → bool,
 empty/null → `null`; pass `--raw` to keep everything as strings.
