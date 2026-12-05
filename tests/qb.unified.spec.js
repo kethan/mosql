@@ -23,6 +23,16 @@ await (async () => {
     }
   }
 
+  // DuckDB is embedded and needs no server; the driver is an optional
+  // dependency, so skip cleanly when it is not installed.
+  try {
+    const { DuckDBInstance } = await import('@duckdb/node-api');
+    const inst = await DuckDBInstance.create(':memory:');
+    const conn = await inst.connect();
+    const dInit = createSchemalessAdapter(conn, 'duckdb');
+    dbs.push({ name: 'duckdb', adapter: dInit.adapter, conn });
+  } catch { /* @duckdb/node-api not installed */ }
+
   // Real server when MYSQL_HOST is set; otherwise embedded mysqld (no Docker).
   const myCtx = await createMySQLConn();
   if (myCtx) {
