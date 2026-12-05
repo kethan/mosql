@@ -1063,7 +1063,9 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
             "$inc" | "$mul" => {
                 for (k, v) in fields {
                     let delta = v.as_f64().ok_or_else(|| alloc::format!("{} value for '{}' must be numeric", op, k))?;
-                    let current = get_path(doc, k).and_then(|c| c.as_f64()).unwrap_or(0.0);
+                    // numeric_value, not as_f64: a --raw cell is a string and
+                    // as_f64 would report it absent, resetting the column.
+                    let current = get_path(doc, k).and_then(|c| c.numeric_value()).unwrap_or(0.0);
                     let next = if op == "$inc" { current + delta } else { current * delta };
                     set_path(doc, k, Val::Num(next));
                 }

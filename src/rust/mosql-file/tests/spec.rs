@@ -319,3 +319,337 @@ fn regex_operator_and_expr_field_compare() {
     let matched: Vec<_> = docs.into_iter().filter(|d| engine::matches(d, &query).unwrap()).collect();
     assert_eq!(matched.len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// One matrix, every format
+//
+// The format-specific tests elsewhere each prove one codec in isolation. These
+// drive the *same* operations through all five formats, because the bugs that
+// reach users are the ones where a format behaves differently from its peers
+// -- quoting, type coercion, header handling -- not where it fails outright.
+// ---------------------------------------------------------------------------
+
+/// Every format the CLI accepts, with a seed document set and the file name to
+/// write it under. TXT is included but only in the tests that can round-trip
+/// it, since its one-line-one-record model cannot represent arbitrary fields.
+const ALL_FORMATS: &[(&str, Format)] = &[
+    ("ndjson", Format::Ndjson),
+    ("jsonl", Format::Ndjson),
+    ("json", Format::Json),
+    ("csv", Format::Csv),
+    ("tsv", Format::Tsv),
+];
+
+fn seed() -> Vec<Val> {
+    vec![
+        parse(r#"{"name":"Ann","city":"Paris","age":30}"#),
+        parse(r#"{"name":"Bob","city":"London","age":15}"#),
+        parse(r#"{"name":"Cleo","city":"Paris","age":41}"#),
+    ]
+}
+
+/// Write a collection in `format` and find it again, through the store layer.
+#[test]
+fn every_format_can_be_written_and_read_back() {
+    for &(ext, fmt) in ALL_FORMATS {
+        let dir = temp_dir(&format!("matrix-roundtrip-{ext}"));
+        let path = dir.join(format!("people.{ext}"));
+        let docs = seed();
+        let table = codec::Table { docs, header: None, format: fmt };
+        let bytes = codec::encode(&table, &codec::WriteOpts::default());
+        mosql_file::sys::write_file(&path.to_string_lossy(), &bytes).unwrap();
+
+        let back = codec::load_file(&path.to_string_lossy(), &ReadOpts::default()).unwrap();
+        assert_eq!(back.docs.len(), 3, "{ext} lost rows on round-trip");
+        assert_eq!(back.docs[0].as_obj().unwrap()["name"].as_str(), Some("Ann"), "{ext} lost a field value");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The same filter, run through every format, must select the same rows.
+#[test]
+fn every_format_answers_the_same_filter() {
+    for &(ext, fmt) in ALL_FORMATS {
+        let dir = temp_dir(&format!("matrix-filter-{ext}"));
+        let path = dir.join(format!("people.{ext}"));
+        let table = codec::Table { docs: seed(), header: None, format: fmt };
+        mosql_file::sys::write_file(
+            &path.to_string_lossy(),
+            &codec::encode(&table, &codec::WriteOpts::default()),
+        )
+        .unwrap();
+
+        let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "find");
+        req.query = parse(r#"{"city":"Paris"}"#);
+        let rows = store::execute(&req).unwrap();
+        assert_eq!(rows.as_arr().unwrap().len(), 2, "{ext}: city filter selected the wrong rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Numeric comparison must not be string comparison. A format that leaves
+/// numbers as text silently sorts and compares wrong, and CSV/TXT are the
+/// formats most likely to do it.
+#[test]
+fn every_format_compares_numbers_not_strings() {
+    for &(ext, fmt) in ALL_FORMATS {
+        let dir = temp_dir(&format!("matrix-numeric-{ext}"));
+        let path = dir.join(format!("people.{ext}"));
+        let table = codec::Table { docs: seed(), header: None, format: fmt };
+        mosql_file::sys::write_file(
+            &path.to_string_lossy(),
+            &codec::encode(&table, &codec::WriteOpts::default()),
+        )
+        .unwrap();
+
+        // Nought to 100: if "30" were compared as text, "15" < "30" still
+        // holds, so use a query that separates text order from number order.
+        let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "find");
+        req.query = parse(r#"{"age":{"$gt":9}}"#);
+        let rows = store::execute(&req).unwrap();
+        // Text comparison would match "15" but not "9" vs 15 confusion; number
+        // comparison matches all three, none of which is a single digit.
+        assert_eq!(rows.as_arr().unwrap().len(), 3, "{ext}: $gt compared text, not numbers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A field containing the delimiter must survive. This is where CSV/TXT
+/// writers usually break, and it is format-specific by nature.
+#[test]
+fn every_format_survives_its_own_delimiter_in_a_value() {
+    let cases: &[(&str, Format, &str)] = &[
+        ("csv", Format::Csv, "a,b"),
+        ("tsv", Format::Tsv, "a\tb"),
+        ("ndjson", Format::Ndjson, "a,b"),
+        ("json", Format::Json, "a,b"),
+    ];
+    for &(ext, fmt, tricky) in cases {
+        let dir = temp_dir(&format!("matrix-delim-{ext}"));
+        let path = dir.join(format!("tricky.{ext}"));
+        let docs = vec![parse(&format!(r#"{{"id":1,"text":"{tricky}"}}"#))];
+        let table = codec::Table { docs, header: None, format: fmt };
+        mosql_file::sys::write_file(
+            &path.to_string_lossy(),
+            &codec::encode(&table, &codec::WriteOpts::default()),
+        )
+        .unwrap();
+        let back = codec::load_file(&path.to_string_lossy(), &ReadOpts::default()).unwrap();
+        assert_eq!(
+            back.docs[0].as_obj().unwrap()["text"].as_str(),
+            Some(tricky),
+            "{ext} corrupted a value containing its own delimiter"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The `.jsonl` extension is an alias for ndjson. It is accepted by
+/// from_extension but had no end-to-end coverage, so a regression in the alias
+/// would only show up in a user's file.
+#[test]
+fn jsonl_extension_is_ndjson() {
+    let dir = temp_dir("jsonl-alias");
+    let path = dir.join("rows.jsonl");
+    std::fs::write(&path, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+    let table = codec::load_file(&path.to_string_lossy(), &ReadOpts::default()).unwrap();
+    assert_eq!(table.docs.len(), 2);
+    assert_eq!(table.docs[1].as_obj().unwrap()["a"].as_f64(), Some(2.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Extension matching must be case-insensitive: a file called ROWS.CSV is a
+/// CSV file on every platform that preserves case, and on Windows the shell
+/// hands through whatever the user typed.
+#[test]
+fn extension_matching_is_case_insensitive() {
+    assert_eq!(Format::from_extension("CSV"), Some(Format::Csv));
+    assert_eq!(Format::from_extension("Json"), Some(Format::Json));
+    assert_eq!(Format::from_extension("NdJson"), Some(Format::Ndjson));
+    assert_eq!(Format::from_extension("TXT"), Some(Format::Txt));
+    assert_eq!(Format::from_extension("parquet"), None);
+}
+
+/// An empty file is not an error -- it is zero rows. Every format must agree,
+/// because a collection created but never written looks exactly like this.
+#[test]
+fn every_format_reads_an_empty_file_as_no_rows() {
+    for &(ext, fmt) in ALL_FORMATS {
+        let dir = temp_dir(&format!("matrix-empty-{ext}"));
+        let path = dir.join(format!("empty.{ext}"));
+        std::fs::write(&path, b"").unwrap();
+        // Strict on purpose: every reader returns Ok(empty) for empty input
+        // (decode_json special-cases it). Tolerating an Err here would hide
+        // the one thing this test exists to catch -- a format disagreeing.
+        let table = codec::decode(b"", fmt, &ReadOpts::default())
+            .unwrap_or_else(|e| panic!("{ext}: empty file should decode, got {e}"));
+        assert_eq!(table.docs.len(), 0, "{ext}: an empty file should decode as zero rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cell coercion, and the --raw escape hatch
+//
+// coerce_cell() decides what a CSV/TSV/TXT cell *means*. It is the difference
+// between {"age": 30} and {"age": "30"}, so a wrong answer changes every
+// comparison downstream rather than producing an obvious error.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cell_coercion_covers_the_documented_forms() {
+    use codec::coerce_cell;
+    assert_eq!(coerce_cell("30"), Val::Num(30.0));
+    assert_eq!(coerce_cell("-4.5"), Val::Num(-4.5));
+    assert_eq!(coerce_cell("  7  "), Val::Num(7.0), "surrounding space should not stop coercion");
+    assert_eq!(coerce_cell("true"), Val::Bool(true));
+    assert_eq!(coerce_cell("TRUE"), Val::Bool(true), "case-insensitive");
+    assert_eq!(coerce_cell("False"), Val::Bool(false));
+    assert_eq!(coerce_cell("null"), Val::Null);
+    assert_eq!(coerce_cell(""), Val::Null, "an empty cell is null, not an empty string");
+    assert_eq!(coerce_cell("   "), Val::Null);
+    // Things that merely look numeric must stay strings.
+    assert_eq!(coerce_cell("12abc"), Val::Str(String::from("12abc")));
+    assert_eq!(coerce_cell("1e"), Val::Str(String::from("1e")));
+    assert_eq!(coerce_cell("0x10"), Val::Str(String::from("0x10")));
+    assert_eq!(coerce_cell("NaN"), Val::Str(String::from("NaN")), "not a JSON number");
+    // Leading zeros ARE coerced: parse_f64() has no leading-zero rule, so a
+    // zip code of 01234 becomes the number 1234 and prints back as "1234".
+    // Pinned deliberately -- it is a real limitation of the cell model, and
+    // --raw is the documented way to keep such columns as text.
+    assert_eq!(coerce_cell("01234"), Val::Num(1234.0));
+    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let kept = codec::decode(b"zip\n01234\n", Format::Csv, &opts).unwrap();
+    assert_eq!(kept.docs[0].as_obj().unwrap()["zip"].as_str(), Some("01234"), "--raw must preserve a leading zero");
+}
+
+#[test]
+fn raw_keeps_every_cell_a_string() {
+    let csv = b"id,age,flag\n1,30,true\n";
+    let typed = codec::decode(csv, Format::Csv, &ReadOpts::default()).unwrap();
+    let row = typed.docs[0].as_obj().unwrap();
+    assert_eq!(row["age"], Val::Num(30.0));
+    assert_eq!(row["flag"], Val::Bool(true));
+
+    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let raw = codec::decode(csv, Format::Csv, &opts).unwrap();
+    let row = raw.docs[0].as_obj().unwrap();
+    assert_eq!(row["age"].as_str(), Some("30"), "--raw must not coerce numbers");
+    assert_eq!(row["flag"].as_str(), Some("true"), "--raw must not coerce booleans");
+}
+
+/// `--raw` is an *input* option. A number produced by an update must still be
+/// written as a number, or every write after a raw read degrades the file to
+/// all-strings and the damage is silent.
+///
+/// This also pins a bug it found: `$inc` used `as_f64()`, which returns None
+/// for a string, so a raw-loaded "30" was treated as absent and the column was
+/// reset to `0 + 1`. A numeric string must take part in arithmetic.
+#[test]
+fn raw_input_does_not_make_update_results_strings() {
+    let dir = temp_dir("raw-input-only");
+    let path = dir.join("t.csv");
+    std::fs::write(&path, "id,age\n1,30\n").unwrap();
+
+    let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "update");
+    // The read path takes raw from the request's own options.
+    req.opts.raw = true;
+    req.query = parse(r#"{"id":"1"}"#);
+    req.update = Some(parse(r#"{"$inc":{"age":1}}"#));
+    store::execute_full(&req).unwrap();
+
+    // Re-read *typed*: the incremented value must be the number 31. Under the
+    // as_f64 bug it was written as 1, because the raw cell reported as absent.
+    let back = codec::load_file(&path.to_string_lossy(), &ReadOpts::default()).unwrap();
+    assert_eq!(
+        back.docs[0].as_obj().unwrap()["age"].as_f64(),
+        Some(31.0),
+        "a $inc over a raw-loaded numeric column must add to it, not reset it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Failure paths: what a user sees when they point the tool at the wrong thing
+// ---------------------------------------------------------------------------
+
+/// An unsupported extension must fail loudly rather than guess a format.
+/// Guessing is how a .parquet gets treated as CSV and silently mangled.
+#[test]
+fn unknown_extension_is_rejected_with_a_clear_message() {
+    let dir = temp_dir("unknown-ext");
+    let path = dir.join("data.parquet");
+    std::fs::write(&path, b"whatever").unwrap();
+    let err = codec::load_file(&path.to_string_lossy(), &ReadOpts::default())
+        .expect_err("a .parquet must not be silently treated as CSV");
+    assert!(
+        err.contains("parquet") || err.to_lowercase().contains("unsupported") || err.to_lowercase().contains("unknown"),
+        "error should name the problem, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Malformed input reports an error rather than returning partial rows that
+/// look complete.
+#[test]
+fn malformed_json_is_an_error_not_silent_truncation() {
+    let err = codec::decode(b"[{\"a\":1},", Format::Json, &ReadOpts::default());
+    assert!(err.is_err(), "truncated JSON must not decode to a partial table");
+}
+
+/// Addresses and other comma-heavy values are the classic CSV trap. Quoted
+/// fields must survive a full write/read cycle with the commas intact.
+#[test]
+fn csv_preserves_quoted_commas_and_quotes() {
+    let csv = "name,address\n\"Ann\",\"1 Main St, Apt 2\"\n\"Bob\",\"He said \"\"hi\"\"\"\n";
+    let table = codec::decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+    assert_eq!(table.docs[0].as_obj().unwrap()["address"].as_str(), Some("1 Main St, Apt 2"));
+    assert_eq!(table.docs[1].as_obj().unwrap()["address"].as_str(), Some("He said \"hi\""));
+
+    // Re-encoding and re-reading must be a fixed point.
+    let out = codec::encode(&table, &codec::WriteOpts::default());
+    let again = codec::decode(&out, Format::Csv, &ReadOpts::default()).unwrap();
+    assert_eq!(again.docs.len(), 2);
+    assert_eq!(again.docs[1].as_obj().unwrap()["address"].as_str(), Some("He said \"hi\""));
+}
+
+/// A UTF-8 BOM is what Excel writes. It must not become part of the first
+/// column's name, which would make every query against that column miss.
+#[test]
+fn utf8_bom_is_stripped_from_the_first_header() {
+    let csv = "\u{feff}id,name\n1,Ann\n";
+    let table = codec::decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+    let row = table.docs[0].as_obj().unwrap();
+    assert!(row.contains_key("id"), "BOM leaked into the first column name: {:?}", row.keys().collect::<Vec<_>>());
+}
+
+/// Range queries do not see a numeric string as a number.
+///
+/// Without `--raw` this never comes up: cells are coerced, so `age` is 30 and
+/// `$gt: 9` compares 30 > 9. With `--raw` the column stays the string "30", and
+/// `compare_cmp` requires both sides to be numbers, so the query matches
+/// nothing at all.
+///
+/// This pins the current behaviour deliberately. "Matches nothing" is a
+/// confusing answer to `$gt: 9` on a numeric column, but changing it means
+/// deciding whether `--raw` should still coerce for comparison -- a product
+/// decision, not a bug fix. Pinning it makes a future change visible.
+#[test]
+fn raw_cells_do_not_participate_in_range_comparisons() {
+    let csv = b"id,age\n1,30\n2,15\n";
+    let range = parse(r#"{"age":{"$gt":9}}"#);
+
+    let typed = codec::decode(csv, Format::Csv, &ReadOpts::default()).unwrap();
+    assert!(
+        engine::matches(&typed.docs[0], &range).unwrap(),
+        "typed: 30 should be greater than 9"
+    );
+
+    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let raw = codec::decode(csv, Format::Csv, &opts).unwrap();
+    assert_eq!(raw.docs[0].as_obj().unwrap()["age"].as_str(), Some("30"), "raw keeps the cell as text");
+    assert!(
+        !engine::matches(&raw.docs[0], &range).unwrap(),
+        "current behaviour: a raw numeric string does not satisfy a numeric range"
+    );
+}

@@ -265,6 +265,21 @@ impl Val {
         }
     }
 
+    /// Numeric value for arithmetic, decoding a numeric *string* too.
+    ///
+    /// `as_f64` deliberately refuses strings, but a column read with `--raw`
+    /// holds "30" rather than 30. Using `as_f64` there made `$inc` treat the
+    /// cell as absent and reset it to `0 + delta`, silently destroying the
+    /// column. Booleans are not numbers here: `true + 1` is not meaningful and
+    /// would only mask a wrong assumption.
+    pub fn numeric_value(&self) -> Option<f64> {
+        match self {
+            Val::Num(n) => Some(*n),
+            Val::Str(s) => parse_f64(s.trim()),
+            _ => None,
+        }
+    }
+
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Val::Num(n) => Some(*n as i64),
