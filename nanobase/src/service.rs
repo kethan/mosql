@@ -2239,10 +2239,49 @@ impl Service {
         query: &Value,
         changes: &Value,
     ) -> Result<Value> {
+        self.change_row_as(caller, app, collection, query, changes, RowChange::Update)
+    }
+
+    /// Change part of a row, as this caller may. Fires [`Event::Patched`].
+    ///
+    /// The fields that are given are changed and the fields that are
+    /// not named are left alone, so the rule is the same one a whole
+    /// change is judged by: it is about the row's state now, and about
+    /// the row's state after the change.
+    ///
+    /// The write is the one an update makes. The news is not: a patch
+    /// is told apart from an update, so a receiver may be told about
+    /// one and not the other.
+    pub fn patch_row_as(
+        &self,
+        caller: &Caller,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        changes: &Value,
+    ) -> Result<Value> {
+        self.change_row_as(caller, app, collection, query, changes, RowChange::Patch)
+    }
+
+    /// Change a row, as this caller may.
+    ///
+    /// `kind` says whether the change is the whole of the row or a
+    /// part of it. The write is the same either way — the fields that
+    /// are given are changed — and the event is not: the outside world
+    /// is told which of the two happened.
+    fn change_row_as(
+        &self,
+        caller: &Caller,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        changes: &Value,
+        kind: RowChange,
+    ) -> Result<Value> {
         refuse_internal(collection)?;
         let acl = self.policy_for(app, caller)?;
         let Some(acl) = acl else {
-            return self.update_row(app, collection, query, changes);
+            return self.change_row(app, collection, query, changes, kind);
         };
         let matching = self.db(app)?.find(collection, query, None, None)?;
         let allowed = Policy::filter(Some(&acl), caller, collection, "update", matching);
@@ -2250,7 +2289,7 @@ impl Service {
             // A row the rules refuse looks like a row that is not
             // there: the answer must not say which it was.
             let e = Error::not_found("no row matches the filter");
-            self.report_row_error("db.update", app, collection, &e);
+            self.report_row_error(kind.method(), app, collection, &e);
             return Err(e);
         };
         let id = row
@@ -2269,7 +2308,7 @@ impl Service {
         self.check_fields_writable(Some(&acl), caller, collection, "update", changes)?;
         let mut filter = Object::new();
         filter.set("id", id);
-        self.update_row(app, collection, &Value::Object(filter), changes)
+        self.change_row(app, collection, &Value::Object(filter), changes, kind)
     }
 
     /// Replace a row, as this caller may. Fires [`Event::Updated`].
@@ -2418,22 +2457,54 @@ impl Service {
         query: &Value,
         changes: &Value,
     ) -> Result<Value> {
+        self.change_row(app, collection, query, changes, RowChange::Update)
+    }
+
+    /// Change part of the row that matches a filter. Fires
+    /// [`Event::Patched`].
+    ///
+    /// The changes are merged into the matching row: the fields that
+    /// are not named are left alone, and the row keeps the fields it
+    /// had.
+    pub fn patch_row(
+        &self,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        changes: &Value,
+    ) -> Result<Value> {
+        self.change_row(app, collection, query, changes, RowChange::Patch)
+    }
+
+    /// The write itself: the checks, the change, the hooks and the
+    /// event.
+    ///
+    /// The event is the one the kind of change asks for: a whole
+    /// change is an update, and a change to part of a row is a patch.
+    fn change_row(
+        &self,
+        app: &str,
+        collection: &str,
+        query: &Value,
+        changes: &Value,
+        kind: RowChange,
+    ) -> Result<Value> {
         refuse_internal(collection)?;
         self.check_row_against_the_schema(app, collection, changes)?;
         self.check_unique(app, collection, changes, Some(query))?;
-        let ctx = self.row_context("db.update", app, collection);
+        let ctx = self.row_context(kind.method(), app, collection);
         self.run_before(&ctx);
         let db = self.db(app)?;
-        let updated = match db.update(collection, query, changes) {
+        let updated = match kind.write(db.as_ref(), collection, query, changes) {
             Ok(updated) => updated,
             Err(e) => {
-                self.report_row_error("db.update", app, collection, &e);
+                self.report_row_error(kind.method(), app, collection, &e);
                 return Err(e);
             }
         };
         let Some(record) = updated else {
             let e = Error::not_found("no row matches the filter");
-            self.report_row_error("db.update", app, collection, &e);
+            self.report_row_error(kind.method(), app, collection, &e);
             return Err(e);
         };
         let ctx = EventContext {
@@ -2445,7 +2516,7 @@ impl Service {
             ..ctx
         };
         self.run_after(&ctx);
-        self.fire(Event::Updated, &ctx);
+        self.fire(kind.event(), &ctx);
         Ok(record)
     }
 
@@ -2698,6 +2769,56 @@ fn replaced_row(before: &Value, document: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// The two kinds of change to a row.
+///
+/// A change to the whole of a row is an update, and a change to part
+/// of one is a patch. The write is the same — the fields that are
+/// given are changed, and the fields that are not named are left
+/// alone — but the news is not: the outside world is told which of
+/// the two happened, and a receiver may care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowChange {
+    /// The whole of the row, changed.
+    Update,
+    /// Part of the row, changed.
+    Patch,
+}
+
+impl RowChange {
+    /// The method the change is made by.
+    ///
+    /// The name is what a listener is told, and what the webhook
+    /// events are named from.
+    fn method(self) -> &'static str {
+        match self {
+            RowChange::Update => "db.update",
+            RowChange::Patch => "db.patch",
+        }
+    }
+
+    /// The event the change fires.
+    fn event(self) -> Event {
+        match self {
+            RowChange::Update => Event::Updated,
+            RowChange::Patch => Event::Patched,
+        }
+    }
+
+    /// The write itself.
+    fn write(
+        self,
+        db: &dyn AppDb,
+        collection: &str,
+        query: &Value,
+        changes: &Value,
+    ) -> Result<Option<crate::db::Row>> {
+        match self {
+            RowChange::Update => db.update(collection, query, changes),
+            RowChange::Patch => db.patch(collection, query, changes),
+        }
+    }
 }
 
 /// Merge `changes` into `target`, one level deep for objects.

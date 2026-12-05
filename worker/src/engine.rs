@@ -16,6 +16,7 @@ use better_auth_core::http::{Request, Response};
 use better_auth_core::routes;
 use better_auth_core::store::AuthStore;
 use mosql::Value;
+use nanobase::httpclient::AsyncHttpClient;
 
 use crate::blob::{key_of, Blobs, PREFIX as BLOB_PREFIX};
 use crate::bus::Bus;
@@ -37,8 +38,6 @@ pub struct Engine {
     /// The key the sessions are signed with, and the one the host says
     /// itself with when it asks for a delivery.
     pub secret: Vec<u8>,
-    /// The way out to the world: the host's `fetch`.
-    client: Arc<FetchClient>,
 }
 
 /// Build the engine from the host's configuration.
@@ -107,13 +106,17 @@ pub fn build(config: &Value, bus: Bus) -> Result<Engine, String> {
         BlobStore::S3 { store } => Some(Blobs::new(bus.clone(), store)),
     };
 
+    // The way out to the world: the host's `fetch`. The webhooks are
+    // carried out through it, and so it is theirs.
     let client = FetchClient::new(bus.clone());
     Ok(Engine {
         auth: Arc::new(auth),
         blobs,
-        webhooks: Webhooks::new(&config.webhooks),
+        webhooks: Webhooks::new(
+            &config.webhooks,
+            Arc::clone(&client) as Arc<dyn AsyncHttpClient>,
+        ),
         secret: config.secret.clone(),
-        client,
     })
 }
 
@@ -124,10 +127,19 @@ pub fn build(config: &Value, bus: Bus) -> Result<Engine, String> {
 /// signed here and sent through the host's `fetch`.
 pub const WEBHOOK_PATH: &str = "/_nanobase/webhooks/deliver";
 
+/// The path the deliveries are read at.
+///
+/// The same bounded log the server keeps: what was sent, and what the
+/// receiver said.
+pub const WEBHOOK_DELIVERIES_PATH: &str = "/_nanobase/webhooks/deliveries";
+
 /// Answer one request.
 pub async fn handle(engine: &Engine, request: Request) -> Response {
     if request.path == WEBHOOK_PATH {
         return webhook(engine, request).await;
+    }
+    if request.path == WEBHOOK_DELIVERIES_PATH {
+        return webhook_deliveries(engine, request).await;
     }
     if request.path.starts_with(BLOB_PREFIX) {
         return match &engine.blobs {
@@ -173,21 +185,44 @@ async fn webhook(engine: &Engine, request: Request) -> Response {
             return Response::json(400, &error_value("INVALID_BODY", &e.message));
         }
     };
-    let event = body.get("event").and_then(|v| v.as_str()).unwrap_or("");
-    if event.is_empty() {
-        return Response::json(400, &error_value("INVALID_BODY", "the body has no event"));
-    }
+    // The event: either the name of one, or the method the change was
+    // made by. The method is the platform's own word for a change to a
+    // row — `db.insert:notes` — and the Worker knows it as the
+    // platform knows it, so the same change is the same event here as
+    // it is on a server.
+    let event = match body.get("event").and_then(|v| v.as_str()) {
+        Some(event) if !event.is_empty() => event.to_string(),
+        _ => match body.get("method").and_then(|v| v.as_str()) {
+            Some(method) => match nanobase::webhooks::event_name(method) {
+                Some(event) => event.to_string(),
+                None => {
+                    return Response::json(
+                        400,
+                        &error_value(
+                            "INVALID_BODY",
+                            "the method is not one a change to a row is made by",
+                        ),
+                    );
+                }
+            },
+            None => {
+                return Response::json(400, &error_value("INVALID_BODY", "the body has no event"));
+            }
+        },
+    };
     let app = body.get("app").and_then(|v| v.as_str()).unwrap_or("app");
-    let data = body.get("data").cloned().unwrap_or(Value::Null);
+    // The data: the row as it stands, or the data the change carried.
+    let data = body
+        .get("data")
+        .or_else(|| body.get("record"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let now = body
         .get("at")
         .and_then(|v| v.as_f64())
         .map(|n| n as i64)
         .unwrap_or(0);
-    let deliveries = engine
-        .webhooks
-        .deliver(engine.client.as_ref(), event, app, &data, now)
-        .await;
+    let deliveries = engine.webhooks.deliver(&event, app, &data, now).await;
     let mut out = mosql::Object::new();
     out.set(
         "items",
@@ -199,6 +234,41 @@ async fn webhook(engine: &Engine, request: Request) -> Response {
         ),
     );
     out.set("total", Value::Int(deliveries.len() as i64));
+    Response::json(200, &Value::Object(out))
+}
+
+/// The deliveries: what was sent, and what the receiver said.
+///
+/// The same bounded log the server keeps, and the same key: the host is
+/// the only one who may read it.
+async fn webhook_deliveries(engine: &Engine, request: Request) -> Response {
+    if engine.webhooks.is_empty() {
+        return Response::json(
+            404,
+            &error_value("NOT_FOUND", "this deployment has no webhooks"),
+        );
+    }
+    if request.method != "GET" {
+        return Response::json(
+            405,
+            &error_value("METHOD_NOT_ALLOWED", "the deliveries are read with a GET"),
+        );
+    }
+    let given = request.header("authorization").unwrap_or("");
+    let wanted = format!("Bearer {}", String::from_utf8_lossy(&engine.secret));
+    if given != wanted {
+        return Response::json(
+            401,
+            &error_value("UNAUTHORIZED", "the token is not the deployment's"),
+        );
+    }
+    let items = engine.webhooks.log().list();
+    let mut out = mosql::Object::new();
+    out.set(
+        "items",
+        Value::Array(items.iter().map(|delivery| delivery.to_value()).collect()),
+    );
+    out.set("total", Value::Int(items.len() as i64));
     Response::json(200, &Value::Object(out))
 }
 

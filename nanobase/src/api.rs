@@ -367,6 +367,7 @@ impl Api {
         for event in [
             crate::service::Event::Created,
             crate::service::Event::Updated,
+            crate::service::Event::Patched,
             crate::service::Event::Removed,
         ] {
             self.service.on(event, Arc::clone(&listener));
@@ -635,7 +636,7 @@ impl Api {
                     "PATCH" => {
                         principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
                         self.require_app(key)?;
-                        self.update_row(req, key, collection, &principal.caller())
+                        self.patch_rows(req, key, collection, &principal.caller())
                     }
                     "DELETE" => {
                         principal.require(apikey::SCOPE_ROWS_WRITE, "write rows")?;
@@ -1061,7 +1062,11 @@ impl Api {
     }
 
     /// Change the rows that match a filter.
-    fn update_row(
+    ///
+    /// The changes are the fields to change: the fields that are not
+    /// named are left alone. It is a patch, and the outside world is
+    /// told that it is one.
+    fn patch_rows(
         &self,
         req: &Request,
         key: &str,
@@ -1079,7 +1084,7 @@ impl Api {
             .ok_or_else(|| ApiError::invalid_request("changes is required"))?;
         let updated = self
             .service
-            .update_row_as(caller, key, collection, &filter, &changes)
+            .patch_row_as(caller, key, collection, &filter, &changes)
             .map_err(db_error)?;
         Ok(json(200, &updated))
     }

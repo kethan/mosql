@@ -16,6 +16,10 @@ use mosql_worker::{
 const DONE: i32 = 0;
 const ASK: i32 = 1;
 
+/// The module is one per process, and it is driven through globals, so
+/// the tests that drive it take turns.
+static MODULE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The key the deployment is signed with.
 const SECRET: &str = "a secret of at least thirty-two bytes";
 
@@ -124,6 +128,9 @@ fn delivery_request(token: &str, body: &str) -> String {
 /// it.
 #[test]
 fn the_host_asks_for_a_delivery_and_the_worker_carries_it() {
+    let _turn = MODULE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (status, text) = call(mosql_worker_init, &mosql::to_json(&config()));
     assert_eq!(status, DONE, "the engine did not start: {text}");
 
@@ -169,6 +176,112 @@ fn the_host_asks_for_a_delivery_and_the_worker_carries_it() {
     let (status, text) = run(&mut host, &delivery_request("not the key", body));
     assert_eq!(status, DONE, "{text}");
     assert!(host.fetched.is_empty(), "nothing was carried out");
+    let answer = mosql::parse_json(&text).expect("json");
+    assert_eq!(
+        answer.get("status").and_then(|v| v.as_f64()),
+        Some(401.0),
+        "{text}"
+    );
+}
+
+/// A change to a row, in the platform's own words.
+#[test]
+fn a_change_to_a_row_is_carried_as_the_event_the_platform_names() {
+    let _turn = MODULE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (status, text) = call(mosql_worker_init, &mosql::to_json(&config()));
+    assert_eq!(status, DONE, "the engine did not start: {text}");
+
+    let mut host = Host::default();
+    // The method is the service's own word for a change to a row, and
+    // the Worker knows it as the platform knows it.
+    let body = r#"{"method":"db.insert:notes","app":"todos","record":{"title":"write the tests"},"at":1700000000}"#;
+    let (status, text) = run(&mut host, &delivery_request(SECRET, body));
+    assert_eq!(status, DONE, "{text}");
+
+    assert_eq!(host.fetched.len(), 1, "the worker asked for one fetch");
+    assert!(
+        host.bodies[0].contains("\"type\":\"record.created\""),
+        "{}",
+        host.bodies[0]
+    );
+    assert!(
+        host.bodies[0].contains("write the tests"),
+        "{}",
+        host.bodies[0]
+    );
+}
+
+#[test]
+fn a_method_that_is_not_a_change_to_a_row_is_refused() {
+    let _turn = MODULE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (status, text) = call(mosql_worker_init, &mosql::to_json(&config()));
+    assert_eq!(status, DONE, "the engine did not start: {text}");
+
+    let mut host = Host::default();
+    let body = r#"{"method":"patch","app":"todos"}"#;
+    let (status, text) = run(&mut host, &delivery_request(SECRET, body));
+    assert_eq!(status, DONE, "{text}");
+    assert!(host.fetched.is_empty(), "nothing was carried out");
+    let answer = mosql::parse_json(&text).expect("json");
+    assert_eq!(
+        answer.get("status").and_then(|v| v.as_f64()),
+        Some(400.0),
+        "{text}"
+    );
+}
+
+/// What was delivered is remembered, and the host may read it.
+#[test]
+fn what_was_delivered_is_remembered() {
+    let _turn = MODULE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (status, text) = call(mosql_worker_init, &mosql::to_json(&config()));
+    assert_eq!(status, DONE, "the engine did not start: {text}");
+
+    let mut host = Host::default();
+    let body = r#"{"event":"record.deleted","app":"todos","data":{"id":"row_1"},"at":1700000000}"#;
+    let (status, text) = run(&mut host, &delivery_request(SECRET, body));
+    assert_eq!(status, DONE, "{text}");
+
+    let request = format!(
+        r#"{{"method":"GET","path":"/_nanobase/webhooks/deliveries","headers":[["authorization","Bearer {SECRET}"]]}}"#,
+        SECRET = SECRET
+    );
+    let (status, text) = run(&mut host, &request);
+    assert_eq!(status, DONE, "{text}");
+    let answer = mosql::parse_json(&text).expect("json");
+    assert_eq!(
+        answer.get("status").and_then(|v| v.as_f64()),
+        Some(200.0),
+        "{text}"
+    );
+    // The answer the host reads is the module's envelope: the status,
+    // the headers, and the body as a string.
+    let body = answer
+        .get("body")
+        .and_then(|v| v.as_str())
+        .expect("the body");
+    let payload = mosql::parse_json(body).expect("json");
+    let items = payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .expect("the deliveries");
+    assert!(
+        items
+            .iter()
+            .any(|item| { item.get("event").and_then(|v| v.as_str()) == Some("record.deleted") }),
+        "{body}"
+    );
+
+    // ---- and nobody else may read them --------------------------------
+    let request = r#"{"method":"GET","path":"/_nanobase/webhooks/deliveries","headers":[["authorization","Bearer not the key"]]}"#;
+    let (status, text) = run(&mut host, request);
+    assert_eq!(status, DONE, "{text}");
     let answer = mosql::parse_json(&text).expect("json");
     assert_eq!(
         answer.get("status").and_then(|v| v.as_f64()),

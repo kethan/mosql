@@ -6,21 +6,31 @@
 //! the same envelope, the same signature, the same guard — carried by
 //! the host instead of by `curl`.
 //!
+//! The dispatcher is the platform's own: the same configuration, the
+//! same events, the same filters, and the same bounded log of what was
+//! delivered. Only the way out is the Worker's own, and so the two are
+//! one thing written twice rather than two things.
+//!
 //! The endpoints are the deployment's own configuration, which is the
 //! same shape an application's configuration uses: a URL, a secret, the
 //! events it wants, and how the body is signed. A provider is a
 //! configuration, and a receiver is one too.
 
+use std::sync::Arc;
+
 use mosql::Value;
 use nanobase::httpclient::AsyncHttpClient;
-use nanobase::webhooks::{Delivery, Webhooks as Endpoints};
-
-use crate::bus::BoxFuture;
+use nanobase::webhooks::{
+    AppWebhooks, AsyncDispatcher, ConfigResolver, Delivery, DeliveryLog, SecretResolver,
+};
 
 /// The webhooks the deployment named.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Webhooks {
-    endpoints: Endpoints,
+    /// The dispatcher that carries the news out.
+    dispatcher: AsyncDispatcher,
+    /// How many endpoints the deployment names.
+    count: usize,
 }
 
 impl Webhooks {
@@ -28,35 +38,54 @@ impl Webhooks {
     ///
     /// A secret is the secret: the deployment's configuration is the
     /// host's own, and it is not a document that may point at one.
-    pub fn new(config: &nanobase::config::WebhookConfig) -> Self {
+    pub fn new(config: &nanobase::config::WebhookConfig, client: Arc<dyn AsyncHttpClient>) -> Self {
+        let held = config.clone();
+        // The deployment has one configuration, and the application it
+        // is about is named in the request: the name is the one the
+        // receiver is given, and the configuration is the deployment's.
+        let resolver: ConfigResolver = Arc::new(move |app: &str| {
+            Some(AppWebhooks {
+                name: app.to_string(),
+                config: held.clone(),
+            })
+        });
+        let secrets: SecretResolver = Arc::new(|secret: &str| Some(secret.to_string()));
+        let count = config.endpoints.len();
         Webhooks {
-            endpoints: Endpoints::from_config(config, &|secret| Some(secret.to_string())),
+            dispatcher: AsyncDispatcher::with_secrets(client, resolver, secrets),
+            count,
         }
     }
 
     /// Whether the deployment names any endpoint.
     pub fn is_empty(&self) -> bool {
-        self.endpoints.endpoints().is_empty()
+        self.count == 0
     }
 
     /// How many endpoints the deployment names.
     pub fn len(&self) -> usize {
-        self.endpoints.endpoints().len()
+        self.count
+    }
+
+    /// The log of what was delivered.
+    pub fn log(&self) -> Arc<DeliveryLog> {
+        self.dispatcher.log()
     }
 
     /// Carry one event out.
     ///
     /// The host's `fetch` is what makes the request, and the answer
     /// comes back as a promise: the deliveries are the same either way.
-    pub fn deliver<'a>(
-        &'a self,
-        client: &'a dyn AsyncHttpClient,
-        event: &'a str,
-        app: &'a str,
-        data: &'a Value,
-        now: i64,
-    ) -> BoxFuture<'a, Vec<Delivery>> {
-        self.endpoints.deliver_async(client, event, app, data, now)
+    pub async fn deliver(&self, event: &str, app: &str, data: &Value, now: i64) -> Vec<Delivery> {
+        self.dispatcher.dispatch(event, app, data, now).await
+    }
+
+    /// Try the endpoints, whatever they asked to hear about.
+    ///
+    /// A test is not an event: the point of it is to find out whether
+    /// an endpoint answers at all.
+    pub async fn test(&self, app: &str, now: i64) -> Vec<Delivery> {
+        self.dispatcher.test(app, now).await
     }
 }
 
@@ -76,7 +105,7 @@ mod tests {
         fn request<'a>(
             &'a self,
             request: &'a HttpRequest,
-        ) -> BoxFuture<'a, ApiResult<HttpResponse>> {
+        ) -> nanobase::platform::BoxFuture<'a, ApiResult<HttpResponse>> {
             Box::pin(async move {
                 self.requests
                     .lock()
@@ -119,30 +148,31 @@ mod tests {
         nanobase::config::webhooks_from_value(&value).expect("the webhooks")
     }
 
-    #[test]
-    fn a_deployment_without_webhooks_has_none() {
-        let webhooks = Webhooks::default();
-        assert!(webhooks.is_empty());
-        assert_eq!(webhooks.len(), 0);
+    /// The webhooks of a configuration, and the client they are carried
+    /// out with.
+    fn webhooks(config: &nanobase::config::WebhookConfig, client: &Arc<Recorder>) -> Webhooks {
+        Webhooks::new(config, Arc::clone(client) as Arc<dyn AsyncHttpClient>)
     }
 
     #[test]
     fn the_endpoints_are_read_from_the_configuration() {
-        let webhooks = Webhooks::new(&config());
+        let client = Arc::new(Recorder {
+            requests: Mutex::new(Vec::new()),
+            status: 200,
+        });
+        let webhooks = webhooks(&config(), &client);
         assert!(!webhooks.is_empty());
         assert_eq!(webhooks.len(), 1);
-        assert_eq!(webhooks.endpoints.endpoints()[0].id, "primary");
     }
 
     #[test]
     fn an_event_is_carried_out_through_the_host() {
-        let webhooks = Webhooks::new(&config());
-        let client = Recorder {
+        let client = Arc::new(Recorder {
             requests: Mutex::new(Vec::new()),
             status: 200,
-        };
+        });
+        let webhooks = webhooks(&config(), &client);
         let deliveries = block_on(webhooks.deliver(
-            &client,
             "record.created",
             "todos",
             &Value::Object(mosql::Object::new()),
@@ -154,5 +184,66 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body = String::from_utf8(requests[0].body.clone()).expect("utf-8");
         assert!(body.contains("\"type\":\"record.created\""), "{body}");
+    }
+
+    #[test]
+    fn what_was_delivered_is_remembered() {
+        let client = Arc::new(Recorder {
+            requests: Mutex::new(Vec::new()),
+            status: 200,
+        });
+        let webhooks = webhooks(&config(), &client);
+        block_on(webhooks.deliver(
+            "record.created",
+            "todos",
+            &Value::Object(mosql::Object::new()),
+            1_700_000_000,
+        ));
+        let log = webhooks.log();
+        assert_eq!(log.len(), 1, "the delivery is remembered");
+        let first = log.list().first().expect("a delivery").clone();
+        assert_eq!(first.event, "record.created");
+        assert_eq!(first.app, "todos");
+        assert!(first.ok);
+    }
+
+    #[test]
+    fn a_webhook_that_is_turned_off_carries_nothing() {
+        let client = Arc::new(Recorder {
+            requests: Mutex::new(Vec::new()),
+            status: 200,
+        });
+        let mut config = config();
+        config.enabled = false;
+        let webhooks = webhooks(&config, &client);
+        let deliveries = block_on(webhooks.deliver(
+            "record.created",
+            "todos",
+            &Value::Object(mosql::Object::new()),
+            1_700_000_000,
+        ));
+        assert!(deliveries.is_empty(), "nothing was carried out");
+        assert!(
+            client.requests.lock().expect("not poisoned").is_empty(),
+            "the host was asked for nothing"
+        );
+    }
+
+    #[test]
+    fn an_event_the_deployment_does_not_want_is_not_carried_out() {
+        let client = Arc::new(Recorder {
+            requests: Mutex::new(Vec::new()),
+            status: 200,
+        });
+        let mut config = config();
+        config.events = vec!["record.deleted".to_string()];
+        let webhooks = webhooks(&config, &client);
+        let deliveries = block_on(webhooks.deliver(
+            "record.created",
+            "todos",
+            &Value::Object(mosql::Object::new()),
+            1_700_000_000,
+        ));
+        assert!(deliveries.is_empty(), "nothing was carried out");
     }
 }

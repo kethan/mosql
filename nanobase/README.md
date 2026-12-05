@@ -915,15 +915,28 @@ different is a different configuration, not different code: the request is
 made by one adapter, `nanobase/src/adapter.rs`, and every provider of every
 service in this platform is the same adapter with a different URL.
 
+The four events are `record.created`, `record.updated`, `record.patched`
+and `record.deleted`. A row that is **replaced** — a `PUT` — is an
+update; a row that is **changed in part** — a `PATCH` — is a patch, and
+the two are told apart so a receiver may hear about one and not the
+other. An application's own document is not a row, and it is never
+carried out to the application's receivers.
+
 The routes are under the management surface, with the application named by
 the header:
 
 ```
 GET  /api/v1/management/webhooks             where the news goes
 PUT  /api/v1/management/webhooks             change where the news goes
+POST /api/v1/management/webhooks/endpoints   add an endpoint, and leave the others be
 GET  /api/v1/management/webhooks/deliveries  what was delivered, and what was not
 POST /api/v1/management/webhooks/test        ask the endpoint whether it answers
 ```
+
+`POST …/endpoints` adds one endpoint and keeps the ones that are there,
+secrets and all: a caller that adds an endpoint does not thereby change
+the others. `PUT …/webhooks` is the whole block, and what it does not
+name is gone.
 
 A URL the platform may not reach — one that is not HTTPS, one that names
 the machine the platform is on, one that is a private or loopback address,
@@ -933,6 +946,11 @@ request is made.
 In a Worker the host decides *when* the news is carried and the Worker
 carries it: `POST /_nanobase/webhooks/deliver`, signed with the
 deployment's own key, and the request goes out through the host's `fetch`.
+The Worker carries the same events the server does — it knows the
+platform's own word for a change to a row, so `{"method": "db.insert:notes"}`
+is the same event here as it is on a server — and it keeps the same
+bounded log of what was delivered, read at
+`GET /_nanobase/webhooks/deliveries`.
 
 ## CLI
 

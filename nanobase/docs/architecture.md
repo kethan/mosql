@@ -1127,7 +1127,7 @@ Outbound delivery and inbound reception.
       "timeoutMs": 10000,
       "maxAttempts": 5,
       "signingSecret": "${SECRET_WEBHOOK_SIGNING_SECRET}",
-      "events": ["record.created", "record.updated", "record.deleted"]
+      "events": ["record.created", "record.updated", "record.patched", "record.deleted"]
     },
     "inbound": {
       "enabled": false,
@@ -1137,7 +1137,13 @@ Outbound delivery and inbound reception.
 }
 ```
 
-**Outbound.** The permitted event types are configured. Payloads are
+**Outbound.** The four events are `record.created`, `record.updated`,
+`record.patched` and `record.deleted`: a row that is replaced is an
+update, a row that is changed in part is a patch, and the two are told
+apart so a receiver may hear about one and not the other. An
+application's own document is not a row and is never carried out.
+
+The permitted event types are configured. Payloads are
 signed with an HMAC signature, and carry a timestamp and an event id
 for replay protection. Timeouts are bounded, transient failures are
 retried with backoff, permanent failures are not retried forever, and
@@ -1167,9 +1173,9 @@ half is not.
 | the unified outbound adapter | `nanobase/src/adapter.rs` | ✅ bearer, basic and header credentials; the standard, hex and base64 signatures; the caller's own headers |
 | the webhook service | `nanobase/src/webhooks.rs` | ✅ the events, the envelope, the delivery, the delivery log, the guard — the scheme, the host, the address written down, and the addresses the host resolves to |
 | the configuration | `nanobase/src/config.rs` (`config.webhooks`) | ✅ the endpoints, the events, the credential, the secret reference, the redaction |
-| the routes | `/api/v1/management/webhooks`, `…/deliveries`, `…/test` | ✅ |
-| the console | the **Webhooks** tab of an application | ✅ |
-| the Worker delivery | `worker/src/webhooks.rs`, `POST /_nanobase/webhooks/deliver` | ✅ the host asks, the Worker carries |
+| the routes | `/api/v1/management/webhooks`, `…/endpoints`, `…/deliveries`, `…/test` | ✅ |
+| the console | the **Webhooks** tab of an application | ✅ an endpoint is added beside the ones that are there |
+| the Worker delivery | `worker/src/webhooks.rs`, `POST /_nanobase/webhooks/deliver` | ✅ the host asks, the Worker carries; the same dispatcher, the same events and the same bounded log as the server's |
 | the retries and the queue | — | ❌ a failed delivery is recorded as failed, and the queue is the next piece |
 | inbound | — | ❌ |
 

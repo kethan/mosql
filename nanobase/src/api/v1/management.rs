@@ -63,6 +63,17 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
                 _ => Err(method_not_allowed("GET, PUT")),
             }
         }
+        // The endpoint that is added. The ones that are there stay
+        // where they are: a caller that adds one does not thereby
+        // change the others.
+        ["webhooks", "endpoints"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "change the webhooks")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            add_webhook_endpoint(api, req, &app, &principal)
+        }
         // What was delivered, and what the receiver said.
         ["webhooks", "deliveries"] => {
             let (app, principal) = selected(api, req)?;
@@ -585,16 +596,76 @@ fn apply_webhooks(
     principal: &Principal,
 ) -> Result<Response, ApiError> {
     let body = req.json()?;
+    let webhooks = match body.get("webhooks") {
+        Some(webhooks) => webhooks.clone(),
+        None => body.clone(),
+    };
+    save_webhooks(api, app, principal, webhooks)
+}
+
+/// An endpoint, added to the ones that are there.
+///
+/// The endpoints the application has are not touched, and neither are
+/// the secrets the platform holds for them: a caller that adds one
+/// endpoint does not thereby change the others. An endpoint with the
+/// name of one that is there is that endpoint, changed — a name is
+/// how an endpoint is told from another, and two endpoints with one
+/// name are one endpoint.
+fn add_webhook_endpoint(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let endpoint = match body.get("endpoint") {
+        Some(endpoint) => endpoint.clone(),
+        None => body.clone(),
+    };
+    let doc = document_with(api, app)?;
+    let current = doc.get("config").cloned().unwrap_or(Value::Null);
+    let mut webhooks = match current.get("webhooks").and_then(|v| v.as_object()) {
+        Some(object) => object.clone(),
+        None => Object::new(),
+    };
+    let mut endpoints = webhooks
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let name = endpoint
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    match name.as_deref().and_then(|name| {
+        endpoints
+            .iter()
+            .position(|other| other.get("id").and_then(|v| v.as_str()) == Some(name))
+    }) {
+        Some(at) => endpoints[at] = endpoint,
+        None => endpoints.push(endpoint),
+    }
+    webhooks.set("endpoints", Value::Array(endpoints));
+    save_webhooks(api, app, principal, Value::Object(webhooks))
+}
+
+/// The webhook configuration, saved.
+///
+/// The block is laid over the one the application has, and the rest of
+/// the configuration is left alone: a caller that changes where the
+/// news goes does not thereby change the rules.
+fn save_webhooks(
+    api: &Api,
+    app: &str,
+    principal: &Principal,
+    webhooks: Value,
+) -> Result<Response, ApiError> {
     let before = config_of(api, app)?;
     let doc = document_with(api, app)?;
     let current = doc.get("config").cloned().unwrap_or(Value::Null);
     let mut config = match current.as_object() {
         Some(object) => object.clone(),
         None => Object::new(),
-    };
-    let webhooks = match body.get("webhooks") {
-        Some(webhooks) => webhooks.clone(),
-        None => body.clone(),
     };
     config.set("webhooks", webhooks);
     let doc = with_config(doc, &Value::Object(config));

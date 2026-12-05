@@ -88,6 +88,20 @@ pub trait AppDb: Send + Sync {
     /// Change the first row matching a filter.
     fn update(&self, collection: &str, query: &Value, changes: &Value) -> Result<Option<Row>>;
 
+    /// Change only the fields given, in the first row matching a
+    /// filter.
+    ///
+    /// A patch is not a replacement: the fields the change does not
+    /// name are left alone. The default is the update path, which
+    /// changes the fields it is given and leaves the rest of the row
+    /// as it is; an adapter that can patch a row without writing the
+    /// whole of it may say so.
+    ///
+    /// `None` when no row matches the filter.
+    fn patch(&self, collection: &str, query: &Value, changes: &Value) -> Result<Option<Row>> {
+        self.update(collection, query, changes)
+    }
+
     /// Replace the first row matching a filter with a whole document.
     ///
     /// The document is the row as it will be: the fields it does not

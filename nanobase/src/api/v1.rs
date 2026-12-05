@@ -261,7 +261,7 @@ fn patch(api: &Api, req: &Request, name: &str, id: &str) -> Result<Response, Api
     refuse_server_fields(&changes)?;
     let updated = api
         .service
-        .update_row_as(&principal.caller(), &app, name, &id_filter(id), &changes)
+        .patch_row_as(&principal.caller(), &app, name, &id_filter(id), &changes)
         .map_err(db_error)?;
     Ok(json(200, &updated))
 }

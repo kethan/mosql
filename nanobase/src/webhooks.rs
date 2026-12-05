@@ -29,7 +29,10 @@
 //! reach, including the address the platform itself is at. So the URL is
 //! checked before the request is made — the scheme, the host, and the
 //! address the host resolves to — and a refused URL never leaves the
-//! process.
+//! process. The lookup is the server edition's: a Worker has no
+//! resolver of its own, and the host's `fetch` is the sandbox the
+//! request is made in, so there the name and the address written down
+//! are what is checked.
 //!
 //! # What is not here yet
 //!
@@ -50,7 +53,12 @@ use crate::httpclient::{AsyncHttpClient, HttpClient, HttpRequest};
 use crate::platform::BoxFuture;
 
 /// The events a webhook can carry.
-pub const EVENTS: [&str; 3] = ["record.created", "record.updated", "record.deleted"];
+pub const EVENTS: [&str; 4] = [
+    "record.created",
+    "record.updated",
+    "record.patched",
+    "record.deleted",
+];
 
 /// The event a test carries.
 ///
@@ -68,13 +76,17 @@ pub const DELIVERY_LOG_LIMIT: usize = 200;
 /// The event name of a change, as the outside world spells it.
 ///
 /// The service's own method names: `db.insert:orders`,
-/// `db.update:orders`, `db.remove:orders`. A change that is not to a
-/// row — to an application's document, say — carries no event.
+/// `db.update:orders`, `db.patch:orders`, `db.remove:orders`. A
+/// change that is not to a row — to an application's document, say —
+/// carries no event, and an application's document is not a row: it
+/// is the application itself, and it does not go out to the
+/// application's receivers.
 pub fn event_name(method: &str) -> Option<&'static str> {
     let verb = method.split(':').next().unwrap_or("");
     match verb {
         "db.insert" => Some("record.created"),
         "db.update" => Some("record.updated"),
+        "db.patch" => Some("record.patched"),
         "db.remove" => Some("record.deleted"),
         _ => None,
     }
@@ -225,6 +237,27 @@ pub struct AppWebhooks {
 /// configuration the world may see.
 pub type ConfigResolver = Arc<dyn Fn(&str) -> Option<AppWebhooks> + Send + Sync>;
 
+/// A way to get the secret an endpoint's secret stands for.
+///
+/// The argument is the secret as it is written down. A secret that is
+/// a reference — `${SECRET_HOOK}` — is a name, and the name is what is
+/// resolved; anything else is the secret itself.
+pub type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The secrets the environment holds.
+///
+/// The environment is read when the news is carried, not when the
+/// dispatcher is made: a secret that is put in the environment after
+/// the platform started is still a secret the platform can use.
+fn secrets_from_the_environment() -> SecretResolver {
+    Arc::new(|secret: &str| {
+        let name = crate::config::secret_reference(secret)?;
+        crate::config::Secrets::from_env()
+            .get(name)
+            .map(str::to_string)
+    })
+}
+
 /// The webhooks of one application.
 ///
 /// It holds the endpoints the application's configuration names, and it
@@ -369,10 +402,40 @@ impl Webhooks {
         data: &'a Value,
         now: i64,
     ) -> BoxFuture<'a, Vec<Delivery>> {
+        self.deliver_some_async(client, event, app, data, now, true)
+    }
+
+    /// Deliver one event to every endpoint, whatever each one asked for,
+    /// through an asynchronous client.
+    ///
+    /// A test is not an event: the point of it is to find out whether
+    /// the endpoint answers at all.
+    pub fn deliver_all_async<'a>(
+        &'a self,
+        client: &'a dyn AsyncHttpClient,
+        event: &'a str,
+        app: &'a str,
+        data: &'a Value,
+        now: i64,
+    ) -> BoxFuture<'a, Vec<Delivery>> {
+        self.deliver_some_async(client, event, app, data, now, false)
+    }
+
+    /// The delivery itself, through an asynchronous client, with or
+    /// without the event filter.
+    fn deliver_some_async<'a>(
+        &'a self,
+        client: &'a dyn AsyncHttpClient,
+        event: &'a str,
+        app: &'a str,
+        data: &'a Value,
+        now: i64,
+        respect_the_filter: bool,
+    ) -> BoxFuture<'a, Vec<Delivery>> {
         Box::pin(async move {
             let mut deliveries = Vec::new();
             for endpoint in &self.endpoints {
-                if !endpoint.wants(event) {
+                if respect_the_filter && !endpoint.wants(event) {
                     continue;
                 }
                 deliveries.push(
@@ -464,14 +527,103 @@ impl Webhooks {
     }
 }
 
+/// The part of the dispatcher that is the same whoever carries it.
+///
+/// The way out is the one thing that differs: `curl` on a server, the
+/// host's `fetch` in a Worker. Everything else is the same — the
+/// configuration an application has, the events it wants, the secrets
+/// the platform holds for it, and the log of what was delivered — so it
+/// is written once here and used twice.
+#[derive(Clone)]
+struct Carrier {
+    /// The way to reach an application's configuration.
+    config: ConfigResolver,
+    /// The way to reach a secret.
+    secrets: SecretResolver,
+    /// What was delivered.
+    log: Arc<DeliveryLog>,
+}
+
+impl Carrier {
+    /// The carrier of an application's configuration, with the secrets
+    /// the environment holds.
+    fn new(config: ConfigResolver) -> Self {
+        Carrier {
+            config,
+            secrets: secrets_from_the_environment(),
+            log: Arc::new(DeliveryLog::new()),
+        }
+    }
+
+    /// The carrier of an application's configuration, with the secrets
+    /// the host holds.
+    ///
+    /// A Worker has no environment of its own: the deployment's
+    /// configuration is the host's own, and what it writes down is the
+    /// secret.
+    fn with_secrets(config: ConfigResolver, secrets: SecretResolver) -> Self {
+        Carrier {
+            config,
+            secrets,
+            log: Arc::new(DeliveryLog::new()),
+        }
+    }
+
+    /// The log of what was delivered.
+    fn log(&self) -> Arc<DeliveryLog> {
+        Arc::clone(&self.log)
+    }
+
+    /// The webhooks of an application's configuration.
+    ///
+    /// A secret that is written down is the secret. A secret that is a
+    /// reference — `${SECRET_HOOK}` — is followed, and a reference that
+    /// cannot be resolved leaves the endpoint out: an endpoint that
+    /// cannot sign is not an endpoint.
+    fn webhooks_of(&self, config: &WebhookConfig) -> Webhooks {
+        Webhooks::from_config(config, &|secret| (self.secrets)(secret))
+    }
+
+    /// The endpoints of an application, and the name it is known by,
+    /// when the application wants this event carried.
+    ///
+    /// An application with no webhooks, or with webhooks that are turned
+    /// off, is not an error: there is simply nowhere for the news to go.
+    fn endpoints_for(&self, app: &str, event: &str) -> Option<(String, Webhooks)> {
+        let app = (self.config)(app)?;
+        if !app.config.enabled {
+            return None;
+        }
+        if !app.config.events.is_empty() && !app.config.events.iter().any(|e| e == event) {
+            return None;
+        }
+        Some((app.name, self.webhooks_of(&app.config)))
+    }
+
+    /// The endpoints of an application, whatever the event is.
+    ///
+    /// A test is not filtered by what an endpoint asked to hear about:
+    /// the point of it is to find out whether the endpoint answers.
+    fn endpoints_of(&self, app: &str) -> Option<(String, Webhooks)> {
+        let app = (self.config)(app)?;
+        Some((app.name, self.webhooks_of(&app.config)))
+    }
+
+    /// Remember what was delivered.
+    fn remember(&self, deliveries: &[Delivery]) {
+        for delivery in deliveries {
+            self.log.push(delivery.clone());
+        }
+    }
+}
+
 /// The engine that carries an application's news out.
 ///
 /// It holds the way to reach the application's configuration and the way
 /// to make a request, and it remembers what it did.
 pub struct Dispatcher {
     client: Arc<dyn HttpClient>,
-    config: ConfigResolver,
-    log: Arc<DeliveryLog>,
+    carrier: Carrier,
 }
 
 impl Dispatcher {
@@ -479,39 +631,21 @@ impl Dispatcher {
     pub fn new(client: Arc<dyn HttpClient>, config: ConfigResolver) -> Self {
         Dispatcher {
             client,
-            config,
-            log: Arc::new(DeliveryLog::new()),
+            carrier: Carrier::new(config),
         }
     }
 
     /// The log of what was delivered.
     pub fn log(&self) -> Arc<DeliveryLog> {
-        Arc::clone(&self.log)
+        self.carrier.log()
     }
 
     /// The endpoints an application has, as the configuration names them.
     pub fn endpoints_of(&self, app: &str) -> Vec<Endpoint> {
-        match (self.config)(app) {
-            Some(app) => self.webhooks_of(&app.config).endpoints().to_vec(),
+        match self.carrier.endpoints_of(app) {
+            Some((_, webhooks)) => webhooks.endpoints().to_vec(),
             None => Vec::new(),
         }
-    }
-
-    /// The webhooks of an application's configuration.
-    ///
-    /// A secret that is written down is the secret. A secret that is a
-    /// reference — `${SECRET_HOOK}` — is followed, and a reference the
-    /// environment does not hold leaves the endpoint out: an endpoint
-    /// that cannot sign is not an endpoint.
-    fn webhooks_of(&self, config: &WebhookConfig) -> Webhooks {
-        let secrets = crate::config::Secrets::from_env();
-        Webhooks::from_config(
-            config,
-            &|secret| match crate::config::secret_reference(secret) {
-                Some(name) => secrets.get(name).map(str::to_string),
-                None => Some(secret.to_string()),
-            },
-        )
     }
 
     /// Try an application's endpoints.
@@ -519,22 +653,19 @@ impl Dispatcher {
     /// A test is not filtered by what an endpoint asked to hear about:
     /// the point of it is to find out whether the endpoint answers.
     pub fn test(&self, app: &str, now: i64) -> Vec<Delivery> {
-        let Some(app) = (self.config)(app) else {
+        let Some((name, webhooks)) = self.carrier.endpoints_of(app) else {
             return Vec::new();
         };
-        let webhooks = self.webhooks_of(&app.config);
         let mut body = Object::new();
         body.set("message", Value::str("this is a test from nanobase"));
         let deliveries = webhooks.deliver_all(
             self.client.as_ref(),
             TEST_EVENT,
-            &app.name,
+            &name,
             &Value::Object(body),
             now,
         );
-        for delivery in &deliveries {
-            self.log.push(delivery.clone());
-        }
+        self.carrier.remember(&deliveries);
         deliveries
     }
 
@@ -543,20 +674,101 @@ impl Dispatcher {
     /// An application with no webhooks, or with webhooks that are turned
     /// off, is not an error: there is simply nowhere for the news to go.
     pub fn dispatch(&self, event: &str, app: &str, data: &Value, now: i64) -> Vec<Delivery> {
-        let Some(app) = (self.config)(app) else {
+        let Some((name, webhooks)) = self.carrier.endpoints_for(app, event) else {
             return Vec::new();
         };
-        if !app.config.enabled {
+        let deliveries = webhooks.deliver(self.client.as_ref(), event, &name, data, now);
+        self.carrier.remember(&deliveries);
+        deliveries
+    }
+}
+
+/// The engine that carries an application's news out, through a
+/// transport that is a promise rather than a call.
+///
+/// A Worker has no thread to send a request on and no socket to send
+/// it through: the host's `fetch` is the way out. Everything else is
+/// the server's — the same configuration, the same events, the same
+/// envelope, the same signature, and the same bounded log — so the
+/// two are one thing written twice, and not two things.
+#[derive(Clone)]
+pub struct AsyncDispatcher {
+    client: Arc<dyn AsyncHttpClient>,
+    carrier: Carrier,
+}
+
+impl AsyncDispatcher {
+    /// A dispatcher that makes its requests through this client.
+    pub fn new(client: Arc<dyn AsyncHttpClient>, config: ConfigResolver) -> Self {
+        AsyncDispatcher {
+            client,
+            carrier: Carrier::new(config),
+        }
+    }
+
+    /// A dispatcher whose secrets the host holds.
+    ///
+    /// A Worker has no environment: the deployment's configuration is
+    /// the host's own, and what it writes down is the secret.
+    pub fn with_secrets(
+        client: Arc<dyn AsyncHttpClient>,
+        config: ConfigResolver,
+        secrets: SecretResolver,
+    ) -> Self {
+        AsyncDispatcher {
+            client,
+            carrier: Carrier::with_secrets(config, secrets),
+        }
+    }
+
+    /// The log of what was delivered.
+    pub fn log(&self) -> Arc<DeliveryLog> {
+        self.carrier.log()
+    }
+
+    /// The endpoints an application has, as the configuration names them.
+    pub fn endpoints_of(&self, app: &str) -> Vec<Endpoint> {
+        match self.carrier.endpoints_of(app) {
+            Some((_, webhooks)) => webhooks.endpoints().to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Try an application's endpoints.
+    ///
+    /// A test is not filtered by what an endpoint asked to hear about:
+    /// the point of it is to find out whether the endpoint answers.
+    pub async fn test(&self, app: &str, now: i64) -> Vec<Delivery> {
+        let Some((name, webhooks)) = self.carrier.endpoints_of(app) else {
             return Vec::new();
-        }
-        if !app.config.events.is_empty() && !app.config.events.iter().any(|e| e == event) {
+        };
+        let mut body = Object::new();
+        body.set("message", Value::str("this is a test from nanobase"));
+        let deliveries = webhooks
+            .deliver_all_async(
+                self.client.as_ref(),
+                TEST_EVENT,
+                &name,
+                &Value::Object(body),
+                now,
+            )
+            .await;
+        self.carrier.remember(&deliveries);
+        deliveries
+    }
+
+    /// Carry one event out.
+    ///
+    /// An application with no webhooks, or with webhooks that are turned
+    /// off, is not an error: there is simply nowhere for the news to go.
+    pub async fn dispatch(&self, event: &str, app: &str, data: &Value, now: i64) -> Vec<Delivery> {
+        let Some((name, webhooks)) = self.carrier.endpoints_for(app, event) else {
             return Vec::new();
-        }
-        let webhooks = self.webhooks_of(&app.config);
-        let deliveries = webhooks.deliver(self.client.as_ref(), event, &app.name, data, now);
-        for delivery in &deliveries {
-            self.log.push(delivery.clone());
-        }
+        };
+        let deliveries = webhooks
+            .deliver_async(self.client.as_ref(), event, &name, data, now)
+            .await;
+        self.carrier.remember(&deliveries);
         deliveries
     }
 }

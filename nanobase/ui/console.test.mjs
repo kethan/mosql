@@ -406,7 +406,12 @@ function api(world, state) {
               app: app.doc.app.name,
               enabled: !!(app.doc.config.webhooks || {}).enabled,
               events: (app.doc.config.webhooks || {}).events || [],
-              availableEvents: ["record.created", "record.updated", "record.deleted"],
+              availableEvents: [
+                "record.created",
+                "record.updated",
+                "record.patched",
+                "record.deleted",
+              ],
               endpoints: ((app.doc.config.webhooks || {}).endpoints || []).map(
                 (endpoint) => ({
                   id: endpoint.id,
@@ -431,6 +436,27 @@ function api(world, state) {
               webhooks: app.doc.config.webhooks,
             });
           }
+        }
+        if (rest[1] === "endpoints" && method === "POST") {
+          // The endpoint is added to the ones that are there: the
+          // platform keeps them, and the secret it holds for one of
+          // them.
+          const webhooks = app.doc.config.webhooks || (app.doc.config.webhooks = {
+            enabled: true,
+            events: [],
+            endpoints: [],
+          });
+          const endpoint = body.endpoint || body;
+          const endpoints = webhooks.endpoints || (webhooks.endpoints = []);
+          const at = endpoints.findIndex((one) => one.id === endpoint.id);
+          if (at >= 0) endpoints[at] = endpoint;
+          else endpoints.push(endpoint);
+          return reply(200, {
+            revision: world.revisions[0],
+            changes: [],
+            app,
+            webhooks,
+          });
         }
         if (rest[1] === "deliveries") {
           return reply(200, { items: world.deliveries || [], total: (world.deliveries || []).length });
@@ -792,6 +818,36 @@ test("the webhooks tab shows where the news goes", async () => {
   // The secret is never on the page.
   assert.ok(!text.includes("hook-secret"), "the secret is on the page");
   assert.deepEqual(console_.errors(), [], "the tab has no error on it");
+});
+
+test("an endpoint that is added does not take the others away", async () => {
+  const console_ = await openConsole();
+  await console_.go("#app/app_todos/webhooks");
+  await console_.wait(120);
+
+  console_.panel
+    .querySelectorAll("button")
+    .find((button) => button.textContent.trim() === "Add endpoint")
+    .click();
+  await console_.wait(60);
+
+  const dialog = console_.document.querySelector(".dialog-backdrop");
+  const inputs = dialog.querySelectorAll("input");
+  inputs[0].value = "secondary";
+  inputs[1].value = "https://example.com/other";
+  inputs[2].value = "other-secret";
+  dialog
+    .querySelectorAll("button")
+    .find((button) => button.textContent.trim() === "Save")
+    .click();
+  await console_.wait(150);
+
+  // Both endpoints are there: the one that was there, and the new one.
+  const endpoints = console_.world.apps[0].doc.config.webhooks.endpoints;
+  assert.equal(endpoints.length, 2, `two endpoints, not ${endpoints.length}`);
+  assert.equal(endpoints[0].id, "primary", "the endpoint that was there is still there");
+  assert.equal(endpoints[1].id, "secondary", "and the new one is beside it");
+  assert.equal(endpoints[0].secret, "hook-secret", "and its secret is still there");
 });
 
 test("a request that reads carries no body", async () => {

@@ -2244,9 +2244,10 @@
       ],
       "standard"
     );
-    var events = Nano.text("record.created, record.updated, record.deleted", {
-      placeholder: "record.created",
-    });
+    var events = Nano.text(
+      "record.created, record.updated, record.patched, record.deleted",
+      { placeholder: "record.created" }
+    );
 
     Nano.dialog(function (body, close, error) {
       body.appendChild(el("h2", { text: "Add an endpoint" }));
@@ -2286,19 +2287,18 @@
                 .split(",")
                 .map(function (one) { return one.trim(); })
                 .filter(Boolean);
-              var payload = {
-                enabled: true,
-                endpoints: [
-                  {
-                    id: name.value.trim() || "primary",
-                    url: url.value.trim(),
-                    secret: secret.value,
-                    signature: signature.value,
-                    events: chosen,
-                  },
-                ],
+              // The endpoint is added, and the ones that are there are
+              // left alone: the platform keeps the endpoints an
+              // application has, and a secret it holds for one of them
+              // is still held for it afterwards.
+              var endpoint = {
+                id: name.value.trim() || "primary",
+                url: url.value.trim(),
+                secret: secret.value,
+                signature: signature.value,
+                events: chosen,
               };
-              mgmt("PUT", "/webhooks", payload, record.id)
+              mgmt("POST", "/webhooks/endpoints", { endpoint: endpoint }, record.id)
                 .then(function () {
                   close();
                   toast("The endpoint is saved.");

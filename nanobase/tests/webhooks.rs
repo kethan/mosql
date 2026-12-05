@@ -138,6 +138,53 @@ fn set_endpoint(api: &Api, token: &str, app: &str, url: &str, secret: &str) -> R
     api.handle(for_app("PUT", "/api/v1/management/webhooks", app, token).with_json(body))
 }
 
+/// The types of the deliveries that were made.
+fn types(recorder: &Recorder) -> Vec<String> {
+    recorder
+        .requests
+        .lock()
+        .expect("not poisoned")
+        .iter()
+        .map(|request| {
+            let body = String::from_utf8(request.body.clone()).expect("utf-8");
+            let value = mosql::parse_json(&body).expect("json");
+            value
+                .get("type")
+                .and_then(|v| v.as_str())
+                .expect("a type")
+                .to_string()
+        })
+        .collect()
+}
+
+/// A row, changed in part, through the versioned route.
+fn patch_row(
+    api: &Api,
+    token: &str,
+    app: &str,
+    collection: &str,
+    id: &str,
+    changes: Value,
+) -> Response {
+    api.handle(
+        for_app("PATCH", &format!("/api/v1/{collection}/{id}"), app, token).with_json(changes),
+    )
+}
+
+/// A row, replaced, through the versioned route.
+fn replace_row(
+    api: &Api,
+    token: &str,
+    app: &str,
+    collection: &str,
+    id: &str,
+    document: Value,
+) -> Response {
+    api.handle(
+        for_app("PUT", &format!("/api/v1/{collection}/{id}"), app, token).with_json(document),
+    )
+}
+
 /// A row, put in through the platform's own route.
 fn put(api: &Api, token: &str, app: &str, collection: &str, row: Value) -> String {
     let response = api
@@ -311,7 +358,12 @@ fn the_events_an_application_may_carry_are_named() {
         .collect();
     assert_eq!(
         events,
-        vec!["record.created", "record.updated", "record.deleted"]
+        vec![
+            "record.created",
+            "record.updated",
+            "record.patched",
+            "record.deleted"
+        ]
     );
 }
 
@@ -472,4 +524,220 @@ fn an_endpoint_without_a_secret_cannot_be_saved() {
     let response =
         api.handle(for_app("PUT", "/api/v1/management/webhooks", &app, &token).with_json(body));
     assert_eq!(response.status, 422, "the endpoint was refused");
+}
+
+#[test]
+fn a_row_that_is_patched_is_carried_as_a_patch() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "notes",
+        obj(&[("title", Value::str("write the tests"))]),
+    );
+    let response = patch_row(
+        &api,
+        &token,
+        &app,
+        "notes",
+        &id,
+        obj(&[("done", Value::Bool(true))]),
+    );
+    assert_eq!(response.status, 200, "the row was changed");
+
+    let carried = types(&recorder);
+    assert_eq!(
+        carried,
+        vec!["record.created", "record.patched"],
+        "a patch is carried as a patch"
+    );
+}
+
+#[test]
+fn a_row_that_is_replaced_is_carried_as_an_update() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "notes",
+        obj(&[("title", Value::str("write the tests"))]),
+    );
+    let response = replace_row(
+        &api,
+        &token,
+        &app,
+        "notes",
+        &id,
+        obj(&[("title", Value::str("write them again"))]),
+    );
+    assert_eq!(response.status, 200, "the row was replaced");
+
+    let carried = types(&recorder);
+    assert_eq!(
+        carried,
+        vec!["record.created", "record.updated"],
+        "a replacement is carried as an update"
+    );
+}
+
+#[test]
+fn the_rows_that_match_a_filter_are_patched_too() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    let id = put(
+        &api,
+        &token,
+        &app,
+        "notes",
+        obj(&[("title", Value::str("write the tests"))]),
+    );
+    let body = obj(&[
+        ("filter", obj(&[("id", Value::str(id))])),
+        ("changes", obj(&[("done", Value::Bool(true))])),
+    ]);
+    let response =
+        api.handle(authed("PATCH", &format!("/api/apps/{app}/db/notes"), &token).with_json(body));
+    assert_eq!(response.status, 200, "the row was changed");
+
+    let carried = types(&recorder);
+    assert_eq!(
+        carried,
+        vec!["record.created", "record.patched"],
+        "a patch is carried as a patch"
+    );
+}
+
+#[test]
+fn an_applications_own_document_is_not_a_row() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    // The application's document is changed in part, the way a row is.
+    // It is not a row, and it does not go out to the application's
+    // receivers.
+    let body = obj(&[("app", obj(&[("description", Value::str("a list"))]))]);
+    let response = api.handle(authed("PATCH", &format!("/api/apps/{app}"), &token).with_json(body));
+    assert_eq!(response.status, 200, "the document was changed");
+
+    assert!(
+        recorder.requests.lock().expect("not poisoned").is_empty(),
+        "the document was carried out"
+    );
+}
+
+#[test]
+fn an_endpoint_that_is_added_leaves_the_others_where_they_are() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    let body = obj(&[(
+        "endpoint",
+        obj(&[
+            ("id", Value::str("secondary")),
+            ("url", Value::str("https://example.com/other")),
+            ("secret", Value::str("other-secret")),
+        ]),
+    )]);
+    let response = api.handle(
+        for_app(
+            "POST",
+            "/api/v1/management/webhooks/endpoints",
+            &app,
+            &token,
+        )
+        .with_json(body),
+    );
+    assert_eq!(response.status, 200, "the endpoint was added");
+
+    let response = api.handle(for_app("GET", "/api/v1/management/webhooks", &app, &token));
+    let endpoints = body_of(&response)
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .expect("the endpoints")
+        .clone();
+    assert_eq!(endpoints.len(), 2, "both endpoints are there");
+    assert_eq!(
+        endpoints[0].get("id").and_then(|v| v.as_str()),
+        Some("primary"),
+        "the endpoint that was there is still first"
+    );
+    assert_eq!(
+        endpoints[1].get("id").and_then(|v| v.as_str()),
+        Some("secondary"),
+        "the new one is beside it"
+    );
+
+    // The secret of the endpoint that was there is still the platform's
+    // own: adding an endpoint does not take it away.
+    let held = api
+        .service()
+        .webhooks_for(&app)
+        .expect("the webhooks")
+        .config;
+    assert_eq!(
+        held.endpoints[0].secret, "s3cret",
+        "the secret is still there"
+    );
+    assert_eq!(held.endpoints[1].secret, "other-secret");
+}
+
+#[test]
+fn an_endpoint_that_is_added_is_the_one_it_names() {
+    let recorder = Recorder::new(200);
+    let api = api(Arc::clone(&recorder));
+    let token = token(&api);
+    let app = make_app(&api, &token, "todos");
+    set_endpoint(&api, &token, &app, "https://example.com/hook", "s3cret");
+
+    // The same name is the same endpoint: it is changed, and there is
+    // still one of it.
+    let body = obj(&[(
+        "endpoint",
+        obj(&[
+            ("id", Value::str("primary")),
+            ("url", Value::str("https://example.com/moved")),
+            ("secret", Value::str("other-secret")),
+        ]),
+    )]);
+    let response = api.handle(
+        for_app(
+            "POST",
+            "/api/v1/management/webhooks/endpoints",
+            &app,
+            &token,
+        )
+        .with_json(body),
+    );
+    assert_eq!(response.status, 200, "the endpoint was changed");
+
+    let endpoints = api
+        .service()
+        .webhooks_for(&app)
+        .expect("the webhooks")
+        .config
+        .endpoints;
+    assert_eq!(endpoints.len(), 1, "there is still one of it");
+    assert_eq!(endpoints[0].url, "https://example.com/moved");
 }

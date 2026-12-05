@@ -259,6 +259,7 @@ else:
 |---|---|
 | `GET /api/v1/management/webhooks` | where the news goes |
 | `PUT /api/v1/management/webhooks` | change where the news goes |
+| `POST /api/v1/management/webhooks/endpoints` | add an endpoint, and leave the others be |
 | `GET /api/v1/management/webhooks/deliveries` | what was delivered, and what was not |
 | `POST /api/v1/management/webhooks/test` | ask the endpoint whether it answers |
 | `POST /api/v1/sms` | send a text message |
@@ -278,6 +279,7 @@ And the ones the **provider** calls, which are not the application's to use
 | `POST /_nanobase/queue` | the queue provider, delivering a message |
 | `POST /_nanobase/cron` | the scheduler, firing a schedule |
 | `POST /_nanobase/webhooks/deliver` | the Worker host, asking for a delivery to be carried |
+| `GET /_nanobase/webhooks/deliveries` | what the Worker carried, and what the receiver said |
 | `GET /_nanobase/realtime` | a browser, opening a socket |
 
 ---
