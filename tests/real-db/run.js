@@ -66,7 +66,12 @@ const runStages = async (engine) => {
     }
     // Read a stable projection so the comparison is about the stage, not about
     // column order or dialect-specific type rendering.
-    let outer = `SELECT ${c.project} FROM (${sql}) AS out`;
+    //
+    // The alias must not be a reserved word in ANY dialect. `out` is reserved in
+    // MySQL 8.0 (SELECT ... INTO OUTFILE, and the OUT parameter mode), and using
+    // it made MySQL reject every wrapped statement at the alias -- 68 failures
+    // that looked like stage bugs. `res` is unreserved everywhere.
+    let outer = `SELECT ${c.project} FROM (${sql}) AS res`;
     if (c.sort) outer += ` ORDER BY ${c.sort}`;
     // A case whose rows are not deterministic ($sample) pins the row count only.
     let expect = c.countOnly !== undefined
@@ -187,7 +192,7 @@ const runExpressions = async (engine) => {
       continue;
     }
     await check(engine, {
-      op: 'expr', label: c.label, sql: `SELECT v FROM (${sql}) AS out`,
+      op: 'expr', label: c.label, sql: `SELECT v FROM (${sql}) AS res`,
       expect: [{ v: c.expect }], allowSkip: CAPABILITY[engine.label],
     });
   }
