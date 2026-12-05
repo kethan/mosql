@@ -289,7 +289,19 @@ jobs:
       # The whole operator/stage/update/CRUD/escaping matrix, now with the
       # mysql column present (it exits non-zero if MYSQL_HOST is unusable).
       - name: Real-database conformance (sqlite, pg, duckdb, mysql)
-        run: node ./tests/real-db/run.js
+        run: |
+          set -o pipefail
+          node ./tests/real-db/run.js 2>&1 | tee /tmp/conformance.log
+
+      # The job log lives in blob storage that some environments cannot read.
+      # An artifact is downloadable through the API, so publish the failures.
+      - name: Upload conformance log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-log
+          path: /tmp/conformance.log
+          if-no-files-found: warn
 
       # Mongo query language vs the SQL translation, with real mongod as the
       # reference instead of the in-memory oracle.
