@@ -58,6 +58,25 @@ await (async () => {
     for (const sql of rows) await a.execute(sql);
     return;
   }
+  if (db.name === 'duckdb') {
+    // DuckDB has no AUTOINCREMENT and no datetime(); it follows Postgres for
+    // sequences and JSON. Falling through to the sqlite branch below created
+    // tables DuckDB rejects outright.
+    await a.execute('DROP TABLE IF EXISTS orders');
+    await a.execute('DROP TABLE IF EXISTS qb_users');
+    await a.execute('CREATE SEQUENCE IF NOT EXISTS qb_users_id_seq');
+    await a.execute('CREATE TABLE qb_users (id INTEGER DEFAULT nextval(\'qb_users_id_seq\') PRIMARY KEY, name VARCHAR, age INTEGER, city VARCHAR, active BOOLEAN, profile JSON, created_at TIMESTAMP, nullable VARCHAR)');
+    await a.execute('CREATE TABLE orders (id INTEGER, user_id INTEGER, amount DECIMAL(10,2), status VARCHAR)');
+    const rows = [
+      `INSERT INTO qb_users (name, age, city, active, profile, created_at, nullable) VALUES ('Alice',25,'Paris',TRUE,'{"country":"France","score":85}','2024-01-01 00:00:00',NULL)`,
+      `INSERT INTO qb_users (name, age, city, active, profile, created_at, nullable) VALUES ('Bob',30,'London',TRUE,'{"country":"UK","score":90}','2024-06-01 00:00:00',NULL)`,
+      `INSERT INTO qb_users (name, age, city, active, profile, created_at, nullable) VALUES ('Charlie',22,'Berlin',FALSE,'{"country":"Germany","score":60}','2023-12-31 00:00:00',NULL)`,
+      `INSERT INTO qb_users (name, age, city, active, profile, created_at, nullable) VALUES ('David',40,'Paris',TRUE,'{"country":"France","score":95}','2024-02-02 00:00:00',NULL)`,
+      `INSERT INTO qb_users (name, age, city, active, profile, created_at, nullable) VALUES ('Eve',35,'Berlin',TRUE,'{"country":"Germany","score":88}','2024-03-03 00:00:00',NULL)`,
+    ];
+    for (const sql of rows) await a.execute(sql);
+    return;
+  }
   if (db.name === 'mysql') {
     await a.execute('DROP TABLE IF EXISTS orders');
     await a.execute('DROP TABLE IF EXISTS qb_users');

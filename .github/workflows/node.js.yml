@@ -30,7 +30,26 @@ jobs:
         run: bun run build
 
       - name: Run unit tests
-        run: bun run test
+        shell: bash
+        # The job log is not readable from every environment, and a bare
+        # "exit code 1" costs a CI round trip to diagnose. Capture the run and
+        # publish the failure lines on the annotation channel.
+        run: |
+          set +e
+          set -o pipefail
+          bun run test 2>&1 | tee /tmp/unit.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/unit.log > /tmp/plain.log
+            echo "--- assertions that did not match ---"
+            grep -B1 -A6 'AssertionError\|Expected values to be strictly' /tmp/plain.log | head -60
+            echo "--- specs that failed to import ---"
+            grep 'Import failed' /tmp/plain.log | head -20
+            msg=$(grep -A5 'AssertionError\|Expected values to be strictly' /tmp/plain.log | head -12 | tr '\n' ' ')
+            msg="$msg >>> $(grep 'Import failed' /tmp/plain.log | head -4 | tr '\n' ' ')"
+            echo "::error title=unit tests failed::$msg"
+          fi
+          exit "$rc"
 
   db:
     # if: github.event_name == 'push'
