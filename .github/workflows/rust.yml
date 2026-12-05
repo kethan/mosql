@@ -70,7 +70,13 @@ jobs:
               echo "::warning::$line"
             done || true
             # Assertion detail lives in the panic block, not in the summary.
-            grep -A6 'panicked at' /tmp/plain.log | head -16 | tr '\n' ' ' | while IFS= read -r line; do
+            # `assert_eq!` prints its own "left/right" block a few lines below
+            # the "panicked at" header, and the harness puts the test's stdout
+            # under a "---- <test> stdout ----" header, so match that too.
+            {
+              grep -A10 'panicked at' /tmp/plain.log
+              grep -A14 -- '---- .* stdout ----' /tmp/plain.log
+            } | head -40 | tr '\n' ' ' | fold -w 900 | while IFS= read -r line; do
               echo "::warning title=assertion::$line"
             done || true
           fi
