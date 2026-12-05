@@ -55,6 +55,19 @@ export const EXPR_CASES = [
   { label: '$minute', expr: { $minute: { $toDate: '2021-06-15T10:30:45Z' } }, row: 1, expect: 30 },
   { label: '$second', expr: { $second: { $toDate: '2021-06-15T10:30:45Z' } }, row: 1, expect: 45 },
 
+  // --- gaps closed after the coverage audit -----------------------------
+  { label: '$cmp less', expr: { $cmp: ['$n', 99] }, row: 2, expect: -1 },
+  { label: '$cmp equal', expr: { $cmp: ['$n', 5] }, row: 2, expect: 0 },
+  { label: '$cmp greater', expr: { $cmp: ['$n', 0] }, row: 2, expect: 1 },
+  { label: '$size array', expr: { $size: '$tags' }, row: 1, expect: 2 },
+  { label: '$size empty array', expr: { $size: '$tags' }, row: 4, expect: 0 },
+  { label: '$dayOfWeek', expr: { $dayOfWeek: { $toDate: '2021-06-15T10:30:45Z' } }, row: 1, expect: 3 },
+  // 2021-06-15 is ISO week 24
+  { label: '$week', expr: { $week: { $toDate: '2021-06-15T10:30:45Z' } }, row: 1, expect: 24 },
+  { label: '$toString', expr: { $toString: '$n' }, row: 2, expect: '5' },
+  { label: '$toBool true', expr: { $toBool: 1 }, row: 1, expect: true },
+  { label: '$toBool false', expr: { $toBool: 0 }, row: 1, expect: false },
+
   // --- conversion -------------------------------------------------------
   { label: '$toInt', expr: { $toInt: '42' }, row: 1, expect: 42 },
   { label: '$toDouble', expr: { $toDouble: '2.5' }, row: 1, expect: 2.5 },

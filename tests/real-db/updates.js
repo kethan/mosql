@@ -60,5 +60,20 @@ export const UPDATE_CASES = [
       ? "SELECT id, (p->'nested'->'depth'->>'v')::int AS v FROM conf WHERE id = 4"
       : "SELECT id, json_extract(p, '$.nested.depth.v') AS v FROM conf WHERE id = 4",
     expect: [{ id: 4, v: 10 }],
+  },,
+  // --- gaps closed after the coverage audit -----------------------------
+  {
+    label: '$currentDate sets a timestamp',
+    // read back as a string so the value differs per engine but is provably set
+    sql: (db) => qb.collection('conf', db).updateMany({ id: 1 }, { $currentDate: { stamp: true } }),
+    read: (db) => qb.collection('conf', db).find({ id: 1 }, { _id: 0, stamp: 1 }).toSQL(),
+    // the timestamp value is engine-specific; only "it got set" is portable
+    expect: (rows) => rows.length === 1 && rows[0].stamp !== null && rows[0].stamp !== undefined,
+  },
+  {
+    label: '$rename moves value',
+    sql: (db) => qb.collection('conf', db).updateMany({ id: 3 }, { $rename: { name: 'label' } }),
+    read: (db) => qb.collection('conf', db).find({ id: 3 }, { _id: 0, _orig: '$label', _gone: '$name' }).toSQL(),
+    expect: [{ _orig: 'Carol', _gone: null }],
   },
 ];

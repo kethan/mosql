@@ -28,12 +28,16 @@ export async function sqliteEngine() {
     return {
       label: 'sqlite',
       exec(sql) {
-        const trimmed = sql.trim();
-        // node:sqlite splits statements by API: .all() for anything returning
-        // rows, .run() for the rest.
-        if (/^select/i.test(trimmed)) return db.prepare(sql).all();
-        const r = db.prepare(sql).run();
-        return [{ changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) }];
+        // node:sqlite has no way to ask a prepared statement whether it yields
+        // rows, and .all() throws on DDL. SELECT and anything with RETURNING
+        // produce rows; everything else is executed with .run(). Deciding on
+        // /^select/ alone silently discarded DELETE/UPDATE results.
+        const stmt = db.prepare(sql);
+        if (/^\s*(select|with)\b/i.test(sql) || /\breturning\b/i.test(sql)) {
+          return stmt.all();
+        }
+        const r = stmt.run();
+        return [{ changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) === 0 ? 0 : Number(r.lastInsertRowid) }];
       },
       close() { db.close(); },
     };

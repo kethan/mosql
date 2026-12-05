@@ -93,4 +93,35 @@ export const STAGE_CASES = [
     project: 'id',
     expect: [{ id: 4 }, { id: 1 }],
   },
+  // --- gaps closed after the coverage audit -----------------------------
+  {
+    label: '$bucket boundaries',
+    pipeline: [{
+      $bucket: {
+        groupBy: '$n',
+        boundaries: [0, 5, 10, 100],
+        default: 'other',
+        output: { cnt: { $sum: 1 } },
+      },
+    }],
+    // fixture n is 10, 5, NULL, 20, 5. With boundaries [0,5,10,100):
+    //   5 -> [5,10)   x2     10 -> [10,100)     20 -> [10,100)
+    //   NULL is not comparable, so it falls to `default` (as in MongoDB).
+    project: '_id, count',
+    // _id mixes numbers with the string default, so the engine's sort order is
+    // not portable: `unordered` compares a canonicalised set instead of pinning
+    // an order. A string `default` casts the whole CASE to text on the typed
+    // engines; SQLite keeps it numeric, so the comparison also accepts the
+    // string form of a bucket edge.
+    unordered: true,
+    numericKeysOk: true,
+    expect: [{ _id: '5', count: 2 }, { _id: '10', count: 2 }, { _id: 'other', count: 1 }],
+  },
+  {
+    label: '$sample returns n rows',
+    pipeline: [{ $sample: { size: 2 } }],
+    // contents are random, so only the count is deterministic
+    project: 'id',
+    countOnly: 2,
+  },
 ];

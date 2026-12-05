@@ -31,10 +31,10 @@ const jsonLit = (v, db) => (v === null ? 'NULL'
 
 export async function seed(engine, db) {
   await engine.exec('DROP TABLE IF EXISTS conf');
-  const t = db === 'pg' ? 'INTEGER, name TEXT, n INTEGER, grp TEXT, p JSONB, tags JSONB'
-    : db === 'duckdb' ? 'INTEGER, name VARCHAR, n INTEGER, grp VARCHAR, p JSON, tags JSON'
-      : db === 'mysql' ? 'INTEGER, name VARCHAR(64), n INTEGER, grp VARCHAR(8), p JSON, tags JSON'
-        : 'INTEGER, name TEXT, n INTEGER, grp TEXT, p TEXT, tags TEXT';
+  const t = db === 'pg' ? 'INTEGER, name TEXT, n INTEGER, grp TEXT, p JSONB, tags JSONB, stamp TIMESTAMP, label TEXT'
+    : db === 'duckdb' ? 'INTEGER, name VARCHAR, n INTEGER, grp VARCHAR, p JSON, tags JSON, stamp TIMESTAMP, label VARCHAR'
+      : db === 'mysql' ? 'INTEGER, name VARCHAR(64), n INTEGER, grp VARCHAR(8), p JSON, tags JSON, stamp DATETIME, label VARCHAR(64)'
+        : 'INTEGER, name TEXT, n INTEGER, grp TEXT, p TEXT, tags TEXT, stamp TEXT, label TEXT';
   await engine.exec(`CREATE TABLE conf (id ${t})`);
   for (const r of ROWS) {
     await engine.exec(

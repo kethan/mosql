@@ -438,7 +438,9 @@ export const exprOps = {
     },
     $size: (a, c) => {
         const f = c.expr(a[0]);
-        return c.db === 'duckdb' ? `len(${f}::JSON)` :
+        // len() returns the character count of the *serialised* text ("[\"x\",\"y\"]"
+        // is 9), not the number of elements. json_array_length is the right tool.
+        return c.db === 'duckdb' ? `json_array_length(${f}::JSON)` :
             isPg(c.db) ? `jsonb_array_length(${f}::jsonb)` :
             c.db === 'mysql' ? `JSON_LENGTH(${f})` :
                 `json_array_length(${f})`;
@@ -741,11 +743,25 @@ export const stageHandlers = {
 
         const x = h.expr(groupBy, db);
 
+        // A CASE must yield one type. When `default` is a string and the
+        // boundaries are numbers the branches disagree, and PostgreSQL / DuckDB
+        // reject the statement outright ("could not convert string 'other' to
+        // INT32"). Cast every branch to the group key's own type so the bucket
+        // key stays comparable; SQLite is dynamically typed and ignores it.
+        const asKeyType = (expr) => {
+            const typed = typeof def === 'string' && boundaries.every((b) => typeof b === 'number');
+            if (!typed) return expr;
+            return db === 'pg' ? `CAST(${expr} AS TEXT)`
+                : db === 'duckdb' ? `CAST(${expr} AS VARCHAR)`
+                    : db === 'mysql' ? `CAST(${expr} AS CHAR)`
+                        : `CAST(${expr} AS TEXT)`;
+        };
+
         let caseExpr = 'CASE ';
         for (let i = 0; i < boundaries.length - 1; i++) {
-            caseExpr += `WHEN ${x} >= ${boundaries[i]} AND ${x} < ${boundaries[i + 1]} THEN ${boundaries[i]} `;
+            caseExpr += `WHEN ${x} >= ${boundaries[i]} AND ${x} < ${boundaries[i + 1]} THEN ${asKeyType(boundaries[i])} `;
         }
-        if (def) caseExpr += `ELSE ${escape(def, db)} `;
+        if (def) caseExpr += `ELSE ${asKeyType(escape(def, db))} `;
         caseExpr += 'END';
 
         const outFields = output ? Object.entries(output).map(([k, v]) => {
@@ -762,10 +778,17 @@ export const stageHandlers = {
 // ============================================
 
 export const createQueryBuilder = (config = {}) => {
-    const fOps = config.filterOps || {};
-    const eOps = config.exprOps || {};
-    const uOps = config.updateOps || {};
-    const sOps = config.stageHandlers || {};
+    // Shallow-copy the tables. `extend.*` used to Object.assign straight into
+    // the caller's object, so registering a custom operator through the default
+    // builder rewrote the *exported* filterOps/exprOps/updateOps/stageHandlers.
+    // Every other builder -- and every later user of the module -- then saw the
+    // override. (mixed.spec.js replaced $round with a 1-arg version and silently
+    // broke ROUND(x, n) everywhere else in the same process.) Copy once so the
+    // default builder's extensions stay local to it.
+    const fOps = { ...(config.filterOps || {}) };
+    const eOps = { ...(config.exprOps || {}) };
+    const uOps = { ...(config.updateOps || {}) };
+    const sOps = { ...(config.stageHandlers || {}) };
     const debug = config.debug || false;
 
     const logQuery = (sql, params = {}) => {
@@ -1071,6 +1094,9 @@ export const createQueryBuilder = (config = {}) => {
         sort(obj) { this._sortObj = obj; this._sort = null; return this; }
 
         skip(n) {
+            // SQLite rejects a bare OFFSET; the documented way to skip without a
+            // limit is `LIMIT -1 OFFSET n`. limiter() fills in the LIMIT when
+            // the caller set one, so only the no-limit case needs it here.
             this._skip = ` OFFSET ${Validate.int(n, 'skip')}`;
             return this;
         }
@@ -1120,8 +1146,11 @@ export const createQueryBuilder = (config = {}) => {
             } else if (this._sort == null) {
                 this._sort = '';
             }
-            logQuery(sql + this._sort + this._limit + this._skip, { table: this.table, db: this.db, query: this.query });
-            return (sql + this._sort + this._limit + this._skip).trim();
+            // SQLite needs a LIMIT before OFFSET: `LIMIT -1` means no limit.
+            let limit = this._limit;
+            if (!limit && this._skip && this.db === 'sqlite') limit = ' LIMIT -1';
+            logQuery(sql + this._sort + limit + this._skip, { table: this.table, db: this.db, query: this.query });
+            return (sql + this._sort + limit + this._skip).trim();
         }
 
         toString() {
@@ -1145,7 +1174,9 @@ export const createQueryBuilder = (config = {}) => {
 
             updateOne: (query, update, opts = {}) => {
                 let sql = updateMany(table, query, update, db, opts);
-                if (db !== 'pg') sql += ' LIMIT 1';
+                // Only MySQL accepts UPDATE/DELETE ... LIMIT. Postgres, SQLite
+                // and DuckDB all reject it, so the clause is MySQL-only.
+                if (db === 'mysql') sql += ' LIMIT 1';
                 logQuery(sql, { table, db, query, update, opts });
                 return sql;
             },
@@ -1153,7 +1184,7 @@ export const createQueryBuilder = (config = {}) => {
 
             deleteOne: (query, opts = {}) => {
                 let sql = deleteMany(table, query, db, opts);
-                if (db !== 'pg') sql += ' LIMIT 1';
+                if (db === 'mysql') sql += ' LIMIT 1';
                 logQuery(sql, { table, db, query, opts });
                 return sql;
             },

@@ -44,9 +44,12 @@ runStringTest('duckdb delete supports RETURNING',
   () => qb.deleteMany('users', { id: 1 }, db, { returning: '*' }),
   'DELETE FROM users WHERE id = 1 RETURNING *');
 
-runStringTest('duckdb $size uses len()',
+// len() counts characters of the serialised JSON ('["x","y"]' -> 9), so $size
+// silently returned the text length. The real-database suite executed it and
+// caught it; json_array_length is the correct function.
+runStringTest('duckdb $size uses json_array_length()',
   () => qb.expression({ $size: ['$tags'] }, db),
-  'len(tags::JSON)');
+  'json_array_length(tags::JSON)');
 
 runStringTest('duckdb escape booleans as TRUE/FALSE',
   () => escape(true, db) + '/' + escape(false, db),

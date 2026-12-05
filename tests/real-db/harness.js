@@ -43,10 +43,13 @@ const coerce = (v) => {
   return v;
 };
 
-// SQLite stores booleans as 1/0 and pglite may hand back 't'/'f'; normalise
-// those to real booleans before comparing so a case can say `expect: true`.
-const asBool = (v) => v === true || v === 1 || v === 't' || v === 'true' ? true
-  : v === false || v === 0 || v === 'f' || v === 'false' ? false : v;
+// SQLite/PG render a boolean expression as 1/0. Only coerce when the *expected*
+// value is a boolean, because coercing unconditionally turned a genuine
+// `id: 1` into `true` and hid the row.
+const truthy = (v) => v === true || v === 1 || v === 't' || v === 'true';
+const beq = (got, want) => typeof want === 'boolean'
+  ? (want ? truthy(got) : !truthy(got) && got !== null && got !== undefined)
+  : undefined;
 
 // DuckDB hands back DECIMAL columns as { width, scale, value } rather than a
 // JS number; decode to the numeric value the SQL expression denotes.
@@ -55,7 +58,7 @@ const fromDecimal = (v) => (v && typeof v === 'object' && typeof v.scale === 'nu
 
 const norm = (rows) => rows.map((r) => {
   const o = {};
-  for (const [k, v] of Object.entries(r)) o[k] = asBool(coerce(fromDecimal(v)));
+  for (const [k, v] of Object.entries(r)) o[k] = coerce(fromDecimal(v));
   return o;
 }).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
 
@@ -84,7 +87,18 @@ export async function check(engine, { op, label, sql, expect, allowSkip }) {
     return 'fail';
   }
 
-  const matches = typeof expect === 'function' ? expect(got) : eq(norm(expect), got);
+  let matches;
+  if (typeof expect === 'function') matches = expect(got);
+  else {
+    const want = norm(expect);
+    matches = want.length === got.length && want.every((w, i) => {
+      const g = got[i] || {};
+      return Object.keys(w).every((k) => {
+        const b = beq(g[k], w[k]);
+        return b !== undefined ? b : eq(w[k], g[k]);
+      });
+    });
+  }
   if (matches) {
     passed++; results.pass.push({ engine: engine.label, id });
     return 'pass';
@@ -103,6 +117,12 @@ export function noteFailure(engine, id, error, sql = '') {
 // BigInt (DuckDB COUNT) and undefined both blow up JSON.stringify in the
 // failure report; render them as plain values instead of crashing the run.
 const show = (v) => JSON.stringify(v, (_, x) => typeof x === 'bigint' ? Number(x) : x);
+
+// Count a step that succeeded without needing a row comparison (e.g. a DDL
+// round-trip or an assertion that the builder refuses bad input).
+export function notePass(engine, id) {
+  passed++; results.pass.push({ engine, id });
+}
 
 export function report(engine, log = console.log) {
   const f = results.fail.filter((x) => x.engine === engine);

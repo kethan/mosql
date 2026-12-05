@@ -30,7 +30,7 @@ for (const db of DBs) {
   runStringTest(`ops/${db} stage sort/limit/skip`, () => qb.aggregate([ { $sort: { age: -1 } }, { $limit: 10 }, { $skip: 20 } ])('users', db), `SELECT * FROM users ORDER BY age DESC LIMIT 10 OFFSET 20`);
   runStringTest(`ops/${db} stage count`, () => qb.aggregate([ { $match: { age: { $gte: 25 } } }, { $count: 'total' } ])('users', db), `SELECT COUNT(*) AS total FROM (SELECT * FROM users WHERE age >= 25) AS t1`);
   runStringTest(`ops/${db} stage sortByCount`, () => qb.aggregate([ { $sortByCount: '$city' } ])('users', db), `SELECT city AS _id, COUNT(*) AS count FROM (SELECT * FROM users) AS t1 GROUP BY city ORDER BY count DESC`);
-  runStringTest(`ops/${db} stage bucket`, () => qb.aggregate([ { $bucket: { groupBy: '$age', boundaries: [0,18,30,100], default: 'other', output: { cnt: { $sum: 1 } } } } ])('users', db), `SELECT CASE WHEN age >= 0 AND age < 18 THEN 0 WHEN age >= 18 AND age < 30 THEN 18 WHEN age >= 30 AND age < 100 THEN 30 ELSE 'other' END AS _id, COUNT(*) AS count, COUNT(*) AS cnt FROM (SELECT * FROM users) AS t1 GROUP BY CASE WHEN age >= 0 AND age < 18 THEN 0 WHEN age >= 18 AND age < 30 THEN 18 WHEN age >= 30 AND age < 100 THEN 30 ELSE 'other' END`);
+  runStringTest(`ops/${db} stage bucket`, () => qb.aggregate([ { $bucket: { groupBy: '$age', boundaries: [0,18,30,100], default: 'other', output: { cnt: { $sum: 1 } } } } ])('users', db), `SELECT CASE WHEN age >= 0 AND age < 18 THEN CAST(0 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) WHEN age >= 18 AND age < 30 THEN CAST(18 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) WHEN age >= 30 AND age < 100 THEN CAST(30 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) ELSE CAST('other' AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) END AS _id, COUNT(*) AS count, COUNT(*) AS cnt FROM (SELECT * FROM users) AS t1 GROUP BY CASE WHEN age >= 0 AND age < 18 THEN CAST(0 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) WHEN age >= 18 AND age < 30 THEN CAST(18 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) WHEN age >= 30 AND age < 100 THEN CAST(30 AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) ELSE CAST('other' AS ${db === 'mysql' ? 'CHAR' : db === 'duckdb' ? 'VARCHAR' : 'TEXT'}) END`);
   runStringTest(`ops/${db} stage addFields`, () => qb.aggregate([ { $addFields: { cityUpper: { $upper: '$city' }, next: { $add: ['$age', 1] } } } ])('users', db), `SELECT *, UPPER(${db === 'sqlite' ? 'city' : 'city'}) AS cityUpper, (age + 1) AS next FROM (SELECT * FROM users) AS t1`);
   runStringTest(`ops/${db} stage set`, () => qb.aggregate([ { $set: { cityUpper: { $upper: '$city' }, next: { $add: ['$age', 1] } } } ])('users', db), `SELECT *, UPPER(${db === 'sqlite' ? 'city' : 'city'}) AS cityUpper, (age + 1) AS next FROM (SELECT * FROM users) AS t1`);
 
@@ -42,7 +42,9 @@ for (const db of DBs) {
     ? `UPDATE users SET age = 26, profile = jsonb_set(COALESCE(profile::jsonb, '{}'::jsonb), '{country}', to_jsonb('FR'::text), true) WHERE name = 'Alice'`
     : db === 'mysql'
       ? `UPDATE users SET age = 26, profile = JSON_SET(COALESCE(profile, '{}'), '$.country', 'FR') WHERE name = 'Alice' LIMIT 1`
-      : `UPDATE users SET age = 26, profile = json_set(COALESCE(profile, '{}'), '$.country', 'FR') WHERE name = 'Alice' LIMIT 1`
+      // MySQL-only: SQLite and Postgres reject UPDATE ... LIMIT, and this
+      // expectation used to demand it for every non-pg dialect.
+      : `UPDATE users SET age = 26, profile = json_set(COALESCE(profile, '{}'), '$.country', 'FR') WHERE name = 'Alice'`
   );
 
   runStringTest(`ops/${db} updateMany inc/mul`, () => qb.collection('users', db).updateMany({ active: true }, { $inc: { age: 1 }, $mul: { score: 2 } }), db === 'pg'

@@ -12,7 +12,8 @@ import { FILTER_CASES, REGEX_CASES } from './cases.js';
 import { STAGE_CASES } from './stages.js';
 import { UPDATE_CASES } from './updates.js';
 import { EXPR_CASES } from './expressions.js';
-import { check, report, results, reset, counts, noteFailure } from './harness.js';
+import { CRUD_STEPS, crudCreate } from './crud.js';
+import { check, report, results, reset, counts, noteFailure, notePass } from './harness.js';
 
 const qb = createQueryBuilder({ filterOps, exprOps, updateOps, stageHandlers });
 
@@ -64,9 +65,34 @@ const runStages = async (engine) => {
     }
     // Read a stable projection so the comparison is about the stage, not about
     // column order or dialect-specific type rendering.
-    const outer = `SELECT ${c.project} FROM (${sql}) AS out`;
+    let outer = `SELECT ${c.project} FROM (${sql}) AS out`;
+    if (c.sort) outer += ` ORDER BY ${c.sort}`;
+    // A case whose rows are not deterministic ($sample) pins the row count only.
+    let expect = c.countOnly !== undefined
+      ? (rows) => rows.length === c.countOnly
+      : c.expect;
+    if (c.unordered) {
+      // Row order is engine-defined when the grouping key mixes types; compare
+      // a canonicalised set so the case still pins the grouping itself.
+      const norm = (r) => {
+        const o = {};
+        for (const k of Object.keys(r).sort()) {
+          // `numericKeysOk`: SQLite does not widen CASE branches to text when the
+          // other branches are integers, so 5 and '5' are the same bucket edge.
+          o[k] = (c.numericKeysOk && k === '_id' && typeof r[k] === 'number') ? String(r[k]) : r[k];
+        }
+        return o;
+      };
+      const want = c.expect;
+      const key = (r) => JSON.stringify(norm(r));
+      expect = (rows) => {
+        const got = [...rows].map(key).sort();
+        const exp = [...want].map(key).sort();
+        return got.length === exp.length && got.every((v, i) => v === exp[i]);
+      };
+    }
     await check(engine, {
-      op: 'stage', label: c.label, sql: outer, expect: c.expect,
+      op: 'stage', label: c.label, sql: outer, expect,
       allowSkip: CAPABILITY[engine.label],
     });
   }
@@ -110,7 +136,9 @@ const runExpressions = async (engine) => {
   }
 };
 
-const main = async () => {
+export async function runConformance(opts = {}) {
+  const quiet = opts.quiet === true;
+  const log = quiet ? () => {} : console.log;
   const engines = [];
   for (const mk of ALL_ENGINES) {
     const e = await mk();
@@ -118,15 +146,11 @@ const main = async () => {
     if (only && e.label !== only) { await e.close(); continue; }
     engines.push(e);
   }
-  if (!engines.length) {
-    console.log('No real database engines available.');
-    process.exit(1);
-  }
+  const summary = { engines: [], failed: 0 };
 
-  let totalFail = 0;
   for (const engine of engines) {
     reset();
-    console.log(`\n=== ${engine.label} ===`);
+    log(`\n=== ${engine.label} ===`);
     try {
       await seed(engine, engine.label);
       await runFilters(engine);
@@ -134,18 +158,92 @@ const main = async () => {
       await runStages(engine);
       await runUpdates(engine);
       await runExpressions(engine);
+      await runCrud(engine);
     } catch (e) {
-      console.log(`  [fatal] ${e.message.split('\n')[0]}`);
-      totalFail++;
+      log(`  [fatal] ${e.message.split('\n')[0]}`);
+      noteFailure(engine.label, 'fatal', String(e.message).split('\n')[0]);
     }
     const c = counts();
-    console.log(`  pass ${c.passed}   fail ${c.failed}   skip ${c.skipped}`);
-    if (c.failed) totalFail += report(engine.label, console.log);
-    if (verbose) for (const s of results.skip) console.log(`  SKIP ${s.id}: ${s.why}`);
+    log(`  pass ${c.passed}   fail ${c.failed}   skip ${c.skipped}`);
+    if (c.failed) report(engine.label, log);
+    if (verbose) for (const s2 of results.skip) log(`  SKIP ${s2.id}: ${s2.why}`);
+    summary.engines.push({
+      label: engine.label, pass: c.passed, fail: c.failed, skip: c.skipped,
+      failures: results.fail.filter((f) => f.engine === engine.label),
+      skips: results.skip.filter((f) => f.engine === engine.label),
+    });
+    summary.failed += c.failed;
     await engine.close();
   }
-  console.log(totalFail ? `\nFAILED: ${totalFail} conformance failure(s)` : '\nAll real-database conformance checks passed.');
-  process.exit(totalFail ? 1 : 0);
+  return summary;
+}
+
+// Runs the CRUD lifecycle in order: each step sees the state the previous one
+// left behind, which is how an application drives the builder.
+const runCrud = async (engine) => {
+  const db = engine.label;
+  try {
+    await engine.exec(`DROP TABLE IF EXISTS crud_t`);
+    await engine.exec(crudCreate(db));
+  } catch (e) {
+    noteFailure(engine, 'crud setup', String(e.message).split('\n')[0]);
+    return;
+  }
+  for (const step of CRUD_STEPS) {
+    if (step.pgOnly && !isPgLabel(db)) continue;
+    let sql;
+    try {
+      sql = step.sql(db);
+    } catch (e) {
+      // expectThrow cases assert that the builder refuses, which is correct
+      if (step.expectThrow && step.expectThrow.test(String(e.message))) {
+        notePass(db, `crud ${step.label}`);
+        continue;
+      }
+      noteFailure(db, `crud ${step.label}`, `generator threw: ${e.message}`);
+      continue;
+    }
+    if (step.expectThrow) {
+      noteFailure(db, `crud ${step.label}`, 'expected the builder to refuse, it produced SQL', sql);
+      continue;
+    }
+    try {
+      await engine.exec(sql);
+    } catch (e) {
+      noteFailure(db, `crud ${step.label}`, String(e.message).split('\n')[0], sql);
+      continue;
+    }
+    const readSql = typeof step.read === 'function' ? step.read(db) : step.read;
+    const expected = step.expectFor ? step.expectFor(db) : step.expect;
+    if (expected !== undefined && readSql) {
+      await check(engine, { op: 'crud', label: step.label, sql: readSql, expect: expected });
+    } else if (step.expectAfter) {
+      // nested JSON comes back as text on some engines; compare the extracted value
+      const col = db === 'pg' || db === 'duckdb' ? "p->>'role'" : "json_extract(p, '$.role')";
+      await check(engine, {
+        op: 'crud', label: step.label,
+        sql: `SELECT ${col} AS role FROM crud_t WHERE id = 1`,
+        expect: step.expectAfter(db),
+      });
+    } else {
+      notePass(db, `crud ${step.label}`);
+    }
+  }
 };
 
-main();
+const isPgLabel = (l) => l === 'pg' || l === 'duckdb';
+
+const main = async () => {
+  const summary = await runConformance({ quiet: false });
+  if (!summary.engines.length) {
+    console.log('No real database engines available.');
+    process.exit(1);
+  }
+  console.log(summary.failed
+    ? `\nFAILED: ${summary.failed} conformance failure(s)`
+    : '\nAll real-database conformance checks passed.');
+  process.exit(summary.failed ? 1 : 0);
+};
+
+// Only run when executed directly (the spec wrapper imports runConformance).
+if (process.argv[1] && process.argv[1].endsWith('run.js')) main();
