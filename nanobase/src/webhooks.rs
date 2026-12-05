@@ -1016,8 +1016,13 @@ mod tests {
     fn a_method_name_is_an_event_name() {
         assert_eq!(event_name("db.insert:orders"), Some("record.created"));
         assert_eq!(event_name("db.update:orders"), Some("record.updated"));
+        assert_eq!(event_name("db.patch:orders"), Some("record.patched"));
         assert_eq!(event_name("db.remove:orders"), Some("record.deleted"));
         assert_eq!(event_name("app.create"), None);
+        // An application's own document is not a row, and it does not
+        // go out to the application's receivers.
+        assert_eq!(event_name("patch"), None);
+        assert_eq!(event_name("update"), None);
     }
 
     #[test]
