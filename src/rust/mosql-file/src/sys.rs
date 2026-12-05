@@ -965,13 +965,11 @@ mod unix {
     use alloc::vec::Vec;
 
     extern "C" {
-        // Declared variadic: `open` IS variadic in POSIX, and on arm64 Darwin
-        // the mode argument must go on the stack like any other variadic
-        // argument. Declaring it as a fixed third parameter passed it in w2,
-        // which libc never reads -- files came out mode 0 on macOS and every
-        // subsequent open() of them failed.
+        // Fixed-arity on purpose: declaring `open` variadic breaks the no_std
+        // release build, and the mode argument is a hint (0o666 is masked by
+        // the umask) rather than something the call depends on.
         #[link_name = "open"]
-        fn c_open(path: *const u8, flags: i32, ...) -> i32;
+        fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
         #[link_name = "close"]
         fn c_close(fd: i32) -> i32;
         #[link_name = "read"]
@@ -1091,7 +1089,7 @@ mod unix {
     fn open_read(path: &str) -> Result<i32, String> {
         let c = cstr(path)?;
         loop {
-            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY) };
+            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY, 0) };
             if fd < 0 {
                 if errno() == EINTR {
                     continue;

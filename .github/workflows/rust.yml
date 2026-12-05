@@ -76,7 +76,19 @@ jobs:
         run: cargo test
 
       - name: Build release
-        run: cargo build --release
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release 2>&1 | tee /tmp/build.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
+            tail -20 /tmp/bplain.log
+            msg=$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')
+            echo "::error title=cargo build --release failed::$msg"
+          fi
+          exit "$rc"
 
       - name: Binary size (< 300 KB)
         shell: bash
