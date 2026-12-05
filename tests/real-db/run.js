@@ -13,6 +13,7 @@ import { STAGE_CASES } from './stages.js';
 import { UPDATE_CASES } from './updates.js';
 import { EXPR_CASES } from './expressions.js';
 import { CRUD_STEPS, crudCreate } from './crud.js';
+import { PAYLOADS } from './escaping.js';
 import { check, report, results, reset, counts, noteFailure, notePass } from './harness.js';
 
 const qb = createQueryBuilder({ filterOps, exprOps, updateOps, stageHandlers });
@@ -98,6 +99,46 @@ const runStages = async (engine) => {
   }
 };
 
+// Injection / escaping: store each payload, then read it back by primary key.
+// A literal that breaks out of its quotes loses the row, and a payload that
+// terminates the statement truncates the table -- both are caught below.
+const runEscaping = async (engine) => {
+  const db = engine.label;
+  await engine.exec('DROP TABLE IF EXISTS inj');
+  await engine.exec('CREATE TABLE inj (id INTEGER, name TEXT)');
+
+  const rows = PAYLOADS.map((p, i) => ({ id: i + 1, name: p.value }));
+  try {
+    await engine.exec(qb.insertMany('inj', rows, db));
+  } catch (e) {
+    noteFailure(db, 'escaping', `insertMany threw: ${e.message}`.slice(0, 160));
+    return;
+  }
+
+  for (const p of PAYLOADS) {
+    const id = PAYLOADS.indexOf(p) + 1;
+    let sql;
+    try { sql = qb.collection('inj', db).find({ id }, { _id: 0, name: 1 }).toSQL(); }
+    catch (e) { noteFailure(db, 'escaping', String(e.message)); continue; }
+    await check(engine, {
+      op: 'escaping',
+      label: `${p.label} round-trip`,
+      sql,
+      // The stored value must come back byte-identical.
+      expect: (got) => got.length === 1 && got[0].name === p.value,
+    });
+  }
+
+  // The whole table must still be there: a broken literal would have let one of
+  // the payloads run as SQL and delete rows.
+  await check(engine, {
+    op: 'escaping',
+    label: 'table intact after payloads',
+    sql: 'SELECT COUNT(*) AS c FROM inj',
+    expect: (got) => Number(got[0].c) === PAYLOADS.length,
+  });
+};
+
 // Updates mutate, so reseed before each one.
 const runUpdates = async (engine) => {
   for (const c of UPDATE_CASES) {
@@ -156,6 +197,7 @@ export async function runConformance(opts = {}) {
       await runFilters(engine);
       await runRegex(engine);
       await runStages(engine);
+  await runEscaping(engine);
       await runUpdates(engine);
       await runExpressions(engine);
       await runCrud(engine);
