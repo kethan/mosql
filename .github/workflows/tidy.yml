@@ -1,0 +1,63 @@
+name: tidy
+
+# The formatter and the diagnostics.
+#
+# The sandbox this repository is written in has no Rust toolchain and
+# cannot read a workflow's log, so the code cannot be formatted before it
+# is committed and a failure cannot be read after it happens. This
+# workflow does both: it runs `rustfmt` over the crates, it runs the
+# crate's own clippy gate and its tests, and it commits what it found —
+# the formatting and the report — to a **side branch**, so that both can
+# be fetched with `git` without touching the branch under review.
+#
+# It runs on a push to the branch and it is not part of the pull
+# request's checks: the gate that matters is `nanobase/verify.sh`, which
+# runs `cargo fmt --check` and `cargo clippy` itself.
+on:
+  push:
+    branches:
+      - arena/18598231-mosql
+
+permissions:
+  contents: write
+
+jobs:
+  tidy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: format every crate
+        run: |
+          for manifest in $(git ls-files '*Cargo.toml'); do
+            crate=$(dirname "$manifest")
+            echo "== $crate"
+            (cd "$crate" && cargo fmt --all) || true
+          done
+      - name: clippy, the tests, and the report
+        run: |
+          set +e
+          {
+            echo "== clippy"
+            (cd nanobase && cargo clippy --all-targets -- -D warnings) 2>&1
+            echo "clippy: $?"
+            echo "== tests"
+            (cd nanobase && cargo test --tests --no-fail-fast) 2>&1
+            echo "tests: $?"
+            echo "== the serverless edition"
+            (cd nanobase && cargo test --no-default-features --features serverless --no-fail-fast) 2>&1
+            echo "tests: $?"
+          } > report.txt
+          set -e
+          grep -E "^(==|test result|running [0-9]+ tests|error|clippy:|tests:)" report.txt || true
+      - name: commit to the side branch
+        run: |
+          git config user.name "the formatter"
+          git config user.email "formatter@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: rustfmt, and the report" || true
+          git push --force origin HEAD:refs/heads/arena/tidy

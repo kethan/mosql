@@ -1,0 +1,12 @@
+{
+  "app": { "name": "corpus-unknown-key" },
+  "config": {
+    "database": { "type": "memory" },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        { "id": "r", "permissions": ["user:todos:*"], "chek": { "owner": "{{user}}" } }
+      ]
+    }
+  }
+}
