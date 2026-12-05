@@ -759,7 +759,11 @@ export const stageHandlers = {
         // SQLite (and only SQLite) rejects `OFFSET` without a `LIMIT`; -1 is
         // its documented "no limit". The FindQuery path had the same fix.
         s.offset = ` OFFSET ${Validate.int(a, '$skip')}`;
-        if (db === 'sqlite' && !s.limit) s.limit = ' LIMIT -1';
+        // OFFSET requires LIMIT on sqlite and mysql; see the FindQuery path.
+        if (!s.limit) {
+            if (db === 'sqlite') s.limit = ' LIMIT -1';
+            else if (db === 'mysql') s.limit = ' LIMIT 18446744073709551615';
+        }
     },
 
     $count: (a, s, db, h) => {
@@ -1243,9 +1247,14 @@ export const createQueryBuilder = (config = {}) => {
             } else if (this._sort == null) {
                 this._sort = '';
             }
-            // SQLite needs a LIMIT before OFFSET: `LIMIT -1` means no limit.
+            // SQLite and MySQL both reject OFFSET without LIMIT. SQLite spells
+            // "no limit" as LIMIT -1; MySQL needs a real row count, and
+            // 18446744073709551615 is its documented "all rows" value.
             let limit = this._limit;
-            if (!limit && this._skip && this.db === 'sqlite') limit = ' LIMIT -1';
+            if (!limit && this._skip) {
+                if (this.db === 'sqlite') limit = ' LIMIT -1';
+                else if (this.db === 'mysql') limit = ' LIMIT 18446744073709551615';
+            }
             logQuery(sql + this._sort + limit + this._skip, { table: this.table, db: this.db, query: this.query });
             return (sql + this._sort + limit + this._skip).trim();
         }

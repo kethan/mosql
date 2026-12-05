@@ -118,9 +118,11 @@ const stageCases = [
   { title: '$group', make: (db) => qb.aggregate([ { $group: { _id: '$city', avgAge: { $avg: '$age' } } } ])('users', db), expect: (db) => `SELECT city AS _id, ${db==='mysql' ? 'CAST(AVG(age) AS DOUBLE)' : 'AVG(age)'} AS avgAge FROM (SELECT * FROM users) AS t1 GROUP BY city` },
   { title: '$sort', make: (db) => qb.aggregate([ { $group: { _id: '$city', avgAge: { $avg: '$age' } } }, { $sort: { avgAge: 1 } } ])('users', db), expect: (db) => new RegExp(`^SELECT city AS _id, ${db==='mysql' ? 'CAST\\(AVG\\(age\\) AS DOUBLE\\)' : 'AVG\\(age\\)'} AS avgAge FROM \\(SELECT \\* FROM users\\) AS t1 GROUP BY city ORDER BY (avgAge|AVG\\(age\\)|CAST\\(AVG\\(age\\) AS DOUBLE\\)) ASC$`) },
   { title: '$limit', make: (db) => qb.aggregate([ { $limit: 5 } ])('users', db), expect: (db) => 'SELECT * FROM users LIMIT 5' },
-  // SQLite is the one engine that rejects OFFSET without LIMIT; -1 means "no
-  // limit". This expectation used to demand the bare form for every dialect.
-  { title: '$skip', make: (db) => qb.aggregate([ { $skip: 2 } ])('users', db), expect: (db) => db === 'sqlite' ? 'SELECT * FROM users LIMIT -1 OFFSET 2' : 'SELECT * FROM users OFFSET 2' },
+  // SQLite and MySQL both reject OFFSET without LIMIT. SQLite spells "no limit"
+  // as -1; MySQL uses its documented all-rows value. This expectation demanded
+  // the bare form for every dialect, which is precisely what a real mysqld
+  // refused.
+  { title: '$skip', make: (db) => qb.aggregate([ { $skip: 2 } ])('users', db), expect: (db) => db === 'sqlite' ? 'SELECT * FROM users LIMIT -1 OFFSET 2' : db === 'mysql' ? 'SELECT * FROM users LIMIT 18446744073709551615 OFFSET 2' : 'SELECT * FROM users OFFSET 2' },
   { title: '$count', make: (db) => qb.aggregate([ { $count: 'total' } ])('users', db), expect: (db) => 'SELECT COUNT(*) AS total FROM (SELECT * FROM users) AS t1' },
   { title: '$sample', make: (db) => qb.aggregate([ { $sample: { size: 3 } } ])('users', db), expect: (db) => `SELECT * FROM (SELECT * FROM users) AS t1 ORDER BY ${db==='mysql' ? 'RAND()' : 'RANDOM()'} LIMIT 3` },
   { title: '$sortByCount', make: (db) => qb.aggregate([ { $sortByCount: '$city' } ])('users', db), expect: (db) => 'SELECT city AS _id, COUNT(*) AS count FROM (SELECT * FROM users) AS t1 GROUP BY city ORDER BY count DESC' },
