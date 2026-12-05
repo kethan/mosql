@@ -58,8 +58,8 @@ fn csv_quoted_commas_and_header_auto_expansion() {
     update.update = Some(parse(r#"{"$set":{"city":"Chennai"}}"#));
     store::execute(&update).unwrap();
     let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written.lines().next().unwrap(), "name,note,city");
-    assert_eq!(written.lines().nth(2).unwrap(), "Ann,plain,Chennai");
+    assert_eq!(written.lines().next().unwrap_or("<no first line>"), "name,note,city", "whole file: {:?}", written);
+    assert_eq!(written.lines().nth(2).unwrap_or("<no third line>"), "Ann,plain,Chennai", "whole file: {:?}", written);
 
     // Output keeps the file's column order (not alphabetical).
     let mut find = Request::new(Target::File { path: path_str.clone() }, "find");

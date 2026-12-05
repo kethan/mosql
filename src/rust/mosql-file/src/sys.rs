@@ -43,7 +43,11 @@ mod runtime {
     #[link(name = "c")]
     extern "C" {}
 
-    #[cfg(unix)]
+    // libgcc_s carries the unwinder `alloc`'s prebuilt objects reference, but
+    // macOS does not ship it -- Apple puts the unwinder in libSystem, which is
+    // linked anyway. Requesting gcc_s there fails the release link with
+    // `-lgcc_s` not found.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[link(name = "gcc_s")]
     extern "C" {}
 
