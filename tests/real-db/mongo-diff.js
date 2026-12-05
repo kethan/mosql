@@ -52,7 +52,7 @@ export async function seedDiff(engine, db) {
     const esc = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
     await engine.exec(
       `INSERT INTO ${TABLE} (id, name, n, grp, tags) VALUES `
-      + `(${d.id}, ${esc(d.name)}, ${d.n}, ${esc(d.grp)}, ${tags})`
+      + `(${d.id}, ${esc(d.name)}, ${d.n === null ? 'NULL' : d.n}, ${esc(d.grp)}, ${tags})`
     );
   }
 }
@@ -112,7 +112,15 @@ export async function runMongoDiff(engine, qb, opts = {}) {
   const fail = (label, detail) => { out.fail++; out.failures.push({ label, detail }); };
   const pass = () => { out.pass++; };
 
-  await seedDiff(engine, db);
+  try {
+    await seedDiff(engine, db);
+  } catch (e) {
+    const msg = String(e.message).split('\n')[0].slice(0, 200);
+    out.failures.push({ label: 'seed', detail: msg });
+    out.fail++;
+    console.log(`DIFF [${db}] seed :: ${msg}`);
+    return out;
+  }
 
   // Prefer a real server. It is seeded from the same documents, so it answers
   // exactly the question the SQL side is being asked.
