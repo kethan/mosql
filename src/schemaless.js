@@ -14,6 +14,10 @@ export { createMemorySchemaless };
 // named `longText` lexes as LONGTEXT and must be written as `longText`).
 // Falls back to the raw name when Validate rejects it, preserving the
 // previous behaviour of letting the database report the error.
+// The only columns the adapter adds on its own behalf; they are never part of a
+// user-visible schema map.
+const ORM_COLUMNS = new Set(['created_at', 'updated_at']);
+
 const qi = (name, database) => {
     if (database !== 'mysql') return name;
     try { return Validate.col(name, database); } catch { return name; }
@@ -165,7 +169,23 @@ export const createSQLAdapter = (config = {}) => {
         database,
         async execute(sql, params = []) { const result = await execute(sql, params); return normalizeResult(result, database); },
         async tableExists(tableName) { try { const sql = database === 'pg' ? `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '${tableName}')` : database === 'mysql' ? `SELECT COUNT(*) as count FROM information_schema.tables WHERE table_name = '${tableName}' AND table_schema = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table' AND name='${tableName}'`; const result = await this.execute(sql); const row = result.rows?.[0] || result[0]; return !!(row?.exists || row?.count || row?.name); } catch (e) { return false; } },
-        async getTableSchema(tableName) { const sql = database === 'pg' ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${tableName}'` : database === 'mysql' ? `SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE TABLE_NAME = '${tableName}' AND TABLE_SCHEMA = DATABASE()` : `PRAGMA table_info(${tableName})`; const result = await this.execute(sql); const rows = result.rows || result; const schema = { columns: {} }; rows.forEach(row => { const columnName = row.column_name || row.COLUMN_NAME || row.name; const columnType = row.data_type || row.DATA_TYPE || row.type; if (!columnName || columnName === '_id' || columnName.startsWith('created_') || columnName.startsWith('updated_')) return; schema.columns[columnName] = String(columnType || '').toUpperCase(); }); return schema; },
+        async getTableSchema(tableName) { const sql = database === 'pg' ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${tableName}'` : database === 'mysql' ? `SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE TABLE_NAME = '${tableName}' AND TABLE_SCHEMA = DATABASE()` : `PRAGMA table_info(${tableName})`; const result = await this.execute(sql); const rows = result.rows || result; const schema = { columns: {}, originalNames: {} }; rows.forEach(row => { const columnName = row.column_name || row.COLUMN_NAME || row.name; const columnType = row.data_type || row.DATA_TYPE || row.type; // A column exists in the table but was stored folded: Postgres lowercases an
+        // unquoted identifier, so `tstzrangeCol` is reported as `tstzrangecol`.
+        // MySQL is case-insensitive too, and sqlite preserves case. Key the map
+        // by a lowercased name AND keep the original, so a caller writing the
+        // camelCase name it created the column with still finds it. Without
+        // this, every not-actually-missing column produced a failing ALTER TABLE
+        // ("column ... already exists") on each migrate().
+        // Only the two timestamp columns the adapter itself creates are dropped
+        // by exact name -- prefix matching also hid user columns such as
+        // `created_by`, which then never appeared in the schema.
+        if (!columnName || columnName === '_id' || ORM_COLUMNS.has(columnName.toLowerCase())) return;
+        schema.columns[columnName] = String(columnType || '').toUpperCase();
+        const lower = columnName.toLowerCase();
+        if (!(lower in schema.columns)) schema.columns[lower] = schema.columns[columnName];
+        if (!(lower in schema.originalNames)) schema.originalNames[lower] = columnName;
+    });
+    return schema; },
         buildInsert(tableName, documents, options = {}) { return queryBuilder.insertMany(tableName, documents, database, options); },
         buildFind(tableName, query, projection) { return queryBuilder.collection(tableName, database).find(query, projection).toSQL(); },
         buildFindWithOptions(tableName, query, projection, options = {}) { let q = queryBuilder.collection(tableName, database).find(query, projection); if (options.sort) q = q.sort(options.sort); if (options.limit != null) q = q.limit(options.limit); if (options.skip != null) q = q.skip(options.skip); if (options.distinct) q = q.distinct(); return q.toSQL(); },
