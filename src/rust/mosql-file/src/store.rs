@@ -1137,6 +1137,19 @@ mod tests {
             insert.doc = Some(parse(r#"{"x":1}"#).unwrap());
             execute(&insert).unwrap();
         }
+        // CI-only diagnostics: the Windows and macOS failures are both "the
+        // listing came back empty", and neither platform is reachable from a
+        // dev box. Print what the syscalls actually returned so the next run
+        // narrows it instead of requiring another guess.
+        if std::env::var_os("MOSQL_DIAG").is_some() {
+            println!("DIAG dir           = {:?}", dir);
+            println!("DIAG is_dir(dir)   = {}", sys::is_dir(&dir));
+            println!("DIAG list_dir      = {:?}", sys::list_dir(&dir));
+            println!("DIAG is_file(a)    = {}", sys::is_file(&sys::join(&dir, "a.ndjson")));
+            println!("DIAG is_file(b)    = {}", sys::is_file(&sys::join(&dir, "b.ndjson")));
+            println!("DIAG join          = {:?}", sys::join(&dir, "a.ndjson"));
+            println!("DIAG extension     = {:?}", sys::extension(&sys::join(&dir, "a.ndjson")));
+        }
         let listed = list_collections(&dir).unwrap();
         assert_eq!(listed.to_json(), r#"["a","b"]"#);
         let out = drop_collection(&dir, "a").unwrap();
