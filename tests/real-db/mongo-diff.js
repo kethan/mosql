@@ -113,7 +113,13 @@ export async function runMongoDiff(engine, qb, opts = {}) {
   const pass = () => { out.pass++; };
 
   try {
-    await seedDiff(engine, db);
+    try {
+      await seedDiff(engine, db);
+    } catch (e) {
+      fail('seed', String(e.message).split('\n')[0].slice(0, 200));
+      for (const f of out.failures) console.log(`DIFF [${db}] ${f.label} :: ${String(f.detail).slice(0, 400)}`);
+      return out;
+    }
   } catch (e) {
     const msg = String(e.message).split('\n')[0].slice(0, 200);
     out.failures.push({ label: 'seed', detail: msg });
@@ -154,7 +160,14 @@ export async function runMongoDiff(engine, qb, opts = {}) {
   // The $exists case needs a reference document set without an explicit null,
   // because a column cannot distinguish "null" from "absent". Keep a matching
   // SQL table so both sides are asked about the same rows.
-  await seedDiff(engine, db, EXISTS_COMPARABLE, TABLE_EXISTS);
+  try {
+    await seedDiff(engine, db, EXISTS_COMPARABLE, TABLE_EXISTS);
+  } catch (e) {
+    fail('seed $exists table', String(e.message).split('\n')[0].slice(0, 200));
+    if (server) await Promise.resolve(server.close()).catch(() => {});
+    for (const f of out.failures) console.log(`DIFF [${db}] ${f.label} :: ${String(f.detail).slice(0, 400)}`);
+    return out;
+  }
 
   const filterIds = async (q, docs, collection) => {
     if (server) return (await server.find(collection || TABLE, q)).map((d) => Number(d.id));
@@ -207,7 +220,7 @@ export async function runMongoDiff(engine, qb, opts = {}) {
     }
   }
 
-  if (server) await server.close();
+  if (server) await Promise.resolve(server.close()).catch(() => {});
   // One line per failure, prefixed so a log tail is enough to diagnose.
   for (const f of out.failures) {
     console.log(`DIFF [${db}] ${f.label} :: ${String(f.detail).slice(0, 400)}`);
@@ -228,15 +241,36 @@ const main = async () => {
     try { engine = await make(); } catch { continue; }
     if (!engine || engine.missing) { continue; }
     ran++;
-    const r = await runMongoDiff(engine, qb);
+    const name = engine.name || String(make.name);
+    let r;
+    // A throw here used to escape `main` and kill the step with no DIFF line,
+    // which is indistinguishable from "passed" on the annotation channel.
+    try {
+      r = await runMongoDiff(engine, qb);
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e).split('\n')[0].slice(0, 300);
+      console.log(`DIFF [${name}] exception :: ${msg}`);
+      totalFail++;
+      await Promise.resolve(engine.close()).catch(() => {});
+      continue;
+    }
     console.log(`\n=== ${r.engine} ===  pass ${r.pass}  fail ${r.fail}   (reference: ${r.reference})`);
     for (const f of r.failures) console.log(`FAIL [${r.engine}] ${f.label}\n     ${f.detail}`);
     totalFail += r.fail;
-    await engine.close();
+    await Promise.resolve(engine.close()).catch(() => {});
   }
   if (!ran) { console.log('No SQL engines available.'); process.exit(1); }
   console.log(totalFail ? `\n${totalFail} divergence(s)` : '\nNo divergence from MongoDB.');
   process.exit(totalFail ? 1 : 0);
 };
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  // Anything escaping `main` still has to name itself, or the step fails with
+  // no explanation -- the annotation channel only carries printed lines.
+  try {
+    await main();
+  } catch (e) {
+    console.log(`DIFF [entry] exception :: ${String(e && e.stack ? e.stack : e).split('\n').slice(0, 3).join(' | ').slice(0, 400)}`);
+    process.exit(1);
+  }
+}

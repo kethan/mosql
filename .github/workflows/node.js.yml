@@ -312,9 +312,19 @@ jobs:
           # job log and step summary are not.
           # `grep` exits 1 when nothing matches, and with `set -o pipefail` that
           # would fail the step even though mongo-diff passed.
-          grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -8 | while IFS= read -r line; do
-            echo "::error::$line"
-          done || true
+          n=$(grep -cE '^(DIFF|FAIL)' /tmp/mongo-diff.log || true)
+          if [ "${n:-0}" -gt 0 ]; then
+            grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -8 | while IFS= read -r line; do
+              echo "::error::$line"
+            done || true
+          else
+            # No divergence line but the step still failed: surface the tail so
+            # the crash is visible on the annotation channel.
+            echo "::error::mongo-diff exited non-zero with no DIFF line; tail follows"
+            tail -c 1200 /tmp/mongo-diff.log | tr '\n' '~' | cut -c1-1200 | while IFS= read -r t; do
+              echo "::error::$t"
+            done || true
+          fi
 
       - name: Upload mongo-diff log
         if: always()
