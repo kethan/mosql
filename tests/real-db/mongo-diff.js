@@ -197,7 +197,7 @@ export async function runMongoDiff(engine, qb, opts = {}) {
       if (idSet(got) !== idSet(want)) fail(c.label, `reference=${idSet(want)} sql=${idSet(got)}`);
       else pass();
     } catch (e) {
-      fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)}`);
+      fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)} || sql: ${String(sql).replace(/\s+/g, ' ').slice(0, 300)}`);
     }
   }
 
@@ -216,7 +216,7 @@ export async function runMongoDiff(engine, qb, opts = {}) {
       if (a !== b) fail(c.label, `reference=${b} sql=${a}`);
       else pass();
     } catch (e) {
-      fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)}`);
+      fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)} || sql: ${String(sql).replace(/\s+/g, ' ').slice(0, 300)}`);
     }
   }
 
