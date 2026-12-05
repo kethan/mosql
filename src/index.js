@@ -190,7 +190,10 @@ const jsonUpdate = (path, value, db, operation = 'set') => {
             return isPg(db) ? `'${j}'::${db === 'duckdb' ? 'JSON' : 'jsonb'}` :
                 db === 'mysql' ? `CAST('${j}' AS JSON)` : `json('${j}')`;
         }
-        return isPg(db) ? `to_jsonb(${escape(v, db)})` : escape(v, db);
+        // to_jsonb() is polymorphic, so an untyped SQL literal ('Nice' from a
+        // JS string) makes Postgres reject the statement with "could not
+        // determine polymorphic type". Numbers/booleans carry their own type.
+        return isPg(db) ? `to_jsonb(${escape(v, db)}${typeof v === 'string' ? '::text' : ''})` : escape(v, db);
     };
 
     const extract = {
@@ -859,7 +862,10 @@ export const createQueryBuilder = (config = {}) => {
         }
 
         if (typeof x === 'string') {
-            return x.includes('.') ? jsonPath(x, db, cast) :
+            // A dotted string is a JSON path only when its leading segment is a
+            // real identifier (`a.b`). Otherwise it is a literal: `'2.5'` and
+            // `'v1.2'` were previously shredded into json_extract(2, '$.5').
+            return x.includes('.') && /^[A-Za-z_]\w*\./.test(x) ? jsonPath(x, db, cast) :
                 id ? Validate.col(x, db) : escape(x, db);
         }
 

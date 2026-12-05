@@ -36,7 +36,10 @@ for (const db of DBs) {
 
   // UPDATES
   runStringTest(`ops/${db} updateOne set`, () => qb.collection('users', db).updateOne({ name: 'Alice' }, { $set: { age: 26, 'profile.country': 'FR' } }), db === 'pg'
-    ? `UPDATE users SET age = 26, profile = jsonb_set(COALESCE(profile::jsonb, '{}'::jsonb), '{country}', to_jsonb('FR'), true) WHERE name = 'Alice'`
+    // ::text matters: to_jsonb() is polymorphic and an untagged literal makes
+    // Postgres reject the statement outright. This expected the untyped form
+    // until the real-database suite executed it.
+    ? `UPDATE users SET age = 26, profile = jsonb_set(COALESCE(profile::jsonb, '{}'::jsonb), '{country}', to_jsonb('FR'::text), true) WHERE name = 'Alice'`
     : db === 'mysql'
       ? `UPDATE users SET age = 26, profile = JSON_SET(COALESCE(profile, '{}'), '$.country', 'FR') WHERE name = 'Alice' LIMIT 1`
       : `UPDATE users SET age = 26, profile = json_set(COALESCE(profile, '{}'), '$.country', 'FR') WHERE name = 'Alice' LIMIT 1`
