@@ -77,6 +77,19 @@ function model() {
                 },
               ],
             },
+            webhooks: {
+              enabled: true,
+              events: [],
+              endpoints: [
+                {
+                  id: "primary",
+                  url: "https://example.com/hook",
+                  secret: "hook-secret",
+                  signature: "standard",
+                  events: ["record.created"],
+                },
+              ],
+            },
             cors: {
               enabled: true,
               origins: ["https://app.example.com"],
@@ -149,7 +162,10 @@ function model() {
 /** The calls the console made, so a test may look at them. */
 function recorder() {
   const calls = [];
-  return { calls, record: (method, path) => calls.push({ method, path }) };
+  return {
+    calls,
+    record: (method, path, body) => calls.push({ method, path, body }),
+  };
 }
 
 /** The API, as the console sees it. */
@@ -178,7 +194,7 @@ function api(world, state) {
         body = options.body;
       }
     }
-    state.record(method, route + target.search);
+    state.record(method, route + target.search, options.body);
 
     // The sign-in.
     if (route === "/api/auth/login" && method === "POST") {
@@ -382,6 +398,57 @@ function api(world, state) {
       }
       if (rest[0] === "config-versions") {
         return reply(200, { revisions: world.revisions });
+      }
+      if (rest[0] === "webhooks") {
+        if (rest.length === 1) {
+          if (method === "GET") {
+            return reply(200, {
+              app: app.doc.app.name,
+              enabled: !!(app.doc.config.webhooks || {}).enabled,
+              events: (app.doc.config.webhooks || {}).events || [],
+              availableEvents: ["record.created", "record.updated", "record.deleted"],
+              endpoints: ((app.doc.config.webhooks || {}).endpoints || []).map(
+                (endpoint) => ({
+                  id: endpoint.id,
+                  url: endpoint.url,
+                  events: endpoint.events || [],
+                  signature: endpoint.signature || "standard",
+                  hasSecret: !!endpoint.secret,
+                })
+              ),
+            });
+          }
+          if (method === "PUT") {
+            app.doc.config.webhooks = {
+              enabled: !!body.enabled,
+              events: body.events || [],
+              endpoints: body.endpoints || [],
+            };
+            return reply(200, {
+              revision: world.revisions[0],
+              changes: [],
+              app,
+              webhooks: app.doc.config.webhooks,
+            });
+          }
+        }
+        if (rest[1] === "deliveries") {
+          return reply(200, { items: world.deliveries || [], total: (world.deliveries || []).length });
+        }
+        if (rest[1] === "test" && method === "POST") {
+          world.deliveries = world.deliveries || [];
+          world.deliveries.unshift({
+            id: "primary",
+            app: app.doc.app.name,
+            event: "webhook.test",
+            deliveryId: "evt_1",
+            status: 200,
+            error: null,
+            ok: true,
+            at: 1767225600,
+          });
+          return reply(200, { items: world.deliveries, total: world.deliveries.length });
+        }
       }
       if (rest[0] === "collections") {
         if (rest.length === 1) {
@@ -692,6 +759,7 @@ test("every tab of an application is drawn", async () => {
     "access",
     "cors",
     "email",
+    "webhooks",
     "keys",
     "pubkeys",
     "methods",
@@ -711,6 +779,30 @@ test("every tab of an application is drawn", async () => {
     await console_.go("#app/app_todos/" + tab);
     assert.notEqual(console_.text(), "", tab + " says something");
     assert.deepEqual(console_.errors(), [], tab + " has no error on it");
+  }
+});
+
+test("the webhooks tab shows where the news goes", async () => {
+  const console_ = await openConsole();
+  await console_.go("#app/app_todos/webhooks");
+  const text = console_.text();
+  assert.match(text, /Webhooks/);
+  assert.match(text, /primary/);
+  assert.match(text, /https:\/\/example\.com\/hook/);
+  // The secret is never on the page.
+  assert.ok(!text.includes("hook-secret"), "the secret is on the page");
+  assert.deepEqual(console_.errors(), [], "the tab has no error on it");
+});
+
+test("a request that reads carries no body", async () => {
+  const console_ = await openConsole();
+  await console_.go("#app/app_todos/webhooks");
+  const reads = console_.state.calls.filter((call) => call.method === "GET");
+  assert.ok(reads.length, "the tab asked for something");
+  for (const call of reads) {
+    // A GET with a body is refused by the browser, so the console
+    // must not send one.
+    assert.equal(call.body, undefined, call.path + " carries a body");
   }
 });
 

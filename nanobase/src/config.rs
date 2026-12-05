@@ -971,6 +971,49 @@ pub struct AppConfig {
     pub email: Option<Value>,
     pub acl: AclConfig,
     pub cors: CorsConfig,
+    pub webhooks: WebhookConfig,
+}
+
+/// The outbound webhooks an application has.
+///
+/// The block says where the news goes: a list of endpoints, each with a
+/// URL, a secret, and the events it wants. The events the application
+/// delivers at all are named here too, so an application that wants
+/// nothing does not have to say so in every endpoint.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WebhookConfig {
+    /// Whether any webhook is delivered at all.
+    pub enabled: bool,
+    /// The events this application delivers. Empty means all of them.
+    pub events: Vec<String>,
+    /// Where the news goes.
+    pub endpoints: Vec<WebhookEndpointConfig>,
+}
+
+/// One endpoint: where the news goes, and how it is signed.
+///
+/// Everything here is a configuration rather than a client, which is the
+/// point: the next receiver of the same shape is one more of these, and
+/// no code at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookEndpointConfig {
+    /// The endpoint's name, so a delivery can be traced back to it.
+    pub id: String,
+    /// Where the request goes.
+    pub url: String,
+    /// The shared secret the body is signed with. It may be a secret
+    /// reference, and then it is resolved before the delivery.
+    pub secret: String,
+    /// The events this endpoint wants. Empty means all of them.
+    pub events: Vec<String>,
+    /// How the body is signed.
+    pub signature: crate::adapter::Signature,
+    /// The header the signature goes in.
+    pub signature_header: String,
+    /// How the request proves who sent it.
+    pub auth: crate::adapter::Auth,
+    /// Headers of the caller's own.
+    pub headers: Vec<(String, String)>,
 }
 
 impl AppConfig {
@@ -1020,6 +1063,14 @@ impl AppConfig {
             if !s3.secret_key.as_deref().is_some_and(is_reference) {
                 s3.secret_key = None;
             }
+        }
+        // The webhook endpoints: a secret written down rather than
+        // pointed at is a secret, and it leaves with the redaction.
+        for endpoint in &mut self.webhooks.endpoints {
+            if !endpoint.secret.is_empty() && !is_reference(&endpoint.secret) {
+                endpoint.secret.clear();
+            }
+            redact_credential(&mut endpoint.auth);
         }
         // The mail block names its provider, and two of the fields a
         // provider has are named as secrets.
@@ -1298,6 +1349,16 @@ impl AppDoc {
             .is_some_and(|v| !is_reference(v))
         {
             paths.push("config.auth.secret".to_string());
+        }
+        for (at, endpoint) in self.config.webhooks.endpoints.iter().enumerate() {
+            if !endpoint.secret.is_empty() && !is_reference(&endpoint.secret) {
+                paths.push(format!("config.webhooks.endpoints.{at}.secret"));
+            }
+            for (field, value) in credential_secrets(&endpoint.auth) {
+                if !value.is_empty() && !is_reference(&value) {
+                    paths.push(format!("config.webhooks.endpoints.{at}.auth.{field}"));
+                }
+            }
         }
         for (name, provider) in &self.config.auth.providers {
             if provider
@@ -1805,6 +1866,58 @@ fn config_to_value(c: &AppConfig) -> Value {
     o.set("email", c.email.clone().unwrap_or(Value::Null));
     o.set("acl", acl_to_value(&c.acl));
     o.set("cors", cors_to_value(&c.cors));
+    o.set("webhooks", webhooks_to_value(&c.webhooks));
+    Value::Object(o)
+}
+
+/// The outbound webhooks, as the document carries them.
+fn webhooks_to_value(c: &WebhookConfig) -> Value {
+    let mut o = Object::new();
+    o.set("enabled", Value::Bool(c.enabled));
+    o.set(
+        "events",
+        Value::Array(c.events.iter().map(|e| Value::str(e.clone())).collect()),
+    );
+    let mut endpoints = Vec::new();
+    for endpoint in &c.endpoints {
+        let mut e = Object::new();
+        e.set("id", Value::str(endpoint.id.clone()));
+        e.set("url", Value::str(endpoint.url.clone()));
+        if !endpoint.secret.is_empty() {
+            e.set("secret", Value::str(endpoint.secret.clone()));
+        }
+        if !endpoint.events.is_empty() {
+            e.set(
+                "events",
+                Value::Array(
+                    endpoint
+                        .events
+                        .iter()
+                        .map(|e| Value::str(e.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        e.set("signature", Value::str(endpoint.signature.name()));
+        if !endpoint.signature_header.is_empty() {
+            e.set(
+                "signatureHeader",
+                Value::str(endpoint.signature_header.clone()),
+            );
+        }
+        if endpoint.auth.kind() != "none" {
+            e.set("auth", endpoint.auth.to_value());
+        }
+        if !endpoint.headers.is_empty() {
+            let mut h = Object::new();
+            for (name, value) in &endpoint.headers {
+                h.set(name.clone(), Value::str(value.clone()));
+            }
+            e.set("headers", Value::Object(h));
+        }
+        endpoints.push(Value::Object(e));
+    }
+    o.set("endpoints", Value::Array(endpoints));
     Value::Object(o)
 }
 
@@ -2150,7 +2263,9 @@ fn read_config(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppConfig {
     unknown_keys(
         o,
         "config",
-        &["auth", "database", "storage", "email", "acl", "cors"],
+        &[
+            "auth", "database", "storage", "email", "acl", "cors", "webhooks",
+        ],
         issues,
     );
     c.auth = read_auth(o.get("auth"), issues);
@@ -2162,7 +2277,263 @@ fn read_config(v: Option<&Value>, issues: &mut Vec<Issue>) -> AppConfig {
     c.email = read_email(o.get("email"), issues);
     c.acl = read_acl(o.get("acl"), issues);
     c.cors = read_cors(o.get("cors"), issues);
+    c.webhooks = read_webhooks(o.get("webhooks"), issues);
     c
+}
+
+/// The webhook block, read on its own.
+///
+/// The platform reads it as part of an application's document. A
+/// deployment that names its webhooks in its own configuration — a
+/// Worker, say — reads it here: the shape is the same either way.
+pub fn webhooks_from_value(v: &Value) -> Result<WebhookConfig, ConfigError> {
+    let mut issues = Vec::new();
+    let config = read_webhooks(Some(v), &mut issues);
+    if issues.is_empty() {
+        Ok(config)
+    } else {
+        Err(ConfigError::new(issues))
+    }
+}
+
+/// The outbound webhooks: where the news goes, and how it is signed.
+fn read_webhooks(v: Option<&Value>, issues: &mut Vec<Issue>) -> WebhookConfig {
+    let mut c = WebhookConfig::default();
+    let Some(x) = v else { return c };
+    if x.is_null() {
+        return c;
+    }
+    let Some(o) = x.as_object() else {
+        issues.push(Issue::new("config.webhooks", "must be an object"));
+        return c;
+    };
+    unknown_keys(
+        o,
+        "config.webhooks",
+        &["enabled", "events", "endpoints"],
+        issues,
+    );
+    c.enabled = opt_bool(o, "enabled", false);
+    c.events = read_events(o.get("events"), "config.webhooks.events", issues);
+
+    match o.get("endpoints") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for (at, item) in items.iter().enumerate() {
+                let path = format!("config.webhooks.endpoints[{at}]");
+                let Some(eo) = item.as_object() else {
+                    issues.push(Issue::new(path, "must be an object"));
+                    continue;
+                };
+                unknown_keys(
+                    eo,
+                    &path,
+                    &[
+                        "id",
+                        "url",
+                        "secret",
+                        "events",
+                        "signature",
+                        "signatureHeader",
+                        "auth",
+                        "headers",
+                    ],
+                    issues,
+                );
+                let Some(id) = req_str(eo, "id", &path, issues) else {
+                    continue;
+                };
+                let Some(url) = req_str(eo, "url", &path, issues) else {
+                    continue;
+                };
+                if !url.starts_with("https://") {
+                    issues.push(Issue::new(
+                        format!("{path}.url"),
+                        "must be an https URL: a webhook carries a secret",
+                    ));
+                }
+                let secret = opt_str(eo, "secret").unwrap_or("").to_string();
+                let events = read_events(eo.get("events"), &format!("{path}.events"), issues);
+                let signature = match opt_str(eo, "signature") {
+                    Some(name) => match crate::webhooks::signature_of(name) {
+                        Some(signature) => signature,
+                        None => {
+                            issues.push(Issue::new(
+                                format!("{path}.signature"),
+                                format!(
+                                    "unknown signature {name:?}; expected one of none, standard, hmac-sha256, base64"
+                                ),
+                            ));
+                            crate::adapter::Signature::Standard
+                        }
+                    },
+                    None => crate::adapter::Signature::Standard,
+                };
+                if signature != crate::adapter::Signature::None && secret.is_empty() {
+                    issues.push(Issue::new(
+                        format!("{path}.secret"),
+                        "a signed endpoint needs a secret",
+                    ));
+                }
+                let signature_header = opt_str(eo, "signatureHeader").unwrap_or("").to_string();
+                let auth = read_credential(eo.get("auth"), &format!("{path}.auth"), issues);
+                let mut headers = Vec::new();
+                match eo.get("headers") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(h)) => {
+                        for (name, value) in h.iter() {
+                            match value.as_str() {
+                                Some(v) => headers.push((name.clone(), v.to_string())),
+                                None => issues.push(Issue::new(
+                                    format!("{path}.headers.{name}"),
+                                    "must be a string",
+                                )),
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        issues.push(Issue::new(format!("{path}.headers"), "must be an object"))
+                    }
+                }
+                c.endpoints.push(WebhookEndpointConfig {
+                    id: id.to_string(),
+                    url: url.to_string(),
+                    secret,
+                    events,
+                    signature,
+                    signature_header,
+                    auth,
+                    headers,
+                });
+            }
+        }
+        Some(_) => issues.push(Issue::new(
+            "config.webhooks.endpoints",
+            "must be an array of endpoints",
+        )),
+    }
+    c
+}
+
+/// The credential a request carries.
+///
+/// The four kinds are the four ways a provider is usually told who is
+/// calling: a bearer token, a user and a password, a header of the
+/// caller's own, or nothing at all.
+fn read_credential(v: Option<&Value>, path: &str, issues: &mut Vec<Issue>) -> crate::adapter::Auth {
+    use crate::adapter::Auth;
+    let Some(x) = v else { return Auth::None };
+    if x.is_null() {
+        return Auth::None;
+    }
+    let Some(o) = x.as_object() else {
+        issues.push(Issue::new(path, "must be an object"));
+        return Auth::None;
+    };
+    unknown_keys(
+        o,
+        path,
+        &["kind", "token", "user", "password", "name", "value"],
+        issues,
+    );
+    let kind = opt_str(o, "kind").unwrap_or("none");
+    match kind {
+        "none" => Auth::None,
+        "bearer" => match req_str(o, "token", path, issues) {
+            Some(token) => Auth::Bearer {
+                token: token.to_string(),
+            },
+            None => Auth::None,
+        },
+        "basic" => {
+            let user = opt_str(o, "user").unwrap_or("").to_string();
+            let password = opt_str(o, "password").unwrap_or("").to_string();
+            if password.is_empty() {
+                issues.push(Issue::new(format!("{path}.password"), "is required"));
+            }
+            Auth::Basic { user, password }
+        }
+        "header" => {
+            let Some(name) = req_str(o, "name", path, issues) else {
+                return Auth::None;
+            };
+            let value = opt_str(o, "value").unwrap_or("").to_string();
+            Auth::Header {
+                name: name.to_string(),
+                value,
+            }
+        }
+        other => {
+            issues.push(Issue::new(
+                format!("{path}.kind"),
+                format!(
+                    "unknown credential {other:?}; expected one of none, bearer, basic, header"
+                ),
+            ));
+            Auth::None
+        }
+    }
+}
+
+/// The secrets a credential holds, and the field each is called.
+fn credential_secrets(auth: &crate::adapter::Auth) -> Vec<(&'static str, String)> {
+    use crate::adapter::Auth;
+    match auth {
+        Auth::None => Vec::new(),
+        Auth::Bearer { token } => vec![("token", token.clone())],
+        Auth::Basic { password, .. } => vec![("password", password.clone())],
+        Auth::Header { value, .. } => vec![("value", value.clone())],
+    }
+}
+
+/// Take the secret out of a credential, unless it is a reference.
+///
+/// A reference is a pointer rather than a secret, and the document keeps
+/// it: the pointer is what the platform follows.
+fn redact_credential(auth: &mut crate::adapter::Auth) {
+    use crate::adapter::Auth;
+    match auth {
+        Auth::None => {}
+        Auth::Bearer { token } => {
+            if !token.is_empty() && !is_reference(token) {
+                token.clear();
+            }
+        }
+        Auth::Basic { password, .. } => {
+            if !password.is_empty() && !is_reference(password) {
+                password.clear();
+            }
+        }
+        Auth::Header { value, .. } => {
+            if !value.is_empty() && !is_reference(value) {
+                value.clear();
+            }
+        }
+    }
+}
+
+/// The list of events a webhook may carry.
+fn read_events(v: Option<&Value>, path: &str, issues: &mut Vec<Issue>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(x) = v else { return out };
+    let Some(items) = x.as_array() else {
+        issues.push(Issue::new(path, "must be an array of event names"));
+        return out;
+    };
+    for item in items {
+        match item.as_str() {
+            Some(name) if crate::webhooks::EVENTS.contains(&name) => out.push(name.to_string()),
+            Some(name) => issues.push(Issue::new(
+                path,
+                format!(
+                    "unknown event {name:?}; expected one of {}",
+                    crate::webhooks::EVENTS.join(", ")
+                ),
+            )),
+            None => issues.push(Issue::new(path, "must be an array of event names")),
+        }
+    }
+    out
 }
 
 fn read_auth(v: Option<&Value>, issues: &mut Vec<Issue>) -> AuthConfig {

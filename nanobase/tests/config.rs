@@ -977,3 +977,318 @@ fn a_file_that_lies_is_refused_even_when_the_environment_supplies_one() {
         err.issues
     );
 }
+
+// --------------------------------------------------------------------------
+// The webhooks: where the news goes.
+// --------------------------------------------------------------------------
+
+/// A document with a webhook block in it.
+fn webhook_doc(body: &str) -> String {
+    format!(
+        r#"{{
+  "meta": {{ "includesSecrets": true }},
+  "app": {{ "name": "hook-case" }},
+  "config": {{ "webhooks": {body} }}
+}}"#
+    )
+}
+
+#[test]
+fn a_webhook_block_is_read() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "events": ["record.created"],
+    "endpoints": [{
+      "id": "primary",
+      "url": "https://example.com/hook",
+      "secret": "hook-secret",
+      "signature": "standard",
+      "signatureHeader": "X-Example-Signature"
+    }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let webhooks = &d.config.webhooks;
+    assert!(webhooks.enabled);
+    assert_eq!(webhooks.events, vec!["record.created".to_string()]);
+    assert_eq!(webhooks.endpoints.len(), 1);
+    let endpoint = &webhooks.endpoints[0];
+    assert_eq!(endpoint.id, "primary");
+    assert_eq!(endpoint.url, "https://example.com/hook");
+    assert_eq!(endpoint.secret, "hook-secret");
+    assert_eq!(endpoint.signature.name(), "standard");
+    assert_eq!(endpoint.signature_header, "X-Example-Signature");
+}
+
+#[test]
+fn a_webhook_url_must_be_https() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "http://example.com/hook", "secret": "s" }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("url") && message.contains("https")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_signed_webhook_needs_a_secret() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook" }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("secret") && message.contains("secret")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_webhook_without_a_signature_needs_no_secret() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "signature": "none" }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    assert_eq!(d.config.webhooks.endpoints[0].signature.name(), "none");
+}
+
+#[test]
+fn an_unknown_webhook_event_is_refused() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "events": ["record.exploded"],
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "s" }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("events") && message.contains("record.exploded")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_unknown_webhook_signature_is_refused() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "s", "signature": "smoke" }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("signature") && message.contains("smoke")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_unknown_webhook_key_is_refused() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "s", "retries": 3 }]
+  }"#,
+    ));
+    assert!(
+        problems.iter().any(|(path, _)| path.contains("retries")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn the_webhook_secret_is_a_secret_the_document_admits_to() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "hook-secret" }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let paths = d.secret_paths();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "config.webhooks.endpoints.0.secret"),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn redaction_removes_the_webhook_secret() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "hook-secret" }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let redacted = d.to_json_pretty_redacted();
+    assert!(!redacted.contains("hook-secret"), "the hook secret leaked");
+    // The rest of the endpoint survives: it is not a secret.
+    assert!(redacted.contains("https://example.com/hook"));
+    assert!(redacted.contains("primary"));
+}
+
+#[test]
+fn redaction_removes_the_webhook_credential() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{
+      "id": "primary", "url": "https://example.com/hook", "secret": "hook-secret",
+      "auth": { "kind": "bearer", "token": "bearer-token" }
+    }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let redacted = d.to_json_pretty_redacted();
+    assert!(!redacted.contains("bearer-token"), "the token leaked");
+    assert!(!redacted.contains("hook-secret"), "the hook secret leaked");
+    assert!(redacted.contains("bearer"), "the kind is not a secret");
+}
+
+#[test]
+fn the_webhook_block_is_written_back() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "events": ["record.created"],
+    "endpoints": [{
+      "id": "primary", "url": "https://example.com/hook", "secret": "hook-secret",
+      "signature": "hmac-sha256", "headers": { "X-Tenant": "acme" }
+    }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let written = d.to_value();
+    let webhooks = written
+        .get("config")
+        .and_then(|c| c.get("webhooks"))
+        .expect("the webhooks");
+    assert_eq!(
+        webhooks.get("enabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let endpoint = webhooks
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .expect("the endpoints")
+        .first()
+        .expect("one endpoint");
+    assert_eq!(
+        endpoint.get("signature").and_then(|v| v.as_str()),
+        Some("hmac-sha256")
+    );
+    assert_eq!(
+        endpoint
+            .get("headers")
+            .and_then(|h| h.get("X-Tenant"))
+            .and_then(|v| v.as_str()),
+        Some("acme")
+    );
+}
+
+#[test]
+fn a_webhook_secret_may_be_a_reference() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "${SECRET_HOOK}" }]
+  }"#,
+    );
+    // The document points at a secret rather than carrying it, and the
+    // pointer is followed.
+    let secrets = Secrets::from_pairs([("SECRET_HOOK", "the-secret")]);
+    let value = parse_json(&doc).expect("json");
+    let d = AppDoc::from_value_with_secrets(&value, &secrets).expect("parses");
+    assert_eq!(d.config.webhooks.endpoints[0].secret, "the-secret");
+    // The world never sees it.
+    let redacted = d.to_json_pretty_redacted();
+    assert!(!redacted.contains("the-secret"), "the hook secret leaked");
+}
+
+#[test]
+fn a_webhook_secret_that_points_at_nothing_is_refused() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "${SECRET_MISSING}" }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("secret") && message.contains("SECRET_MISSING")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_webhook_secret_reference_is_resolved_from_the_environment() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{ "id": "primary", "url": "https://example.com/hook", "secret": "${SECRET_HOOK}" }]
+  }"#,
+    );
+    let secrets = Secrets::from_pairs([("SECRET_HOOK", "the-secret")]);
+    let value = parse_json(&doc).expect("json");
+    let d = AppDoc::from_value_with_secrets(&value, &secrets).expect("parses");
+    assert_eq!(d.config.webhooks.endpoints[0].secret, "the-secret");
+}
+
+#[test]
+fn the_webhook_credential_is_read() {
+    let doc = webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{
+      "id": "primary", "url": "https://example.com/hook", "secret": "s",
+      "auth": { "kind": "bearer", "token": "abc" }
+    }]
+  }"#,
+    );
+    let d = AppDoc::parse(&doc).expect("parses");
+    let auth = &d.config.webhooks.endpoints[0].auth;
+    assert_eq!(auth.kind(), "bearer");
+    assert_eq!(
+        auth.header(),
+        Some(("authorization".to_string(), "Bearer abc".to_string()))
+    );
+}
+
+#[test]
+fn an_unknown_credential_is_refused() {
+    let problems = problems(&webhook_doc(
+        r#"{
+    "enabled": true,
+    "endpoints": [{
+      "id": "primary", "url": "https://example.com/hook", "secret": "s",
+      "auth": { "kind": "magic" }
+    }]
+  }"#,
+    ));
+    assert!(
+        problems
+            .iter()
+            .any(|(path, message)| path.contains("auth") && message.contains("magic")),
+        "{problems:?}"
+    );
+}

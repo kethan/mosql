@@ -35,6 +35,7 @@
     ["access", "Access"],
     ["cors", "CORS"],
     ["email", "Email"],
+    ["webhooks", "Webhooks"],
     ["keys", "Keys"],
     ["pubkeys", "Publishable"],
     ["methods", "Methods"],
@@ -2085,6 +2086,234 @@
       )
     );
   };
+
+  // ---------------------------------------------------------- the webhooks --
+
+  /**
+   * The webhooks of an application: where the news goes.
+   *
+   * The list is read from the management surface, so it shows what the
+   * platform holds rather than what the document says — and the secret
+   * is never one of those things.
+   */
+  TAB_RENDERERS.webhooks = function (panel, record) {
+    var appId = record.id;
+    var list = el("div", {});
+    var deliveries = el("div", {});
+    var form = el("div", {});
+
+    panel.appendChild(
+      Nano.section(
+        "Webhooks",
+        "Where this app's changes go. Each endpoint is a URL, a secret, and the events it wants. The body is signed, so the receiver can tell it came from here.",
+        [list],
+        [
+          el("button", {
+            class: "button small primary",
+            type: "button",
+            text: "Add endpoint",
+            on: { click: function () { addEndpoint(record); } },
+          }),
+        ]
+      )
+    );
+
+    panel.appendChild(
+      Nano.section(
+        "Deliveries",
+        "What was sent, and what the receiver said.",
+        [deliveries],
+        [
+          el("button", {
+            class: "button small",
+            type: "button",
+            text: "Send a test",
+            on: {
+              click: function () {
+                mgmt("POST", "/webhooks/test", null, appId)
+                  .then(function () {
+                    toast("The test is sent.");
+                    loadDeliveries(appId, deliveries);
+                  })
+                  .catch(function (error) {
+                    fail(error);
+                  });
+              },
+            },
+          }),
+        ]
+      )
+    );
+
+    clear(list).appendChild(el("p", { class: "muted small", text: "Loading…" }));
+    mgmt("GET", "/webhooks", null, appId)
+      .then(function (result) {
+        var box = clear(list);
+        var endpoints = result.endpoints || [];
+        box.appendChild(
+          Nano.facts([
+            ["Webhooks are", result.enabled ? Nano.tag("on", "ok") : Nano.tag("off", "muted")],
+            ["Application", el("span", { text: result.app || appId })],
+          ])
+        );
+        if (!endpoints.length) {
+          box.appendChild(
+            Nano.empty(
+              "No endpoints yet",
+              "Add one and the app's changes will be carried there."
+            )
+          );
+          return;
+        }
+        box.appendChild(
+          Nano.table(
+            ["Name", "URL", "Events", "Signature", "Secret"],
+            endpoints.map(function (endpoint) {
+              return [
+                el("strong", { text: endpoint.id }),
+                el("span", { class: "mono small", text: endpoint.url }),
+                el("span", {
+                  class: "small muted",
+                  text: (endpoint.events || []).join(", ") || "every change",
+                }),
+                el("span", { class: "mono small", text: endpoint.signature }),
+                endpoint.hasSecret
+                  ? Nano.tag("set", "ok")
+                  : Nano.tag("none", "muted"),
+              ];
+            })
+          )
+        );
+      })
+      .catch(function (error) {
+        clear(list).appendChild(el("p", { class: "error", text: error.message }));
+      });
+
+    loadDeliveries(appId, deliveries);
+  };
+
+  /** The deliveries, newest first. */
+  function loadDeliveries(appId, box) {
+    mgmt("GET", "/webhooks/deliveries", null, appId)
+      .then(function (result) {
+        var items = result.items || [];
+        var out = clear(box);
+        if (!items.length) {
+          out.appendChild(
+            Nano.empty("Nothing sent yet", "The deliveries show up here.")
+          );
+          return;
+        }
+        out.appendChild(
+          Nano.table(
+            ["Endpoint", "Event", "Status", "When"],
+            items.map(function (delivery) {
+              return [
+                el("span", { class: "mono small", text: delivery.id }),
+                el("span", { class: "small", text: delivery.event }),
+                delivery.ok
+                  ? Nano.tag(String(delivery.status || "ok"), "ok")
+                  : Nano.tag(delivery.error || "failed", "danger"),
+                el("span", {
+                  class: "small muted",
+                  text: delivery.at
+                    ? new Date(delivery.at * 1000).toISOString().slice(0, 19).replace("T", " ")
+                    : "—",
+                }),
+              ];
+            })
+          )
+        );
+      })
+      .catch(function (error) {
+        clear(box).appendChild(el("p", { class: "error", text: error.message }));
+      });
+  }
+
+  /** Add an endpoint. */
+  function addEndpoint(record) {
+    var name = Nano.text("primary", { placeholder: "primary" });
+    var url = Nano.text("", { placeholder: "https://example.com/hook" });
+    var secret = Nano.text("", { type: "password", placeholder: "the shared secret" });
+    var signature = Nano.select(
+      [
+        ["standard", "standard (t=…,v1=…)"],
+        ["hmac-sha256", "hmac-sha256 (sha256=…)"],
+        ["base64", "base64"],
+        ["none", "none"],
+      ],
+      "standard"
+    );
+    var events = Nano.text("record.created, record.updated, record.deleted", {
+      placeholder: "record.created",
+    });
+
+    Nano.dialog(function (body, close, error) {
+      body.appendChild(el("h2", { text: "Add an endpoint" }));
+      body.appendChild(
+        el("p", {
+          text: "Where the news goes, and how the body is signed.",
+        })
+      );
+      body.appendChild(Nano.field("Name", name, "A name for this endpoint."));
+      body.appendChild(
+        Nano.field(
+          "URL",
+          url,
+          "An https address. The platform will not reach one that is not."
+        )
+      );
+      body.appendChild(Nano.field("Secret", secret, "The key the body is signed with."));
+      body.appendChild(Nano.field("Signature", signature));
+      body.appendChild(
+        Nano.field("Events", events, "Which changes to carry. Empty means all of them.")
+      );
+      return [
+        el("button", {
+          class: "button",
+          type: "button",
+          text: "Cancel",
+          on: { click: close },
+        }),
+        el("button", {
+          class: "button primary",
+          type: "button",
+          text: "Save",
+          on: {
+            click: function () {
+              error.hidden = true;
+              var chosen = events.value
+                .split(",")
+                .map(function (one) { return one.trim(); })
+                .filter(Boolean);
+              var payload = {
+                enabled: true,
+                endpoints: [
+                  {
+                    id: name.value.trim() || "primary",
+                    url: url.value.trim(),
+                    secret: secret.value,
+                    signature: signature.value,
+                    events: chosen,
+                  },
+                ],
+              };
+              mgmt("PUT", "/webhooks", payload, record.id)
+                .then(function () {
+                  close();
+                  toast("The endpoint is saved.");
+                  Nano.render();
+                })
+                .catch(function (problem) {
+                  error.textContent = problem.message;
+                  error.hidden = false;
+                });
+            },
+          },
+        }),
+      ];
+    });
+  }
 
   // -------------------------------------------------------------- the keys --
 

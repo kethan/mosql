@@ -199,13 +199,21 @@
    */
   function api(method, path, body, app) {
     var headers = {};
-    if (body !== undefined) headers["content-type"] = "application/json";
+    // A body only when there is one to send. A GET or a HEAD carries
+    // none — the browser refuses a request that has one — and a null
+    // body is no body at all, only the word "null".
+    var carries =
+      body !== undefined &&
+      body !== null &&
+      method !== "GET" &&
+      method !== "HEAD";
+    if (carries) headers["content-type"] = "application/json";
     if (state.token) headers["authorization"] = "Bearer " + state.token;
     if (app) headers["x-nanobase-app"] = app;
     return fetch(path, {
       method: method,
       headers: headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: carries ? JSON.stringify(body) : undefined,
     }).then(function (response) {
       var isJson = (response.headers.get("content-type") || "").indexOf("json") >= 0;
       return (isJson ? response.json() : response.text()).then(function (payload) {

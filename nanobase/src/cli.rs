@@ -329,13 +329,24 @@ fn cmd_serve(rest: &[String]) -> u8 {
         options = options.with_rate_limit(per_minute, std::time::Duration::from_secs(60));
     }
 
+    // The webhooks: the platform's own configuration says where each
+    // application's news goes, and the application says so in its own
+    // document. The dispatcher reads that document when a row changes.
+    let webhooks = {
+        let service = Arc::clone(&service);
+        crate::webhooks::Dispatcher::new(
+            Arc::new(crate::CurlHttpClient),
+            Arc::new(move |app: &str| service.webhooks_for(app).ok()),
+        )
+    };
     let api = Arc::new(
         Api::with_options(Arc::clone(&service), options)
             .with_db_tester(db_tester(&parsed, &catalog))
             .with_storage_tester(storage_tester(&parsed, &catalog))
             // A document may point at a secret instead of carrying it,
             // and the environment is where the pointer is followed.
-            .with_secrets(Secrets::from_env()),
+            .with_secrets(Secrets::from_env())
+            .with_webhooks(Arc::new(webhooks)),
     );
     let addr = format!("{host}:{port}");
     let socket = match addr.parse::<std::net::SocketAddr>() {

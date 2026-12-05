@@ -332,6 +332,39 @@ fn b64url_value(c: u8) -> Option<u8> {
     }
 }
 
+// ---------------------------------------------------------------- base64 ---
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding — the form RFC 4648 calls for, and the
+/// one a `Basic` credential and a base64 signature are written in.
+///
+/// The URL-safe form above is for a JWT and for a query string; this one
+/// is for a header, and the two are not interchangeable: `+` and `/`
+/// are not URL-safe, and a receiver that checks the signature byte for
+/// byte will not forgive either.
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(B64[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Inverse of [`b64url_encode`]. Padding is accepted and ignored.
 pub fn b64url_decode(input: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = input

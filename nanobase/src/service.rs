@@ -1057,6 +1057,22 @@ impl Service {
         Ok(entry)
     }
 
+    /// The webhook configuration of an application, with its secrets.
+    ///
+    /// The delivery needs the secret, and the secret is never in the
+    /// configuration the world may see — so this is the one place the
+    /// real one is read from.
+    pub fn webhooks_for(&self, app: &str) -> Result<crate::webhooks::AppWebhooks> {
+        let platform = self.inner.platform.lock().expect("not poisoned");
+        let record = platform
+            .find_app(app)
+            .ok_or_else(|| Error::not_found(format!("no app named {app}")))?;
+        Ok(crate::webhooks::AppWebhooks {
+            name: record.doc.app.name.clone(),
+            config: record.doc.config.webhooks.clone(),
+        })
+    }
+
     /// How many configurations the cache holds.
     ///
     /// The cache is a copy and never the authority; this is here so a

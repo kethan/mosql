@@ -11,6 +11,7 @@
 use super::*;
 use crate::config::{ConfigError, DatabaseConfig, Issue, StorageConfig};
 use crate::platform::{ConfigCheck, ConfigPlan, ConfigPlanDraft, ConfigRevision, RevisionDraft};
+use crate::webhooks::Delivery;
 
 /// The routes under `/api/v1/management`.
 pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiError> {
@@ -46,6 +47,37 @@ pub fn route(api: &Api, req: &Request, rest: &[&str]) -> Result<Response, ApiErr
         }
         // The change plan: what an apply would change, and what it would
         // touch. Nothing is written down.
+        // The webhooks: where the news goes, and what happened when it
+        // was carried there.
+        ["webhooks"] => {
+            let (app, principal) = selected(api, req)?;
+            match req.method.as_str() {
+                "GET" => {
+                    principal.require(apikey::SCOPE_APPS_READ, "read the webhooks")?;
+                    Ok(json(200, &webhooks_of(api, &app)?))
+                }
+                "PUT" => {
+                    principal.require(apikey::SCOPE_APPS_WRITE, "change the webhooks")?;
+                    apply_webhooks(api, req, &app, &principal)
+                }
+                _ => Err(method_not_allowed("GET, PUT")),
+            }
+        }
+        // What was delivered, and what the receiver said.
+        ["webhooks", "deliveries"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_READ, "read the webhook deliveries")?;
+            Ok(json(200, &deliveries_of(api, &app)))
+        }
+        // The try: does the endpoint answer?
+        ["webhooks", "test"] => {
+            let (app, principal) = selected(api, req)?;
+            principal.require(apikey::SCOPE_APPS_WRITE, "send a test webhook")?;
+            if req.method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            test_webhooks(api, &app)
+        }
         ["config", "plan"] => {
             let (app, principal) = selected(api, req)?;
             principal.require(apikey::SCOPE_APPS_WRITE, "change the configuration")?;
@@ -475,6 +507,163 @@ fn config_of(api: &Api, app: &str) -> Result<Value, ApiError> {
         .config_for(app)
         .map(|entry| entry.config)
         .map_err(|e| platform_error("platform", e))
+}
+
+/// The application's webhooks, as the world sees them.
+///
+/// The secret is not in it: what is in it is whether there is one. The
+/// endpoints are the configuration's own, and the events that may be
+/// carried are named so that a client does not have to know them.
+fn webhooks_of(api: &Api, app: &str) -> Result<Value, ApiError> {
+    let app_webhooks = api
+        .service()
+        .webhooks_for(app)
+        .map_err(|e| platform_error("platform", e))?;
+    let config = &app_webhooks.config;
+    let mut body = Object::new();
+    body.set("app", Value::str(app_webhooks.name.clone()));
+    body.set("enabled", Value::Bool(config.enabled));
+    body.set(
+        "events",
+        Value::Array(
+            config
+                .events
+                .iter()
+                .map(|event| Value::str(event.clone()))
+                .collect(),
+        ),
+    );
+    body.set(
+        "availableEvents",
+        Value::Array(
+            crate::webhooks::EVENTS
+                .iter()
+                .map(|event| Value::str(*event))
+                .collect(),
+        ),
+    );
+    let endpoints = config
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            let mut o = Object::new();
+            o.set("id", Value::str(endpoint.id.clone()));
+            o.set("url", Value::str(endpoint.url.clone()));
+            o.set(
+                "events",
+                Value::Array(
+                    endpoint
+                        .events
+                        .iter()
+                        .map(|event| Value::str(event.clone()))
+                        .collect(),
+                ),
+            );
+            o.set("signature", Value::str(endpoint.signature.name()));
+            o.set(
+                "signatureHeader",
+                Value::str(endpoint.signature_header.clone()),
+            );
+            o.set("hasSecret", Value::Bool(!endpoint.secret.is_empty()));
+            o.set("auth", endpoint.auth.to_value());
+            Value::Object(o)
+        })
+        .collect();
+    body.set("endpoints", Value::Array(endpoints));
+    Ok(Value::Object(body))
+}
+
+/// The webhook configuration an application is given.
+///
+/// The block is laid over the one the application has, and the rest of
+/// the configuration is left alone: a caller that changes where the
+/// news goes does not thereby change the rules.
+fn apply_webhooks(
+    api: &Api,
+    req: &Request,
+    app: &str,
+    principal: &Principal,
+) -> Result<Response, ApiError> {
+    let body = req.json()?;
+    let before = config_of(api, app)?;
+    let doc = document_with(api, app)?;
+    let current = doc.get("config").cloned().unwrap_or(Value::Null);
+    let mut config = match current.as_object() {
+        Some(object) => object.clone(),
+        None => Object::new(),
+    };
+    let webhooks = match body.get("webhooks") {
+        Some(webhooks) => webhooks.clone(),
+        None => body.clone(),
+    };
+    config.set("webhooks", webhooks);
+    let doc = with_config(doc, &Value::Object(config));
+    let parsed =
+        AppDoc::from_value_with_secrets(&doc, api.secrets()).map_err(|e| invalid_document(&e))?;
+    let (after, schema) = redacted_state_of(&parsed);
+    let changes = changes_between(&before, &after);
+    let checksum = crate::config::state_checksum_of(&after, schema.as_ref());
+    let draft = RevisionDraft {
+        author: author_of(principal),
+        summary: summary_of(&changes),
+        status: "applied".to_string(),
+        config: after,
+        schema,
+        secrets: parsed.secret_paths(),
+        version: parsed.meta.config_version.unwrap_or(1),
+        checksum,
+    };
+    let (record, revision) = api
+        .service()
+        .apply_config(app, parsed, draft)
+        .map_err(|e| platform_error("platform", e))?;
+    let mut out = Object::new();
+    out.set("revision", revision_summary_value(&revision));
+    out.set("changes", Value::Array(changes));
+    out.set("app", record);
+    out.set("webhooks", webhooks_of(api, app)?);
+    Ok(json(200, &Value::Object(out)))
+}
+
+/// What was delivered to an application, and what the receiver said.
+fn deliveries_of(api: &Api, app: &str) -> Value {
+    // The deliveries name the application by its name, and the header
+    // may name it by its id: the two are put together here.
+    let name = api
+        .service()
+        .webhooks_for(app)
+        .map(|app| app.name)
+        .unwrap_or_else(|_| app.to_string());
+    let items = match api.webhooks() {
+        Some(dispatcher) => dispatcher
+            .log()
+            .list_for(&name)
+            .iter()
+            .map(Delivery::to_value)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut body = Object::new();
+    body.set("items", Value::Array(items.clone()));
+    body.set("total", Value::Int(items.len() as i64));
+    Value::Object(body)
+}
+
+/// The try: does the endpoint answer?
+fn test_webhooks(api: &Api, app: &str) -> Result<Response, ApiError> {
+    let Some(dispatcher) = api.webhooks() else {
+        return Err(ApiError::internal(
+            "this platform has no way to reach a webhook",
+        ));
+    };
+    let deliveries = dispatcher.test(app, crate::platform::now_secs());
+    let mut body = Object::new();
+    body.set(
+        "items",
+        Value::Array(deliveries.iter().map(Delivery::to_value).collect()),
+    );
+    body.set("total", Value::Int(deliveries.len() as i64));
+    Ok(json(200, &Value::Object(body)))
 }
 
 /// The collections the application's document declares.
@@ -1914,41 +2103,59 @@ fn effective_config(current: &Value, wanted: &Value, secrets: &HeldSecrets) -> V
         if !keep {
             continue;
         }
-        if let Value::Object(object) = &mut merged {
-            set_in(object, &parts, secret.held.clone());
-        }
+        set_in(&mut merged, &parts, secret.held.clone());
     }
     merged
 }
 
 /// The value at a path, if it is there.
+///
+/// A path is a list of names, and a name may be a number: the third
+/// endpoint of an application is `webhooks.endpoints.2`.
 fn get_at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
     let mut current = root;
     for part in path {
-        current = current.as_object()?.get(part)?;
+        current = match current {
+            Value::Object(object) => object.get(part)?,
+            Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
     }
     Some(current)
 }
 
-/// Put a value at a path inside an object.
+/// Put a value at a path inside a document.
 ///
 /// The place must be there: nothing is created, so a path that is not
 /// there is simply not taken.
-fn set_in(object: &mut Object, path: &[&str], value: Value) {
+fn set_in(root: &mut Value, path: &[&str], value: Value) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
     let Some(first) = parents.first() else {
-        object.set(last.to_string(), value);
+        if let Value::Object(object) = root {
+            object.set(last.to_string(), value);
+        }
         return;
     };
-    let Some(slot) = object.get_mut(first) else {
-        return;
-    };
-    let Value::Object(inner) = slot else {
-        return;
-    };
-    set_in(inner, &path[1..], value);
+    match root {
+        Value::Object(object) => {
+            let Some(slot) = object.get_mut(first) else {
+                return;
+            };
+            set_in(slot, &path[1..], value);
+        }
+        Value::Array(items) => {
+            let Ok(index) = first.parse::<usize>() else {
+                return;
+            };
+            let Some(slot) = items.get_mut(index) else {
+                return;
+            };
+            set_in(slot, &path[1..], value);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

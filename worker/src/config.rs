@@ -158,6 +158,11 @@ pub struct Config {
     pub cache: Cache,
     /// Where the blobs live.
     pub blobs: Blobs,
+    /// Where the news goes.
+    ///
+    /// The same shape an application's configuration uses: a URL, a
+    /// secret, the events it wants, and how the body is signed.
+    pub webhooks: nanobase::config::WebhookConfig,
 }
 
 /// The name of the D1 binding, when the deployment says nothing.
@@ -202,8 +207,24 @@ impl Config {
             database: parse_database(value.get("database")),
             cache: parse_cache(value.get("cache")),
             blobs: parse_blobs(value.get("blobs")),
+            webhooks: parse_webhooks(value.get("webhooks")),
         })
     }
+}
+
+/// The webhooks the deployment named.
+///
+/// A block that cannot be read is no webhooks at all: a deployment
+/// that mistypes its webhooks is a deployment that would rather not
+/// send anything than send it wrongly.
+fn parse_webhooks(value: Option<&Value>) -> nanobase::config::WebhookConfig {
+    let Some(value) = value else {
+        return nanobase::config::WebhookConfig::default();
+    };
+    if value.is_null() {
+        return nanobase::config::WebhookConfig::default();
+    }
+    nanobase::config::webhooks_from_value(value).unwrap_or_default()
 }
 
 /// A boolean the configuration may carry.

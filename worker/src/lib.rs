@@ -43,6 +43,7 @@ pub mod fetch;
 pub mod host;
 pub mod redis;
 pub mod transport;
+pub mod webhooks;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -82,7 +82,11 @@ impl HttpResponse {
 /// Sends a request and returns the reply. Blocking: the server runs each
 /// request on a worker thread. The host provides the transport — a plain
 /// `std::net` one for `http://`, a TLS-capable one in production.
-#[cfg(feature = "curl")]
+///
+/// The trait itself is in every build: a Worker has no blocking I/O and
+/// uses [`AsyncHttpClient`] instead, but the *shape* of a request and a
+/// reply is the same in both, and the code that builds a request — the
+/// adapter — does not care which of the two carries it.
 pub trait HttpClient: Send + Sync {
     fn request(&self, request: &HttpRequest) -> ApiResult<HttpResponse>;
 }
@@ -92,7 +96,6 @@ pub trait HttpClient: Send + Sync {
 /// This is what lets a caller keep a handle on the client it handed over —
 /// a test that wants to see what was asked of it, say — without giving up
 /// the single trait the engine talks to.
-#[cfg(feature = "curl")]
 impl<C: HttpClient + ?Sized> HttpClient for std::sync::Arc<C> {
     fn request(&self, request: &HttpRequest) -> ApiResult<HttpResponse> {
         (**self).request(request)

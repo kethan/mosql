@@ -24,6 +24,7 @@ use crate::config::{Blobs as BlobStore, Cache, Config, Database};
 use crate::db::DbStore;
 use crate::fetch::FetchClient;
 use crate::redis::Redis;
+use crate::webhooks::Webhooks;
 
 /// The engine, and what it was built with.
 pub struct Engine {
@@ -31,6 +32,13 @@ pub struct Engine {
     pub auth: Arc<Auth>,
     /// The blob adapter, when the deployment bound a bucket.
     pub blobs: Option<Blobs>,
+    /// The webhooks the deployment named.
+    pub webhooks: Webhooks,
+    /// The key the sessions are signed with, and the one the host says
+    /// itself with when it asks for a delivery.
+    pub secret: Vec<u8>,
+    /// The way out to the world: the host's `fetch`.
+    client: Arc<FetchClient>,
 }
 
 /// Build the engine from the host's configuration.
@@ -99,14 +107,28 @@ pub fn build(config: &Value, bus: Bus) -> Result<Engine, String> {
         BlobStore::S3 { store } => Some(Blobs::new(bus.clone(), store)),
     };
 
+    let client = FetchClient::new(bus.clone());
     Ok(Engine {
         auth: Arc::new(auth),
         blobs,
+        webhooks: Webhooks::new(&config.webhooks),
+        secret: config.secret.clone(),
+        client,
     })
 }
 
+/// The path the host asks for a delivery at.
+///
+/// The host decides *when* the news is carried — a queue, a trigger, a
+/// scheduled task — and the Worker does the carrying: the payload is
+/// signed here and sent through the host's `fetch`.
+pub const WEBHOOK_PATH: &str = "/_nanobase/webhooks/deliver";
+
 /// Answer one request.
 pub async fn handle(engine: &Engine, request: Request) -> Response {
+    if request.path == WEBHOOK_PATH {
+        return webhook(engine, request).await;
+    }
     if request.path.starts_with(BLOB_PREFIX) {
         return match &engine.blobs {
             Some(blobs) => blob(blobs, &request).await,
@@ -117,6 +139,67 @@ pub async fn handle(engine: &Engine, request: Request) -> Response {
         };
     }
     routes::route(engine.auth.clone(), request).await
+}
+
+/// The delivery route.
+///
+/// The host is the only one who may ask for a delivery, and it says who
+/// it is with the deployment's own key: a route that makes requests to
+/// other servers is not one to leave open.
+async fn webhook(engine: &Engine, request: Request) -> Response {
+    if engine.webhooks.is_empty() {
+        return Response::json(
+            404,
+            &error_value("NOT_FOUND", "this deployment has no webhooks"),
+        );
+    }
+    if request.method != "POST" {
+        return Response::json(
+            405,
+            &error_value("METHOD_NOT_ALLOWED", "a delivery is a POST"),
+        );
+    }
+    let given = request.header("authorization").unwrap_or("");
+    let wanted = format!("Bearer {}", String::from_utf8_lossy(&engine.secret));
+    if given != wanted {
+        return Response::json(
+            401,
+            &error_value("UNAUTHORIZED", "the token is not the deployment's"),
+        );
+    }
+    let body = match request.json() {
+        Ok(body) => body,
+        Err(e) => {
+            return Response::json(400, &error_value("INVALID_BODY", &e.message));
+        }
+    };
+    let event = body.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    if event.is_empty() {
+        return Response::json(400, &error_value("INVALID_BODY", "the body has no event"));
+    }
+    let app = body.get("app").and_then(|v| v.as_str()).unwrap_or("app");
+    let data = body.get("data").cloned().unwrap_or(Value::Null);
+    let now = body
+        .get("at")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as i64)
+        .unwrap_or(0);
+    let deliveries = engine
+        .webhooks
+        .deliver(engine.client.as_ref(), event, app, &data, now)
+        .await;
+    let mut out = mosql::Object::new();
+    out.set(
+        "items",
+        Value::Array(
+            deliveries
+                .iter()
+                .map(|delivery| delivery.to_value())
+                .collect(),
+        ),
+    );
+    out.set("total", Value::Int(deliveries.len() as i64));
+    Response::json(200, &Value::Object(out))
 }
 
 /// The blob routes.

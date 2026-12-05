@@ -29,9 +29,9 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, and 10 for the JSON layer's own contract |
 | `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 110 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
-| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 727 (full) · 265 (serverless) |
+| `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 777 (full) · 303 (serverless) |
 | `better-auth-core/` | a Better Auth-compatible authentication server: bearer JWT sessions, eight plugins, every social provider, OpenID Connect with verified ID tokens | 171, plus the official client **22/22** |
-| `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters | 12, plus the end-to-end Wrangler run |
+| `worker/` | the same engine as a Cloudflare Worker: Rust compiled to WebAssembly, D1 as the database, KV and R2 as optional adapters, and the outbound webhooks the host asks it to carry | 40, plus the end-to-end Wrangler run |
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
 | `mosql-native/` | the authentication engine as a native server: **one common core** and three database variants over SQLite, PostgreSQL and MySQL | 16 (core) + 4 (SQLite) + 2 (PostgreSQL) + 2 (MySQL) |
 
@@ -46,14 +46,14 @@ each one is allowed to reach for.
 
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
-| Release size | 2,935,536 bytes (2.80 MiB) | 1,341,576 bytes (1.28 MiB) — **46 % of the full one** |
+| Release size | 2,997,872 bytes (2.86 MiB) | 1,358,360 bytes (1.30 MiB) — **45 % of the full one** |
 | The same on Windows | 3,359,744 bytes (3.20 MiB) | 1,494,016 bytes (1.42 MiB) — the PE format and its import table are larger |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
 | Listener | `nanobase serve`, `nanobase db serve` | **none** — no TCP code in the binary |
 | Local database | SQLite, vendored and compiled in | **none** |
 | Build | `cargo build --release` | `cargo build --release --no-default-features --features serverless` |
-| Tests | 727 | 265 (a second, separate suite) |
+| Tests | 777 | 303 (a second, separate suite) |
 
 The split is enforced by Cargo features, not by convention:
 
@@ -291,16 +291,18 @@ talking to the same HTTP API the command line talks to. It is five
 files: a shell, a stylesheet, and three scripts.
 
 It has the platform's own pages — **Overview**, **Apps**, **Accounts**,
-**API keys**, **Publishable keys** and **Events** — and sixteen tabs
+**API keys**, **Publishable keys** and **Events** — and seventeen tabs
 for an application: **Overview**, **Database**, **Storage**, **Auth**,
 **Users**, **Collections**, **Rows**, **Access**, **CORS**, **Email**,
-**Keys**, **Publishable**, **Methods**, **Files**, **Config** and
-**Clone**. The database tab has a **Test connection** button that tries
-the configuration *before* it is saved, so a wrong URL is found while
-the operator is still looking at it. The **Users** tab may try the
-application's own sign-in and sign-up, and shows the token they answer
-with — the same route a front end calls, and the one that proves the
-application's own signing secret works.
+**Webhooks**, **Keys**, **Publishable**, **Methods**, **Files**,
+**Config** and **Clone**. The database tab has a **Test connection**
+button that tries the configuration *before* it is saved, so a wrong URL
+is found while the operator is still looking at it. The **Users** tab may
+try the application's own sign-in and sign-up, and shows the token they
+answer with — the same route a front end calls, and the one that proves
+the application's own signing secret works. The **Webhooks** tab says
+where the application's changes go, adds an endpoint, sends a test, and
+shows what was delivered and what the receiver said.
 
 | file | what it is |
 | --- | --- |
@@ -308,8 +310,8 @@ application's own signing secret works.
 | `nanobase/ui/console.css` | the design system — light and dark, responsive down to a phone |
 | `nanobase/ui/console.js` | the client: helpers, the API client, the router, sign-in, the shell, the widgets and the dialogs |
 | `nanobase/ui/pages.js` | the platform's own pages: overview, apps, accounts, keys, publishable keys, events |
-| `nanobase/ui/app.js` | an application's sixteen tabs |
-| `nanobase/ui/console.test.mjs` | the console's own tests — 14 of them, run by `node --test` |
+| `nanobase/ui/app.js` | an application's seventeen tabs |
+| `nanobase/ui/console.test.mjs` | the console's own tests — 22 of them, run by `node --test` |
 | `nanobase/ui/testdom.mjs` | a small document for those tests: no dependency, no browser |
 | `nanobase/src/console.rs` | compiles the five files in and serves them at `/`, `/console.css`, `/console.js`, `/pages.js` and `/app.js` |
 
@@ -839,7 +841,7 @@ One table per area, one row per feature, and the state of each:
 | An app's own users signing in | **here** | The application has its own people: `POST /api/v1/auth/signup`, `POST /api/v1/auth/login` and `GET /api/v1/auth/me`, with the token signed by the application's **own** secret — so it is refused by every other application and by the platform itself. The owner may make and change them at `/api/v1/management/users`, and the console's **Users** tab may try the application's own sign-in and sign-up and shows the token they answer with |
 | Versioned schema migrations | **missing** | A document is a whole schema at once; there is no path from one schema to the next |
 | Scheduled jobs | **missing** | Nothing happens without a request |
-| Webhooks on a change | **missing** | The events fire in the process; they are not sent anywhere |
+| Webhooks on a change | **here** | An application's configuration names the endpoints, and a change to one of its rows is signed and carried there: `nanobase/src/webhooks.rs` makes the request, `nanobase/src/adapter.rs` is the one adapter every provider is a configuration of, and the delivery is recorded so an operator can see what the receiver said. The console's **Webhooks** tab shows the endpoints and the deliveries |
 | Several rows in one request | **missing** | A row at a time; a bulk write is a loop |
 
 ### Rows, and the rules that decide who sees them
@@ -944,7 +946,8 @@ One table per area, one row per feature, and the state of each:
 | Hooks | **here** | Before, after and on error |
 | Custom methods | **here** | `POST /api/apps/{id}/methods/{name}` — the platform calls a function the host registers |
 | A plugin system | **missing** | The hooks and the custom methods are the extension points |
-| Outbound webhooks | **missing** | |
+| Outbound webhooks | **here** | The envelope, the signature, the guard against a URL the platform may not reach, the delivery log, the routes (`GET`/`PUT /api/v1/management/webhooks`, `…/deliveries`, `…/test`) and the Worker's own delivery, where the host asks and the Worker carries |
+| Inbound webhooks | **missing** | Six of the eight major sources need one HMAC verifier; the two that need a curve are the exceptions |
 
 ### Databases, and the drivers behind them
 
@@ -1178,7 +1181,7 @@ fires in the process but is sent nowhere.
 | `mosql` | `rust/verify.sh` — fmt, clippy, the tests, **289 builder fixtures and 153 memory fixtures regenerated** against the JavaScript, a `no_std` build and a publish dry-run |
 | `uflite` | `uflite/verify.sh` |
 | `schemaless` | `schemaless/verify.sh` |
-| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **727 tests** and a **`ui` stage that runs the console's own 20 tests**: `nanobase/tests/accounts.rs` covers the two sets of people — the platform's accounts and an application's own — the sign-in each of them gets, the password that never leaves, the address that may not be taken twice, the last account that may not be removed, the application's own signing secret and the sign-in that proves it works, and the statuses a caller is told (404, 409, 422) rather than a 500; `nanobase/ui/console.test.mjs` loads the real page and the real scripts into a document of its own, signs in, and walks every page and every tab — the header's new-app button, the application's own sign-in and sign-up, a file that is uploaded in one request, and a rule that is added without taking the rules that are there away; `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/storage.rs` covers the files route — the listing, the one file, the bytes themselves, the download grant, the upload, the removal, the scopes, the name the platform keeps, and the two real backends behind it: the disk that takes the bytes and the bucket that signs them; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters, the reserved names and the two ways a row is written — the patch that changes the fields it is given and the put that replaces the row whole; `nanobase/tests/surfaces.rs` covers the three surfaces — the platform's own globalness, the management one naming its application with the header, the configuration read, written and validated, the collections listed, a key stopped at the edge of its own app, and the old routes answering as the platform's aliases; `nanobase/tests/revisions.rs` covers the history — the apply that is recorded, the plan that writes nothing down, the configuration that is refused, the secrets that stay out of the revision, the rollback that keeps them, the app that cannot see another's history, and the write that fails and leaves the application as it was; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules, and a row replaced whole judged by them; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database; `nanobase/tests/provider_config.rs` covers the typed provider rules — the provider that decides what its block may say, the refusal of a field that belongs to a provider that was not chosen, and the mail, storage and database blocks checked against the provider they name; `nanobase/tests/secrets.rs` covers the secret references — the resolution from an approved source, the refusal of a pointer with nothing behind it, the redaction that keeps the pointer, and the wiring of the source into the API; `nanobase/tests/config_cache.rs` covers the configuration cache — the miss that reads the platform again, the stale entry that is not served, the isolation between two applications, the apply that replaces it, the failed write that leaves it alone, and the key that carries the revision; `nanobase/tests/plans.rs` covers the change plan that is kept — the plan that changes nothing, the list of them, the isolation between two applications, the apply that records the plan and the revision together, the plan that has gone stale and is not applied, the refusal of a proposal that would change a secret, the plan that holds no secret even when the application already has one, the reference a plan keeps, the check that says whether the database answers, the check that says whether the storage answers, the check that keeps the password out of the driver's own message and the secret out of the bucket's, the plan that records what answered, and the change that reaches no service the platform can check |
+| `nanobase` | `nanobase/verify.sh` — fmt, clippy, the tests, **a `serverless` stage that compiles and tests the second edition**, a dependency check that writes the seven crates from a registry down and fails if the list changes, a publish dry-run, and a size budget that measures **both** binaries and fails if the serverless one is not smaller. **777 tests** and a **`ui` stage that runs the console's own 22 tests**: `nanobase/tests/accounts.rs` covers the two sets of people — the platform's accounts and an application's own — the sign-in each of them gets, the password that never leaves, the address that may not be taken twice, the last account that may not be removed, the application's own signing secret and the sign-in that proves it works, and the statuses a caller is told (404, 409, 422) rather than a 500; `nanobase/ui/console.test.mjs` loads the real page and the real scripts into a document of its own, signs in, and walks every page and every tab — the header's new-app button, the application's own sign-in and sign-up, a file that is uploaded in one request, and a rule that is added without taking the rules that are there away; `nanobase/tests/sigv4.rs` covers the signer against Amazon's own test suite, and `nanobase/tests/s3.rs` covers the client and the wiring — the URL it builds, the headers it signs, the XML it reads, and the service an app's configuration makes; `nanobase/tests/storage.rs` covers the files route — the listing, the one file, the bytes themselves, the download grant, the upload, the removal, the scopes, the name the platform keeps, and the two real backends behind it: the disk that takes the bytes and the bucket that signs them; `nanobase/tests/api_v1.rs` covers the versioned API — the app header, the list envelope, the error envelope, the named filters, the reserved names and the two ways a row is written — the patch that changes the fields it is given and the put that replaces the row whole; `nanobase/tests/surfaces.rs` covers the three surfaces — the platform's own globalness, the management one naming its application with the header, the configuration read, written and validated, the collections listed, a key stopped at the edge of its own app, and the old routes answering as the platform's aliases; `nanobase/tests/revisions.rs` covers the history — the apply that is recorded, the plan that writes nothing down, the configuration that is refused, the secrets that stay out of the revision, the rollback that keeps them, the app that cannot see another's history, and the write that fails and leaves the application as it was; `nanobase/tests/console.rs` covers the console, the security headers, the CORS rules, the rate limit, the search and paging, and the database connection test; `nanobase/tests/acl.rs` covers an app's own rules, and a row replaced whole judged by them; `nanobase/tests/apikeys.rs` covers the keys and the migration; `nanobase/tests/redaction.rs` covers the app's secrets; `nanobase/tests/keydirectory.rs` covers the key directory, its versions and the preview collisions; `nanobase/tests/engines.rs` covers the same app in every engine, and a clone whose copy fails; `nanobase/tests/providers.rs` covers naming the cloud — in a document, in a clone, and in the engine that opens the database; `nanobase/tests/provider_config.rs` covers the typed provider rules — the provider that decides what its block may say, the refusal of a field that belongs to a provider that was not chosen, and the mail, storage and database blocks checked against the provider they name; `nanobase/tests/secrets.rs` covers the secret references — the resolution from an approved source, the refusal of a pointer with nothing behind it, the redaction that keeps the pointer, and the wiring of the source into the API; `nanobase/tests/config_cache.rs` covers the configuration cache — the miss that reads the platform again, the stale entry that is not served, the isolation between two applications, the apply that replaces it, the failed write that leaves it alone, and the key that carries the revision; `nanobase/tests/plans.rs` covers the change plan that is kept — the plan that changes nothing, the list of them, the isolation between two applications, the apply that records the plan and the revision together, the plan that has gone stale and is not applied, the refusal of a proposal that would change a secret, the plan that holds no secret even when the application already has one, the reference a plan keeps, the check that says whether the database answers, the check that says whether the storage answers, the check that keeps the password out of the driver's own message and the secret out of the bucket's, the plan that records what answered, and the change that reaches no service the platform can check |
 | `better-auth-core` | `better-auth-core/verify.sh` — plus the official `better-auth@1.7.27` client driving the release binary over HTTP: 22/22 |
 | `worker` | `worker/verify.sh` and `worker/test.sh` — fmt, clippy, the protocol tests, the schema test, the end-to-end Wrangler run, and a check on the module's import section |
 | `mosql-core` | `mosql-core/verify.sh` — fmt, clippy, the tests, a dependency check that refuses a registry dependency, a **wasm32 build with the standard library switched off**, and a stage that compiles every optional transport |
@@ -1206,14 +1209,21 @@ and that the `hmac` and `sha2` already in this tree can do. It is now
 written in Rust as well (`nanobase/src/s3.rs`), against Amazon's own
 test vectors, and the nine stores are one endpoint away.
 
-The four services that have **nothing** in the tree — push, realtime,
-background jobs and cron, and webhooks — have a plan of their own in
+The whole service family — email, SMS, push, realtime, background jobs
+and cron, and webhooks — has a plan of its own in
 [`docs/service-brainstorm.md`](docs/service-brainstorm.md): the
-serverless edition first, one protocol shape per category, every major
-provider named, and **no new dependency**. The crypto it needs is mostly
-already here — HMAC-SHA256, HMAC-SHA1, SigV4 — and the one asymmetric
-signature it cannot do yet, RS256, is derivable from the big-integer
-arithmetic that already verifies Google's tokens.
+serverless edition first, every major provider named, and **no new
+dependency**. The crypto it needs is mostly already here — HMAC-SHA256,
+HMAC-SHA1, SigV4 — and the one asymmetric signature it cannot do yet,
+RS256, is derivable from the big-integer arithmetic that already verifies
+Google's tokens.
+
+The way the six share one implementation is the **unified adapter**
+(`nanobase/src/adapter.rs`): one request, one signature, one HTTP seam,
+and a provider is a *configuration* — a URL, a credential, a signature —
+rather than a client. The outbound half of the webhooks is the first
+thing built on it, and the other five families are the same adapter with
+a different URL.
 
 ### The architecture contract
 

@@ -21,6 +21,7 @@
 // database. A Worker has neither: the platform provides the database and
 // the network, so those modules are not compiled into it at all.
 pub mod acl;
+pub mod adapter;
 #[cfg(feature = "native")]
 pub mod api;
 pub mod apikey;
@@ -66,6 +67,7 @@ pub mod store_serverless;
 // An app's files: the disk, or a bucket, behind one seam.
 #[cfg(any(feature = "native", feature = "serverless"))]
 pub mod storage;
+pub mod webhooks;
 pub mod wire;
 
 pub use acl::Caller;

@@ -284,6 +284,11 @@ pub struct Api {
     /// which is not known does not make the server read its state on
     /// every request.
     reloaded_at: std::sync::atomic::AtomicU64,
+    /// The engine that carries an application's news out.
+    ///
+    /// It is empty until the host gives the platform one, and a change
+    /// to a row is then just a change to a row.
+    webhooks: Option<Arc<crate::webhooks::Dispatcher>>,
 }
 
 impl Api {
@@ -295,6 +300,7 @@ impl Api {
             storage_tester: None,
             secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
+            webhooks: None,
         }
     }
 
@@ -319,6 +325,7 @@ impl Api {
             storage_tester: None,
             secrets: Secrets::default(),
             reloaded_at: std::sync::atomic::AtomicU64::new(0),
+            webhooks: None,
         }
     }
 
@@ -335,6 +342,42 @@ impl Api {
     /// The source a document's secret references are resolved from.
     pub fn secrets(&self) -> &Secrets {
         &self.secrets
+    }
+
+    /// Give the platform a way to carry an application's news out.
+    ///
+    /// The dispatcher is the one that makes the requests, and the
+    /// platform listens to the rows changing: from here on, a change to
+    /// a row is a change somebody else can hear about.
+    pub fn with_webhooks(mut self, dispatcher: Arc<crate::webhooks::Dispatcher>) -> Self {
+        let engine = Arc::clone(&dispatcher);
+        let listener: crate::service::Listener = Arc::new(move |ctx| {
+            let Some(event) = crate::webhooks::event_name(&ctx.method) else {
+                return;
+            };
+            let Some(app) = ctx.app.clone() else {
+                return;
+            };
+            let data = ctx
+                .record
+                .clone()
+                .unwrap_or_else(|| Value::Object(Object::new()));
+            engine.dispatch(event, &app, &data, crate::platform::now_secs());
+        });
+        for event in [
+            crate::service::Event::Created,
+            crate::service::Event::Updated,
+            crate::service::Event::Removed,
+        ] {
+            self.service.on(event, Arc::clone(&listener));
+        }
+        self.webhooks = Some(dispatcher);
+        self
+    }
+
+    /// The engine that carries an application's news out.
+    pub fn webhooks(&self) -> Option<&Arc<crate::webhooks::Dispatcher>> {
+        self.webhooks.as_ref()
     }
 
     /// The service the API is over.

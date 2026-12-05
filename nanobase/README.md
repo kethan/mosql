@@ -329,7 +329,7 @@ a serverless deployment points at.
 | HTTP API and the server | done — 19 tests |
 | Command line as an API client | done |
 | Two editions: full (TCP, local SQLite) and serverless (no TCP, no file) | done — one command line, two binaries |
-| The console: accounts, apps, and sixteen tabs per app | done — five files inside the binary, and 20 tests of its own |
+| The console: accounts, apps, and seventeen tabs per app | done — five files inside the binary, and 22 tests of its own |
 | The console in a real browser | done — `nanobase/ui/browser-review.mjs` walks every page and every tab in Chromium, and writes a screenshot of each |
 | Security headers, CORS (platform and per app), rate limit | done |
 | API keys with a scope, an app and an expiry | done — the command line and the console |
@@ -875,6 +875,63 @@ service.method("count", Arc::new(|svc, _args| {
     Ok(mosql::Value::Int(svc.list()?.len() as i64))
 }));
 ```
+
+## Webhooks
+
+When a row changes, the application can say who should hear about it. The
+endpoints are part of the application's own configuration, and each one is
+a URL, a secret, and the events it wants:
+
+```json
+{ "webhooks": {
+    "enabled": true,
+    "endpoints": [{
+      "id": "primary",
+      "url": "https://example.com/hook",
+      "secret": "${SECRET_HOOK}",
+      "events": ["record.created", "record.updated"],
+      "signature": "standard"
+    }] } }
+```
+
+The body is one envelope whatever the receiver is:
+
+```json
+{ "id": "evt_…", "type": "record.created",
+  "createdAt": "2026-12-04T15:04:05Z", "app": "todos", "data": { … } }
+```
+
+and it is signed, so the receiver can tell it came from here:
+
+```
+X-Nanobase-Signature: t=1750000000,v1=<hex HMAC-SHA256(secret, "{t}.{body}")>
+```
+
+The `signature` may be `standard`, `hmac-sha256` (the hex style GitHub
+uses), `base64` (the style Shopify uses), or `none`. An endpoint may also
+carry its own credential — a bearer token, a user and a password, or a
+header of its own — and its own headers. A receiver that wants something
+different is a different configuration, not different code: the request is
+made by one adapter, `nanobase/src/adapter.rs`, and every provider of every
+service in this platform is the same adapter with a different URL.
+
+The routes are under the management surface, with the application named by
+the header:
+
+```
+GET  /api/v1/management/webhooks             where the news goes
+PUT  /api/v1/management/webhooks             change where the news goes
+GET  /api/v1/management/webhooks/deliveries  what was delivered, and what was not
+POST /api/v1/management/webhooks/test        ask the endpoint whether it answers
+```
+
+A URL the platform may not reach — one that is not HTTPS, one that names
+the machine the platform is on, one that resolves to a private or
+loopback address — is refused before the request is made.
+
+In a Worker the host decides *when* the news is carried and the Worker
+carries it: `POST /_nanobase/webhooks/deliver`, signed with the
+deployment's own key, and the request goes out through the host's `fetch`.
 
 ## CLI
 

@@ -1159,6 +1159,45 @@ and cloud metadata endpoints are unreachable; and egress controls are
 applied where the runtime supports them. Arbitrary URL fetching is
 never an unrestricted platform capability.
 
+**What is built today.** The outbound half is in the tree; the inbound
+half is not.
+
+| part | where | state |
+|---|---|---|
+| the unified outbound adapter | `nanobase/src/adapter.rs` | ✅ bearer, basic and header credentials; the standard, hex and base64 signatures; the caller's own headers |
+| the webhook service | `nanobase/src/webhooks.rs` | ✅ the events, the envelope, the delivery, the delivery log, the guard |
+| the configuration | `nanobase/src/config.rs` (`config.webhooks`) | ✅ the endpoints, the events, the credential, the secret reference, the redaction |
+| the routes | `/api/v1/management/webhooks`, `…/deliveries`, `…/test` | ✅ |
+| the console | the **Webhooks** tab of an application | ✅ |
+| the Worker delivery | `worker/src/webhooks.rs`, `POST /_nanobase/webhooks/deliver` | ✅ the host asks, the Worker carries |
+| the retries and the queue | — | ❌ a failed delivery is recorded as failed, and the queue is the next piece |
+| inbound | — | ❌ |
+
+The configuration an application holds is a list of endpoints rather than
+a single block, because the platform is a host for more than one
+receiver:
+
+```json
+{ "webhooks": {
+    "enabled": true,
+    "events": [],
+    "endpoints": [{
+      "id": "primary",
+      "url": "https://example.com/hook",
+      "secret": "${SECRET_HOOK}",
+      "events": ["record.created", "record.updated"],
+      "signature": "standard",
+      "signatureHeader": "X-Example-Signature",
+      "auth": { "kind": "bearer", "token": "${SECRET_HOOK_TOKEN}" },
+      "headers": { "X-Tenant": "acme" }
+    }]
+  } }
+```
+
+The endpoint's own block is the same shape the unified adapter uses, so a
+receiver that wants another signature style or another credential is a
+different value and not a different client.
+
 ---
 
 ## 7. Cross-cutting configuration
