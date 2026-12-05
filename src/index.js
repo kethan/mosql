@@ -57,18 +57,41 @@ const dObj = (ks, leaf) => ks.reduceRight((acc, k) => `json_object('${k}', ${acc
 // or backslash inside, which is what would turn a table name into SQL.
 const DUCKDB_FILE = /^(?:'[^'\\;]*\.(?:parquet|csv|tsv|json|ndjson|jsonl)'|read_(?:csv(?:_auto)?|json(?:_auto)?|parquet)\('[^'\\;]*'\))$/;
 
+// Validating an identifier is pure and the same handful of names recur on
+// every query, so cache the answer. Errors are deliberately not cached: a
+// rejected name is rare and throwing is the expensive path anyway.
+// One Map per dialect: a single Map keyed on `db + name` has to build that
+// concatenated key on every call, which showed up as its own profile entry.
+const COL_CACHE = { sqlite: new Map(), pg: new Map(), mysql: new Map(), duckdb: new Map() };
+const COL_CACHE_MAX = 4096;
+
 const Validate = {
     col: (name, db) => {
         if (!name || typeof name !== 'string') throw new Error(`Invalid column: ${name}`);
+        const cache = COL_CACHE[db] || COL_CACHE.sqlite;
+        const hit = cache.get(name);
+        if (hit !== undefined) return hit;
+        const out = Validate._col(name, db);
+        if (cache.size >= COL_CACHE_MAX) cache.clear();
+        cache.set(name, out);
+        return out;
+    },
+    _col: (name, db) => {
+        if (name && db === 'duckdb' && DUCKDB_FILE.test(name)) return name;
+        // Fast path: a plain identifier with no dots or quotes. This is what
+        // every column reference in a query looks like, and it is the single
+        // hottest call in the builder.
+        if (!name.includes('.') && !/[`"']/.test(name)) {
+            if (!/^\w+$/.test(name)) throw new Error(`Invalid column: ${name}`);
+            return db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase()) ? `\`${name}\`` : name;
+        }
         // Idempotent: collection() pre-validates the table name and CRUD helpers
         // validate it again, so strip an existing quoting pair before validating.
         const strip = (s) => (s.length >= 2 && ((s.startsWith('`') && s.endsWith('`')) || (s.startsWith('"') && s.endsWith('"')))) ? s.slice(1, -1) : s;
         const p = name.split('.').map(strip);
-        if (name && db === 'duckdb' && DUCKDB_FILE.test(name)) return name;
         if (p.some(x => !x || !/^\w+$/.test(x))) throw new Error(`Invalid column: ${name}`);
         if (db === 'mysql') {
-            const quoted = p.map((part) => MYSQL_RESERVED.has(part.toLowerCase()) ? `\`${part}\`` : part);
-            return quoted.join('.');
+            return p.map((part) => MYSQL_RESERVED.has(part.toLowerCase()) ? `\`${part}\`` : part).join('.');
         }
         return p.join('.');
     },
@@ -98,26 +121,28 @@ const escape = (value, db = 'sqlite') => {
     if (t === 'boolean') return isPg(db) ? (value ? 'TRUE' : 'FALSE') : (value ? '1' : '0');
 
     if (value instanceof Date) {
-        if (db === 'mysql') {
-            const pad = (n) => String(n).padStart(2, '0');
-            const yyyy = value.getUTCFullYear();
-            const mm = pad(value.getUTCMonth() + 1);
-            const dd = pad(value.getUTCDate());
-            const hh = pad(value.getUTCHours());
-            const mi = pad(value.getUTCMinutes());
-            const ss = pad(value.getUTCSeconds());
-            return `'${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}'`;
-        }
-        const iso = value.toISOString();
-        return isPg(db) ? `'${iso}'::timestamp` : `'${iso}'`;
+        // toISOString() is ~8x more expensive than reading the UTC fields
+        // directly, so build the string from parts for every dialect.
+        const pad = (n) => (n < 10 ? '0' + n : n);
+        const pad3 = (n) => (n < 10 ? '00' + n : n < 100 ? '0' + n : n);
+        const yr = value.getUTCFullYear(), y = yr < 1000 ? String(yr).padStart(4, '0') : yr;
+        const mo = pad(value.getUTCMonth() + 1), da = pad(value.getUTCDate());
+        const h = pad(value.getUTCHours()), mi = pad(value.getUTCMinutes()), se = pad(value.getUTCSeconds());
+        const ms = pad3(value.getUTCMilliseconds());
+        const iso = `${y}-${mo}-${da}T${h}:${mi}:${se}.${ms}Z`;
+        return db === 'mysql' ? `'${y}-${mo}-${da} ${h}:${mi}:${se}'` : isPg(db) ? `'${iso}'::timestamp` : `'${iso}'`;
     }
 
     if (isObject(value) || Array.isArray(value)) {
-        const j = JSON.stringify(value).replace(/'/g, "''");
-        return db === 'duckdb' ? `'${j}'::JSON` : isPg(db) ? `'${j}'::jsonb` : `'${j}'`;
+        const j = JSON.stringify(value);
+        const q = j.indexOf("'") === -1 ? j : j.replace(/'/g, "''");
+        return db === 'duckdb' ? `'${q}'::JSON` : isPg(db) ? `'${q}'::jsonb` : `'${q}'`;
     }
 
-    return `'${String(value).replace(/'/g, "''")}'`;
+    // Fast path: the vast majority of strings contain no quote, so skip the
+    // replace() allocation entirely.
+    const str = String(value);
+    return str.indexOf("'") === -1 ? `'${str}'` : `'${str.replace(/'/g, "''")}'`;
 };
 
 // ============================================
@@ -627,30 +652,32 @@ export const stageHandlers = {
             id = null;
             grp = null;
         } else if (isObject(a._id) && !is$(a._id)) {
-            const parts = Object.entries(a._id).map(([k, v]) => {
-                const x = h.expr(v, db);
-                return `${x} AS ${Validate.alias(k)}`;
-            });
+            const parts = [], groups = [];
+            for (const k in a._id) {
+                const x = h.expr(a._id[k], db);
+                parts.push(`${x} AS ${Validate.alias(k)}`);
+                groups.push(x);
+            }
             id = parts.join(', ');
-            grp = Object.values(a._id).map(v => h.expr(v, db)).join(', ');
+            grp = groups.join(', ');
         } else {
-            id = `${h.expr(a._id, db)} AS _id`;
+            // Compile the group key once: it was previously evaluated twice,
+            // once for the SELECT list and again for GROUP BY.
             grp = h.expr(a._id, db);
+            id = `${grp} AS _id`;
         }
 
         s.aggExprs = {};
-        const aggs = Object.entries(a)
-            .filter(([k]) => k !== '_id')
-            .map(([k, v]) => {
-                const x = h.expr(v, db);
-                const alias = Validate.alias(k);
-                s.aggExprs[alias] = x;
-                return `${x} AS ${alias}`;
-            });
-
-        const parts = [];
-        if (id) parts.push(id);
-        parts.push(...aggs);
+        // One pass, no intermediate arrays: this is the hottest loop in the
+        // aggregate builder.
+        const parts = id ? [id] : [];
+        for (const k in a) {
+            if (k === '_id') continue;
+            const x = h.expr(a[k], db);
+            const alias = Validate.alias(k);
+            s.aggExprs[alias] = x;
+            parts.push(`${x} AS ${alias}`);
+        }
 
         s.sql = `SELECT ${parts.join(', ')} FROM ${h.wrap(s.sql)}`;
         s.groupBy = grp;
@@ -751,56 +778,72 @@ export const createQueryBuilder = (config = {}) => {
     const filter = (q, db = 'sqlite') => {
         if (!isObject(q)) return q;
 
-        return Object.entries(q).map(([k, v]) => {
-            if (is$(k)) {
+        const out = [];
+        for (const k in q) {
+            const v = q[k];
+            if (k.charCodeAt(0) === 36) {   // '$' — cheaper than startsWith
                 if (k === '$and' || k === '$or') {
                     Validate.arr(v, k);
                     const op = k === '$and' ? 'AND' : 'OR';
-                    return `(${v.map(x => filter(x, db)).join(` ${op} `)})`;
+                    out.push(`(${v.map(x => filter(x, db)).join(` ${op} `)})`);
+                    continue;
                 }
                 if (k === '$nor') {
                     Validate.arr(v, k);
-                    return `NOT (${v.map(x => filter(x, db)).join(' OR ')})`;
+                    out.push(`NOT (${v.map(x => filter(x, db)).join(' OR ')})`);
+                    continue;
                 }
-                if (k === '$not') return `NOT (${filter(v, db)})`;
-                if (k === '$expr') return expr(v, db);
+                if (k === '$not') { out.push(`NOT (${filter(v, db)})`); continue; }
+                if (k === '$expr') { out.push(expr(v, db)); continue; }
                 throw new Error(`Unknown filter operator: ${k}`);
             }
 
-            const isJson = k.includes('.');
+            const isJson = k.indexOf('.') !== -1;
             const f = isJson ? jsonPath(k, db) : Validate.col(k, db);
 
             if (isObject(v)) {
                 // `$options` is a DuckDB-only modifier; every other dialect never
                 // accepted it, so leave their behaviour (and their errors) alone.
                 const opt = db === 'duckdb' && v.$options !== undefined;
-                const conds = Object.entries(v).filter(([op]) => !(opt && op === '$options')).map(([op, val]) => {
+                // A plain loop, not entries().filter().map(): this runs once per
+                // predicate field and the two intermediate arrays showed up as
+                // the hottest allocation in the profiler.
+                const conds = [];
+                for (const op in v) {
+                    if (opt && op === '$options') continue;
+                    const val = v[op];
                     const castType = typeof val === 'number' ? 'numeric'
                         : typeof val === 'boolean' ? 'boolean' : undefined;
                     const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
                     if (op === '$not' && isObject(val)) {
-                        const inner = Object.entries(val).map(([op2, val2]) => {
+                        let inner = '';
+                        for (const op2 in val) {
                             if (!fOps[op2]) throw new Error(`Unknown operator: ${op2}`);
-                            return `${f2} ${fOps[op2](val2, db, f2)}`;
-                        }).join(' AND ');
-                        return `NOT (${inner})`;
+                            inner += (inner ? ' AND ' : '') + `${f2} ${fOps[op2](val[op2], db, f2)}`;
+                        }
+                        conds.push(`NOT (${inner})`);
+                        continue;
                     }
-                    if (!fOps[op]) throw new Error(`Unknown operator: ${op}`);
+                    const fn = fOps[op];
+                    if (!fn) throw new Error(`Unknown operator: ${op}`);
                     // DuckDB needs the pattern wrapped with its flags, and its
                     // regexp_matches() is a whole predicate (no field prefix).
-                    if (op === '$regex' && db === 'duckdb') return fOps.$regex({ $regex: val, $options: v.$options }, db, f2);
+                    if (op === '$regex' && db === 'duckdb') { conds.push(fn({ $regex: val, $options: v.$options }, db, f2)); continue; }
                     if (op === '$ilike' || op === '$nilike') {
-                        return isPg(db) ? `${f} ${fOps[op](val, db)}` : `LOWER(${f}) ${fOps[op](val, db)}`;
+                        conds.push(isPg(db) ? `${f} ${fn(val, db)}` : `LOWER(${f}) ${fn(val, db)}`);
+                        continue;
                     }
-                    return `${f2} ${fOps[op](val, db, f2)}`;
-                });
-                return conds.length > 1 ? `(${conds.join(' AND ')})` : conds[0];
+                    conds.push(`${f2} ${fn(val, db, f2)}`);
+                }
+                out.push(conds.length > 1 ? `(${conds.join(' AND ')})` : conds[0]);
+                continue;
             }
 
             const castType = typeof v === 'number' ? 'numeric' : typeof v === 'boolean' ? 'boolean' : undefined;
             const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
-            return `${f2} = ${escape(v, db)}`;
-        }).join(' AND ');
+            out.push(`${f2} = ${escape(v, db)}`);
+        }
+        return out.join(' AND ');
     };
 
     // EXPRESSION
@@ -811,7 +854,7 @@ export const createQueryBuilder = (config = {}) => {
         }
 
         if (isObject(x)) {
-            const [op, args] = Object.entries(x)[0];
+            const op = Object.keys(x)[0], args = x[op];
             if (!eOps[op]) throw new Error(`Unknown expression operator: ${op}`);
             const ctx = { db, expr: (e, i, c) => expr(e, db, i, c) };
             return eOps[op](Array.isArray(args) ? args : [args], ctx);
@@ -864,9 +907,9 @@ export const createQueryBuilder = (config = {}) => {
 
         pipeline.forEach((stage, i) => {
             if (!isObject(stage)) throw new Error(`Stage ${i} must be an object`);
-            const [op, args] = Object.entries(stage)[0];
+            const op = Object.keys(stage)[0];
             if (!sOps[op]) throw new Error(`Unknown pipeline operator: ${op}`);
-            sOps[op](args, s, db, h);
+            sOps[op](stage[op], s, db, h);
         });
 
         let sql = s.sql;
@@ -885,13 +928,37 @@ export const createQueryBuilder = (config = {}) => {
         Validate.arr(docs, 'insertMany');
         if (docs.length === 0) throw new Error('insertMany requires at least one document');
 
-        const allKeys = [...new Set(docs.flatMap(d => Object.keys(d)))];
+        // Collect the union of keys in first-seen order without flatMap()+Set:
+        // both allocate a throwaway array per document.
+        const allKeys = [];
+        const seen = new Set();
+        for (let i = 0; i < docs.length; i++) {
+            for (const k in docs[i]) {
+                if (!seen.has(k)) { seen.add(k); allKeys.push(k); }
+            }
+        }
         if (allKeys.length === 0) throw new Error('Documents must have at least one field');
 
-        const columns = allKeys.map((k) => Validate.col(k, db)).join(', ');
-        const rows = docs.map(doc =>
-            `(${allKeys.map(k => doc.hasOwnProperty(k) ? escape(doc[k], db) : 'NULL').join(', ')})`
-        ).join(', ');
+        let columns = '';
+        for (let i = 0; i < allKeys.length; i++) columns += (i ? ', ' : '') + Validate.col(allKeys[i], db);
+
+        // Build the VALUES list by appending into one buffer. The previous
+        // nested map()+join() allocated an array of escaped cells for every
+        // single row, which dominated bulk-insert time.
+        const nk = allKeys.length;
+        let rows = '';
+        for (let r = 0; r < docs.length; r++) {
+            const doc = docs[r];
+            rows += r ? ', (' : '(';
+            for (let i = 0; i < nk; i++) {
+                const k = allKeys[i];
+                // hasOwnProperty, not `!== undefined`: an inherited property
+                // would otherwise be read into the INSERT, and an explicit
+                // `undefined` must still throw (escape() rejects it).
+                rows += (i ? ', ' : '') + (Object.prototype.hasOwnProperty.call(doc, k) ? escape(doc[k], db) : 'NULL');
+            }
+            rows += ')';
+        }
 
         let sql = `INSERT INTO ${Validate.col(table, db)} (${columns}) VALUES ${rows}`;
 
@@ -997,7 +1064,7 @@ export const createQueryBuilder = (config = {}) => {
             return this;
         }
 
-        sort(obj) { this._sortObj = obj; return this; }
+        sort(obj) { this._sortObj = obj; this._sort = null; return this; }
 
         skip(n) {
             this._skip = ` OFFSET ${Validate.int(n, 'skip')}`;
@@ -1026,11 +1093,17 @@ export const createQueryBuilder = (config = {}) => {
             const distinct = this._distinct ? 'DISTINCT ' : '';
             let sql = `SELECT ${distinct}${fields} FROM ${this.table}`;
 
-            if (this.query && Object.keys(this.query).length > 0) {
+            // `for...in` + a flag avoids allocating an array of keys just to
+            // test whether the query object has any.
+            let hasQuery = false;
+            if (this.query) { for (const _ in this.query) { hasQuery = true; break; } }
+            if (hasQuery) {
                 sql += ` WHERE ${filter(this.query, this.db)}`;
             }
 
-            if (this._sortObj) {
+            // ORDER BY is built once and reused: toSQL() is called repeatedly
+            // on the same query object (logging, retries) and used to redo this.
+            if (this._sortObj && this._sort == null) {
                 const clauses = Object.entries(this._sortObj).map(([k, ord]) => {
                     const f = k.includes('.') ? jsonPath(k, this.db) : Validate.col(k, this.db);
                     const asc = ord === 1 || ord === 'asc';
@@ -1040,7 +1113,7 @@ export const createQueryBuilder = (config = {}) => {
                     return `${nullsFirst}, ${f} ${asc ? 'ASC' : 'DESC'}`;
                 }).join(', ');
                 this._sort = ` ORDER BY ${clauses}`;
-            } else {
+            } else if (this._sort == null) {
                 this._sort = '';
             }
             logQuery(sql + this._sort + this._limit + this._skip, { table: this.table, db: this.db, query: this.query });
