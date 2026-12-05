@@ -1,0 +1,181 @@
+// DuckDB shares the Postgres dialect for JSON, booleans, timestamps and
+// RETURNING, but has no jsonb type, no jsonb_set/#- and no infix regex
+// operator. These tests pin the differences, and pin that nothing else moved.
+import { createQueryBuilder, filterOps, exprOps, updateOps, stageHandlers } from '../index.js';
+import { escape, jsonPath } from '../src/index.js';
+import { runStringTest } from './common.js';
+
+const qb = createQueryBuilder({ filterOps, exprOps, updateOps, stageHandlers });
+const db = 'duckdb';
+const find = (q) => qb.collection('users', db).find(q).toSQL();
+const update = (u) => qb.updateMany('users', { id: 1 }, u, db);
+
+// ---------------------------------------------------------------- CRUD
+
+runStringTest('duckdb find uses TRUE like pg',
+  () => find({ active: true }),
+  'SELECT * FROM users WHERE active = TRUE');
+
+runStringTest('duckdb find dotted path reads with ->>',
+  () => find({ 'profile.city': 'Paris' }),
+  "SELECT * FROM users WHERE (profile->>'city') = 'Paris'");
+
+runStringTest('duckdb find nested path chains ->>',
+  () => find({ 'a.b.c': 1 }),
+  "SELECT * FROM users WHERE ((a->>'b'->>'c'))::numeric = 1");
+
+runStringTest('duckdb jsonPath casts to numeric',
+  () => jsonPath('a.b', db, 'numeric'),
+  "((a->>'b'))::numeric");
+
+runStringTest('duckdb insert escapes objects as ::JSON',
+  () => qb.insertMany('users', [{ profile: { a: 1 } }], db),
+  'INSERT INTO users (profile) VALUES (\'{"a":1}\'::JSON)');
+
+runStringTest('duckdb insert escapes dates as ::timestamp',
+  () => qb.insertMany('users', [{ d: new Date('2020-01-02T03:04:05Z') }], db),
+  "INSERT INTO users (d) VALUES ('2020-01-02T03:04:05.000Z'::timestamp)");
+
+runStringTest('duckdb update supports RETURNING',
+  () => qb.updateMany('users', { id: 1 }, { $set: { a: 1 } }, db, { returning: '*' }),
+  'UPDATE users SET a = 1 WHERE id = 1 RETURNING *');
+
+runStringTest('duckdb delete supports RETURNING',
+  () => qb.deleteMany('users', { id: 1 }, db, { returning: '*' }),
+  'DELETE FROM users WHERE id = 1 RETURNING *');
+
+runStringTest('duckdb $size uses len()',
+  () => qb.expression({ $size: ['$tags'] }, db),
+  'len(tags::JSON)');
+
+runStringTest('duckdb escape booleans as TRUE/FALSE',
+  () => escape(true, db) + '/' + escape(false, db),
+  'TRUE/FALSE');
+
+// ------------------------------------------------- quoted file paths
+
+// Every extension and table function the dialect accepts.
+for (const src of [
+  "'sales.parquet'", "'sales.csv'", "'sales.tsv'", "'rows.json'",
+  "'rows.ndjson'", "'rows.jsonl'",
+  "read_parquet('sales.parquet')", "read_csv('sales.csv')",
+  "read_csv_auto('sales.csv')", "read_json('rows.ndjson')",
+  "read_json_auto('rows.ndjson')",
+]) {
+  runStringTest(`duckdb file source ${src}`,
+    () => qb.collection(src, db).find({ x: 1 }).toSQL(),
+    `SELECT * FROM ${src} WHERE x = 1`);
+}
+
+// Anything that could break out of the quoted string must be rejected, as
+// must a file type we do not allow.
+for (const bad of [
+  "'sales.parquet'; DROP TABLE users",       // statement injection
+  "'sales.parquet' OR 1=1",                  // predicate injection
+  "read_parquet('a.parquet'); DROP TABLE u", // injection inside the call
+  "'evil.exe'",                              // extension not in the list
+  "'sales.xlsx'",                            // extension not in the list
+  "read_parquet(\"a.parquet\")",             // double quotes, not single
+  "drop_table('x')",                         // not a read_* function
+  "'a\\b.parquet'",                          // backslash escape
+]) {
+  runStringTest(`duckdb rejects ${bad}`,
+    () => { try { qb.collection(bad, db); return 'ACCEPTED'; } catch { return 'REJECTED'; } },
+    'REJECTED');
+}
+// The two that need bespoke escaping can't go through the loop above.
+runStringTest('duckdb rejects quote inside path',
+  () => { try { qb.collection("'a'b.parquet'", db); return 'ACCEPTED'; } catch { return 'REJECTED'; } },
+  'REJECTED');
+runStringTest('duckdb rejects quote in read_parquet arg',
+  () => { try { qb.collection("read_parquet('a'b.parquet')", db); return 'ACCEPTED'; } catch { return 'REJECTED'; } },
+  'REJECTED');
+
+// The same validation must not loosen identifiers for other dialects.
+for (const other of ['sqlite', 'pg', 'mysql']) {
+  runStringTest(`${other} still rejects file paths`,
+    () => { try { qb.collection("'sales.parquet'", other); return 'ACCEPTED'; } catch { return 'REJECTED'; } },
+    'REJECTED');
+}
+
+// ------------------------------------------------------------- $regex
+
+runStringTest('duckdb $regex uses regexp_matches',
+  () => find({ name: { $regex: '^a' } }),
+  "SELECT * FROM users WHERE regexp_matches(name, '^a')");
+
+runStringTest('duckdb $regex honours $options i',
+  () => find({ name: { $regex: '^a', $options: 'i' } }),
+  "SELECT * FROM users WHERE regexp_matches(name, '^a', 'i')");
+
+runStringTest('duckdb $regex honours an /i RegExp',
+  () => find({ name: { $regex: /^a/i } }),
+  "SELECT * FROM users WHERE regexp_matches(name, '^a', 'i')");
+
+runStringTest('duckdb $regex without i takes no flag',
+  () => find({ name: { $regex: '^a', $options: 'm' } }),
+  "SELECT * FROM users WHERE regexp_matches(name, '^a')");
+
+runStringTest('duckdb $regex on a dotted path names the column',
+  () => find({ 'p.name': { $regex: '^a' } }),
+  "SELECT * FROM users WHERE regexp_matches((p->>'name'), '^a')");
+
+// Other dialects keep their infix operator and still reject $options.
+runStringTest('pg $regex still uses ~',
+  () => qb.filter({ name: { $regex: '^a' } }, 'pg'),
+  "name ~ '^a'");
+runStringTest('mysql $regex still uses REGEXP',
+  () => qb.filter({ name: { $regex: '^a' } }, 'mysql'),
+  "name REGEXP '^a'");
+
+// ------------------------------------------------- nested JSON update
+
+runStringTest('duckdb $set merges a nested object',
+  () => update({ $set: { 'profile.city': 'Lyon' } }),
+  "UPDATE users SET profile = json_merge_patch(COALESCE(profile, '{}'::JSON), json_object('city', 'Lyon'))::JSON WHERE id = 1");
+
+runStringTest('duckdb $set nests one json_object per level',
+  () => update({ $set: { 'a.b.c': 'x' } }),
+  "UPDATE users SET a = json_merge_patch(COALESCE(a, '{}'::JSON), json_object('b', json_object('c', 'x')))::JSON WHERE id = 1");
+
+runStringTest('duckdb $unset merges a null leaf',
+  () => update({ $unset: { 'profile.city': 1 } }),
+  "UPDATE users SET profile = json_merge_patch(COALESCE(profile, '{}'::JSON), json_object('city', NULL))::JSON WHERE id = 1");
+
+runStringTest('duckdb $inc wraps the numeric expression',
+  () => update({ $inc: { 'stats.n': 2 } }),
+  "UPDATE users SET stats = json_merge_patch(COALESCE(stats, '{}'::JSON), json_object('n', (COALESCE(((stats->>'n'))::numeric, 0) + 2)))::JSON WHERE id = 1");
+
+runStringTest('duckdb $mul defaults to 1 not 0',
+  () => update({ $mul: { 'stats.n': 3 } }),
+  "UPDATE users SET stats = json_merge_patch(COALESCE(stats, '{}'::JSON), json_object('n', (COALESCE(((stats->>'n'))::numeric, 1) * 3)))::JSON WHERE id = 1");
+
+runStringTest('duckdb multi-key $set folds into one merge',
+  () => update({ $set: { 'p.x': 1, 'p.y.z': 's' } }),
+  "UPDATE users SET p = json_merge_patch(json_merge_patch(COALESCE(p, '{}'::JSON), json_object('x', 1)), json_object('y', json_object('z', 's')))::JSON WHERE id = 1");
+
+runStringTest('duckdb never emits jsonb_set or #-',
+  () => {
+    const all = [
+      update({ $set: { 'p.a': 1 } }), update({ $unset: { 'p.a': 1 } }),
+      update({ $inc: { 'p.a': 1 } }), update({ $mul: { 'p.a': 2 } }),
+      update({ $set: { 'p.a': 1, 'p.b': 2 } }),
+    ].join(' ');
+    return /jsonb_set|#-|::jsonb/.test(all) ? 'LEAKED' : 'CLEAN';
+  },
+  'CLEAN');
+
+// ------------------------------------------------- regression guards
+
+// The whole point of the shared predicate: pg output must not have moved.
+runStringTest('pg still uses jsonb_set',
+  () => qb.updateMany('users', { id: 1 }, { $set: { 'p.a': 1 } }, 'pg'),
+  "UPDATE users SET p = jsonb_set(COALESCE(p::jsonb, '{}'::jsonb), '{a}', to_jsonb(1), true) WHERE id = 1");
+
+runStringTest('pg still uses #- for remove',
+  () => qb.updateMany('users', { id: 1 }, { $unset: { 'p.a': 1 } }, 'pg'),
+  "UPDATE users SET p = p::jsonb #- '{a}' WHERE id = 1");
+
+runStringTest('pg still casts objects to ::jsonb',
+  () => qb.insertMany('users', [{ o: { a: 1 } }], 'pg'),
+  'INSERT INTO users (o) VALUES (\'{"a":1}\'::jsonb)');
