@@ -287,16 +287,19 @@ impl Webhooks {
     /// The request that carries this event to this endpoint.
     ///
     /// The body is signed with the endpoint's secret, and the signature
-    /// goes in the header the endpoint named.
+    /// goes in the header the endpoint named. The delivery's own id is
+    /// in the envelope, so the receiver is given the same id the
+    /// operator sees in the delivery log.
     pub fn request(
         &self,
         endpoint: &Endpoint,
+        delivery_id: &str,
         event: &str,
         app: &str,
         data: &Value,
         now: i64,
     ) -> HttpRequest {
-        let body = envelope(&format!("evt_{}", random_id()), event, app, data, now);
+        let body = envelope(delivery_id, event, app, data, now);
         let bytes = mosql::to_json(&body).into_bytes();
         endpoint
             .adapter
@@ -399,7 +402,7 @@ impl Webhooks {
             delivery.error = Some(reason);
             return delivery;
         }
-        let request = self.request(endpoint, event, app, data, now);
+        let request = self.request(endpoint, &delivery.delivery_id, event, app, data, now);
         match client.request(&request) {
             Ok(response) => {
                 delivery.status = Some(response.status);
@@ -432,7 +435,7 @@ impl Webhooks {
             delivery.error = Some(reason);
             return delivery;
         }
-        let request = self.request(endpoint, event, app, data, now);
+        let request = self.request(endpoint, &delivery.delivery_id, event, app, data, now);
         match client.request(&request).await {
             Ok(response) => {
                 delivery.status = Some(response.status);
@@ -495,15 +498,20 @@ impl Dispatcher {
     }
 
     /// The webhooks of an application's configuration.
+    ///
+    /// A secret that is written down is the secret. A secret that is a
+    /// reference — `${SECRET_HOOK}` — is followed, and a reference the
+    /// environment does not hold leaves the endpoint out: an endpoint
+    /// that cannot sign is not an endpoint.
     fn webhooks_of(&self, config: &WebhookConfig) -> Webhooks {
         let secrets = crate::config::Secrets::from_env();
-        Webhooks::from_config(config, &|secret| {
-            if secret.starts_with("${") && secret.ends_with('}') {
-                secrets.get(secret).map(str::to_string)
-            } else {
-                Some(secret.to_string())
-            }
-        })
+        Webhooks::from_config(
+            config,
+            &|secret| match crate::config::secret_reference(secret) {
+                Some(name) => secrets.get(name).map(str::to_string),
+                None => Some(secret.to_string()),
+            },
+        )
     }
 
     /// Try an application's endpoints.
@@ -562,7 +570,7 @@ fn resolve_secret(secret: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Opt
     if secret.is_empty() {
         return Some(String::new());
     }
-    if secret.starts_with("${") && secret.ends_with('}') {
+    if crate::config::secret_reference(secret).is_some() {
         return resolve(secret);
     }
     Some(secret.to_string())
@@ -944,6 +952,25 @@ mod tests {
     }
 
     #[test]
+    fn the_receiver_is_given_the_delivery_id() {
+        let client = Recorder::new(200);
+        let webhooks = Webhooks::new(vec![endpoint("one", "https://example.com/one")]);
+        let deliveries = webhooks.deliver(
+            &client,
+            "record.created",
+            "todos",
+            &Value::Object(Object::new()),
+            1_700_000_000,
+        );
+        let requests = client.requests.lock().expect("not poisoned");
+        let body = String::from_utf8(requests[0].body.clone()).expect("utf-8");
+        assert!(
+            body.contains(&deliveries[0].delivery_id),
+            "the envelope does not carry the delivery id: {body}"
+        );
+    }
+
+    #[test]
     fn the_body_is_signed_and_the_envelope_is_carried() {
         let client = Recorder::new(200);
         let webhooks = Webhooks::new(vec![endpoint("one", "https://example.com/one")]);
@@ -1026,5 +1053,8 @@ mod tests {
         assert_eq!(resolved.as_deref(), Some("the-secret"));
         assert_eq!(resolve_secret("plain", &|_| None).as_deref(), Some("plain"));
         assert_eq!(resolve_secret("${SECRET_MISSING}", &|_| None), None);
+        // An empty secret is a secret of no length: an endpoint that
+        // signs nothing has one.
+        assert_eq!(resolve_secret("", &|_| None).as_deref(), Some(""));
     }
 }
