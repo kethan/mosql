@@ -317,7 +317,9 @@ jobs:
           # Annotations are readable through the check-runs API even when the
           # job log and step summary are not.
           n=$(grep -cE '^(DIFF|FAIL)' /tmp/mongo-diff.log || true)
-          if [ "${n:-0}" -gt 0 ]; then
+          if [ "$status" -eq 0 ]; then
+            echo "mongo-diff passed ($(grep -c '^===' /tmp/mongo-diff.log || true) engines, $(grep -cE '^FAIL' /tmp/mongo-diff.log || true) failures)"
+          elif [ "${n:-0}" -gt 0 ]; then
             grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -8 | while IFS= read -r line; do
               echo "::error::$line"
             done || true
