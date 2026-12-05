@@ -1,7 +1,10 @@
 import { escape, jsonPath, validate, isObject, is$ } from '../src/index.js';
 import { runStringTest, runTest } from './common.js';
 
-const dbs = ['sqlite','pg','mysql'];
+// Every SQL dialect. duckdb was missing, so its escape()/jsonPath() output was
+// only ever checked indirectly through generated statements; several of those
+// expectations had drifted from what the dialect actually emits.
+const dbs = ['sqlite','pg','mysql','duckdb'];
 
 // isObject / is$
 runStringTest('isObject true', () => String(isObject({ a: 1 })), 'true');
@@ -19,11 +22,12 @@ for (const db of dbs) {
 // escape primitives
 for (const db of dbs) {
   runStringTest(`escape number ${db}`, () => escape(42, db), '42');
-  runStringTest(`escape boolean true ${db}`, () => escape(true, db), db==='pg' ? 'TRUE' : '1');
-  runStringTest(`escape boolean false ${db}`, () => escape(false, db), db==='pg' ? 'FALSE' : '0');
+  // pg and duckdb have a real BOOLEAN type; sqlite and mysql take integers.
+  runStringTest(`escape boolean true ${db}`, () => escape(true, db), db==='pg' || db==='duckdb' ? 'TRUE' : '1');
+  runStringTest(`escape boolean false ${db}`, () => escape(false, db), db==='pg' || db==='duckdb' ? 'FALSE' : '0');
   runStringTest(`escape string ${db}`, () => escape("O'Hara", db), "'O''Hara'");
-  runStringTest(`escape date ${db}`, () => { const d = new Date('2024-01-01T00:00:00.000Z'); return escape(d, db); }, db==='pg' ? "'2024-01-01T00:00:00.000Z'::timestamp" : db==='mysql' ? "'2024-01-01 00:00:00'" : "'2024-01-01T00:00:00.000Z'" );
-  runStringTest(`escape object ${db}`, () => escape({ a: 1 }, db), db==='pg' ? "'{" + '"a"' + ":1}'::jsonb" : "'{" + '"a"' + ":1}'");
+  runStringTest(`escape date ${db}`, () => { const d = new Date('2024-01-01T00:00:00.000Z'); return escape(d, db); }, db==='pg' || db==='duckdb' ? "'2024-01-01T00:00:00.000Z'::timestamp" : db==='mysql' ? "'2024-01-01 00:00:00'" : "'2024-01-01T00:00:00.000Z'" );
+  runStringTest(`escape object ${db}`, () => escape({ a: 1 }, db), db==='pg' ? "'{" + '"a"' + ":1}'::jsonb" : db==='duckdb' ? "'{" + '"a"' + ":1}'::JSON" : "'{" + '"a"' + ":1}'");
   // MySQL's default mode treats a backslash as an escape character, so it must
   // be doubled or `a\' OR 1=1` closes the literal early. Other engines follow
   // the standard and only recognise ''.
@@ -37,5 +41,5 @@ for (const db of dbs) {
 // jsonPath for field and nested
 for (const db of dbs) {
   runStringTest(`jsonPath field ${db}`, () => jsonPath('profile', db), 'profile');
-  runStringTest(`jsonPath nested ${db}`, () => jsonPath('profile.score', db), db==='pg' ? "(profile::jsonb #>> '{score}')" : db==='mysql' ? "JSON_UNQUOTE(JSON_EXTRACT(profile, '$.score'))" : "json_extract(profile, '$.score')" );
+  runStringTest(`jsonPath nested ${db}`, () => jsonPath('profile.score', db), db==='pg' ? "(profile::jsonb #>> '{score}')" : db==='duckdb' ? "(profile->>'score')" : db==='mysql' ? "JSON_UNQUOTE(JSON_EXTRACT(profile, '$.score'))" : "json_extract(profile, '$.score')" );
 }

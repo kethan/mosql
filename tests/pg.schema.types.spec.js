@@ -179,11 +179,14 @@ const main = async () => {
       async () => {
         const s = await adapter.getTableSchema('pg_schema_types');
 
-        const c = s.columns || {};
         const keys = Object.keys(defs);
 
+        // Case-fold exactly as `has()` above does. Postgres reports a column
+        // created as `moneyCol` as `moneycol`, so a raw lookup misses and this
+        // assertion reported every folded camelCase column as absent -- even
+        // though the setup loop had just confirmed each one existed.
         return keys.map((k) => ({
-          [k]: !!c[k],
+          [k]: has(s, k),
         }));
       },
       Object.keys(defs).map((k) => ({
