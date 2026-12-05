@@ -33,6 +33,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,12 +67,20 @@ let puppeteer;
 try {
   puppeteer = (await import("puppeteer-core")).default;
 } catch (e) {
-  console.error(
-    "puppeteer-core is not installed. It is a review tool, not a " +
-      "dependency of the console:\n" +
-      "  npm install --no-save puppeteer-core"
-  );
-  process.exit(2);
+  // The dependency is often installed where the command was run from,
+  // rather than beside this file — `npm install --no-save
+  // puppeteer-core` in the repository root is the usual way.
+  try {
+    const require = createRequire(path.join(process.cwd(), "package.json"));
+    puppeteer = (await import(`file://${require.resolve("puppeteer-core")}`)).default;
+  } catch (inner) {
+    console.error(
+      "puppeteer-core is not installed. It is a review tool, not a " +
+        "dependency of the console:\n" +
+        "  npm install --no-save puppeteer-core"
+    );
+    process.exit(2);
+  }
 }
 
 // ------------------------------------------------------- the platform --
