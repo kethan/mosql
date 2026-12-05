@@ -140,7 +140,11 @@ pub fn list_collections(dir: &str) -> Result<Val, String> {
         if Format::from_extension(&ext).is_none() {
             continue;
         }
-        let base = sys::strip_extension(&entry);
+        // `strip_extension` keeps the directory prefix; what we want here is
+        // the collection *name*. `list_dir` yields bare names today, so this
+        // only mattered on Windows — where `C:\Temp\db\a.ndjson` has no `.`
+        // before `ndjson` in the *path* sense and came back whole.
+        let base = sys::strip_extension(&sys::file_name(&entry));
         if base.ends_with(".tmp") || base.contains(".tmp.") {
             continue;
         }
