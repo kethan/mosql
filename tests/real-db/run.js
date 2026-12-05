@@ -307,6 +307,24 @@ const main = async () => {
     console.log(`\n${requested.toUpperCase()} was requested via ${requested.toUpperCase()}_HOST but did not run.`);
     process.exit(1);
   }
+  // GitHub Actions exposes a job summary through this file. Write the failing
+  // statements there so a CI-only failure is diagnosable even when the job log
+  // cannot be downloaded.
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (summaryPath && summary.failed) {
+    const lines = ['## Real-database conformance failures', ''];
+    for (const e of summary.engines) {
+      for (const f of results.fail.filter((x) => x.engine === e.label)) {
+        lines.push(`### ${e.label} :: ${f.id || f.label || '(unnamed)'}`);
+        if (f.sql) lines.push('```sql', String(f.sql).slice(0, 600), '```');
+        if (f.error) lines.push('```', String(f.error).split('\n').slice(0, 4).join('\n'), '```');
+        if (f.expected !== undefined) lines.push(`- expected: \`${JSON.stringify(f.expected).slice(0, 300)}\``);
+        if (f.got !== undefined) lines.push(`- got: \`${JSON.stringify(f.got).slice(0, 300)}\``);
+        lines.push('');
+      }
+    }
+    try { await (await import('node:fs/promises')).appendFile(summaryPath, lines.join('\n')); } catch {}
+  }
   console.log(summary.failed
     ? `\nFAILED: ${summary.failed} conformance failure(s)`
     : '\nAll real-database conformance checks passed.');
