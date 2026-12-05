@@ -1141,15 +1141,6 @@ mod tests {
         // listing came back empty", and neither platform is reachable from a
         // dev box. Print what the syscalls actually returned so the next run
         // narrows it instead of requiring another guess.
-        if std::env::var_os("MOSQL_DIAG").is_some() {
-            std::println!("DIAG dir           = {:?}", dir);
-            std::println!("DIAG is_dir(dir)   = {}", sys::is_dir(&dir));
-            std::println!("DIAG list_dir      = {:?}", sys::list_dir(&dir));
-            std::println!("DIAG is_file(a)    = {}", sys::is_file(&sys::join(&dir, "a.ndjson")));
-            std::println!("DIAG is_file(b)    = {}", sys::is_file(&sys::join(&dir, "b.ndjson")));
-            std::println!("DIAG join          = {:?}", sys::join(&dir, "a.ndjson"));
-            std::println!("DIAG extension     = {:?}", sys::extension(&sys::join(&dir, "a.ndjson")));
-        }
         let listed = list_collections(&dir).unwrap();
         assert_eq!(listed.to_json(), r#"["a","b"]"#);
         let out = drop_collection(&dir, "a").unwrap();

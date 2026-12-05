@@ -47,7 +47,7 @@ jobs:
           # skip the reporting below. Disable it so the failure is captured.
           set +e
           set -o pipefail
-          MOSQL_DIAG=1 cargo test --features std-panic 2>&1 | tee /tmp/test.log
+          cargo test --features std-panic 2>&1 | tee /tmp/test.log
           rc=$?
           if [ "$rc" -ne 0 ]; then
             # Strip ANSI colour codes first: the runner emits them even when
@@ -63,12 +63,6 @@ jobs:
             msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
             msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
-            # The platform failures are all "a listing came back empty", and
-            # the job log is not readable everywhere. Push the DIAG lines onto
-            # the annotation channel so the next run actually explains itself.
-            grep '^DIAG' /tmp/plain.log | head -20 | while IFS= read -r line; do
-              echo "::warning::$line"
-            done || true
             # Assertion detail lives in the panic block, not in the summary.
             # `assert_eq!` prints its own "left/right" block a few lines below
             # the "panicked at" header, and the harness puts the test's stdout
