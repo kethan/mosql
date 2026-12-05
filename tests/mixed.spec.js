@@ -113,9 +113,8 @@ describe('Filter Test', () => {
         {
             title: '$exists (true)',
             input: () => (filter({ age: { $exists: true } })),
-            // MongoDB's $exists is about the field existing; a SQL column always
-            // does, so a filter on it cannot exclude anything.
-            expected: '1 = 1'
+            // A column always exists; NULL is how "not set" is stored.
+            expected: 'age IS NOT NULL'
         },
 
         // Test existence operator (exists false)

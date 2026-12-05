@@ -35,9 +35,10 @@ const filterCases = [
   { title: '$nlike', make: (db) => qb.filter({ name: { $nlike: '%x%' } }, db), expect: (db) => "name NOT LIKE '%x%'" },
   { title: '$nilike', make: (db) => qb.filter({ name: { $nilike: '%x%' } }, db), expect: (db) => db==='pg' ? "name NOT ILIKE '%x%'" : "LOWER(name) NOT LIKE LOWER('%x%')" },
   { title: '$regex', make: (db) => qb.filter({ name: { $regex: '^A' } }, db), expect: (db) => db==='pg' ? "name ~ '^A'" : (db==='sqlite' ? "name LIKE 'A%'" : "name REGEXP '^A'") },
-  // A filter $exists is "field present", and a column is always present, so it
-  // cannot narrow anything. (The EXPRESSION form below still means NOT NULL.)
-  { title: '$exists true', make: (db) => qb.filter({ age: { $exists: true } }, db), expect: (db) => '1 = 1' },
+  // A relational column always exists, so NULL encodes "not set" and
+  // $exists:true is IS NOT NULL -- the same predicate in filter or expression
+  // form. (Emitting `1 = 1` matched every row, including absent fields.)
+  { title: '$exists true', make: (db) => qb.filter({ age: { $exists: true } }, db), expect: (db) => 'age IS NOT NULL' },
   { title: '$exists false', make: (db) => qb.filter({ age: { $exists: false } }, db), expect: (db) => 'age IS NULL' },
   { title: '$between', make: (db) => qb.filter({ age: { $between: [20,40] } }, db), expect: (db) => 'age BETWEEN 20 AND 40' },
   { title: '$mod', make: (db) => qb.filter({ age: { $mod: [10,0] } }, db), expect: (db) => 'age % 10 = 0' },

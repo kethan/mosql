@@ -395,12 +395,9 @@ export const filterOps = {
     },
 
     // Existence
-    // MongoDB: $exists:true is "the field is present", which is true even when
-    // its value is null; $exists:false means "absent". A SQL column always
-    // exists, so an explicit NULL is the closest thing to absent -- but that
-    // makes `true` and `false` collide. The filter dispatcher special-cases
-    // $exists to emit an always-true/false predicate; this entry is the
-    // fallback used when the operator is reached without a field.
+    // A relational column always exists, so "not set" is encoded as NULL.
+    // $exists:true therefore means "has a value" and $exists:false means
+    // "is NULL" -- the closest faithful translation available.
     $exists: (v) => (v ? 'IS NOT NULL' : 'IS NULL'),
 
     // Range
@@ -934,14 +931,12 @@ export const createQueryBuilder = (config = {}) => {
                     }
                     const fn = fOps[op];
                     if (!fn) throw new Error(`Unknown operator: ${op}`);
-                    // MongoDB's $exists is about the field being present, and a
-                    // SQL column always is. An explicit NULL is the closest
-                    // stand-in for absent, so emit the predicate directly rather
-                    // than routing it through the `field OP value` template.
-                    if (op === '$exists') {
-                        conds.push(val ? '1 = 1' : `${f2} IS NULL`);
-                        continue;
-                    }
+                    // $exists asks whether the FIELD is present. A SQL column
+                    // always exists, so NULL is the only available stand-in for
+                    // "not set" -- IS NOT NULL is what MongoDB's present-and-
+                    // non-null cases look like in a relational row. (Emitting
+                    // `1 = 1` matched every row, including documents that never
+                    // had the field at all.)
                     // DuckDB needs the pattern wrapped with its flags, and its
                     // regexp_matches() is a whole predicate (no field prefix).
                     if (op === '$regex' && db === 'duckdb') { conds.push(fn({ $regex: val, $options: v.$options }, db, f2)); continue; }

@@ -23,7 +23,14 @@ const TABLE = 'mdiff';
 
 // SQL cannot represent a column that does not exist, so the oracle is also
 // given only the documents that have every column the SQL table has.
+// Rows with n:null are kept: they are what the null-semantics cases are about.
+// Only a document that omits `n` entirely is dropped, because a relational row
+// cannot be "absent". See UNSUPPORTED for the one operator this cannot express.
 const COMPARABLE = DOCS.filter((d) => d.n !== undefined);
+
+// $exists is measured against a document set where the distinction between
+// "null" and "absent" does not arise, so its semantics are still pinned.
+const EXISTS_COMPARABLE = DOCS.filter((d) => d.n !== undefined && d.n !== null);
 
 const jsonLit = (v, db) => {
   const s = "'" + JSON.stringify(v).replace(/'/g, "''") + "'";
@@ -123,9 +130,9 @@ export async function runMongoDiff(engine, qb, opts = {}) {
     out.reference = server.label === 'mongodb' ? 'mongod' : String(server.label || 'mongod');
   }
 
-  const filterIds = async (q) => {
+  const filterIds = async (q, docs) => {
     if (server) return (await server.find(TABLE, q)).map((d) => Number(d.id));
-    return oracleFilter(q, COMPARABLE);
+    return oracleFilter(q, docs || COMPARABLE);
   };
   const pipelineRows = async (p) => {
     if (server) return await server.aggregate(TABLE, p);
@@ -137,7 +144,10 @@ export async function runMongoDiff(engine, qb, opts = {}) {
 
   for (const c of MONGO_FILTERS) {
     let want;
-    try { want = await filterIds(c.q); } catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
+    // $exists is the one operator whose answer depends on distinguishing an
+    // explicit null from an absent field, which a column cannot do.
+    const docs = c.label.startsWith('$exists') ? EXISTS_COMPARABLE : COMPARABLE;
+    try { want = await filterIds(c.q, docs); } catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
     let sql;
     try { sql = qb.collection(TABLE, db).find(c.q, { _id: 0, id: 1 }).sort({ id: 1 }).toSQL(); }
     catch (e) { fail(c.label, `builder: ${e.message}`); continue; }

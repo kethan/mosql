@@ -39,6 +39,11 @@ export const DOCS = [
 // silently.
 export const UNSUPPORTED = [
   ['$exists:false', 'SQL has no absent column; NULL conflates absent with null'],
+  // MongoDB treats `n: null` as PRESENT (so $exists:true matches it) and a
+  // missing field as ABSENT. A relational column collapses both into NULL,
+  // which $exists:true excludes. The fixture has n:null in row 3, so the two
+  // disagree by exactly that row -- a representational limit, not a bug.
+  ['$exists:true with an explicit null', 'NULL conflates present-null with absent'],
 ];
 
 // --- filters -----------------------------------------------------------
