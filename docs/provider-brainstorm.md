@@ -6,7 +6,9 @@ should we add" — it is "what is the smallest set of *shapes* that makes
 the providers free".
 
 The companion document is [the audit](provider-audit.md), which checks
-each row of that directory against the code.
+each row of that directory against the code. The four pillars that have
+**nothing** in the tree — push, realtime, jobs and webhooks — are
+planned separately, in [the service brainstorm](service-brainstorm.md).
 
 Because most of that directory is not fifty providers. It is about
 **five protocols** wearing fifty different URL formats.

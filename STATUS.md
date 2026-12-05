@@ -1206,6 +1206,15 @@ and that the `hmac` and `sha2` already in this tree can do. It is now
 written in Rust as well (`nanobase/src/s3.rs`), against Amazon's own
 test vectors, and the nine stores are one endpoint away.
 
+The four services that have **nothing** in the tree — push, realtime,
+background jobs and cron, and webhooks — have a plan of their own in
+[`docs/service-brainstorm.md`](docs/service-brainstorm.md): the
+serverless edition first, one protocol shape per category, every major
+provider named, and **no new dependency**. The crypto it needs is mostly
+already here — HMAC-SHA256, HMAC-SHA1, SigV4 — and the one asymmetric
+signature it cannot do yet, RS256, is derivable from the big-integer
+arithmetic that already verifies Google's tokens.
+
 ### The architecture contract
 
 The target shape of the platform, and the map from it to this tree, are
