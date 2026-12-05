@@ -37,8 +37,8 @@ const jsonLit = (v, db) => {
   return db === 'pg' ? `${s}::jsonb` : db === 'duckdb' ? `${s}::JSON` : s;
 };
 
-export async function seedDiff(engine, db) {
-  await engine.exec(`DROP TABLE IF EXISTS ${TABLE}`);
+export async function seedDiff(engine, db, docs = COMPARABLE, table = TABLE) {
+  await engine.exec(`DROP TABLE IF EXISTS ${table}`);
   const types = db === 'pg'
     ? 'INTEGER, name TEXT, n INTEGER, grp TEXT, tags JSONB'
     : db === 'duckdb'
@@ -46,12 +46,12 @@ export async function seedDiff(engine, db) {
       : db === 'mysql'
         ? 'INTEGER, name VARCHAR(64), n INTEGER, grp VARCHAR(8), tags JSON'
         : 'INTEGER, name TEXT, n INTEGER, grp TEXT, tags TEXT';
-  await engine.exec(`CREATE TABLE ${TABLE} (id ${types})`);
-  for (const d of COMPARABLE) {
+  await engine.exec(`CREATE TABLE ${table} (id ${types})`);
+  for (const d of docs) {
     const tags = d.tags === undefined ? 'NULL' : jsonLit(d.tags, db);
     const esc = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
     await engine.exec(
-      `INSERT INTO ${TABLE} (id, name, n, grp, tags) VALUES `
+      `INSERT INTO ${table} (id, name, n, grp, tags) VALUES `
       + `(${d.id}, ${esc(d.name)}, ${d.n === null ? 'NULL' : d.n}, ${esc(d.grp)}, ${tags})`
     );
   }
@@ -133,12 +133,14 @@ export async function runMongoDiff(engine, qb, opts = {}) {
       if (candidate && !candidate.missing) server = candidate;
     } catch { server = null; }
   }
+  const TABLE_EXISTS = 'mdiff_exists';
   if (server) {
     // A server that cannot be seeded makes every case meaningless, so fail
     // once with the reason instead of throwing an uncaught error (which
     // aborted the CI step before it could report anything).
     try {
       await server.seed(TABLE, COMPARABLE);
+      await server.seed(TABLE_EXISTS, EXISTS_COMPARABLE);
       out.reference = server.label === 'mongodb' ? 'mongod' : String(server.label || 'mongod');
     } catch (e) {
       const msg = String(e.message).split('\n')[0].slice(0, 300);
@@ -149,8 +151,13 @@ export async function runMongoDiff(engine, qb, opts = {}) {
     }
   }
 
-  const filterIds = async (q, docs) => {
-    if (server) return (await server.find(TABLE, q)).map((d) => Number(d.id));
+  // The $exists case needs a reference document set without an explicit null,
+  // because a column cannot distinguish "null" from "absent". Keep a matching
+  // SQL table so both sides are asked about the same rows.
+  await seedDiff(engine, db, EXISTS_COMPARABLE, TABLE_EXISTS);
+
+  const filterIds = async (q, docs, collection) => {
+    if (server) return (await server.find(collection || TABLE, q)).map((d) => Number(d.id));
     return oracleFilter(q, docs || COMPARABLE);
   };
   const pipelineRows = async (p) => {
@@ -165,10 +172,12 @@ export async function runMongoDiff(engine, qb, opts = {}) {
     let want;
     // $exists is the one operator whose answer depends on distinguishing an
     // explicit null from an absent field, which a column cannot do.
-    const docs = c.label.startsWith('$exists') ? EXISTS_COMPARABLE : COMPARABLE;
-    try { want = await filterIds(c.q, docs); } catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
+    const isExists = c.label.startsWith('$exists');
+    const docs = isExists ? EXISTS_COMPARABLE : COMPARABLE;
+    const collection = isExists ? TABLE_EXISTS : TABLE;
+    try { want = await filterIds(c.q, docs, collection); } catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
     let sql;
-    try { sql = qb.collection(TABLE, db).find(c.q, { _id: 0, id: 1 }).sort({ id: 1 }).toSQL(); }
+    try { sql = qb.collection(collection, db).find(c.q, { _id: 0, id: 1 }).sort({ id: 1 }).toSQL(); }
     catch (e) { fail(c.label, `builder: ${e.message}`); continue; }
     try {
       const got = await engine.exec(sql);
