@@ -95,7 +95,14 @@ const Validate = {
         }
         return p.join('.');
     },
-    alias: (str) => String(str).replace(PATTERN.W, '_'),
+    // An alias becomes an output column name, so it obeys exactly the same
+    // rules as one: MySQL rejects a reserved word there just as it does in a
+    // predicate. `$addFields: { double: ... }` is legal Mongo and legal in
+    // sqlite/pg/duckdb, but `SELECT ... AS double` is a syntax error in MySQL 8.
+    alias: (str, db) => {
+        const name = String(str).replace(PATTERN.W, '_');
+        return db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase()) ? `\`${name}\`` : name;
+    },
     arr: (value, op) => { if (!Array.isArray(value)) throw new Error(`${op} requires array`); return value; },
     int: (v, op) => {
         const n = Number(v);
@@ -664,7 +671,7 @@ export const stageHandlers = {
         h.applyWhere();
 
         const cols = Object.entries(a).map(([k, v]) => {
-            const alias = Validate.alias(k);
+            const alias = Validate.alias(k, db);
 
             if (v === 1 || v === true) {
                 const f = k.includes('.') ? jsonPath(k, db) : Validate.col(k, db);
@@ -689,7 +696,7 @@ export const stageHandlers = {
         const existing = s.groupBy ? Object.keys(s.aggExprs).map(k => `${k} AS ${k}`) : ['*'];
         const newFields = Object.entries(a).map(([k, v]) => {
             const x = h.expr(v, db);
-            const alias = Validate.alias(k);
+            const alias = Validate.alias(k, db);
             s.aggExprs[alias] = x;
             return `${x} AS ${alias}`;
         });
@@ -712,7 +719,7 @@ export const stageHandlers = {
             const parts = [], groups = [];
             for (const k in a._id) {
                 const x = h.expr(a._id[k], db);
-                parts.push(`${x} AS ${Validate.alias(k)}`);
+                parts.push(`${x} AS ${Validate.alias(k, db)}`);
                 groups.push(x);
             }
             id = parts.join(', ');
@@ -731,7 +738,7 @@ export const stageHandlers = {
         for (const k in a) {
             if (k === '_id') continue;
             const x = h.expr(a[k], db);
-            const alias = Validate.alias(k);
+            const alias = Validate.alias(k, db);
             s.aggExprs[alias] = x;
             parts.push(`${x} AS ${alias}`);
         }
@@ -746,7 +753,7 @@ export const stageHandlers = {
             // stage, sort by its output alias: the raw expression may reference
             // columns that the wrapping sub-select no longer exposes.
             const f = s.aggExprs[k] !== undefined
-                ? Validate.alias(k)
+                ? Validate.alias(k, db)
                 : (k.includes('.') ? jsonPath(k, db) : Validate.col(k, db));
             return `${f} ${ord === 1 || ord === 'asc' ? 'ASC' : 'DESC'}`;
         }).join(', ');
@@ -768,7 +775,7 @@ export const stageHandlers = {
 
     $count: (a, s, db, h) => {
         h.applyWhere();
-        s.sql = `SELECT COUNT(*) AS ${Validate.alias(a)} FROM ${h.wrap(s.sql)}`;
+        s.sql = `SELECT COUNT(*) AS ${Validate.alias(a, db)} FROM ${h.wrap(s.sql)}`;
         s.order = s.limit = s.offset = '';
         s.aggExprs = {};
     },
@@ -828,7 +835,7 @@ export const stageHandlers = {
         caseExpr += 'END';
 
         const outFields = output ? Object.entries(output).map(([k, v]) => {
-            return `${h.expr(v, db)} AS ${Validate.alias(k)}`;
+            return `${h.expr(v, db)} AS ${Validate.alias(k, db)}`;
         }).join(', ') : '';
 
         s.sql = `SELECT ${caseExpr} AS _id, COUNT(*) AS count${outFields ? ', ' + outFields : ''} FROM ${h.wrap(s.sql)}`;
@@ -1180,7 +1187,7 @@ export const createQueryBuilder = (config = {}) => {
 
                 const comp = Object.entries(proj)
                     .filter(([_, v]) => isObject(v) || is$(v))
-                    .map(([k, v]) => `${expr(v, this.db)} AS ${Validate.alias(k)}`);
+                    .map(([k, v]) => `${expr(v, this.db)} AS ${Validate.alias(k, this.db)}`);
 
                 const all = [...inc, ...comp];
                 this._fields = all.length > 0 ? all.join(', ') : null;
