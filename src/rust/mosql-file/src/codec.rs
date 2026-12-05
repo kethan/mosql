@@ -763,7 +763,7 @@ fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
             // Re-render from the numbered fields.
             let mut fields: Vec<&(String, Val)> = map
                 .iter()
-                .filter(|(k, _)| k.len() > 1 && k.starts_with('$') && k[1..].bytes().all(|b| b.is_ascii_digit()))
+                .filter(|(k, _)| is_positional_key(k))
                 .collect();
             fields.sort_by_key(|(k, _)| k[1..].parse::<u64>().unwrap_or(0));
             let cells: Vec<String> = fields.iter().map(|(_, v)| cell_text(Some(v))).collect();
@@ -827,8 +827,33 @@ pub fn load_file(path: &str, opts: &ReadOpts) -> Result<Table, String> {
     decode(&bytes, format, opts)
 }
 
+/// True when `docs` carry named fields rather than TXT's positional `$1..$n`.
+///
+/// TXT is the one format with no field names: a row is a raw line (`$0`) plus
+/// its split cells (`$1`, `$2`, ...). `encode_txt` can therefore only re-emit
+/// rows it decoded itself. A document whose keys are ordinary names would
+/// encode to an *empty* line, and the reader skips empty lines -- the entire
+/// collection would come back as zero rows. Refuse instead of losing it.
+fn txt_has_named_fields(docs: &[Val]) -> bool {
+    docs.iter().any(|doc| match doc {
+        Val::Obj(map) => map.iter().any(|(k, _)| !(k == "$0" || is_positional_key(k))),
+        _ => false,
+    })
+}
+
+/// `$1`, `$2`, ... -- the cells `encode_txt` re-joins.
+fn is_positional_key(k: &str) -> bool {
+    k.len() > 1 && k.starts_with('$') && k[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Persist `table` atomically: write `<path>.tmp.<pid>`, flush, then rename.
 pub fn save_atomic(path: &str, table: &Table, opts: &WriteOpts) -> Result<(), String> {
+    if table.format == Format::Txt && txt_has_named_fields(&table.docs) {
+        return Err(String::from(
+            "cannot write named fields to a .txt file: TXT is positional ($0 raw line, $1..$n cells). \
+             Write ndjson, json, csv or tsv instead, or keep the -d delimiter form.",
+        ));
+    }
     let data = encode(table, opts);
     let mut tmp = String::from(path);
     tmp.push_str(".tmp.");
@@ -916,6 +941,26 @@ mod tests {
         let table = decode(text.as_bytes(), Format::Tsv, &ReadOpts::default()).unwrap();
         let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
         assert_eq!(out, "id\tname\n1\tAnn\n");
+    }
+
+    /// TXT is positional: it can only write rows it decoded itself. Named
+    /// fields would encode to an empty line, and empty lines read back as zero
+    /// rows, so the write is refused rather than silently blanking the file.
+    #[test]
+    fn txt_write_refuses_named_fields() {
+        let docs = alloc::vec![Val::object(alloc::vec![("name", Val::str("Ann"))])];
+        let table = Table { docs, header: None, format: Format::Txt };
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-txt-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("people.txt");
+        let path_str = path.to_string_lossy().into_owned();
+        let err = save_atomic(&path_str, &table, &WriteOpts::default())
+            .expect_err("named fields must not be written to .txt");
+        assert!(err.contains("positional"), "error should say why: {err}");
+        // Nothing was written, not even a truncated file.
+        assert!(!std::path::Path::new(&path_str).exists(), "a refused write must not create the file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

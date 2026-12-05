@@ -338,6 +338,21 @@ const ALL_FORMATS: &[(&str, Format)] = &[
     ("json", Format::Json),
     ("csv", Format::Csv),
     ("tsv", Format::Tsv),
+    ("txt", Format::Txt),
+];
+
+/// The formats that carry field *names*, so `{"city": "Paris"}` means the same
+/// thing on every one of them.
+///
+/// TXT is excluded: it is positional (`$0` raw line, `$1`, `$2`, ...), so a
+/// named-field query has nothing to match. TXT is covered on its own terms
+/// below, and its write path is guarded in `codec::save_atomic`.
+const NAMED_FORMATS: &[(&str, Format)] = &[
+    ("ndjson", Format::Ndjson),
+    ("jsonl", Format::Ndjson),
+    ("json", Format::Json),
+    ("csv", Format::Csv),
+    ("tsv", Format::Tsv),
 ];
 
 fn seed() -> Vec<Val> {
@@ -351,7 +366,7 @@ fn seed() -> Vec<Val> {
 /// Write a collection in `format` and find it again, through the store layer.
 #[test]
 fn every_format_can_be_written_and_read_back() {
-    for &(ext, fmt) in ALL_FORMATS {
+    for &(ext, fmt) in NAMED_FORMATS {
         let dir = temp_dir(&format!("matrix-roundtrip-{ext}"));
         let path = dir.join(format!("people.{ext}"));
         let docs = seed();
@@ -369,7 +384,7 @@ fn every_format_can_be_written_and_read_back() {
 /// The same filter, run through every format, must select the same rows.
 #[test]
 fn every_format_answers_the_same_filter() {
-    for &(ext, fmt) in ALL_FORMATS {
+    for &(ext, fmt) in NAMED_FORMATS {
         let dir = temp_dir(&format!("matrix-filter-{ext}"));
         let path = dir.join(format!("people.{ext}"));
         let table = codec::Table { docs: seed(), header: None, format: fmt };
@@ -392,7 +407,7 @@ fn every_format_answers_the_same_filter() {
 /// formats most likely to do it.
 #[test]
 fn every_format_compares_numbers_not_strings() {
-    for &(ext, fmt) in ALL_FORMATS {
+    for &(ext, fmt) in NAMED_FORMATS {
         let dir = temp_dir(&format!("matrix-numeric-{ext}"));
         let path = dir.join(format!("people.{ext}"));
         let table = codec::Table { docs: seed(), header: None, format: fmt };
@@ -412,6 +427,98 @@ fn every_format_compares_numbers_not_strings() {
         assert_eq!(rows.as_arr().unwrap().len(), 3, "{ext}: $gt compared text, not numbers");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------------
+// TXT
+//
+// TXT is the one format with no field names: each line is a raw string (`$0`)
+// plus its split cells (`$1`, `$2`, ...). It therefore cannot take part in the
+// named-field matrix above, but it must still be covered on its own terms --
+// it is a documented format (`is_flat`, `auto_id_default`) and the only one
+// whose rows can be edited in place without a header.
+// ---------------------------------------------------------------------------
+
+/// A TXT file survives a mutate-and-persist cycle.
+///
+/// This is the case the format exists for, and the one a header-based writer
+/// breaks: the row is re-emitted from `$0` verbatim, so a value containing the
+/// default single-space delimiter still comes back byte-identical.
+#[test]
+fn txt_survives_a_mutate_and_persist_cycle() {
+    let dir = temp_dir("txt-mutate");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alice 30 admin\nbob 41 ops\n").unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+
+    // `$2` is the age cell; `>= 40` must match only the second row.
+    let mut find = Request::new(Target::File { path: path_str.clone() }, "find");
+    find.query = parse(r#"{"$2":{"$gte":40}}"#);
+    let rows = store::execute(&find).unwrap();
+    assert_eq!(rows.as_arr().unwrap().len(), 1);
+    assert_eq!(rows.as_arr().unwrap()[0].as_obj().unwrap()["$1"].as_str(), Some("bob"));
+
+    // Delete the first row through the store and confirm the file is rewritten
+    // with the surviving line intact -- not blanked, and not re-headered.
+    let mut delete = Request::new(Target::File { path: path_str.clone() }, "delete");
+    delete.query = parse(r#"{"$1":"alice"}"#);
+    store::execute(&delete).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, "bob 41 ops\n", "txt rewrite lost or reshaped the row: {:?}", written);
+
+    // And it still reads back as one row.
+    let mut find = Request::new(Target::File { path: path_str }, "find");
+    find.query = parse("{}");
+    assert_eq!(store::execute(&find).unwrap().as_arr().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writing named fields to a `.txt` target is refused, not silently blanked.
+///
+/// `encode_txt` can only re-emit rows it decoded itself (positional keys). A
+/// document keyed by ordinary names encodes to an empty line, and the reader
+/// skips empty lines -- so before this guard existed, inserting into a `.txt`
+/// collection destroyed it and still reported success.
+#[test]
+fn txt_write_rejects_named_fields_instead_of_blanking_the_file() {
+    let dir = temp_dir("txt-guard");
+    let path = dir.join("people.txt");
+    let path_str = path.to_string_lossy().into_owned();
+    std::fs::write(&path, "alice 30\n").unwrap();
+
+    let mut insert = Request::new(Target::File { path: path_str.clone() }, "insert");
+    insert.doc = Some(parse(r#"{"name":"bob","age":41}"#));
+    let err = store::execute(&insert).expect_err("named fields must not be written to .txt");
+    assert!(
+        err.contains("positional") || err.contains("named fields"),
+        "the error must explain why, got: {err}"
+    );
+
+    // The original file is untouched: a refused write must not have truncated it.
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "alice 30\n",
+        "a rejected write must leave the file as it was"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The positional round-trip that the named-field matrix cannot express: a TXT
+/// table encoded from its own decode is byte-stable.
+#[test]
+fn txt_round_trips_positionally() {
+    let body = "alice 30 admin\nbob 41 ops\n";
+    let table = codec::decode(body.as_bytes(), Format::Txt, &ReadOpts::default()).unwrap();
+    let out = codec::encode(&table, &codec::WriteOpts::default());
+    assert_eq!(String::from_utf8(out).unwrap(), body);
+
+    // save_atomic -- the path mutations take -- accepts the same table.
+    let dir = temp_dir("txt-roundtrip");
+    let path = dir.join("rows.txt");
+    let path_str = path.to_string_lossy().into_owned();
+    codec::save_atomic(&path_str, &table, &codec::WriteOpts::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A field containing the delimiter must survive. This is where CSV/TXT
