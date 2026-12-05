@@ -516,10 +516,11 @@ fn txt_positional_columns_work_in_aggregation() {
     agg.pipeline = Some(parse(r#"[{"$group":{"_id":"$$3","count":{"$count":1}}},{"$sort":{"_id":1}}]"#));
     let rows = store::execute(&agg).unwrap();
     let arr = rows.as_arr().unwrap();
-    // A single "$3" would collapse every row into one null group.
-    assert_eq!(arr.len(), 2, "$$ is required to address a positional column: {arr:?}");
-    assert_eq!(arr[0].as_obj().unwrap()["_id"].as_f64(), Some(200.0));
-    assert_eq!(arr[1].as_obj().unwrap()["_id"].as_f64(), Some(503.0));
+    // Three distinct codes (503, 500, 200): a single "$3" would strip to the
+    // path "3" and collapse all three rows into one null group.
+    assert_eq!(arr.len(), 3, "$$ is required to address a positional column: {arr:?}");
+    let ids: Vec<f64> = arr.iter().map(|r| r.as_obj().unwrap()["_id"].as_f64().unwrap()).collect();
+    assert_eq!(ids, vec![200.0, 500.0, 503.0], "grouped by the status column, ascending");
 
     // `$$1` addresses the date column, the same on all three rows.
     let mut agg = Request::new(Target::File { path: path_str }, "aggregate");
