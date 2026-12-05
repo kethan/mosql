@@ -753,28 +753,67 @@ fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
     let mut out = String::new();
     for doc in docs {
         if let Val::Obj(map) = doc {
-            if let Some(raw) = map.get("$0") {
-                if let Val::Str(s) = raw {
-                    out.push_str(s);
+            // `$0` is the line as written, and it wins whenever it is present:
+            // that keeps an untouched row byte-identical, including spacing a
+            // re-split could not reproduce. Mutations keep `$0` in step through
+            // [`sync_txt_row`], which rebuilds it from the cells -- so a `$set`
+            // on `$2` is already reflected here by the time we encode.
+            match map.get("$0") {
+                Some(Val::Str(raw)) => {
+                    out.push_str(raw);
                     out.push('\n');
-                    continue;
+                }
+                _ => {
+                    let cells = txt_cells(map);
+                    out.push_str(&cells.join(&delim.to_string()));
+                    out.push('\n');
                 }
             }
-            // Re-render from the numbered fields.
-            let mut fields: Vec<&(String, Val)> = map
-                .iter()
-                .filter(|(k, _)| is_positional_key(k))
-                .collect();
-            fields.sort_by_key(|(k, _)| k[1..].parse::<u64>().unwrap_or(0));
-            let cells: Vec<String> = fields.iter().map(|(_, v)| cell_text(Some(v))).collect();
-            out.push_str(&cells.join(&delim.to_string()));
-            out.push('\n');
         } else {
             out.push_str(&cell_text(Some(doc)));
             out.push('\n');
         }
     }
     out
+}
+
+/// The `$1..$n` cells of a TXT row, in field order, rendered as text.
+///
+/// `$0` is deliberately excluded: it is the whole line, and `is_positional_key`
+/// accepts it (`$` followed by a digit). Including it would make it both the
+/// first cell and the line, duplicating the row.
+fn txt_cells(map: &Obj) -> Vec<String> {
+    let mut fields: Vec<&(String, Val)> = map
+        .iter()
+        .filter(|(k, _)| k.as_str() != "$0" && is_positional_key(k))
+        .collect();
+    fields.sort_by_key(|(k, _)| k[1..].parse::<u64>().unwrap_or(0));
+    fields.iter().map(|(_, v)| cell_text(Some(v))).collect()
+}
+
+/// Rebuild a TXT row's `$0` line from its `$1..$n` cells after a mutation.
+///
+/// `$0` is the raw line and `$1..$n` are its cells: two views of the same row.
+/// A `$set` touches one of them, so after applying an update the two disagree
+/// and the stale `$0` would win on write. Rebuilding `$0` here keeps them in
+/// step. A row whose `$0` is not a string (built by a caller, not decoded from
+/// a line) is left alone -- there is nothing to keep in step with.
+pub fn sync_txt_row(doc: &mut Val, delimiter: Option<char>) {
+    let delim = delimiter.unwrap_or(' ');
+    if let Val::Obj(map) = doc {
+        if !matches!(map.get("$0"), Some(Val::Str(_))) {
+            // No raw line to keep in step with (a caller-built document).
+            return;
+        }
+        let cells = txt_cells(map);
+        if cells.is_empty() {
+            // A row with only `$0`: nothing to rebuild the line from, and
+            // overwriting it with "" would blank the line.
+            return;
+        }
+        let line = cells.join(&delim.to_string());
+        map.insert(String::from("$0"), Val::Str(line));
+    }
 }
 
 /// How a scan visitor wants to continue.
@@ -961,6 +1000,33 @@ mod tests {
         // Nothing was written, not even a truncated file.
         assert!(!std::path::Path::new(&path_str).exists(), "a refused write must not create the file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sync_txt_row` is what makes a cell edit reach the file. `$0` is the
+    /// whole line and the cells are `$1..$n`; `$set` on a cell leaves `$0`
+    /// stale, and `encode_txt` prefers `$0`, so without this the pre-edit line
+    /// would be written back and the update would vanish.
+    #[test]
+    fn txt_rewrites_the_line_when_a_cell_changes() {
+        let mut table = decode(b"a 1 x\nb 2 y\n", Format::Txt, &ReadOpts::default()).unwrap();
+        if let Val::Obj(map) = &mut table.docs[0] {
+            map.insert(String::from("$2"), Val::Num(9.0));
+        }
+        sync_txt_row(&mut table.docs[0], None);
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out, "a 9 x\nb 2 y\n", "the edited cell must reach the output");
+    }
+
+    /// An untouched row still round-trips byte-identically -- the line is kept
+    /// as written, not re-derived (which would normalise spacing that `$0`
+    /// preserved).
+    #[test]
+    fn txt_keeps_untouched_lines_verbatim() {
+        // Two spaces between cells: re-deriving would collapse them to one.
+        let body = "a  1 x\nb 2 y\n";
+        let table = decode(body.as_bytes(), Format::Txt, &ReadOpts::default()).unwrap();
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out, body, "an untouched row must keep its original spacing");
     }
 
     #[test]

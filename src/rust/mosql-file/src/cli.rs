@@ -54,6 +54,7 @@ FLAGS
   --out <json|ndjson|csv|tsv>      output format for results
   -d <char>                 TXT split delimiter
   --no-header               CSV/TSV rows have no header (fields $1,$2,…)
+                            TXT is always headerless: fields are $1,$2,…
   --raw                     keep CSV/TSV/TXT cells as strings
   --auto-id                 always inject a generated 24-hex _id
   --no-id                   never inject an _id

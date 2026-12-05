@@ -865,6 +865,12 @@ fn update_op(state: &Request, single: bool) -> Result<Outcome, String> {
         let changed = engine::apply_update(&mut next, update)?;
         if changed {
             modified += 1;
+            // TXT keeps the raw line in `$0` and the cells in `$1..$n`. A
+            // `$set` on a cell updates only the cells, so rebuild the line or
+            // the write would put the pre-edit text back.
+            if loaded.table.format == Format::Txt {
+                codec::sync_txt_row(&mut next, state.opts.delimiter);
+            }
         }
         *doc = next;
         match &returning {

@@ -672,7 +672,12 @@ fn two_args(args: &Val) -> EngineResult<(&Val, &Val)> {
 /// Evaluate an aggregation expression against `doc`.
 pub fn eval_value(doc: &Val, expr: &Val) -> EngineResult<Val> {
     match expr {
-        Val::Str(s) if s.starts_with("$$") => Ok(Val::Null),
+        // `$$3` addresses the field literally named `$3`. TXT rows are keyed
+        // `$0` (raw line), `$1`, `$2`, ..., and a single `$` would be stripped
+        // to the path "3" -- a field that does not exist. Doubling escapes the
+        // dollar so positional columns are reachable from `$group`, `$project`
+        // and every other expression (`"_id": "$$3"`).
+        Val::Str(s) if s.starts_with("$$") => Ok(get_path(doc, &s[1..]).cloned().unwrap_or(Val::Null)),
         Val::Str(s) if s.starts_with('$') => Ok(get_path(doc, &s[1..]).cloned().unwrap_or(Val::Null)),
         Val::Arr(items) => {
             let mut out = Vec::with_capacity(items.len());

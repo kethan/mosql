@@ -473,6 +473,64 @@ fn txt_survives_a_mutate_and_persist_cycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `$set` on a positional cell must be persisted.
+///
+/// `$0` (raw line) and `$1..$n` (cells) are two views of one row. Before this,
+/// `encode_txt` emitted `$0` whenever it was present and ignored the cells, so
+/// an update reported `modifiedCount: 1` and wrote the old line straight back.
+#[test]
+fn txt_update_of_a_cell_is_persisted() {
+    let dir = temp_dir("txt-set");
+    let path = dir.join("log.txt");
+    std::fs::write(&path, "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n").unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+
+    let mut update = Request::new(Target::File { path: path_str.clone() }, "update");
+    update.query = parse(r#"{"$2":"ERROR"}"#);
+    update.update = Some(parse(r#"{"$set":{"$2":"ACK"}}"#));
+    store::execute(&update).unwrap();
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        written,
+        "2026-12-05 ACK 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n",
+        "the $set did not reach the file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Positional columns are reachable from aggregation expressions via `$$n`.
+///
+/// A single `$` in an expression means "field reference", and it is stripped
+/// before the lookup -- `"$3"` becomes the path `3`, which is not a key. TXT
+/// keys are literally `"$3"`, so `"$$3"` escapes the dollar and addresses it.
+#[test]
+fn txt_positional_columns_work_in_aggregation() {
+    let dir = temp_dir("txt-agg");
+    let path = dir.join("log.txt");
+    std::fs::write(&path, "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 ERROR 500 /api/orders\n2026-12-05 INFO 200 /api/health\n").unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+
+    // Group by the status-code column.
+    let mut agg = Request::new(Target::File { path: path_str.clone() }, "aggregate");
+    agg.pipeline = Some(parse(r#"[{"$group":{"_id":"$$3","count":{"$count":1}}},{"$sort":{"_id":1}}]"#));
+    let rows = store::execute(&agg).unwrap();
+    let arr = rows.as_arr().unwrap();
+    // A single "$3" would collapse every row into one null group.
+    assert_eq!(arr.len(), 2, "$$ is required to address a positional column: {arr:?}");
+    assert_eq!(arr[0].as_obj().unwrap()["_id"].as_f64(), Some(200.0));
+    assert_eq!(arr[1].as_obj().unwrap()["_id"].as_f64(), Some(503.0));
+
+    // `$$1` addresses the date column, the same on all three rows.
+    let mut agg = Request::new(Target::File { path: path_str }, "aggregate");
+    agg.pipeline = Some(parse(r#"[{"$group":{"_id":"$$1","rows":{"$count":1}}}]"#));
+    let rows = store::execute(&agg).unwrap();
+    let arr = rows.as_arr().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0].as_obj().unwrap()["rows"].as_i64(), Some(3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Writing named fields to a `.txt` target is refused, not silently blanked.
 ///
 /// `encode_txt` can only re-emit rows it decoded itself (positional keys). A

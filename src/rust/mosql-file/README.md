@@ -210,6 +210,61 @@ the update document (e.g. `{$set:{...},"$inc":{...}}` starts from zero).
 
 ---
 
+## Headerless files and positional fields
+
+A `.txt` file has no column names, so mosql-file gives every row positional keys:
+
+| key | value |
+| --- | --- |
+| `$0` | the entire raw line, as written |
+| `$1`, `$2`, … | the cells, split on `-d <char>` (default: whitespace) |
+
+```
+$ cat access.txt
+2026-12-05 ERROR 503 /api/checkout
+2026-12-05 INFO  200 /api/health
+
+$ mosql-file access.txt find '{"$2":"ERROR"}'
+{"$0":"2026-12-05 ERROR 503 /api/checkout","$1":"2026-12-05","$2":"ERROR","$3":503,"$4":"/api/checkout"}
+```
+
+Cells are type-coerced on read (`503` → number, `true`/`false` → bool, empty →
+`null`); pass `--raw` to keep them as strings. Because `$1`, `$2` are ordinary
+document keys, the filter operators, `--select`, `--sort`, `$set`, and `$unset`
+all work on them without any special syntax. The same applies to CSV/TSV read
+with `--no-header`.
+
+### `$$n` in expressions
+
+Inside an *expression* (an aggregation stage, or a computed `$project`), a single
+leading `$` means "field reference" and is stripped before the lookup — `"$3"`
+becomes the path `3`, which is not a key. To address a positional column there,
+double the dollar:
+
+```
+$ mosql-file access.txt aggregate \
+    '[{"$group":{"_id":"$$3","count":{"$count":1}}},{"$sort":{"_id":1}}]'
+{"_id":200,"count":1}
+{"_id":503,"count":1}
+```
+
+`"$$1"` is the date column and `"$$0"` is the raw line. In a *filter* the
+quoting is literal, so `{"$3":{"$gte":500}}` is correct — no doubling needed.
+
+### Writing back to `.txt`
+
+`$0` and `$1..$n` are two views of one row, so a mutation has to keep them in
+step. An update that changes a cell rebuilds `$0` from the cells; a row nobody
+touched keeps its original line byte-for-byte (including spacing that would not
+survive a re-split).
+
+TXT is positional, so a row can only be written back from cells that came out of
+the file. Inserting documents with *named* fields into a `.txt` target is
+refused rather than written as empty lines; use ndjson, json, csv or tsv for data
+that has field names.
+
+---
+
 ## Persistent `--stdio` mode
 
 One JSON command per line in, one JSON response per line out — ideal for driving the
