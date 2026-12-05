@@ -528,8 +528,8 @@ fn raw_keeps_every_cell_a_string() {
     let csv = b"id,age,flag\n1,30,true\n";
     let typed = codec::decode(csv, Format::Csv, &ReadOpts::default()).unwrap();
     let row = typed.docs[0].as_obj().unwrap();
-    assert_eq!(row["age"], Val::Num(30.0));
-    assert_eq!(row["flag"], Val::Bool(true));
+    assert_eq!(row["age"].as_f64(), Some(30.0));
+    assert_eq!(row["flag"].as_bool(), Some(true));
 
     let opts = ReadOpts { raw: true, ..ReadOpts::default() };
     let raw = codec::decode(csv, Format::Csv, &opts).unwrap();
@@ -580,8 +580,12 @@ fn unknown_extension_is_rejected_with_a_clear_message() {
     let dir = temp_dir("unknown-ext");
     let path = dir.join("data.parquet");
     std::fs::write(&path, b"whatever").unwrap();
-    let err = codec::load_file(&path.to_string_lossy(), &ReadOpts::default())
-        .expect_err("a .parquet must not be silently treated as CSV");
+    // No expect_err(): that needs `Table: Debug`, and the table does not
+    // derive it (it holds no meaningful Debug form). Match instead.
+    let err = match codec::load_file(&path.to_string_lossy(), &ReadOpts::default()) {
+        Ok(_) => panic!("a .parquet must not be silently treated as CSV"),
+        Err(e) => e,
+    };
     assert!(
         err.contains("parquet") || err.to_lowercase().contains("unsupported") || err.to_lowercase().contains("unknown"),
         "error should name the problem, got: {err}"
