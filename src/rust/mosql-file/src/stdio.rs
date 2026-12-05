@@ -186,7 +186,7 @@ mod tests {
         // backslashes, and `C:\Users\...` inside a JSON literal is an invalid
         // escape (`\U`), so the request never parsed and the test failed on
         // Windows while passing on Unix.
-        let db = dir.display().to_string().replace('\\', "\\\\");
+        let db = alloc::format!("{}", dir.display()).replace('\\', "\\\\");
         let line = alloc::format!(
             r#"{{"id":1,"db":"{}","collection":"users","op":"find","query":{{"age":{{"$gte":18}}}},"select":["name"]}}"#,
             db
