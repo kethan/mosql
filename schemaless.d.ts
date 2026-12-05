@@ -1,4 +1,4 @@
-export type DBType = 'sqlite' | 'pg' | 'mysql';
+export type DBType = 'sqlite' | 'pg' | 'mysql' | 'duckdb';
 export type SchemalessBackend = 'memory' | DBType;
 
 /** Field definition accepted by `collection(name, { schema })`. */

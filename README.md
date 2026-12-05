@@ -25,7 +25,7 @@ Every entry point ships in that one package — import the ones you need:
 | **Tiny**       | `import tiny from "umosql/tiny"`                           | Smallest builder: basic filters/expressions, `$set` only (dotted paths work)  |
 | **Schemaless** | `import { createSchemalessAdapter } from "umosql/schemaless"` | Executes queries: wraps a `better-sqlite3` / `pg` / `mysql2` handle        |
 | **Memory**     | `import { collection } from "umosql/memory"`               | In-memory MongoDB-style engine (no SQL, no driver)                            |
-| **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `mongodb` / any executor |
+| **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
@@ -129,7 +129,7 @@ import { createSchemalessClient } from "umosql/client";      // unified client
 ```javascript
 import { collection } from "umosql";
 
-const users = collection("users", "pg"); // 'pg', 'mysql', or 'sqlite'
+const users = collection("users", "pg"); // 'pg', 'mysql', 'sqlite', or 'duckdb'
 
 // Generate SQL from MongoDB-style queries
 users.find({ age: { $gte: 18 } }).toSQL();
@@ -193,6 +193,18 @@ console.log(await users.estimatedDocumentCount());
 await client.close();
 ```
 
+DuckDB (embedded analytical engine, no server — same model as sqlite):
+
+```javascript
+import { createSchemalessClient } from 'umosql/client';
+const client = await createSchemalessClient('duckdb');          // :memory:
+const client2 = await createSchemalessClient('duckdb', { filename: 'analytics.duckdb' });
+const orders = client.db('main').collection('orders');
+await orders.insertMany([{ sku: 'a', qty: 2 }, { sku: 'b', qty: 7 }]);
+console.log(await orders.aggregate([{ $group: { _id: '$sku', total: { $sum: '$qty' } } }]));
+await client.close();
+```
+
 In-memory (no driver, great for tests and edge runtimes):
 
 ```javascript
@@ -248,7 +260,7 @@ Env vars:
 
 Notes:
 - Uses `createSQLAdapter` with a custom `execute(sql, params)` that calls the provider’s HTTP API.
-- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite')`.
+- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite'|'duckdb')`.
 - DDL and JSON operators vary by backend; see vendor docs above.
 
 ### Drizzle Serverless
@@ -2876,12 +2888,27 @@ lite.collection("o", "pg").aggregate([{ $group: { _id: "$city", n: { $sum: 1 } }
 
 Beyond [Caveats](#caveats-and-differences), these sharp edges are worth knowing up front:
 
+- **NULL follows MongoDB, not SQL.** A SQL `WHERE` treats `NULL` as "unknown", so
+  `col != 25` is false for a null row and `NOT (col > 5)` is false too. The
+  operator set now preserves MongoDB's meaning, which widens a few predicates:
+  `$ne` and `$nin` emit `col IS NULL OR …` so null rows are still returned,
+  `$not` emits `col IS NULL OR NOT (…)`, and `{ $eq: null }` emits `IS NULL`
+  (a bare `= NULL` is never true). If you were relying on SQL's null-dropping
+  behaviour, write `{ col: { $ne: null } }` explicitly.
+- **A filter `$exists` cannot narrow a query.** MongoDB asks whether the *field*
+  is present, and a SQL column always is — so `{ nickname: { $exists: true } }`
+  compiles to `1 = 1`, and `$exists: false` is the closest thing to "the column
+  is null" (`col IS NULL`). If you need MongoDB's exact absent-vs-null
+  distinction, that difference is not representable in a relational column.
+
 - **PostgreSQL lower-cases unquoted aliases.** `aggregate([{ $group: { _id: null, avgAge: { $avg: "$age" } } }])`
   returns `{ avgage: … }` on pg but `{ avgAge: … }` elsewhere — read both
   (`row.avgAge ?? row.avgage`). Same for `$project`/`$addFields` aliases.
-- **PostgreSQL has no `LIMIT` on `UPDATE`/`DELETE`.** `updateOne`/`deleteOne` append
-  `LIMIT 1` on mysql/sqlite only; on pg they rely on the filter. (The adapters compute
-  `matchedCount` with a pre-`COUNT(*)`, so the reported counts still match Mongo semantics.)
+- **`LIMIT` on `UPDATE`/`DELETE` is MySQL-only.** `updateOne`/`deleteOne` append
+  `LIMIT 1` for mysql alone — PostgreSQL, SQLite and DuckDB all reject the
+  clause, so those engines rely on the filter to narrow the write. (The adapters
+  compute `matchedCount` with a pre-`COUNT(*)`, so the reported counts still
+  match Mongo semantics.)
 - **Booleans differ on the wire:** `TRUE`/`FALSE` on pg, `1`/`0` on mysql (`TINYINT(1)`)
   and sqlite (`INTEGER`). Returned rows may carry `1`/`0` — normalize at the boundary.
 - **Dates differ:** pg `TIMESTAMP` (`'iso'::timestamp`), mysql `DATETIME`
@@ -2943,6 +2970,90 @@ valid `createSchemalessClient` types. `loadDriver(backend, specifier, () => impo
 lazy-load-with-install-hint behavior, and every async factory calls `loadEnv()` first so
 a local `.env` is picked up when `dotenv` happens to be installed (quietly skipped when
 it is not). Pass `{ debug: true }` to log each generated statement.
+
+---
+
+## 🧪 Testing
+
+Two layers, both runnable without Docker:
+
+```bash
+npm test              # full suite: unit + routing, runs every *.spec.js
+npm run test:real-db  # execute generated SQL against real engines
+```
+
+`npm test` covers statement *construction* — it asserts the SQL string a query
+builds. That catches typos but cannot catch a statement the engine refuses to
+run, so a second layer executes it.
+
+`tests/real-db/` boots real engines in-process and runs the entire operator,
+stage, update and CRUD surface against them:
+
+| Engine | Implementation | Notes |
+| --- | --- | --- |
+| `sqlite` | `node:sqlite` | JSON1 built in; no boolean type |
+| `pg` | `@electric-sql/pglite` | real PostgreSQL 18, Wasm; ~3 s |
+| `duckdb` | `@duckdb/node-api` | DuckDB 2.0; ~160 ms |
+| `mysql` | `MYSQL_HOST` | **skipped** without a server |
+
+Expectations are written as **id sets and post-apply rows**, never as SQL
+strings, so a wrong `WHERE` clause cannot agree with itself. Coverage is
+asserted against the exported operator tables: 12/12 stages, 8/8 update
+operators, 58/58 expressions, 16/16 filters, a 16-step CRUD lifecycle, and ten
+injection payloads that must round-trip byte-identically.
+
+### MongoDB parity (differential testing)
+
+The MongoDB adapter forwards every call to the official driver, so testing it
+against a live mongod would only be the server grading itself. What needs a
+reference is the **translation** — the Mongo query language → SQL. That is what
+`npm run test:mongo-diff` checks: `mingo`, an independent implementation of the
+MongoDB query language, computes the answer for a set of documents, mosql
+translates the same query to SQL, and a real engine runs it. Both sides see
+identical input, so a divergence is a translation bug.
+
+```bash
+npm run test:mongo-diff     # differential: 28 cases x 3 engines
+```
+
+This found four NULL-handling bugs that string tests could not: `$ne` and
+`$nin` dropped rows whose field was null (`NULL != 25` is NULL, not true),
+`$eq: null` emitted `= NULL` (never true), `$not` was plain SQL negation, and
+`$exists: true` was mapped to `IS NOT NULL` when MongoDB means "the field is
+present" — which is true for a null value.
+
+Two things stay honest about the limits:
+
+* `mongodb-memory-server` is **not** used, because its mongod binary is
+  downloaded at first use. Set `MONGODB_URI` if you have a server.
+* `$exists: false` is listed in `tests/real-db/mongo-oracle.js` as
+  **unsupported**: a SQL column always exists, and NULL is the only stand-in for
+  absent, so `true` and `false` cannot be distinguished from an absent field.
+
+### MySQL: Docker or a server
+
+MySQL's portable server binary is fetched from `cdn.mysql.com`, so it skips when
+that host is unreachable. **Docker works and the repo already ships the file:**
+
+```bash
+docker compose up -d mysql         # mysqld on 127.0.0.1:3306, db testdb
+MYSQL_HOST=127.0.0.1 MYSQL_USER=test MYSQL_PASSWORD=secret MYSQL_DB=testdb \
+  npm run test:real-db             # includes the mysql column
+```
+
+Any reachable server works the same way — the suite does not care where it runs.
+If `MYSQL_HOST` is set but the connection fails, the run **exits non-zero**
+rather than reporting success with the column silently missing.
+
+To include MySQL, point it at a server:
+
+```bash
+MYSQL_HOST=127.0.0.1 MYSQL_USER=root MYSQL_PASSWORD=secret npm run test:real-db
+```
+
+The suite is deliberately thin on dialect ports — each engine is dispatched by
+the same `db` argument the library takes, so a test only needs the dialect
+name. `node tests/real-db/run.js --engine pg --verbose` runs one column.
 
 ---
 

@@ -134,10 +134,18 @@ const main = async () => {
 
     log('insert finished');
 
+    // postgres folds unquoted identifiers to lower case, so a column created as
+    // `moneyCol` is reported by information_schema as `moneycol`. Comparing the
+    // camelCase definition name against that map always missed, and the helper
+    // then issued an ALTER TABLE for a column that had existed all along --
+    // postgres rejected each one with 42701 "column ... already exists".
+    const has = (schema, name) => !!schema.columns[name]
+      || !!schema.columns[String(name).toLowerCase()];
+
     const ensure = async (name, typeSpec) => {
       const s = await adapter.getTableSchema('pg_schema_types');
 
-      if (!s.columns[name]) {
+      if (!has(s, name)) {
         const type = typeof typeSpec === 'string' ? typeSpec : typeSpec.type;
 
         try {
@@ -151,7 +159,7 @@ const main = async () => {
       }
 
       const s2 = await adapter.getTableSchema('pg_schema_types');
-      return !!s2.columns[name];
+      return has(s2, name);
     };
 
     const defs = coll.schema;
@@ -171,11 +179,14 @@ const main = async () => {
       async () => {
         const s = await adapter.getTableSchema('pg_schema_types');
 
-        const c = s.columns || {};
         const keys = Object.keys(defs);
 
+        // Case-fold exactly as `has()` above does. Postgres reports a column
+        // created as `moneyCol` as `moneycol`, so a raw lookup misses and this
+        // assertion reported every folded camelCase column as absent -- even
+        // though the setup loop had just confirmed each one existed.
         return keys.map((k) => ({
-          [k]: !!c[k],
+          [k]: has(s, k),
         }));
       },
       Object.keys(defs).map((k) => ({

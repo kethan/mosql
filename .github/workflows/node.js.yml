@@ -30,7 +30,26 @@ jobs:
         run: bun run build
 
       - name: Run unit tests
-        run: bun run test
+        shell: bash
+        # The job log is not readable from every environment, and a bare
+        # "exit code 1" costs a CI round trip to diagnose. Capture the run and
+        # publish the failure lines on the annotation channel.
+        run: |
+          set +e
+          set -o pipefail
+          bun run test 2>&1 | tee /tmp/unit.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/unit.log > /tmp/plain.log
+            echo "--- assertions that did not match ---"
+            grep -B1 -A6 'AssertionError\|Expected values to be strictly' /tmp/plain.log | head -60
+            echo "--- specs that failed to import ---"
+            grep 'Import failed' /tmp/plain.log | head -20
+            msg=$(grep -A5 'AssertionError\|Expected values to be strictly' /tmp/plain.log | head -12 | tr '\n' ' ')
+            msg="$msg >>> $(grep 'Import failed' /tmp/plain.log | head -4 | tr '\n' ' ')"
+            echo "::error title=unit tests failed::$msg"
+          fi
+          exit "$rc"
 
   db:
     # if: github.event_name == 'push'
@@ -169,10 +188,26 @@ jobs:
           echo "MONGO_DB=$MONGO_DB"
 
       - name: Run full unified test suite (sqlite, memory, pg, mysql, mongodb)
+        shell: bash
+        # This is the job with real servers, so it is the only place the pg,
+        # mysql and mongodb branches actually execute. Report failures on the
+        # annotation channel: the job log is not readable from every
+        # environment, and a bare exit code costs a CI round trip per bug.
         run: |
+          set +e
+          set -o pipefail
           echo "=== START full unified suite ==="
-          timeout 15m node ./tests/run-all.js
+          timeout 15m node ./tests/run-all.js 2>&1 | tee /tmp/db.log
+          rc=$?
           echo "=== END full unified suite ==="
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/db.log > /tmp/dbplain.log
+            grep -A8 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -50
+            msg=$(grep -A7 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -16 | tr '\n' ' ')
+            msg="$msg >>> $(grep 'Import failed' /tmp/dbplain.log | head -4 | tr '\n' ' ')"
+            echo "::error title=full suite failed::$msg"
+          fi
+          exit "$rc"
 
       - name: Dump PostgreSQL container logs
         if: failure()
@@ -188,3 +223,163 @@ jobs:
         if: failure()
         run: |
           docker logs "${{ job.services.mongodb.id }}" || true
+
+  # Real-database conformance. Separate from `db` so a failure here names the
+  # column that broke instead of hiding inside the unified run, and so the full
+  # operator/stage/CRUD matrix runs against a real mysqld and a real mongod.
+  conformance:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: testdb
+          MYSQL_USER: test
+          MYSQL_PASSWORD: secret
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -utest -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      mongodb:
+        image: mongo:6.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: root
+          MONGO_INITDB_ROOT_PASSWORD: secret
+          MONGO_INITDB_DATABASE: testdb
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet
+          --username root
+          --password secret
+          --authenticationDatabase admin
+          --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # MYSQL_PASS is what tests/db-helpers.js and the real-db engines both
+      # read. When MYSQL_HOST is set the runner fails if it cannot connect,
+      # rather than reporting success with the column missing.
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_USER: test
+      MYSQL_PASS: secret
+      MYSQL_DB: testdb
+
+      MONGO_HOST: 127.0.0.1
+      MONGO_PORT: 27017
+      MONGO_USER: root
+      MONGO_PASSWORD: secret
+      MONGO_DB: testdb
+      MONGO_AUTH_SOURCE: admin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --silent --no-audit --no-fund
+
+      - name: Wait for MySQL
+        run: |
+          for i in $(seq 1 30); do
+            if mysqladmin ping -h 127.0.0.1 -utest -psecret --silent 2>/dev/null; then
+              echo "mysql ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "mysql did not become ready"; exit 1
+
+      # mongosh is not installed on the runner (the service container's own
+      # healthcheck runs inside the image). Probe with the driver the tests use.
+      - name: Wait for MongoDB
+        run: |
+          for i in $(seq 1 30); do
+            if node -e "
+              const { MongoClient } = require('mongodb');
+              const c = new MongoClient('mongodb://root:secret@127.0.0.1:27017/?authSource=admin', { serverSelectionTimeoutMS: 3000 });
+              c.connect().then(() => c.close()).then(() => process.exit(0)).catch(() => process.exit(1));
+            " >/dev/null 2>&1; then
+              echo "mongodb ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "mongodb did not become ready"; exit 1
+
+      # The whole operator/stage/update/CRUD/escaping matrix, now with the
+      # mysql column present (it exits non-zero if MYSQL_HOST is unusable).
+      - name: Real-database conformance (sqlite, pg, duckdb, mysql)
+        run: |
+          set -o pipefail
+          node ./tests/real-db/run.js 2>&1 | tee /tmp/conformance.log
+
+      # Job logs and artifacts are served from blob storage that some
+      # environments cannot read. A commit comment goes through the API, which
+      # they can.
+      - name: Upload conformance log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-log
+          path: /tmp/conformance.log
+          if-no-files-found: warn
+
+      - name: MongoDB differential (real mongod as reference)
+        run: |
+          # Actions runs `run:` blocks with `bash -e`, so a failing `node` here
+          # aborts the script before any diagnostic below can print. Capture the
+          # status instead of letting -e kill the step, then report and exit.
+          # (This is why earlier runs failed with no explanation at all.)
+          set +e
+          node ./tests/real-db/mongo-diff.js > /tmp/mongo-diff.log 2>&1
+          status=$?
+          set -e
+          # Annotations are readable through the check-runs API even when the
+          # job log and step summary are not.
+          n=$(grep -cE '^(DIFF|FAIL)' /tmp/mongo-diff.log || true)
+          if [ "$status" -eq 0 ]; then
+            echo "mongo-diff passed ($(grep -c '^===' /tmp/mongo-diff.log || true) engines, $(grep -cE '^FAIL' /tmp/mongo-diff.log || true) failures)"
+          elif [ "${n:-0}" -gt 0 ]; then
+            grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -8 | while IFS= read -r line; do
+              echo "::error::$line"
+            done || true
+          else
+            # No divergence line but the step still failed: surface the tail so
+            # the crash is visible on the annotation channel.
+            echo "::error::mongo-diff exited non-zero with no DIFF line; tail follows"
+            tail -c 1200 /tmp/mongo-diff.log | tr '\n' '~' | cut -c1-1200 | while IFS= read -r t; do
+              echo "::error::$t"
+            done || true
+          fi
+          exit $status
+
+      - name: Upload mongo-diff log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongo-diff-log
+          path: /tmp/mongo-diff.log
+          if-no-files-found: warn
+
+      - name: Dump MySQL container logs
+        if: failure()
+        run: docker logs "${{ job.services.mysql.id }}" || true
+
+      - name: Dump MongoDB container logs
+        if: failure()
+        run: docker logs "${{ job.services.mongodb.id }}" || true

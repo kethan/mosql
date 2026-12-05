@@ -1,6 +1,6 @@
 import type { SchemalessAdapter, SchemalessCollection, SchemalessBackend, CollectionOptions, Schema } from './schemaless.js';
 
-export type ClientType = 'memory' | 'sqlite' | 'pg' | 'mysql' | 'mongodb' | 'sql';
+export type ClientType = 'memory' | 'sqlite' | 'pg' | 'mysql' | 'duckdb' | 'mongodb' | 'sql';
 
 /** Supported `createSchemalessClient` types. */
 export const CLIENT_TYPES: ClientType[];

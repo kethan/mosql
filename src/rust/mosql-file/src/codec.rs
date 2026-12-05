@@ -1,0 +1,1298 @@
+//! File-format codecs: `ndjson`, `json`, `csv`, `tsv`, `txt`.
+//!
+//! Every format is decoded into a `Vec<Val::Obj>` (a "table") and encoded back
+//! the same way. CSV/TSV parsing is RFC-4180 compliant (quoted commas, escaped
+//! `""` quotes and newlines inside quotes); TXT splits whitespace or a custom
+//! delimiter. Mutating operations persist through [`save_atomic`], which writes
+//! `<path>.tmp.<pid>` and renames it over the target.
+
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::json::{self, Obj, Val};
+use crate::sys;
+
+/// Flat-file formats understood by the tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Ndjson,
+    Json,
+    Csv,
+    Tsv,
+    Txt,
+}
+
+impl Format {
+    pub fn from_extension(ext: &str) -> Option<Format> {
+        match ext.to_ascii_lowercase().as_str() {
+            "ndjson" | "jsonl" => Some(Format::Ndjson),
+            "json" => Some(Format::Json),
+            "csv" => Some(Format::Csv),
+            "tsv" => Some(Format::Tsv),
+            "txt" => Some(Format::Txt),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Format> {
+        match name.to_ascii_lowercase().as_str() {
+            "ndjson" | "jsonl" => Some(Format::Ndjson),
+            "json" => Some(Format::Json),
+            "csv" => Some(Format::Csv),
+            "tsv" => Some(Format::Tsv),
+            "txt" => Some(Format::Txt),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Ndjson => "ndjson",
+            Format::Json => "json",
+            Format::Csv => "csv",
+            Format::Tsv => "tsv",
+            Format::Txt => "txt",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.extension()
+    }
+
+    /// Formats addressed by rows+header (a "flat table").
+    pub fn is_flat(self) -> bool {
+        matches!(self, Format::Csv | Format::Tsv | Format::Txt)
+    }
+
+    /// Auto-inject `_id` on insert (opt-in for tabular formats).
+    pub fn auto_id_default(self) -> bool {
+        matches!(self, Format::Ndjson | Format::Json | Format::Txt)
+    }
+}
+
+/// Decoder options shared by the CLI and the `--stdio` engine.
+#[derive(Clone, Debug)]
+pub struct ReadOpts {
+    pub delimiter: Option<char>,
+    pub no_header: bool,
+    pub raw: bool,
+    /// `--raw` only applies to input: numbers added by updates must still be
+    /// written as numbers even though loaded cells remain strings.
+    pub raw_input_only: bool,
+    /// Upper bound on decoded rows (`Some(n)` lets flat-file scans stop early).
+    pub max_rows: Option<usize>,
+}
+
+impl Default for ReadOpts {
+    fn default() -> Self {
+        ReadOpts { delimiter: None, no_header: false, raw: false, raw_input_only: true, max_rows: None }
+    }
+}
+
+/// Encoder options.
+#[derive(Clone, Debug)]
+pub struct WriteOpts {
+    pub delimiter: Option<char>,
+    pub header: bool,
+}
+
+impl Default for WriteOpts {
+    fn default() -> Self {
+        WriteOpts { delimiter: None, header: true }
+    }
+}
+
+/// A decoded table plus the header order (None for document formats).
+pub struct Table {
+    pub docs: Vec<Val>,
+    pub header: Option<Vec<String>>,
+    pub format: Format,
+}
+
+impl Table {
+    fn docs_only(docs: Vec<Val>, format: Format) -> Table {
+        Table { docs, header: None, format }
+    }
+
+    /// Document formats have no explicit header, but the discovered key order
+    /// is still tracked so CLI output can follow the file's field order.
+    fn with_header(docs: Vec<Val>, order: Vec<String>, format: Format) -> Table {
+        let header = if order.is_empty() { None } else { Some(order) };
+        Table { docs, header, format }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+/// Decode raw file bytes in `format`.
+pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match format {
+        Format::Ndjson => {
+            let mut docs: Vec<Val> = Vec::new();
+            let (header, _, _) =
+                scan_source(crate::sys::FileSource::Memory(text.as_bytes().to_vec()), format, opts, None, &mut |doc: &Val| {
+                    docs.push(doc.clone());
+                    Ok(Flow::Continue)
+                })?;
+            Ok(Table { docs, header, format })
+        }
+        Format::Json => decode_json(text),
+        Format::Csv | Format::Tsv | Format::Txt => {
+            // There is exactly one CSV/TSV/TXT reader: it streams from a file or
+            // from an in-memory buffer.
+            let mut docs: Vec<Val> = Vec::new();
+            let source = crate::sys::FileSource::Memory(text.as_bytes().to_vec());
+            let (header, _, _) = scan_source(source, format, opts, None, &mut |doc: &Val| {
+                docs.push(doc.clone());
+                Ok(Flow::Continue)
+            })?;
+            Ok(Table { docs, header, format })
+        }
+    }
+}
+
+/// Read only the header/metadata of a file without decoding its rows.
+///
+/// Returns `None` when the format carries its header in the first parsed
+/// document (`json`, or `ndjson` whose rows all start on line 1).
+pub fn header_of(path: &str, format: Format, opts: &ReadOpts) -> Result<Option<Vec<String>>, String> {
+    match format {
+        Format::Csv | Format::Tsv => {
+            // The header is known after the very first record.
+            let mut header: Option<Vec<String>> = None;
+            if let Ok((scanned, _, _)) = scan_file(path, format, opts, Some(1), &mut |_doc: &Val| Ok(Flow::Continue)) {
+                header = scanned;
+            }
+            if header.is_none() {
+                let bytes = sys::read_file_prefix(path, 64 * 1024)?;
+                header = ctx_header(format, &bytes, opts)?.or_else(|| decode(&bytes, format, opts).ok().and_then(|t| t.header));
+            }
+            Ok(header)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn ctx_header(format: Format, bytes: &[u8], opts: &ReadOpts) -> Result<Option<Vec<String>>, String> {
+    match format {
+        Format::Csv | Format::Tsv => {
+            let text = String::from_utf8_lossy(bytes);
+            let delimiter = if format == Format::Tsv { '\t' } else { opts.delimiter.unwrap_or(',') };
+            let mut rows = parse_delimited(&text, delimiter).into_iter();
+            let header = if opts.no_header { None } else { rows.next() };
+            Ok(match header {
+                Some(h) => Some(h),
+                None => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Stream a file, calling `on_doc` for each decoded document.
+///
+/// Flat formats (NDJSON/CSV/TSV/TXT) are read line-by-line so peak memory stays
+/// proportional to one row rather than the whole table. Returns the header (for
+/// flat formats), the number of documents visited and whether the file was read
+/// to the end.
+pub fn scan_file(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
+    scan_file_filtered(path, format, opts, max_rows, None, on_doc)
+}
+
+/// [`scan_file`] with a query prefilter: lines that provably cannot match are
+/// skipped without being JSON-parsed.
+pub fn scan_file_filtered(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    plan: Option<&crate::prefilter::Plan>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
+    if format == Format::Json {
+        let bytes = sys::read_file(path)?;
+        return scan_source_filtered(sys::FileSource::Memory(bytes), format, opts, max_rows, plan, on_doc);
+    }
+    // A full scan of an NDJSON file is dominated by per-chunk read syscalls
+    // (~66 MB at 64 KB per call). One buffered read is ~20 ms and lets the line
+    // splitter run over a flat buffer, so prefer it whenever the scan is not
+    // expected to stop early.
+    if format == Format::Ndjson && max_rows.is_none() {
+        if let Ok(bytes) = sys::read_file(path) {
+            return scan_source_filtered(sys::FileSource::Memory(bytes), format, opts, max_rows, plan, on_doc);
+        }
+    }
+    let file = sys::open_lines(path)?;
+    scan_source_filtered(file, format, opts, max_rows, plan, on_doc)
+}
+
+pub fn scan_source(
+    source: sys::FileSource,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
+    scan_source_filtered(source, format, opts, max_rows, None, on_doc)
+}
+
+pub fn scan_source_filtered(
+    source: sys::FileSource,
+    format: Format,
+    opts: &ReadOpts,
+    max_rows: Option<usize>,
+    plan: Option<&crate::prefilter::Plan>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
+) -> Result<(Option<Vec<String>>, usize, bool), String>
+{
+    // `.json` is a single value: decode it whole (only reachable from a file).
+    if format == Format::Json {
+        if let sys::FileSource::Memory(bytes) = source {
+            let table = decode(&bytes, format, opts)?;
+            let total = table.docs.len();
+            for doc in &table.docs {
+                on_doc(doc)?;
+            }
+            return Ok((table.header, total, true));
+        }
+        return Err(String::from("internal: json streams need a memory source"));
+    }
+
+    if format == Format::Ndjson {
+        if let Some(plan) = plan {
+            // Chunked fast path: one vectorized needle pass per 256 KB window,
+            // then frame the lines inside it by hand. It needs the whole buffer
+            // in memory, so an fd falls through to the incremental loop below.
+            if matches!(source, sys::FileSource::Memory(_)) {
+                // The inner `Result` is `Err(())` only for a non-memory source,
+                // which the `matches!` above has already excluded.
+                if let Ok(result) = scan_ndjson_chunked(source, plan, max_rows, on_doc)? {
+                    return Ok(result);
+                }
+                return Err(String::from("internal: chunked scan rejected a memory source"));
+            }
+        }
+    }
+
+    let mut lines = sys::LineStream::new(source);
+    let mut header: Option<Vec<String>> = None;
+    let mut buf = String::new();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut line_no = 0usize;
+    let mut idx = 0usize;
+
+    // Delimited state
+    let mut field_names: Vec<String> = Vec::new();
+    let mut pending: Vec<Vec<String>> = Vec::new();
+    let mut pending_width: usize = 0;
+    let delimiter = match format {
+        Format::Tsv => '\t',
+        Format::Csv => opts.delimiter.unwrap_or(','),
+        _ => '\t',
+    };
+
+    if format == Format::Ndjson {
+        // Fast path: raw line slices, no per-line `String` copy.
+        while let Some(raw) = lines.next_line()? {
+            line_no += 1;
+            let line = match core::str::from_utf8(raw) {
+                Ok(l) => l.trim_matches(|c: char| c == '\r' || c == '\n'),
+                Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
+            };
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(plan) = plan {
+                if !plan.may_match_bytes(line.as_bytes()) {
+                    continue;
+                }
+            }
+            let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+            let doc = normalize_doc(v);
+            if header.is_none() {
+                if let Val::Obj(map) = &doc {
+                    header = Some(map.keys().cloned().collect());
+                }
+            }
+            visited += 1;
+            if on_doc(&doc)? == Flow::Break {
+                truncated = true;
+                break;
+            }
+            idx += 1;
+            if let Some(cap) = max_rows {
+                if cap > 0 && idx >= cap {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        return Ok((header, visited, !truncated));
+    }
+
+    loop {
+        let got = lines.read_line(&mut buf)?;
+        if !got {
+            break;
+        }
+        line_no += 1;
+        let line = buf.trim_matches(|c: char| c == '\r' || c == '\n');
+        if line.is_empty() {
+            continue;
+        }
+        match format {
+            Format::Ndjson => {
+                // Window: skip lines that cannot match before paying for JSON.
+                if let Some(plan) = plan {
+                    if !plan.may_match_bytes(line.as_bytes()) {
+                        continue;
+                    }
+                }
+                let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let doc = normalize_doc(v);
+                if header.is_none() {
+                    if let Val::Obj(map) = &doc {
+                        header = Some(map.keys().cloned().collect());
+                    }
+                }
+                visited += 1;
+                on_doc(&doc)?;
+                idx += 1;
+            }
+            Format::Csv | Format::Tsv => {
+                // Use the same RFC-4180 reader by re-parsing this chunk; a
+                // quoted cell containing a newline is stitched until balanced.
+                let mut chunk = alloc::string::String::from(line);
+                while !quotes_balanced(&chunk) {
+                    let mut more = alloc::string::String::new();
+                    if !lines.read_line(&mut more)? {
+                        break;
+                    }
+                    chunk.push('\n');
+                    chunk.push_str(more.trim_end_matches(|c| c == '\r' || c == '\n'));
+                }
+                let mut rows_now = parse_delimited(&chunk, delimiter);
+                pending_width = pending_width.max(rows_now.len());
+                pending.append(&mut rows_now);
+                // First record is the header unless --no-header.
+                if header.is_none() {
+                    let first = pending.first().cloned();
+                    match first {
+                        Some(h) if !opts.no_header => {
+                            field_names = h;
+                            pending.remove(0);
+                        }
+                        Some(_) => {
+                            let width = pending.iter().map(|r| r.len()).max().unwrap_or(0);
+                            field_names = (1..=width)
+                                .map(|i| {
+                                    let mut s = alloc::string::String::from("$");
+                                    sys::push_u64(&mut s, i as u64);
+                                    s
+                                })
+                                .collect();
+                        }
+                        None => {}
+                    }
+                    header = Some(field_names.clone());
+                }
+                for row in pending.drain(..) {
+                    if row.len() == 1 && row[0].is_empty() {
+                        continue;
+                    }
+                    let mut m = Obj::new();
+                    for (i, cell) in row.into_iter().enumerate() {
+                        let key = match field_names.get(i) {
+                            Some(k) => k.clone(),
+                            None => {
+                                let mut s = alloc::string::String::from("$");
+                                sys::push_u64(&mut s, (i + 1) as u64);
+                                s
+                            }
+                        };
+                        let val = if opts.raw { Val::Str(cell) } else { coerce_cell(&cell) };
+                        m.insert(key, val);
+                    }
+                    let doc = Val::Obj(m);
+                    visited += 1;
+                    on_doc(&doc)?;
+                    idx += 1;
+                }
+            }
+            Format::Txt => {
+                let mut m = Obj::new();
+                m.insert(alloc::string::String::from("$0"), Val::Str(alloc::string::String::from(line)));
+                let fields: Vec<&str> = match opts.delimiter {
+                    Some(d) => line.split(d).collect(),
+                    None => line.split_whitespace().collect(),
+                };
+                for (i, cell) in fields.iter().enumerate() {
+                    let mut key = alloc::string::String::from("$");
+                    sys::push_u64(&mut key, (i + 1) as u64);
+                    let val = if opts.raw { Val::Str(alloc::string::String::from(*cell)) } else { coerce_cell(cell) };
+                    m.insert(key, val);
+                }
+                let doc = Val::Obj(m);
+                visited += 1;
+                if on_doc(&doc)?.into_flow() == Flow::Break {
+                    truncated = true;
+                    break;
+                }
+                idx += 1;
+            }
+            Format::Json => unreachable!(),
+        }
+        if let Some(cap) = max_rows {
+            if cap > 0 && idx >= cap {
+                truncated = true;
+                break;
+            }
+        }
+        let _ = line_no;
+    }
+    Ok((header, visited, !truncated))
+}
+
+fn quotes_balanced(text: &str) -> bool {
+    let mut quoted = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            quoted = !quoted;
+        }
+        i += 1;
+    }
+    !quoted
+}
+
+fn decode_json(text: &str) -> Result<Table, String> {
+    if text.trim().is_empty() {
+        return Ok(Table::docs_only(Vec::new(), Format::Json));
+    }
+    let v = json::parse(text)?;
+    let docs: Vec<Val> = match v {
+        Val::Arr(items) => items.into_iter().map(normalize_doc).collect(),
+        other => alloc::vec![normalize_doc(other)],
+    };
+    let mut order: Vec<String> = Vec::new();
+    for doc in &docs {
+        if let Val::Obj(map) = doc {
+            for k in map.keys() {
+                if !order.iter().any(|x| x == k) {
+                    order.push(k.clone());
+                }
+            }
+        }
+    }
+    Ok(Table::with_header(docs, order, Format::Json))
+}
+
+/// Documents must be objects; bare scalars in arrays get wrapped as `{"$0": v}`
+/// the same way TXT rows do so nothing is silently dropped.
+fn normalize_doc(v: Val) -> Val {
+    match v {
+        Val::Obj(_) => v,
+        other => {
+            let mut m = Obj::new();
+            m.insert(String::from("$0"), other);
+            Val::Obj(m)
+        }
+    }
+}
+
+/// Type coercion for CSV/TSV/TXT cells (disabled by `--raw`).
+pub fn coerce_cell(cell: &str) -> Val {
+    let t = cell.trim();
+    if t.is_empty() {
+        return Val::Null;
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return Val::Bool(true);
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Val::Bool(false);
+    }
+    if t.eq_ignore_ascii_case("null") {
+        return Val::Null;
+    }
+    if let Some(n) = json::parse_f64(t) {
+        return Val::Num(n);
+    }
+    Val::Str(String::from(t))
+}
+
+
+/// RFC-4180 record splitter. Returns rows of raw cell text.
+pub fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    let mut field_started = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quotes {
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    cell.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+                i += 1;
+                continue;
+            }
+            cell.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+            i += 1;
+            continue;
+        }
+        if c == delimiter {
+            row.push(cell.clone());
+            cell.clear();
+            field_started = false;
+            i += 1;
+            continue;
+        }
+        if c == '\r' {
+            // CRLF line ending
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+            row.push(cell.clone());
+            cell.clear();
+            rows.push(core::mem::take(&mut row));
+            field_started = false;
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            row.push(cell.clone());
+            cell.clear();
+            rows.push(core::mem::take(&mut row));
+            field_started = false;
+            i += 1;
+            continue;
+        }
+        cell.push(c);
+        field_started = true;
+        i += 1;
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+/// Encode a table to the bytes that will be written to disk.
+pub fn encode(table: &Table, opts: &WriteOpts) -> Vec<u8> {
+    let text = match table.format {
+        Format::Ndjson => encode_ndjson(&table.docs),
+        Format::Json => encode_json(&table.docs),
+        Format::Csv => encode_delimited(&table.docs, table.header.as_deref(), ',', opts),
+        Format::Tsv => encode_delimited(&table.docs, table.header.as_deref(), '\t', opts),
+        Format::Txt => encode_txt(&table.docs, opts),
+    };
+    text.into_bytes()
+}
+
+fn encode_ndjson(docs: &[Val]) -> String {
+    let mut out = String::new();
+    for doc in docs {
+        out.push_str(&json::serialize(doc));
+        out.push('\n');
+    }
+    out
+}
+
+fn encode_json(docs: &[Val]) -> String {
+    if docs.is_empty() {
+        return String::from("[]\n");
+    }
+    let mut out = String::new();
+    out.push_str("[\n");
+    for (i, doc) in docs.iter().enumerate() {
+        out.push_str(&json::serialize_pretty(doc, 2));
+        if i + 1 < docs.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// Header used for a flat table: the stored header (if any) plus every new
+/// field discovered in the documents, in first-seen order.
+///
+/// Documents are ordinary objects (`BTreeMap`, i.e. alphabetically ordered), so
+/// newly discovered fields are scanned in document order across *all* rows
+/// rather than per-row key order, which keeps appended columns stable.
+pub fn union_header(docs: &[Val], stored: Option<&[String]>) -> Vec<String> {
+    let mut header: Vec<String> = Vec::new();
+    if let Some(h) = stored {
+        for k in h {
+            if !header.contains(k) {
+                header.push(k.clone());
+            }
+        }
+    }
+    // Fields added by updates are recorded in `$`-prefixed order first when the
+    // header is empty; otherwise document order is good enough.
+    for doc in docs {
+        if let Val::Obj(map) = doc {
+            for k in map.keys() {
+                if !header.contains(k) {
+                    header.push(k.clone());
+                }
+            }
+        }
+    }
+    header
+}
+
+/// Canonical field order for a flat table: the header on disk wins, then any
+/// field not yet in the header in alphabetical order.
+pub fn refresh_header(docs: &[Val], stored: Option<&[String]>) -> Option<Vec<String>> {
+    stored?;
+    Some(union_header(docs, stored))
+}
+
+fn encode_delimited(docs: &[Val], header: Option<&[String]>, delimiter: char, opts: &WriteOpts) -> String {
+    // Column order: explicit header first (the on-disk schema), then newly
+    // introduced fields. The remember-order slot only refines document order
+    // when there is no header at all.
+    let header = union_header(docs, header);
+    let mut out = String::new();
+    if opts.header {
+        let line: Vec<String> = header.iter().map(|h| quote_cell(h, delimiter)).collect();
+        out.push_str(&line.join(&delimiter.to_string()));
+        out.push('\n');
+    }
+    for doc in docs {
+        let cells: Vec<String> = header
+            .iter()
+            .map(|k| {
+                let v = crate::engine::get_path(doc, k);
+                quote_cell(&cell_text(v), delimiter)
+            })
+            .collect();
+        out.push_str(&cells.join(&delimiter.to_string()));
+        out.push('\n');
+    }
+    out
+}
+
+/// Render a cell value as text (booleans lowercase, null empty, numbers plain).
+pub fn cell_text(v: Option<&Val>) -> String {
+    match v {
+        None | Some(Val::Null) => String::new(),
+        Some(Val::Bool(true)) => String::from("true"),
+        Some(Val::Bool(false)) => String::from("false"),
+        Some(Val::Num(n)) => {
+            let mut s = String::new();
+            json::write_number(&mut s, *n);
+            s
+        }
+        Some(Val::Str(s)) => s.clone(),
+        Some(other) => json::serialize(other),
+    }
+}
+
+fn quote_cell(text: &str, delimiter: char) -> String {
+    let needs_quotes = text.contains(delimiter)
+        || text.contains('"')
+        || text.contains('\n')
+        || text.contains('\r');
+    if !needs_quotes {
+        return String::from(text);
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' {
+            out.push('"');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
+    let delim = opts.delimiter.unwrap_or(' ');
+    let mut out = String::new();
+    for doc in docs {
+        if let Val::Obj(map) = doc {
+            if let Some(raw) = map.get("$0") {
+                if let Val::Str(s) = raw {
+                    out.push_str(s);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            // Re-render from the numbered fields.
+            let mut fields: Vec<&(String, Val)> = map
+                .iter()
+                .filter(|(k, _)| k.len() > 1 && k.starts_with('$') && k[1..].bytes().all(|b| b.is_ascii_digit()))
+                .collect();
+            fields.sort_by_key(|(k, _)| k[1..].parse::<u64>().unwrap_or(0));
+            let cells: Vec<String> = fields.iter().map(|(_, v)| cell_text(Some(v))).collect();
+            out.push_str(&cells.join(&delim.to_string()));
+            out.push('\n');
+        } else {
+            out.push_str(&cell_text(Some(doc)));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// How a scan visitor wants to continue.
+///
+/// `Break` means "no further document can change the answer" — a `find` that
+/// already holds `skip + limit` rows, for instance. Returning it lets the
+/// scanner stop reading, which is the difference between parsing a whole file
+/// to answer `--limit 5` and parsing five matching lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    Continue,
+    Break,
+}
+
+/// The common case: a visitor that never stops early.
+impl From<()> for Flow {
+    fn from(_: ()) -> Flow {
+        Flow::Continue
+    }
+}
+
+/// Lets existing `Result<(), String>` visitors keep working unchanged.
+pub trait HasRows {
+    fn into_flow(self) -> Flow;
+}
+
+impl HasRows for () {
+    fn into_flow(self) -> Flow {
+        Flow::Continue
+    }
+}
+
+impl HasRows for Flow {
+    fn into_flow(self) -> Flow {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading & atomic saving
+// ---------------------------------------------------------------------------
+
+/// Load `path` detecting the format from its extension.
+pub fn load_file(path: &str, opts: &ReadOpts) -> Result<Table, String> {
+    let ext = sys::extension(path);
+    let format = Format::from_extension(&ext).ok_or_else(|| {
+        alloc::format!("unsupported file extension '.{}' (expected ndjson, jsonl, json, csv, tsv or txt)", ext)
+    })?;
+    let bytes = sys::read_file(path)?;
+    decode(&bytes, format, opts)
+}
+
+/// Persist `table` atomically: write `<path>.tmp.<pid>`, flush, then rename.
+pub fn save_atomic(path: &str, table: &Table, opts: &WriteOpts) -> Result<(), String> {
+    let data = encode(table, opts);
+    let mut tmp = String::from(path);
+    tmp.push_str(".tmp.");
+    sys::push_u64(&mut tmp, sys::pid() as u64);
+    sys::write_file(&tmp, &data)?;
+    if let Err(_e) = sys::rename_file(&tmp, path) {
+        // Windows can refuse to replace an existing target — remove and retry.
+        let _ = sys::remove_file(path);
+        if let Err(e) = sys::rename_file(&tmp, path) {
+            let _ = sys::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_handles_quoted_commas_and_escaped_quotes() {
+        let csv = "name,note\n\"Doe, John\",\"said \"\"hi\"\"\"\nAnn,plain\n";
+        let table = decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+        assert_eq!(table.docs.len(), 2);
+        let first = table.docs[0].as_obj().unwrap();
+        assert_eq!(first["name"].as_str(), Some("Doe, John"));
+        assert_eq!(first["note"].as_str(), Some("said \"hi\""));
+        let second = table.docs[1].as_obj().unwrap();
+        assert_eq!(second["name"].as_str(), Some("Ann"));
+    }
+
+    #[test]
+    fn csv_newlines_inside_quotes() {
+        let csv = "id,body\n1,\"line one\nline two\"\n2,ok\n";
+        let table = decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+        assert_eq!(table.docs.len(), 2);
+        assert_eq!(table.docs[0].as_obj().unwrap()["body"].as_str(), Some("line one\nline two"));
+    }
+
+    #[test]
+    fn csv_coerces_types_unless_raw() {
+        let csv = "a,b,c,d,e\n1,true,,3.5,text\n";
+        let table = decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+        let row = table.docs[0].as_obj().unwrap();
+        assert_eq!(row["a"], Val::Num(1.0));
+        assert_eq!(row["b"], Val::Bool(true));
+        assert_eq!(row["c"], Val::Null);
+        assert_eq!(row["d"], Val::Num(3.5));
+        assert_eq!(row["e"], Val::str("text"));
+
+        let raw = ReadOpts { raw: true, ..ReadOpts::default() };
+        let table = decode(csv.as_bytes(), Format::Csv, &raw).unwrap();
+        let row = table.docs[0].as_obj().unwrap();
+        assert_eq!(row["a"], Val::str("1"));
+        assert_eq!(row["c"], Val::str(""));
+    }
+
+    #[test]
+    fn csv_no_header_uses_numbered_fields() {
+        let csv = "Ann,42\nBob,7\n";
+        let opts = ReadOpts { no_header: true, ..ReadOpts::default() };
+        let table = decode(csv.as_bytes(), Format::Csv, &opts).unwrap();
+        assert_eq!(table.docs.len(), 2);
+        assert_eq!(table.docs[0].as_obj().unwrap()["$1"].as_str(), Some("Ann"));
+        assert_eq!(table.docs[0].as_obj().unwrap()["$2"], Val::Num(42.0));
+    }
+
+    #[test]
+    fn csv_header_expands_on_new_fields() {
+        let docs = alloc::vec![
+            Val::object(alloc::vec![("a", Val::int(1)), ("b", Val::str("x"))]),
+            Val::object(alloc::vec![("a", Val::int(2)), ("c", Val::Bool(true))]),
+        ];
+        let table = Table { docs, header: Some(alloc::vec![String::from("a"), String::from("b")]), format: Format::Csv };
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out.lines().next().unwrap(), "a,b,c");
+        assert_eq!(out.lines().nth(1).unwrap(), "1,x,");
+        assert_eq!(out.lines().nth(2).unwrap(), "2,,true");
+    }
+
+    #[test]
+    fn tsv_round_trip() {
+        let text = "id\tname\n1\tAnn\n";
+        let table = decode(text.as_bytes(), Format::Tsv, &ReadOpts::default()).unwrap();
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert_eq!(out, "id\tname\n1\tAnn\n");
+    }
+
+    #[test]
+    fn txt_splits_whitespace_and_custom_delimiter() {
+        let table = decode(b"alice 30 admin\nbob 41 ops\n", Format::Txt, &ReadOpts::default()).unwrap();
+        let row = table.docs[0].as_obj().unwrap();
+        assert_eq!(row["$0"].as_str(), Some("alice 30 admin"));
+        assert_eq!(row["$1"].as_str(), Some("alice"));
+        assert_eq!(row["$2"], Val::Num(30.0));
+
+        let opts = ReadOpts { delimiter: Some('|'), ..ReadOpts::default() };
+        let table = decode(b"a|b|c\n", Format::Txt, &opts).unwrap();
+        assert_eq!(table.docs[0].as_obj().unwrap()["$3"].as_str(), Some("c"));
+    }
+
+    #[test]
+    fn ndjson_parses_and_skips_blank_lines() {
+        let text = "{\"a\":1}\n\n{\"a\":2}\r\n";
+        let table = decode(text.as_bytes(), Format::Ndjson, &ReadOpts::default()).unwrap();
+        assert_eq!(table.docs.len(), 2);
+        assert_eq!(table.docs[1].as_obj().unwrap()["a"], Val::Num(2.0));
+    }
+
+    #[test]
+    fn json_single_object_wraps_into_array_and_writes_array() {
+        let table = decode(b"{\"a\":1}", Format::Json, &ReadOpts::default()).unwrap();
+        assert_eq!(table.docs.len(), 1);
+        let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
+        assert!(out.starts_with("[\n"));
+        assert!(out.trim_end().ends_with(']'));
+    }
+
+    #[test]
+    fn atomic_save_round_trips_on_disk() {
+        let dir = std::env::temp_dir().join("mosql-file-codec-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("people.csv");
+        let path_str = path.to_string_lossy().into_owned();
+        let mut table = decode(b"name,age\nAnn,30\n", Format::Csv, &ReadOpts::default()).unwrap();
+        if let Val::Obj(map) = &mut table.docs[0] {
+            map.insert(String::from("city"), Val::str("Chennai"));
+        }
+        save_atomic(&path_str, &table, &WriteOpts::default()).unwrap();
+        let reloaded = load_file(&path_str, &ReadOpts::default()).unwrap();
+        let row = reloaded.docs[0].as_obj().unwrap();
+        assert_eq!(row["city"].as_str(), Some("Chennai"));
+        let mut header: Vec<String> = reloaded.header.clone().unwrap();
+        header.sort();
+        assert_eq!(header, alloc::vec!["age", "city", "name"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `count_records` must agree with decoding for every format — including
+    /// quoted CSV fields containing commas (a header must not be counted, and
+    /// must not be subtracted twice either).
+    #[test]
+    fn count_records_matches_decoding() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &str, Format); 4] = [
+            (
+                "a.csv",
+                "name,age,city\nAnn,30,Chennai\nBob,17,Madurai\n\"Doe, J\",44,Delhi\n",
+                Format::Csv,
+            ),
+            ("b.ndjson", "{\"a\":1}\n\n{\"a\":2}\n{\"a\":3}\n", Format::Ndjson),
+            ("c.tsv", "x\ty\n1\t2\n", Format::Tsv),
+            ("d.txt", "one two\nthree four\n", Format::Txt),
+        ];
+        for (name, body, format) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let p = path.to_str().unwrap();
+            let mut decoded = 0usize;
+            scan_file(p, format, &ReadOpts::default(), None, &mut |_d| {
+                decoded += 1;
+                Ok(Flow::Continue)
+            })
+            .unwrap();
+            assert_eq!(count_records(p, format).unwrap(), decoded, "count_records disagrees for {}", name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Stream a pipeline whose leading stages can consume rows one at a time.
+///
+/// Returns `Ok(None)` when the pipeline starts with a stage that needs the whole
+/// input in memory (`$sort`, `$group` without a preceding `$match`, `$unwind`
+/// chains, …); the caller then falls back to [`decode`] + `engine::aggregate`.
+///
+/// The supported shape is: `$match`* `$group`? (`$sort`|`$skip`|`$limit`|
+/// `$count`|`$project`)*. `$group` folds straight into accumulators, so peak
+/// memory is the group count rather than the row count.
+pub fn stream_aggregate(
+    path: &str,
+    format: Format,
+    opts: &ReadOpts,
+    pipeline: &Val,
+) -> Result<Option<Vec<Val>>, String> {
+    let stages = match pipeline.as_arr() {
+        Some(s) => s,
+        None => return Err(String::from("pipeline must be a JSON array")),
+    };
+    if stages.is_empty() {
+        return Ok(None);
+    }
+    // Reject shapes the streaming path does not implement, up front.
+    let mut seen_group = false;
+    for stage in stages {
+        let obj = match stage.as_obj() {
+            Some(o) => o,
+            None => return Err(String::from("each pipeline stage must be an object")),
+        };
+        if obj.len() != 1 {
+            return Ok(None);
+        }
+        let op = obj.keys().next().map(String::as_str).unwrap_or("");
+        match op {
+            "$match" if !seen_group => {}
+            "$group" if !seen_group => seen_group = true,
+            "$sort" | "$skip" | "$limit" | "$count" | "$project" => {}
+            _ => return Ok(None),
+        }
+    }
+
+    // Collect matches (first `$match` chain) and fold `$group` incrementally.
+    let mut hits: Vec<Val> = Vec::new();
+    let mut grouped: Option<Vec<Val>> = None;
+    let mut idx = 0usize;
+    let mut match_stage: Option<Val> = None;
+    while idx < stages.len() {
+        let obj = stages[idx].as_obj().unwrap();
+        let (op, arg) = obj.iter().next().unwrap();
+        if op == "$match" {
+            let combined = match match_stage.take() {
+                None => arg.clone(),
+                Some(prev) => Val::object(vec![(
+                    "$and",
+                    Val::Arr(vec![prev, arg.clone()]),
+                )]),
+            };
+            match_stage = Some(combined);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    // One prefilter for every scan below, derived from the combined `$match`.
+    let plan = match &match_stage {
+        Some(q) => crate::prefilter::compile(q),
+        None => crate::prefilter::compile(&Val::Null),
+    };
+
+    // `$count` immediately after the match chain: stream and count.
+    if idx + 1 == stages.len() {
+        if let Some(obj) = stages[idx].as_obj() {
+            if obj.keys().next().map(String::as_str) == Some("$count") {
+                let n = core::cell::Cell::new(0i64);
+                scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
+                    if let Some(query) = &match_stage {
+                        if !crate::engine::matches(doc, query)? {
+                            return Ok(Flow::Continue);
+                        }
+                    }
+                    n.set(n.get() + 1);
+                    Ok(Flow::Continue)
+                })?;
+                let field = obj.get("$count").and_then(|v| v.as_str()).unwrap_or("count").to_string();
+                let out = if n.get() == 0 {
+                    Vec::new()
+                } else {
+                    vec![Val::object(vec![(field.as_str(), Val::int(n.get()))])]
+                };
+                return Ok(Some(out));
+            }
+        }
+    }
+
+    let group_spec = if idx < stages.len() && stages[idx].as_obj().unwrap().keys().next().unwrap() == "$group" {
+        let spec = stages[idx].as_obj().unwrap().get("$group").unwrap().clone();
+        idx += 1;
+        Some(spec)
+    } else {
+        None
+    };
+
+    if let Some(spec) = &group_spec {
+        // Fold in one pass; `engine::group_fold` owns the accumulator logic.
+        let mut folder = crate::engine::GroupFolder::new(spec)?;
+        scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
+            if let Some(query) = &match_stage {
+                if !crate::engine::matches(doc, query)? {
+                    return Ok(Flow::Continue);
+                }
+            }
+            folder.feed(doc)?;
+            Ok(Flow::Continue)
+        })?;
+        grouped = Some(folder.finish()?);
+    } else {
+        scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
+            if let Some(query) = &match_stage {
+                if !crate::engine::matches(doc, query)? {
+                    return Ok(Flow::Continue);
+                }
+            }
+            hits.push(doc.clone());
+            Ok(Flow::Continue)
+        })?;
+    }
+
+    let mut current = grouped.unwrap_or(hits);
+    while idx < stages.len() {
+        let obj = stages[idx].as_obj().unwrap();
+        let (op, arg) = obj.iter().next().unwrap();
+        current = match op.as_str() {
+            "$project" => {
+                let mut out = Vec::with_capacity(current.len());
+                for doc in &current {
+                    out.push(crate::engine::project(doc, arg)?);
+                }
+                out
+            }
+            "$sort" => {
+                let keys = crate::engine::parse_sort(arg)?;
+                crate::engine::sort_docs(&mut current, &keys);
+                current
+            }
+            "$skip" => {
+                let n = arg.as_i64().unwrap_or(0).max(0) as usize;
+                current.into_iter().skip(n).collect()
+            }
+            "$limit" => {
+                let n = arg.as_i64().unwrap_or(0).max(0) as usize;
+                current.truncate(n);
+                current
+            }
+            "$count" => {
+                let field = arg.as_str().unwrap_or("count").to_string();
+                if current.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Val::object(vec![(field.as_str(), Val::int(current.len() as i64))])]
+                }
+            }
+            other => return Err(alloc::format!("unsupported pipeline stage {}", other)),
+        };
+        idx += 1;
+    }
+    Ok(Some(current))
+}
+
+
+
+
+/// Number of records in a file, without decoding any of them.
+///
+/// NDJSON/JSON/TXT records are newline-delimited, so this is one buffer pass
+/// (plus a handful of block reads for piped input) and a blank-line filter.
+pub fn count_records(path: &str, format: Format) -> Result<usize, String> {
+    match format {
+        Format::Ndjson | Format::Txt => {
+            if let Ok(data) = sys::read_file(path) {
+                let mut n = 0usize;
+                for line in data.split(|b| *b == b'\n') {
+                    if line.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                        n += 1;
+                    }
+                }
+                return Ok(n);
+            }
+            let mut lines = sys::LineStream::new(sys::open_lines(path)?);
+            let mut n = 0usize;
+            while let Some(raw) = lines.next_line()? {
+                if raw.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        }
+        // CSV/TSV need real parsing (quoted newlines); JSON is one document.
+        _ => {
+            let opts = ReadOpts::default();
+            let mut n = 0usize;
+            scan_file(path, format, &opts, None, &mut |_d| {
+                n += 1;
+                Ok(Flow::Continue)
+            })?;
+            // `scan_file` already skips a header row, so this is the record count.
+            Ok(n)
+        }
+    }
+}
+
+/// Scan NDJSON in large windows, filtering whole windows before framing lines.
+///
+/// Returns `Ok(None)` when the source is not an in-memory buffer.
+fn scan_ndjson_chunked(
+    source: sys::FileSource,
+    plan: &crate::prefilter::Plan,
+    max_rows: Option<usize>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
+) -> Result<Result<(Option<Vec<String>>, usize, bool), ()>, String> {
+    let data = match source {
+        sys::FileSource::Memory(d) => d,
+        _ => return Ok(Err(())),
+    };
+    let cap = max_rows.unwrap_or(0);
+    let mut header: Option<Vec<String>> = None;
+    let mut visited = 0usize;
+    let mut idx = 0usize;
+    let mut line_no = 0usize;
+    let mut truncated = false;
+
+    const WINDOW: usize = 256 * 1024;
+    let mut start = 0usize;
+    while start < data.len() {
+        // Window boundary: never split a line, so extend to the next newline.
+        let mut end = (start + WINDOW).min(data.len());
+        if end < data.len() {
+            match data[end..].iter().position(|b| *b == b'\n') {
+                Some(i) => end += i + 1,
+                None => end = data.len(),
+            }
+        }
+        let window = &data[start..end];
+        if plan.chunk_may_match(window) {
+            let mut pos = 0usize;
+            while pos < window.len() {
+                // Vectorized newline search; `.position` is scalar and dominated
+                // the loop before.
+                let at = crate::prefilter::memchr_pub(&window[pos..], b'\n');
+                let (line, next) = match at {
+                    Some(i) => (&window[pos..pos + i], pos + i + 1),
+                    None => (&window[pos..], window.len()),
+                };
+                pos = next;
+                line_no += 1;
+                let text = match core::str::from_utf8(line) {
+                    Ok(t) => t.trim_matches(|c: char| c == '\r'),
+                    Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                if !plan.may_match_bytes(text.as_bytes()) {
+                    continue;
+                }
+                let v = json::parse(text).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let doc = normalize_doc(v);
+                if header.is_none() {
+                    if let Val::Obj(map) = &doc {
+                        header = Some(map.keys().cloned().collect());
+                    }
+                }
+                visited += 1;
+                if on_doc(&doc)?.into_flow() == Flow::Break {
+                    truncated = true;
+                    break;
+                }
+                idx += 1;
+                if cap > 0 && idx >= cap {
+                    truncated = true;
+                    break;
+                }
+            }
+        } else {
+            // Count the lines we skipped so error messages keep real line numbers.
+            line_no += window.iter().filter(|b| **b == b'\n').count();
+        }
+        if truncated {
+            break;
+        }
+        start = end;
+    }
+    Ok(Ok((header, visited, !truncated)))
+}
