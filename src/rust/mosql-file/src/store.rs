@@ -561,9 +561,10 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
     } else {
         state.opts.limit
     };
-    // Scan stop condition (rows decoded) is tracked separately from "matches
-    // kept": the callback returns early once the window is full.
-    let early_limit: Option<usize> = None;
+    // Scan stop condition. This used to be a hardcoded `None`, which made the
+    // early-exit path dead: `--limit 5` on a 63 MB file still read and decoded
+    // every line. The cap is only known after `matched_cap` is computed below,
+    // so the scan is issued after it.
     let sort_keys = match (&state.opts.sort, state.opts.distinct) {
         (Some(spec), false) => Some(engine::parse_sort(spec)?),
         _ => None,
@@ -606,9 +607,9 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
         &path,
         format,
         &state.opts.read_opts(),
-        early_limit,
+        matched_cap,
         Some(&plan),
-        &mut |doc: &Val| -> Result<(), String> {
+        &mut |doc: &Val| -> Result<codec::Flow, String> {
             if engine::matches(doc, query)? {
                 matched_count += 1;
                 match state.op.as_str() {
@@ -622,7 +623,9 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
                     _ => {
                         if let Some(cap) = matched_cap {
                             if matched.len() >= cap {
-                                return Ok(());
+                                // The window is full: nothing later in the file
+                                // can change the answer, so stop reading.
+                                return Ok(crate::codec::Flow::Break);
                             }
                         }
                         matched.push(doc.clone());
@@ -634,7 +637,7 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
                     }
                 }
             }
-            Ok(())
+            Ok(crate::codec::Flow::Continue)
         },
     )?;
     if let (Some(keep), Some(keys)) = (heap_keep, sort_keys.as_ref()) {
@@ -1255,7 +1258,7 @@ mod tests {
             None,
             &mut |d: &Val| {
                 streamed.push(d.clone());
-                Ok(())
+                Ok(crate::codec::Flow::Continue)
             },
         )
         .unwrap();

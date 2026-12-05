@@ -137,7 +137,7 @@ pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, St
             let (header, _, _) =
                 scan_source(crate::sys::FileSource::Memory(text.as_bytes().to_vec()), format, opts, None, &mut |doc: &Val| {
                     docs.push(doc.clone());
-                    Ok(())
+                    Ok(Flow::Continue)
                 })?;
             Ok(Table { docs, header, format })
         }
@@ -149,7 +149,7 @@ pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, St
             let source = crate::sys::FileSource::Memory(text.as_bytes().to_vec());
             let (header, _, _) = scan_source(source, format, opts, None, &mut |doc: &Val| {
                 docs.push(doc.clone());
-                Ok(())
+                Ok(Flow::Continue)
             })?;
             Ok(Table { docs, header, format })
         }
@@ -165,7 +165,7 @@ pub fn header_of(path: &str, format: Format, opts: &ReadOpts) -> Result<Option<V
         Format::Csv | Format::Tsv => {
             // The header is known after the very first record.
             let mut header: Option<Vec<String>> = None;
-            if let Ok((scanned, _, _)) = scan_file(path, format, opts, Some(1), &mut |_doc: &Val| Ok(())) {
+            if let Ok((scanned, _, _)) = scan_file(path, format, opts, Some(1), &mut |_doc: &Val| Ok(Flow::Continue)) {
                 header = scanned;
             }
             if header.is_none() {
@@ -205,7 +205,7 @@ pub fn scan_file(
     format: Format,
     opts: &ReadOpts,
     max_rows: Option<usize>,
-    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String> {
     scan_file_filtered(path, format, opts, max_rows, None, on_doc)
 }
@@ -218,7 +218,7 @@ pub fn scan_file_filtered(
     opts: &ReadOpts,
     max_rows: Option<usize>,
     plan: Option<&crate::prefilter::Plan>,
-    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String> {
     if format == Format::Json {
         let bytes = sys::read_file(path)?;
@@ -242,7 +242,7 @@ pub fn scan_source(
     format: Format,
     opts: &ReadOpts,
     max_rows: Option<usize>,
-    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String> {
     scan_source_filtered(source, format, opts, max_rows, None, on_doc)
 }
@@ -253,7 +253,7 @@ pub fn scan_source_filtered(
     opts: &ReadOpts,
     max_rows: Option<usize>,
     plan: Option<&crate::prefilter::Plan>,
-    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String>
 {
     // `.json` is a single value: decode it whole (only reachable from a file).
@@ -272,10 +272,15 @@ pub fn scan_source_filtered(
     if format == Format::Ndjson {
         if let Some(plan) = plan {
             // Chunked fast path: one vectorized needle pass per 256 KB window,
-            // then frame the lines inside it by hand.
-            match scan_ndjson_chunked(source, plan, max_rows, on_doc)? {
-                Ok(result) => return Ok(result),
-                Err(_) => return Err(String::from("internal: chunked scan needs a memory source")),
+            // then frame the lines inside it by hand. It needs the whole buffer
+            // in memory, so an fd falls through to the incremental loop below.
+            if matches!(source, sys::FileSource::Memory(_)) {
+                // The inner `Result` is `Err(())` only for a non-memory source,
+                // which the `matches!` above has already excluded.
+                if let Ok(result) = scan_ndjson_chunked(source, plan, max_rows, on_doc)? {
+                    return Ok(result);
+                }
+                return Err(String::from("internal: chunked scan rejected a memory source"));
             }
         }
     }
@@ -322,7 +327,10 @@ pub fn scan_source_filtered(
                 }
             }
             visited += 1;
-            on_doc(&doc)?;
+            if on_doc(&doc)? == Flow::Break {
+                truncated = true;
+                break;
+            }
             idx += 1;
             if let Some(cap) = max_rows {
                 if cap > 0 && idx >= cap {
@@ -438,7 +446,10 @@ pub fn scan_source_filtered(
                 }
                 let doc = Val::Obj(m);
                 visited += 1;
-                on_doc(&doc)?;
+                if on_doc(&doc)?.into_flow() == Flow::Break {
+                    truncated = true;
+                    break;
+                }
                 idx += 1;
             }
             Format::Json => unreachable!(),
@@ -766,6 +777,42 @@ fn encode_txt(docs: &[Val], opts: &WriteOpts) -> String {
     out
 }
 
+/// How a scan visitor wants to continue.
+///
+/// `Break` means "no further document can change the answer" — a `find` that
+/// already holds `skip + limit` rows, for instance. Returning it lets the
+/// scanner stop reading, which is the difference between parsing a whole file
+/// to answer `--limit 5` and parsing five matching lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    Continue,
+    Break,
+}
+
+/// The common case: a visitor that never stops early.
+impl From<()> for Flow {
+    fn from(_: ()) -> Flow {
+        Flow::Continue
+    }
+}
+
+/// Lets existing `Result<(), String>` visitors keep working unchanged.
+pub trait HasRows {
+    fn into_flow(self) -> Flow;
+}
+
+impl HasRows for () {
+    fn into_flow(self) -> Flow {
+        Flow::Continue
+    }
+}
+
+impl HasRows for Flow {
+    fn into_flow(self) -> Flow {
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Loading & atomic saving
 // ---------------------------------------------------------------------------
@@ -946,7 +993,7 @@ mod tests {
             let mut decoded = 0usize;
             scan_file(p, format, &ReadOpts::default(), None, &mut |_d| {
                 decoded += 1;
-                Ok(())
+                Ok(Flow::Continue)
             })
             .unwrap();
             assert_eq!(count_records(p, format).unwrap(), decoded, "count_records disagrees for {}", name);
@@ -1033,11 +1080,11 @@ pub fn stream_aggregate(
                 scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
                     if let Some(query) = &match_stage {
                         if !crate::engine::matches(doc, query)? {
-                            return Ok(());
+                            return Ok(Flow::Continue);
                         }
                     }
                     n.set(n.get() + 1);
-                    Ok(())
+                    Ok(Flow::Continue)
                 })?;
                 let field = obj.get("$count").and_then(|v| v.as_str()).unwrap_or("count").to_string();
                 let out = if n.get() == 0 {
@@ -1064,21 +1111,22 @@ pub fn stream_aggregate(
         scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
             if let Some(query) = &match_stage {
                 if !crate::engine::matches(doc, query)? {
-                    return Ok(());
+                    return Ok(Flow::Continue);
                 }
             }
-            folder.feed(doc)
+            folder.feed(doc)?;
+            Ok(Flow::Continue)
         })?;
         grouped = Some(folder.finish()?);
     } else {
         scan_file_filtered(path, format, opts, None, Some(&plan), &mut |doc: &Val| {
             if let Some(query) = &match_stage {
                 if !crate::engine::matches(doc, query)? {
-                    return Ok(());
+                    return Ok(Flow::Continue);
                 }
             }
             hits.push(doc.clone());
-            Ok(())
+            Ok(Flow::Continue)
         })?;
     }
 
@@ -1157,7 +1205,7 @@ pub fn count_records(path: &str, format: Format) -> Result<usize, String> {
             let mut n = 0usize;
             scan_file(path, format, &opts, None, &mut |_d| {
                 n += 1;
-                Ok(())
+                Ok(Flow::Continue)
             })?;
             // `scan_file` already skips a header row, so this is the record count.
             Ok(n)
@@ -1172,7 +1220,7 @@ fn scan_ndjson_chunked(
     source: sys::FileSource,
     plan: &crate::prefilter::Plan,
     max_rows: Option<usize>,
-    on_doc: &mut dyn FnMut(&Val) -> Result<(), String>,
+    on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<Result<(Option<Vec<String>>, usize, bool), ()>, String> {
     let data = match source {
         sys::FileSource::Memory(d) => d,
@@ -1227,7 +1275,10 @@ fn scan_ndjson_chunked(
                     }
                 }
                 visited += 1;
-                on_doc(&doc)?;
+                if on_doc(&doc)?.into_flow() == Flow::Break {
+                    truncated = true;
+                    break;
+                }
                 idx += 1;
                 if cap > 0 && idx >= cap {
                     truncated = true;
