@@ -180,6 +180,10 @@ export async function runMongoDiff(engine, qb, opts = {}) {
   }
 
   if (server) await server.close();
+  // One line per failure, prefixed so a log tail is enough to diagnose.
+  for (const f of out.failures) {
+    console.log(`DIFF [${db}] ${f.label} :: ${String(f.detail).slice(0, 400)}`);
+  }
   return out;
 }
 

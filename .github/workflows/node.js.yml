@@ -308,6 +308,13 @@ jobs:
         run: |
           set -o pipefail
           node ./tests/real-db/mongo-diff.js 2>&1 | tee /tmp/mongo-diff.log
+          # Surface the failures where the API can read them.
+          {
+            echo '## mongo-diff failures'
+            echo '```'
+            grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload mongo-diff log
         if: always()
