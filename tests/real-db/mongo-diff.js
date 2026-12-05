@@ -134,8 +134,19 @@ export async function runMongoDiff(engine, qb, opts = {}) {
     } catch { server = null; }
   }
   if (server) {
-    await server.seed(TABLE, COMPARABLE);
-    out.reference = server.label === 'mongodb' ? 'mongod' : String(server.label || 'mongod');
+    // A server that cannot be seeded makes every case meaningless, so fail
+    // once with the reason instead of throwing an uncaught error (which
+    // aborted the CI step before it could report anything).
+    try {
+      await server.seed(TABLE, COMPARABLE);
+      out.reference = server.label === 'mongodb' ? 'mongod' : String(server.label || 'mongod');
+    } catch (e) {
+      const msg = String(e.message).split('\n')[0].slice(0, 300);
+      out.fail++;
+      out.failures.push({ label: 'seed reference', detail: msg });
+      console.log(`DIFF [${db}] seed reference :: ${msg}`);
+      return out;
+    }
   }
 
   const filterIds = async (q, docs) => {
