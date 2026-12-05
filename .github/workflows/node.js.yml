@@ -188,10 +188,26 @@ jobs:
           echo "MONGO_DB=$MONGO_DB"
 
       - name: Run full unified test suite (sqlite, memory, pg, mysql, mongodb)
+        shell: bash
+        # This is the job with real servers, so it is the only place the pg,
+        # mysql and mongodb branches actually execute. Report failures on the
+        # annotation channel: the job log is not readable from every
+        # environment, and a bare exit code costs a CI round trip per bug.
         run: |
+          set +e
+          set -o pipefail
           echo "=== START full unified suite ==="
-          timeout 15m node ./tests/run-all.js
+          timeout 15m node ./tests/run-all.js 2>&1 | tee /tmp/db.log
+          rc=$?
           echo "=== END full unified suite ==="
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/db.log > /tmp/dbplain.log
+            grep -A8 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -50
+            msg=$(grep -A7 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -16 | tr '\n' ' ')
+            msg="$msg >>> $(grep 'Import failed' /tmp/dbplain.log | head -4 | tr '\n' ' ')"
+            echo "::error title=full suite failed::$msg"
+          fi
+          exit "$rc"
 
       - name: Dump PostgreSQL container logs
         if: failure()
