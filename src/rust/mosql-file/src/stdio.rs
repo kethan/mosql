@@ -205,13 +205,23 @@ mod tests {
         assert!(obj["error"].as_str().unwrap().contains("db"));
     }
 
+    /// A `Path` rendered as the *inside* of a JSON string.
+    ///
+    /// On Windows the temp directory is `C:\Users\...`, and a bare `\U` is an
+    /// invalid JSON escape, so `to_string_lossy()` alone produces a request the
+    /// parser rejects. Escaping backslashes here keeps these tests meaningful on
+    /// every platform instead of passing only where `/` is the separator.
+    fn json_path(p: &std::path::Path) -> alloc::string::String {
+        p.to_string_lossy().replace('\\', "\\\\")
+    }
+
     #[test]
     fn operations_via_file_target() {
         let dir = std::env::temp_dir().join(alloc::format!("mosql-file-stdio-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("data.ndjson");
-        let file_str = file.to_string_lossy().into_owned();
+        let file_str = json_path(&file);
 
         let insert = alloc::format!(
             r#"{{"id":"i","file":"{}","op":"insert","doc":{{"_id":"a","v":1}}}}"#,
@@ -245,7 +255,7 @@ mod tests {
         let file = dir.join("things.ndjson");
         std::fs::write(&file, "{\"_id\":\"a\"}\n").unwrap();
 
-        let listing = alloc::format!(r#"{{"id":"l","db":"{}","op":"collections"}}"#, dir.to_string_lossy().replace('\\', "\\\\"));
+        let listing = alloc::format!(r#"{{"id":"l","db":"{}","op":"collections"}}"#, json_path(&dir));
         let v = parse(&handle_line(&listing)).unwrap();
         let obj = v.as_obj().unwrap();
         assert_eq!(obj["ok"], Val::Bool(true));
@@ -253,7 +263,7 @@ mod tests {
 
         let drop = alloc::format!(
             r#"{{"id":"d","db":"{}","collection":"things","op":"drop"}}"#,
-            dir.to_string_lossy().replace('\\', "\\\\")
+            json_path(&dir)
         );
         let v = parse(&handle_line(&drop)).unwrap();
         let obj = v.as_obj().unwrap();
@@ -273,7 +283,7 @@ mod tests {
 
         let line = alloc::format!(
             r#"{{"id":3,"file":"{}","op":"aggregate","pipeline":[{{"$group":{{"_id":"$region","total":{{"$sum":"$amount"}}}}}},{{"$sort":{{"total":-1}}}}]}}"#,
-            file.to_string_lossy()
+            json_path(&file)
         );
         let v = parse(&handle_line(&line)).unwrap();
         assert_eq!(

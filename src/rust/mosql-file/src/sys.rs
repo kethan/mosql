@@ -980,7 +980,12 @@ mod unix {
         fn opendir(path: *const u8) -> *mut core::ffi::c_void;
         fn readdir(dir: *mut core::ffi::c_void) -> *const Dirent;
         fn closedir(dir: *mut core::ffi::c_void) -> i32;
+        // Where the C library keeps `errno` differs by platform: glibc exposes
+        // `__errno_location()`, while Darwin/macOS exposes `__error()`.
+        #[cfg(target_os = "linux")]
         fn __errno_location() -> *mut i32;
+        #[cfg(not(target_os = "linux"))]
+        fn __error() -> *mut i32;
     }
 
     #[cfg(target_os = "linux")]
@@ -1028,7 +1033,14 @@ mod unix {
     const SEEK_END: i32 = 2;
 
     fn errno() -> i32 {
-        unsafe { *__errno_location() }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *__errno_location()
+        }
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            *__error()
+        }
     }
 
     fn cstr(path: &str) -> Result<Vec<u8>, String> {
