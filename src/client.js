@@ -17,7 +17,7 @@ import { createSchemalessAdapter, createSQLAdapter } from './schemaless.js';
 import { createMemorySchemaless } from './adapter/memory/adapter.js';
 import { createMongoSchemaless } from './adapter/mongodb/adapter.js';
 
-export const CLIENT_TYPES = ['memory', 'sqlite', 'pg', 'mysql', 'mongodb', 'sql'];
+export const CLIENT_TYPES = ['memory', 'sqlite', 'pg', 'mysql', 'duckdb', 'mongodb', 'sql'];
 
 const noop = async () => { };
 
@@ -60,6 +60,28 @@ export const createSchemalessClient = async (type = 'sqlite', cfg = {}) => {
         }
         adapter = createSchemalessAdapter(raw, 'sqlite').adapter;
         close = async () => { try { raw?.close?.(); } catch { } };
+    } else if (type === 'duckdb') {
+        // DuckDB is embedded like sqlite: one in-process instance, no server.
+        // A caller can hand over an open instance/connection (cfg.client) to
+        // share one, otherwise the driver creates a fresh one. The builder
+        // already has a full duckdb dialect, so only the transport is new.
+        raw = cfg.client || null;
+        if (!raw) {
+            const driver = cfg.driver || await loadDriver('duckdb', '@duckdb/node-api', () => import('@duckdb/node-api'));
+            const Instance = pick(driver, 'DuckDBInstance');
+            if (typeof Instance !== 'function') throw new Error("umosql: could not find DuckDBInstance in the '@duckdb/node-api' driver (or pass { client })");
+            const inst = await Instance.create(cfg.filename || cfg.database || ':memory:');
+            raw = { inst, conn: await inst.connect() };
+        }
+        adapter = createSchemalessAdapter(raw, 'duckdb').adapter;
+        close = async () => {
+            // `a ?? b` does not work here: close methods return undefined, so it
+            // would call every fallback rather than the first that exists.
+            for (const c of [raw?.conn, raw]) {
+                if (!c) continue;
+                try { if (c.closeSync) c.closeSync(); else if (c.close) await c.close(); } catch { }
+            }
+        };
     } else if (type === 'pg') {
         if (cfg.client) {
             // A caller supplied client is already connected - pg throws if you

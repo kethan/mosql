@@ -15,7 +15,7 @@ const copyTypes = (src, dest) => ({
 
 // Optional/peer drivers are loaded lazily at runtime and must never be
 // inlined into a published bundle (they are devDependencies here).
-const OPTIONAL_DEPS = ['dotenv', 'pg', 'mysql2/promise', 'better-sqlite3', 'mongodb'];
+const OPTIONAL_DEPS = ['dotenv', 'pg', 'mysql2/promise', 'better-sqlite3', 'mongodb', '@duckdb/node-api'];
 
 // The package is `"type": "module"`, so the CommonJS build has to use the
 // `.cjs` extension or Node refuses to load it through the "require" condition.

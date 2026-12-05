@@ -49,8 +49,12 @@ const inferSQLType = (value, database) => {
         pg: { string: (v) => v.length > 255 ? 'TEXT' : 'VARCHAR(255)', number: (v) => Number.isInteger(v) ? 'INTEGER' : 'DECIMAL(20,6)', boolean: 'BOOLEAN', date: 'TIMESTAMP', json: 'JSONB' },
         mysql: { string: (v) => (typeof v === 'string' && v.length > 255 ? 'TEXT' : 'VARCHAR(255)'), number: (v) => Number.isInteger(v) ? 'INT' : 'DECIMAL(20,6)', boolean: 'TINYINT(1)', date: 'DATETIME', json: 'JSON' },
         sqlite: { string: 'TEXT', number: (v) => Number.isInteger(v) ? 'INTEGER' : 'REAL', boolean: 'INTEGER', date: 'TEXT', json: 'TEXT' },
+        // DuckDB is typed like pg (JSON, BOOLEAN, timestamps), not like sqlite.
+        // Array.isArray must become JSON, so json is a real type here.
+        duckdb: { string: 'VARCHAR', number: (v) => Number.isInteger(v) ? 'INTEGER' : 'DOUBLE', boolean: 'BOOLEAN', date: 'TIMESTAMP', json: 'JSON' },
     };
     const t = types[database];
+    if (!t) throw new Error(`umosql: no type mapping for '${database}'`);
     if (value instanceof Date) return t.date;
     if (Array.isArray(value)) return t.json;
     if (typeof value === 'object' && value !== null) return t.json;
@@ -121,8 +125,14 @@ class SQLCollection {
     async createTable(document) {
         const columns = []; const keys = Array.from(new Set([ ...Object.keys(this.schema || {}), ...Object.keys(document || {}) ]));
         keys.forEach((key) => { if (key === '_id') return; const schemaDef = this.schema[key]; const value = document[key]; const type = (typeof schemaDef === 'string' ? schemaDef : schemaDef?.type) || inferSQLType(value, this.database); const nullable = schemaDef?.required ? ' NOT NULL' : ''; const unique = schemaDef?.unique ? ' UNIQUE' : ''; const defaultValue = schemaDef?.default !== undefined ? ` DEFAULT ${typeof schemaDef.default === 'function' ? escapeValue(schemaDef.default(), this.database) : escapeValue(schemaDef.default, this.database)}` : ''; columns.push(`${qi(key, this.database)} ${type}${nullable}${unique}${defaultValue}`); });
-        const idCol = this.options.idColumn; let idColumn; if (this.options.idStrategy === 'auto') { idColumn = this.database === 'pg' ? `${idCol} SERIAL PRIMARY KEY` : this.database === 'mysql' ? `${qi(idCol, this.database)} INT AUTO_INCREMENT PRIMARY KEY` : `${idCol} INTEGER PRIMARY KEY AUTOINCREMENT`; } else { const idType = this.database === 'pg' ? 'TEXT' : this.database === 'mysql' ? 'VARCHAR(24)' : 'TEXT'; idColumn = `${qi(idCol, this.database)} ${idType} PRIMARY KEY`; }
-        const timestamps = this.database === 'pg' ? 'created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP' : this.database === 'mysql' ? 'created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP' : "created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now'))";
+        const idCol = this.options.idColumn; let idColumn; if (this.options.idStrategy === 'auto') { idColumn = this.database === 'pg' ? `${idCol} SERIAL PRIMARY KEY` : this.database === 'mysql' ? `${qi(idCol, this.database)} INT AUTO_INCREMENT PRIMARY KEY` : this.database === 'duckdb' ? `${idCol} BIGINT DEFAULT (nextval('${this.name}_${idCol}_seq')) PRIMARY KEY` : `${idCol} INTEGER PRIMARY KEY AUTOINCREMENT`; } else { const idType = this.database === 'pg' ? 'TEXT' : this.database === 'mysql' ? 'VARCHAR(24)' : 'TEXT'; idColumn = `${qi(idCol, this.database)} ${idType} PRIMARY KEY`; }
+        const timestamps = this.database === 'pg' ? 'created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP' : this.database === 'mysql' ? 'created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP' : this.database === 'duckdb' ? 'created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP' : "created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now'))";
+        // DuckDB has no AUTOINCREMENT; its equivalent is an explicit sequence
+        // supplying the column default. Created before the table, ignored if
+        // it already exists.
+        if (this.database === 'duckdb' && this.options.idStrategy === 'auto') {
+            try { await this.adapter.execute(`CREATE SEQUENCE IF NOT EXISTS ${this.name}_${idCol}_seq`) } catch (e) { }
+        }
         const baseColumns = [idColumn, timestamps].join(', ');
         await this.adapter.execute(`CREATE TABLE IF NOT EXISTS ${qi(this.name, this.database)} (${baseColumns})`);
         for (const col of columns) { const addKw = 'ADD COLUMN'; try { await this.adapter.execute(`ALTER TABLE ${qi(this.name, this.database)} ${addKw} ${col}`); } catch (e) {} }
@@ -139,7 +149,9 @@ class SQLCollection {
         // Check missing COLUMN first: Postgres reports missing columns as
         // 'column "x" ... does not exist' (code 42703), which would otherwise
         // satisfy the generic missing-TABLE 'does not exist' match below.
-        const missingColumn = code === '42703' || errno === 1054 || msg.includes('no such column') || msg.includes('unknown column');
+        // DuckDB's binder reports a missing column as e.g. `Binder Error:
+        // Referenced update column logins not found in table!`, with no SQLSTATE.
+        const missingColumn = code === '42703' || errno === 1054 || msg.includes('no such column') || msg.includes('unknown column') || msg.includes('column') && msg.includes('not found in table');
         const missingTable = !missingColumn && (code === '42P01' || errno === 1146 || msg.includes('no such table') || msg.includes('does not exist') || msg.includes('unknown table'));
         return { missingTable, missingColumn };
     }
@@ -156,7 +168,8 @@ class SQLCollection {
         if (Object.keys(this.tableSchema.columns).length === 0) { await this.createTable(doc); this.tableSchema = await this.adapter.getTableSchema(this.name); }
         await this.migrate(doc);
         const insert = this.stripAutoIncrements(doc);
-        const sql = this.adapter.buildInsert(this.name, [insert], this.database === 'pg' ? { returning: [idCol] } : {});
+        // DuckDB supports RETURNING like pg, and has no insertId/lastInsertRowid.
+        const sql = this.adapter.buildInsert(this.name, [insert], this.database === 'pg' || this.database === 'duckdb' ? { returning: [idCol] } : {});
         const result = await this.execWithDDLRetry(sql, { docForCreate: doc, docForMigrate: doc, allowColumnMigrate: true });
         const insertedId = nonAuto ? insert[idCol] : (result.insertId || result.rows?.[0]?.[idCol] || result.lastInsertRowid);
         return { insertedId, acknowledged: true };
@@ -185,8 +198,8 @@ export const createSQLAdapter = (config = {}) => {
     const adapter = {
         database,
         async execute(sql, params = []) { const result = await execute(sql, params); return normalizeResult(result, database); },
-        async tableExists(tableName) { try { const sql = database === 'pg' ? `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '${tableName}')` : database === 'mysql' ? `SELECT COUNT(*) as count FROM information_schema.tables WHERE table_name = '${tableName}' AND table_schema = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table' AND name='${tableName}'`; const result = await this.execute(sql); const row = result.rows?.[0] || result[0]; return !!(row?.exists || row?.count || row?.name); } catch (e) { return false; } },
-        async getTableSchema(tableName) { const sql = database === 'pg' ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${tableName}'` : database === 'mysql' ? `SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE TABLE_NAME = '${tableName}' AND TABLE_SCHEMA = DATABASE()` : `PRAGMA table_info(${tableName})`; const result = await this.execute(sql); const rows = result.rows || result; const schema = { columns: {}, originalNames: {} }; rows.forEach(row => { const columnName = row.column_name || row.COLUMN_NAME || row.name; const columnType = row.data_type || row.DATA_TYPE || row.type; // A column exists in the table but was stored folded: Postgres lowercases an
+        async tableExists(tableName) { try { const sql = database === 'pg' || database === 'duckdb' ? `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = '${database === 'duckdb' ? 'main' : 'public'}' AND table_name = '${tableName}')` : database === 'mysql' ? `SELECT COUNT(*) as count FROM information_schema.tables WHERE table_name = '${tableName}' AND table_schema = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table' AND name='${tableName}'`; const result = await this.execute(sql); const row = result.rows?.[0] || result[0]; return !!(row?.exists || row?.count || row?.name); } catch (e) { return false; } },
+        async getTableSchema(tableName) { const sql = database === 'pg' || database === 'duckdb' ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${tableName}'` : database === 'mysql' ? `SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE TABLE_NAME = '${tableName}' AND TABLE_SCHEMA = DATABASE()` : `PRAGMA table_info(${tableName})`; const result = await this.execute(sql); const rows = result.rows || result; const schema = { columns: {}, originalNames: {} }; rows.forEach(row => { const columnName = row.column_name || row.COLUMN_NAME || row.name; const columnType = row.data_type || row.DATA_TYPE || row.type; // A column exists in the table but was stored folded: Postgres lowercases an
         // unquoted identifier, so `tstzrangeCol` is reported as `tstzrangecol`.
         // MySQL is case-insensitive too, and sqlite preserves case. Key the map
         // by a lowercased name AND keep the original, so a caller writing the
@@ -215,7 +228,7 @@ export const createSQLAdapter = (config = {}) => {
         buildDistinct(tableName, field, query) { return queryBuilder.collection(tableName, database).distinct(field, query); },
         collection(name, config) { return new SQLCollection(name, this, config); },
         async dropCollection(name) { const sql = this.database === 'pg' ? `DROP TABLE IF EXISTS ${name} CASCADE` : this.database === 'mysql' ? `DROP TABLE IF EXISTS ${qi(name, this.database)}` : `DROP TABLE IF EXISTS ${name}`; await this.execute(sql); return { acknowledged: true }; },
-        async listCollections() { const sql = database === 'pg' ? `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'` : database === 'mysql' ? `SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table'`; const result = await this.execute(sql); const rows = result.rows || result; return rows.map(row => row.table_name || row.TABLE_NAME || row.name); },
+        async listCollections() { const sql = database === 'pg' || database === 'duckdb' ? `SELECT table_name FROM information_schema.tables WHERE table_schema = '${database === 'duckdb' ? 'main' : 'public'}'` : database === 'mysql' ? `SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table'`; const result = await this.execute(sql); const rows = result.rows || result; return rows.map(row => row.table_name || row.TABLE_NAME || row.name); },
         async createTableWithSchema(tableName, schema = {}) { let mapped = schema; if (schema && schema.properties) { const props = schema.properties; const req = Array.isArray(schema.required) ? new Set(schema.required) : new Set(); const toType = (p) => { if (p.type === 'string') { if (p.format === 'date-time') return database === 'pg' ? 'TIMESTAMP' : database === 'mysql' ? 'DATETIME' : 'TEXT'; if (p.maxLength && database === 'pg') return `VARCHAR(${p.maxLength})`; if (p.maxLength && database === 'mysql') return `VARCHAR(${p.maxLength})`; return database === 'pg' ? 'TEXT' : database === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; } if (p.type === 'integer') return database === 'pg' ? 'INTEGER' : database === 'mysql' ? 'INT' : 'INTEGER'; if (p.type === 'number') return database === 'pg' ? 'DECIMAL(20,6)' : database === 'mysql' ? 'DECIMAL(20,6)' : 'REAL'; if (p.type === 'boolean') return database === 'pg' ? 'BOOLEAN' : database === 'mysql' ? 'TINYINT(1)' : 'INTEGER'; if (p.type === 'array' || p.type === 'object') return database === 'pg' ? 'JSONB' : database === 'mysql' ? 'JSON' : 'TEXT'; return database === 'pg' ? 'TEXT' : database === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; }; const m = {}; for (const [k, p] of Object.entries(props)) { m[k] = { type: toType(p), required: req.has(k), default: p.default }; } mapped = m; } const coll = new SQLCollection(tableName, this, { schema: mapped }); await coll.createTable({}); return { acknowledged: true }; },
         async addColumn(tableName, columnName, type, options = {}) { const nullable = options.required ? ' NOT NULL' : ''; const unique = options.unique ? ' UNIQUE' : ''; const def = options.default !== undefined ? ` DEFAULT ${escapeValue(typeof options.default === 'function' ? options.default() : options.default, database)}` : ''; const addKw = 'ADD COLUMN'; const sql = `ALTER TABLE ${qi(tableName, database)} ${addKw} ${qi(columnName, database)} ${type}${nullable}${unique}${def}`; await this.execute(sql); return { acknowledged: true }; },
         async renameColumn(tableName, oldName, newName) { const sql = `ALTER TABLE ${qi(tableName, database)} RENAME COLUMN ${qi(oldName, database)} TO ${qi(newName, database)}`; await this.execute(sql); return { acknowledged: true }; },
@@ -247,6 +260,35 @@ export const createSchemalessAdapter = (client, database = 'memory', { debug = f
     } else if (database === 'mysql') {
         execute = async (sql, params = []) => {
             return await client.execute(sql, params);
+        };
+    } else if (database === 'duckdb') {
+        const conn = client.conn || client;
+        // DuckDB returns BIGINT for COUNT/SUM but a JS number for AVG and for
+        // stored columns. Every other backend here yields numbers, so narrow
+        // BigInt back to Number at the boundary rather than making callers
+        // handle a type that only appears in aggregate output. Values outside
+        // the safe range stay BigInt: better a surprise than silent precision
+        // loss.
+        const MAX = 9007199254740991n;
+        const narrow = (v) => {
+            // TIMESTAMP/DATE arrive as `{ micros: BigInt, days?: number }`, not
+            // a Date, so every backend except this one would return a Date and
+            // duckdb would return an object. Convert here.
+            if (v && typeof v === 'object' && !(v instanceof Date) && typeof v.micros === 'bigint') {
+                return new Date(Number(v.micros / 1000n));
+            }
+            if (typeof v === 'bigint' && v <= MAX && v >= -MAX) return Number(v);
+            return v;
+        };
+        const narrowRow = (row) => {
+            for (const k in row) row[k] = narrow(row[k]);
+            return row;
+        };
+        execute = async (sql, params = []) => {
+            const reader = await conn.runAndReadAll(sql, params.length ? params : undefined);
+            // rowsChanged is DuckDB's affected-row count; without it every
+            // update/delete reports modifiedCount/deletedCount 0.
+            return { rows: reader.getRowObjects().map(narrowRow), affectedRows: reader.rowsChanged, rowCount: reader.rowsChanged };
         };
     } else {
         throw new Error('Unsupported database');

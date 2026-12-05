@@ -25,7 +25,7 @@ Every entry point ships in that one package — import the ones you need:
 | **Tiny**       | `import tiny from "umosql/tiny"`                           | Smallest builder: basic filters/expressions, `$set` only (dotted paths work)  |
 | **Schemaless** | `import { createSchemalessAdapter } from "umosql/schemaless"` | Executes queries: wraps a `better-sqlite3` / `pg` / `mysql2` handle        |
 | **Memory**     | `import { collection } from "umosql/memory"`               | In-memory MongoDB-style engine (no SQL, no driver)                            |
-| **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `mongodb` / any executor |
+| **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
@@ -129,7 +129,7 @@ import { createSchemalessClient } from "umosql/client";      // unified client
 ```javascript
 import { collection } from "umosql";
 
-const users = collection("users", "pg"); // 'pg', 'mysql', or 'sqlite'
+const users = collection("users", "pg"); // 'pg', 'mysql', 'sqlite', or 'duckdb'
 
 // Generate SQL from MongoDB-style queries
 users.find({ age: { $gte: 18 } }).toSQL();
@@ -193,6 +193,18 @@ console.log(await users.estimatedDocumentCount());
 await client.close();
 ```
 
+DuckDB (embedded analytical engine, no server — same model as sqlite):
+
+```javascript
+import { createSchemalessClient } from 'umosql/client';
+const client = await createSchemalessClient('duckdb');          // :memory:
+const client2 = await createSchemalessClient('duckdb', { filename: 'analytics.duckdb' });
+const orders = client.db('main').collection('orders');
+await orders.insertMany([{ sku: 'a', qty: 2 }, { sku: 'b', qty: 7 }]);
+console.log(await orders.aggregate([{ $group: { _id: '$sku', total: { $sum: '$qty' } } }]));
+await client.close();
+```
+
 In-memory (no driver, great for tests and edge runtimes):
 
 ```javascript
@@ -248,7 +260,7 @@ Env vars:
 
 Notes:
 - Uses `createSQLAdapter` with a custom `execute(sql, params)` that calls the provider’s HTTP API.
-- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite')`.
+- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite'|'duckdb')`.
 - DDL and JSON operators vary by backend; see vendor docs above.
 
 ### Drizzle Serverless
