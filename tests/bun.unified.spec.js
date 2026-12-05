@@ -164,20 +164,25 @@ for (const db of ['sqlite','mysql','pg','duckdb','mongodb','memory']) {
       return arr.map(x => ({ name: x.name })).sort((a,b)=>a.name.localeCompare(b.name));
     }), [ { name: 'Alice' }, { name: 'Bob' } ]);
 
-    await runTest(`Unified ${db} string like`, exec(async (ctx) => {
-      if (ctx.db === 'memory') return ctx.coll.find({ shortText: { $like: 'Sh%' } }).toArray().map(x => ({ name: x.name }));
-      const rows = await ctx.coll.find({ shortText: { $like: 'Sh%' } });
-      const arr = await rows.toArray();
-      return arr.map(x => ({ name: x.name }));
-    }), [ { name: 'Bob' } ]);
+    // $like/$ilike are SQL-side extensions mosql adds; MongoDB has $regex
+    // instead and rejects them outright ("unknown operator: $like").
+    // operators.runtime already excludes mongodb from the same two cases.
+    if (db !== 'mongodb') {
+      await runTest(`Unified ${db} string like`, exec(async (ctx) => {
+        if (ctx.db === 'memory') return ctx.coll.find({ shortText: { $like: 'Sh%' } }).toArray().map(x => ({ name: x.name }));
+        const rows = await ctx.coll.find({ shortText: { $like: 'Sh%' } });
+        const arr = await rows.toArray();
+        return arr.map(x => ({ name: x.name }));
+      }), [ { name: 'Bob' } ]);
 
-    await runTest(`Unified ${db} unicode like`, exec(async (ctx) => {
-      const pattern = '%世%';
-      if (ctx.db === 'memory') return ctx.coll.find({ unicodeText: { $like: pattern } }).toArray().map(x => ({ name: x.name })).slice(0,1);
-      const rows = await ctx.coll.find({ unicodeText: { $like: pattern } });
-      const arr = await rows.toArray();
-      return arr.map(x => ({ name: x.name })).slice(0,1);
-    }), [ { name: 'Alice' } ]);
+      await runTest(`Unified ${db} unicode like`, exec(async (ctx) => {
+        const pattern = '%世%';
+        if (ctx.db === 'memory') return ctx.coll.find({ unicodeText: { $like: pattern } }).toArray().map(x => ({ name: x.name })).slice(0,1);
+        const rows = await ctx.coll.find({ unicodeText: { $like: pattern } });
+        const arr = await rows.toArray();
+        return arr.map(x => ({ name: x.name })).slice(0,1);
+      }), [ { name: 'Alice' } ]);
+    }
 
     await runTest(`Unified ${db} boolean`, exec(async (ctx) => {
       if (ctx.db === 'memory') return ctx.coll.find({ active: true }).toArray().map(x => ({ name: x.name })).sort((a,b)=>a.name.localeCompare(b.name));
