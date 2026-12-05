@@ -63,6 +63,27 @@ const createCtx = async (db) => {
     };
     return ctx;
   }
+  if (db === 'duckdb') {
+    // Embedded, so no server -- only the optional driver.
+    try {
+      const { DuckDBInstance } = await import('@duckdb/node-api');
+      const inst = await DuckDBInstance.create(':memory:');
+      const conn = await inst.connect();
+      const { adapter } = createSchemalessAdapter(conn, 'duckdb');
+      const ctx = {
+        db,
+        coll: adapter.collection('users'),
+        reset: async () => {
+          await adapter.dropCollection('users').catch(() => { });
+          ctx.coll = adapter.collection('users');
+        },
+        close: async () => { await conn.close?.().catch?.(() => { }); },
+      };
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
   if (db === 'memory') {
     const ctx = {
       db,
@@ -71,6 +92,33 @@ const createCtx = async (db) => {
       close: async () => {},
     };
     return ctx;
+  }
+  if (db === 'mongodb') {
+    // Runs only when MONGO_HOST is reachable; the adapter is a pass-through to
+    // the native driver, so there is nothing to emulate locally.
+    try {
+      const { createMongoSchemaless } = await import('../src/adapter/mongodb/adapter.js');
+      const init = await createMongoSchemaless({
+        host: process.env.MONGO_HOST,
+        port: process.env.MONGO_PORT ? parseInt(process.env.MONGO_PORT) : undefined,
+        user: process.env.MONGO_USER,
+        password: process.env.MONGO_PASSWORD,
+        database: process.env.MONGO_DB || 'test_database',
+      });
+      const adapter = init.adapter;
+      const ctx = {
+        db,
+        coll: adapter.collection('users'),
+        reset: async () => {
+          await adapter.dropCollection('users').catch(() => { });
+          ctx.coll = adapter.collection('users');
+        },
+        close: async () => { await init.client?.close?.().catch?.(() => { }); },
+      };
+      return ctx;
+    } catch {
+      return null;
+    }
   }
   return null;
 };
@@ -84,7 +132,7 @@ const insertAll = async (ctx) => {
   if (ctx.db === 'memory') ctx.coll.insertMany(docs); else await ctx.coll.insertMany(docs);
 };
 
-for (const db of ['sqlite','mysql','pg','memory']) {
+for (const db of ['sqlite','mysql','pg','duckdb','mongodb','memory']) {
   const ctx = await createCtx(db);
   const exec = (fn) => async () => {
     if (!ctx) throw new SkipError(`${db} backend unavailable`);
