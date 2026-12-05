@@ -376,6 +376,23 @@ enum LineSource {
     Memory { data: Vec<u8>, pos: usize },
 }
 
+// Without this the descriptor/handle opened by `open_lines` is never
+// released. On Unix a leaked descriptor is invisible, but on Windows an open
+// handle blocks MoveFileExW and DeleteFileW on that file -- and the atomic
+// save replaces its target by renaming over it, so every write of a file that
+// had just been read failed with "cannot rename ....tmp.0 -> ....csv".
+impl Drop for LineStream {
+    fn drop(&mut self) {
+        match &self.inner {
+            #[cfg(unix)]
+            LineSource::Unix { fd, .. } => unix::close_fd(*fd),
+            #[cfg(windows)]
+            LineSource::Windows { handle, .. } => windows::close_handle(*handle),
+            LineSource::Memory { .. } => {}
+        }
+    }
+}
+
 impl LineStream {
     pub fn new(source: FileSource) -> LineStream {
         match source {
@@ -1177,6 +1194,13 @@ mod unix {
         res
     }
 
+    /// Release a descriptor opened by `open_lines`.
+    pub fn close_fd(fd: i32) {
+        unsafe {
+            c_close(fd);
+        }
+    }
+
     pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
         let a = cstr(from)?;
         let b = cstr(to)?;
@@ -1368,6 +1392,11 @@ mod windows {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
+    // Without this, any handle we hold (or another process holds) blocks
+    // MoveFileExW and DeleteFileW on the file -- and atomic save *replaces*
+    // the target by renaming over it, so every write failed on Windows with
+    // "cannot rename ....tmp.0 -> ....csv".
+    const FILE_SHARE_DELETE: u32 = 4;
     const OPEN_EXISTING: u32 = 3;
     const CREATE_ALWAYS: u32 = 2;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -1406,7 +1435,7 @@ mod windows {
 
     fn open_file(path: &str, access: u32, disposition: u32) -> Result<isize, String> {
         let w = wide(path);
-        let h = unsafe { CreateFileW(w.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, core::ptr::null(), disposition, FILE_ATTRIBUTE_NORMAL, 0) };
+        let h = unsafe { CreateFileW(w.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, core::ptr::null(), disposition, FILE_ATTRIBUTE_NORMAL, 0) };
         if h == INVALID_HANDLE {
             Err(format!("cannot open {}", path))
         } else {
@@ -1487,6 +1516,13 @@ mod windows {
             Ok(())
         } else {
             Err(format!("cannot write {}", path))
+        }
+    }
+
+    /// Release a handle opened by `open_lines`.
+    pub fn close_handle(handle: isize) {
+        unsafe {
+            CloseHandle(handle);
         }
     }
 
