@@ -18,6 +18,23 @@ export { createMemorySchemaless };
 // user-visible schema map.
 const ORM_COLUMNS = new Set(['created_at', 'updated_at']);
 
+// Resolve `name` against a schema map regardless of case, returning the key the
+// server actually reported. Postgres folds an unquoted identifier to lower case,
+// so a column created as `tstzrangeCol` is stored (and reported) as
+// `tstzrangecol`. The camelCase spelling cannot be recovered from the map --
+// folding is lossy -- so every lookup has to compare case-insensitively or it
+// sees a column that plainly exists as missing.
+const objectHas = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+const schemaKey = (schema, name) => {
+    if (!schema || !schema.columns) return undefined;
+    if (objectHas(schema.columns, name)) return name;
+    const lower = name.toLowerCase();
+    if (objectHas(schema.columns, lower)) return lower;
+    for (const k of Object.keys(schema.columns)) if (k.toLowerCase() === lower) return k;
+    return undefined;
+};
+
 const qi = (name, database) => {
     if (database !== 'mysql') return name;
     try { return Validate.col(name, database); } catch { return name; }
@@ -112,7 +129,7 @@ class SQLCollection {
     }
     async migrate(document) {
         const migrations = []; const currentSchema = await this.adapter.getTableSchema(this.name);
-        Object.entries(document).forEach(([key, value]) => { if (key === '_id') return; const schemaDef = this.schema[key]; if (!currentSchema.columns[key]) { const type = (typeof schemaDef === 'string' ? schemaDef : schemaDef?.type) || inferSQLType(value, this.database); const nullable = schemaDef?.required ? ' NOT NULL' : ''; const unique = schemaDef?.unique ? ' UNIQUE' : ''; const defaultValue = schemaDef?.default !== undefined ? ` DEFAULT ${typeof schemaDef.default === 'function' ? escapeValue(schemaDef.default(), this.database) : escapeValue(schemaDef.default, this.database)}` : ''; const addKw = 'ADD COLUMN'; migrations.push(`ALTER TABLE ${qi(this.name, this.database)} ${addKw} ${qi(key, this.database)} ${type}${nullable}${unique}${defaultValue}`); this.tableSchema.columns[key] = type; } else { const currentType = currentSchema.columns[key]; const newType = (typeof schemaDef === 'string' ? schemaDef : schemaDef?.type) || inferSQLType(value, this.database); const widened = widenType(currentType, newType); if (baseType(widened) !== baseType(currentType) && this.database !== 'sqlite') { const alterSQL = this.database === 'pg' ? `ALTER TABLE ${this.name} ALTER COLUMN ${key} TYPE ${widened}` : `ALTER TABLE ${qi(this.name, this.database)} MODIFY COLUMN ${qi(key, this.database)} ${widened}`; migrations.push(alterSQL); this.tableSchema.columns[key] = widened; } } });
+        Object.entries(document).forEach(([key, value]) => { if (key === '_id') return; const schemaDef = this.schema[key]; const existing = schemaKey(currentSchema, key); if (!existing) { const type = (typeof schemaDef === 'string' ? schemaDef : schemaDef?.type) || inferSQLType(value, this.database); const nullable = schemaDef?.required ? ' NOT NULL' : ''; const unique = schemaDef?.unique ? ' UNIQUE' : ''; const defaultValue = schemaDef?.default !== undefined ? ` DEFAULT ${typeof schemaDef.default === 'function' ? escapeValue(schemaDef.default(), this.database) : escapeValue(schemaDef.default, this.database)}` : ''; const addKw = 'ADD COLUMN'; migrations.push(`ALTER TABLE ${qi(this.name, this.database)} ${addKw} ${qi(key, this.database)} ${type}${nullable}${unique}${defaultValue}`); this.tableSchema.columns[key] = type; } else { const currentType = currentSchema.columns[existing]; const newType = (typeof schemaDef === 'string' ? schemaDef : schemaDef?.type) || inferSQLType(value, this.database); const widened = widenType(currentType, newType); if (baseType(widened) !== baseType(currentType) && this.database !== 'sqlite') { const alterSQL = this.database === 'pg' ? `ALTER TABLE ${this.name} ALTER COLUMN ${key} TYPE ${widened}` : `ALTER TABLE ${qi(this.name, this.database)} MODIFY COLUMN ${qi(key, this.database)} ${widened}`; migrations.push(alterSQL); this.tableSchema.columns[key] = widened; } } });
         for (const sql of migrations) { try { await this.adapter.execute(sql); } catch (e) { const msg = String(e?.message || e).toLowerCase(); if (!(msg.includes('already exists') || msg.includes('duplicate') || msg.includes('exists'))) throw e; } } this.tableSchema = currentSchema;
     }
     classifyError(e) {
@@ -183,7 +200,7 @@ export const createSQLAdapter = (config = {}) => {
         schema.columns[columnName] = String(columnType || '').toUpperCase();
         const lower = columnName.toLowerCase();
         if (!(lower in schema.columns)) schema.columns[lower] = schema.columns[columnName];
-        if (!(lower in schema.originalNames)) schema.originalNames[lower] = columnName;
+        if (!objectHas(schema.originalNames, lower)) schema.originalNames[lower] = columnName;
     });
     return schema; },
         buildInsert(tableName, documents, options = {}) { return queryBuilder.insertMany(tableName, documents, database, options); },

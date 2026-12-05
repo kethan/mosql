@@ -51,6 +51,46 @@ const main = async () => {
     return [{ by: s.columns.created_by, note: s.columns.updated_note }];
   }, [ { by: 'TEXT', note: 'TEXT' } ]);
 
+  // The real pg situation: information_schema reports the folded spelling, and
+  // the camelCase name cannot be recovered from it. This drives the lookup
+  // against a map that only has lower-case keys -- exactly what postgres
+  // returns for `tstzrangeCol`.
+  await runTest('migrate resolves a folded (postgres) column map', async () => {
+    const c = adapter.collection('folded', { schema: { tstzrangeCol: 'TEXT', daterangeCol: 'TEXT' } });
+    c.schema = { tstzrangeCol: 'TEXT', daterangeCol: 'TEXT' };
+    await c.insertOne({ tstzrangeCol: 'seed', daterangeCol: 'seed' });
+    // migrate() re-reads the schema itself, so the stub has to live on the
+    // adapter. The map below holds ONLY folded keys -- what postgres returns
+    // for columns created as `tstzrangeCol` / `daterangeCol`.
+    const realGet = adapter.getTableSchema;
+    adapter.getTableSchema = async (t) => (t === 'folded'
+      ? { columns: { tstzrangecol: 'TEXT', daterangecol: 'TEXT' }, originalNames: {} }
+      : realGet.call(adapter, t));
+    let added = 0;
+    const orig = adapter.execute;
+    adapter.execute = async (sql) => { if (/ADD COLUMN/i.test(sql)) added++; return orig.call(adapter, sql); };
+    try {
+      await c.migrate({ tstzrangeCol: 'a', daterangeCol: 'b' });
+    } finally {
+      adapter.execute = orig;
+      adapter.getTableSchema = realGet;
+    }
+    return [{ added }];
+  }, [ { added: 0 } ]);
+
+  // A camelCase spelling not in a folded map must still be added, or a real
+  // migration would be silently skipped.
+  await runTest('a genuinely new camelCase column is still added', async () => {
+    const c = adapter.collection('folded2', { schema: { tstzrangeCol: 'TEXT' } });
+    c.schema = { brandNewCol: 'TEXT' };
+    await c.insertOne({ tstzrangecol: 'seed' });
+    c.tableSchema = { columns: { tstzrangecol: 'TEXT' } };
+    await c.migrate({ brandNewCol: 'v' });
+    const s = await adapter.getTableSchema('folded2');
+    // sqlite is case-preserving, so the column lands under its given spelling.
+    return [{ present: !!s.columns.brandNewCol }];
+  }, [ { present: true } ]);
+
   // The real timestamp columns are still hidden from the schema map.
   await runTest('adapter timestamp columns stay hidden', async () => {
     const s = await adapter.getTableSchema('prefixed');
