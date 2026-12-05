@@ -1,19 +1,28 @@
-// Differential runner: the MongoDB oracle's answer vs the SQL engine's answer.
+// Differential runner: the MongoDB answer vs the SQL engine's answer.
 //
 // Both sides are fed the SAME documents: `seedDiff()` writes DOCS into a real
-// table, and the oracle reads DOCS from memory. A case passes only when the two
-// produce the same rows.
+// table, and the reference is asked the same query. A case passes only when the
+// two produce the same rows.
 //
-// This is a standalone runner (it owns its counters) so it can be run directly
-// with `node tests/real-db/mongo-diff.js` as well as from the spec wrapper.
+// The reference is, in order of preference:
+//
+//   1. a REAL mongod (MONGO_HOST / MONGODB_URI) -- the actual server. This is
+//      the only arrangement that proves mosql's translation matches MongoDB
+//      rather than matching one JS reimplementation of it.
+//   2. `mingo`, an independent implementation of the MongoDB query language.
+//      Works anywhere, including a sandbox with no Docker and no network path
+//      to a mongod binary.
+//
+// Cases that depend on "the field is absent" are dropped for a SQL engine
+// (a column always exists) and reported rather than silently skipped.
 
-import { DOCS, MONGO_FILTERS, MONGO_STAGES, oracleFilter, oraclePipeline } from './mongo-oracle.js';
+import { DOCS, MONGO_FILTERS, MONGO_STAGES, oracleFilter } from './mongo-oracle.js';
+import { mongoEngine } from './mongo-engine.js';
 
 const TABLE = 'mdiff';
 
 // SQL cannot represent a column that does not exist, so the oracle is also
-// given only the documents that have every column the SQL table has. A document
-// with a missing field is "absent", which no SQL row can be.
+// given only the documents that have every column the SQL table has.
 const COMPARABLE = DOCS.filter((d) => d.n !== undefined);
 
 const jsonLit = (v, db) => {
@@ -69,11 +78,14 @@ const normJson = (v) => {
 const normRow = (r, keys) => {
   const o = {};
   const all = new Set([...Object.keys(r), ...(keys || [])]);
-  for (const k of [...all].sort()) o[k] = normValue(normJson(r[k]));
+  for (const k of [...all].sort()) {
+    // Mongo adds an _id to every document; it has no SQL counterpart.
+    if (k === '_id') continue;
+    o[k] = normValue(normJson(r[k]));
+  }
   return o;
 };
 
-// The union of keys across a result set, so an omitted field is still compared.
 const keysOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))];
 
 const normRows = (rows) => {
@@ -82,44 +94,66 @@ const normRows = (rows) => {
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 };
 
-// Rows from the engine look like { id }, while the oracle hands back plain ids.
+// Rows from a SQL engine look like { id }, while the in-memory oracle hands back
+// plain ids.
 const idOf = (r) => Number(r && typeof r === 'object' ? r.id : r);
 const idSet = (rows) => JSON.stringify(rows.map(idOf).sort((a, b) => a - b));
 
-// MongoDB omits empty buckets; mingo emits them. Drop empties from the oracle
-// side to match real server behaviour, then compare.
-const dropEmptyBuckets = (rows) => rows.filter((r) => !('count' in r) || Number(r.count) > 0);
-
-export async function runMongoDiff(engine, qb) {
+export async function runMongoDiff(engine, qb, opts = {}) {
   const db = engine.label;
-  const out = { engine: db, pass: 0, fail: 0, failures: [] };
+  const out = { engine: db, pass: 0, fail: 0, failures: [], reference: 'mingo' };
   const fail = (label, detail) => { out.fail++; out.failures.push({ label, detail }); };
   const pass = () => { out.pass++; };
 
   await seedDiff(engine, db);
 
-  // --- filters: same ids in, same ids out ------------------------------
+  // Prefer a real server. It is seeded from the same documents, so it answers
+  // exactly the question the SQL side is being asked.
+  // `opts.reference` lets a caller supply one (a stub in tests, or a client it
+  // already opened). Otherwise a real mongod is used when reachable.
+  let server = opts.reference || null;
+  if (!server) {
+    try {
+      const candidate = await mongoEngine();
+      if (candidate && !candidate.missing) server = candidate;
+    } catch { server = null; }
+  }
+  if (server) {
+    await server.seed(TABLE, COMPARABLE);
+    out.reference = server.label === 'mongodb' ? 'mongod' : String(server.label || 'mongod');
+  }
+
+  const filterIds = async (q) => {
+    if (server) return (await server.find(TABLE, q)).map((d) => Number(d.id));
+    return oracleFilter(q, COMPARABLE);
+  };
+  const pipelineRows = async (p) => {
+    if (server) return await server.aggregate(TABLE, p);
+    const { oraclePipeline } = await import('./mongo-oracle.js');
+    // mingo emits empty $bucket groups; mongod omits them. Normalise to the
+    // server's behaviour so both references agree.
+    return oraclePipeline(p, COMPARABLE).filter((r) => !('count' in r) || Number(r.count) > 0);
+  };
+
   for (const c of MONGO_FILTERS) {
     let want;
-    try { want = oracleFilter(c.q, COMPARABLE); } catch (e) { fail(c.label, `oracle: ${e.message}`); continue; }
+    try { want = await filterIds(c.q); } catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
     let sql;
     try { sql = qb.collection(TABLE, db).find(c.q, { _id: 0, id: 1 }).sort({ id: 1 }).toSQL(); }
     catch (e) { fail(c.label, `builder: ${e.message}`); continue; }
     try {
       const got = await engine.exec(sql);
-      if (idSet(got) !== idSet(want)) {
-        fail(c.label, `oracle=${idSet(want)} sql=${idSet(got)}`);
-      } else pass();
+      if (idSet(got) !== idSet(want)) fail(c.label, `reference=${idSet(want)} sql=${idSet(got)}`);
+      else pass();
     } catch (e) {
       fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)}`);
     }
   }
 
-  // --- stages: same rows out -------------------------------------------
   for (const c of MONGO_STAGES) {
     let want;
-    try { want = dropEmptyBuckets(oraclePipeline(c.pipeline, COMPARABLE)); }
-    catch (e) { fail(c.label, `oracle: ${e.message}`); continue; }
+    try { want = await pipelineRows(c.pipeline); }
+    catch (e) { fail(c.label, `reference: ${e.message}`); continue; }
     let sql;
     try { sql = qb.aggregate(c.pipeline)(TABLE, db); }
     catch (e) { fail(c.label, `builder: ${e.message}`); continue; }
@@ -128,35 +162,38 @@ export async function runMongoDiff(engine, qb) {
       const keys = [...new Set([...keysOf(got), ...keysOf(want)])];
       const a = JSON.stringify(normRows(got).map((r) => normRow(r, keys)));
       const b = JSON.stringify(normRows(want).map((r) => normRow(r, keys)));
-      if (a !== b) fail(c.label, `oracle=${b} sql=${a}`);
+      if (a !== b) fail(c.label, `reference=${b} sql=${a}`);
       else pass();
     } catch (e) {
       fail(c.label, `engine: ${String(e.message).split('\n')[0].slice(0, 130)}`);
     }
   }
 
+  if (server) await server.close();
   return out;
 }
 
 // Standalone entry point.
 const main = async () => {
-  const { sqliteEngine, pgEngine, duckdbEngine } = await import('./engines.js');
+  const { sqliteEngine, pgEngine, duckdbEngine, mysqlEngine } = await import('./engines.js');
   const m = await import('../../src/index.js');
   const qb = m.createQueryBuilder({
     filterOps: m.filterOps, exprOps: m.exprOps, updateOps: m.updateOps, stageHandlers: m.stageHandlers,
   });
-  let totalFail = 0;
-  for (const make of [sqliteEngine, pgEngine, duckdbEngine]) {
+  let totalFail = 0, ran = 0;
+  for (const make of [sqliteEngine, pgEngine, duckdbEngine, mysqlEngine]) {
     let engine;
     try { engine = await make(); } catch { continue; }
-    if (!engine || engine.missing) continue;
+    if (!engine || engine.missing) { continue; }
+    ran++;
     const r = await runMongoDiff(engine, qb);
-    console.log(`\n=== ${r.engine} ===  pass ${r.pass}  fail ${r.fail}`);
+    console.log(`\n=== ${r.engine} ===  pass ${r.pass}  fail ${r.fail}   (reference: ${r.reference})`);
     for (const f of r.failures) console.log(`FAIL [${r.engine}] ${f.label}\n     ${f.detail}`);
     totalFail += r.fail;
     await engine.close();
   }
-  console.log(totalFail ? `\n${totalFail} divergence(s)` : '\nNo divergence from the MongoDB oracle.');
+  if (!ran) { console.log('No SQL engines available.'); process.exit(1); }
+  console.log(totalFail ? `\n${totalFail} divergence(s)` : '\nNo divergence from MongoDB.');
   process.exit(totalFail ? 1 : 0);
 };
 

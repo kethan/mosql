@@ -188,3 +188,113 @@ jobs:
         if: failure()
         run: |
           docker logs "${{ job.services.mongodb.id }}" || true
+
+  # Real-database conformance. Separate from `db` so a failure here names the
+  # column that broke instead of hiding inside the unified run, and so the full
+  # operator/stage/CRUD matrix runs against a real mysqld and a real mongod.
+  conformance:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: testdb
+          MYSQL_USER: test
+          MYSQL_PASSWORD: secret
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -utest -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      mongodb:
+        image: mongo:6.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: root
+          MONGO_INITDB_ROOT_PASSWORD: secret
+          MONGO_INITDB_DATABASE: testdb
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet
+          --username root
+          --password secret
+          --authenticationDatabase admin
+          --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # MYSQL_PASS is what tests/db-helpers.js and the real-db engines both
+      # read. When MYSQL_HOST is set the runner fails if it cannot connect,
+      # rather than reporting success with the column missing.
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_USER: test
+      MYSQL_PASS: secret
+      MYSQL_DB: testdb
+
+      MONGO_HOST: 127.0.0.1
+      MONGO_PORT: 27017
+      MONGO_USER: root
+      MONGO_PASSWORD: secret
+      MONGO_DB: testdb
+      MONGO_AUTH_SOURCE: admin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --silent --no-audit --no-fund
+
+      - name: Wait for MySQL
+        run: |
+          for i in $(seq 1 30); do
+            if mysqladmin ping -h 127.0.0.1 -utest -psecret --silent 2>/dev/null; then
+              echo "mysql ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "mysql did not become ready"; exit 1
+
+      - name: Wait for MongoDB
+        run: |
+          for i in $(seq 1 30); do
+            if mongosh --quiet --host 127.0.0.1 --username root --password secret \
+                 --authenticationDatabase admin --eval 'db.runCommand({ping:1})' >/dev/null 2>&1; then
+              echo "mongodb ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "mongodb did not become ready"; exit 1
+
+      # The whole operator/stage/update/CRUD/escaping matrix, now with the
+      # mysql column present (it exits non-zero if MYSQL_HOST is unusable).
+      - name: Real-database conformance (sqlite, pg, duckdb, mysql)
+        run: node ./tests/real-db/run.js
+
+      # Mongo query language vs the SQL translation, with real mongod as the
+      # reference instead of the in-memory oracle.
+      - name: MongoDB differential (real mongod as reference)
+        run: node ./tests/real-db/mongo-diff.js
+
+      - name: Dump MySQL container logs
+        if: failure()
+        run: docker logs "${{ job.services.mysql.id }}" || true
+
+      - name: Dump MongoDB container logs
+        if: failure()
+        run: docker logs "${{ job.services.mongodb.id }}" || true
