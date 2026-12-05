@@ -970,6 +970,15 @@ mod unix {
         // the umask) rather than something the call depends on.
         #[link_name = "open"]
         fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
+        // `creat(p, mode)` is exactly `open(p, O_CREAT|O_WRONLY|O_TRUNC, mode)`
+        // and, unlike `open`, it is NOT variadic. That matters on arm64 Darwin,
+        // where variadic arguments go on the stack: declaring `open` with a
+        // fixed mode parameter made libc read garbage and create the file
+        // unreadable, which broke every write test on macOS. Declaring `open`
+        // variadic instead breaks the no_std release build, so the create path
+        // goes through `creat` and the read path through plain `open`.
+        #[link_name = "creat"]
+        fn c_creat(path: *const u8, mode: u32) -> i32;
         #[link_name = "close"]
         fn c_close(fd: i32) -> i32;
         #[link_name = "read"]
@@ -1012,24 +1021,11 @@ mod unix {
         d_name: [u8; 1024],
     }
 
-    // c_open(2) flags differ between Linux and the BSDs.
-    #[cfg(target_os = "linux")]
+    // Only O_RDONLY is still needed: creating goes through creat(), whose
+    // flags are implied. O_CREAT/O_TRUNC differ between Linux and the BSDs and
+    // were the only platform-specific constants left, so dropping them also
+    // removes a place those tables could drift.
     const O_RDONLY: i32 = 0;
-    #[cfg(target_os = "linux")]
-    const O_WRONLY: i32 = 1;
-    #[cfg(target_os = "linux")]
-    const O_CREAT: i32 = 0o100;
-    #[cfg(target_os = "linux")]
-    const O_TRUNC: i32 = 0o1000;
-
-    #[cfg(not(target_os = "linux"))]
-    const O_RDONLY: i32 = 0;
-    #[cfg(not(target_os = "linux"))]
-    const O_WRONLY: i32 = 1;
-    #[cfg(not(target_os = "linux"))]
-    const O_CREAT: i32 = 0x0200;
-    #[cfg(not(target_os = "linux"))]
-    const O_TRUNC: i32 = 0x0400;
 
     const EINTR: i32 = 4;
     const SEEK_SET: i32 = 0;
@@ -1165,7 +1161,8 @@ mod unix {
 
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o666u32) };
+        // creat() rather than open(O_CREAT, ...): see the declaration above.
+        let fd = unsafe { c_creat(c.as_ptr(), 0o666) };
         if fd < 0 {
             return Err(format_no_std("cannot create file"));
         }

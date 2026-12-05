@@ -182,9 +182,14 @@ mod tests {
         let file = dir.join("users.ndjson");
         std::fs::write(&file, "{\"_id\":\"1\",\"name\":\"Ann\",\"age\":30}\n{\"_id\":\"2\",\"name\":\"Bob\",\"age\":15}\n").unwrap();
 
+        // Escape the path as a JSON string: a Windows path is full of
+        // backslashes, and `C:\Users\...` inside a JSON literal is an invalid
+        // escape (`\U`), so the request never parsed and the test failed on
+        // Windows while passing on Unix.
+        let db = dir.display().to_string().replace('\\', "\\\\");
         let line = alloc::format!(
             r#"{{"id":1,"db":"{}","collection":"users","op":"find","query":{{"age":{{"$gte":18}}}},"select":["name"]}}"#,
-            dir.display()
+            db
         );
         let response = handle_line(&line);
         let v = parse(&response).unwrap();
