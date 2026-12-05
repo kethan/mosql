@@ -303,26 +303,17 @@ jobs:
           echo '--- tail ---'
           cat /tmp/tail.txt
 
-      # A commit status needs no extra permission from github.token, and its
-      # description is readable through the API (unlike the job log, which is
-      # blob-hosted). Two statuses per run so ~280 chars of detail survive.
-      - name: Report conformance tail (status 1)
+      # Job logs are blob-hosted and unreadable in some environments. GITHUB_TOKEN
+      # can comment on a PR from the same repository, and comments come through
+      # the API, so route the failure detail there.
+      - name: Report conformance failure on the PR
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          MSG=$(tail -c 130 /tmp/tail.txt | tr '\n' ' ' | tr -d '`')
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
-            -f state=failure -f context=conformance/tail1 -f description="$MSG" >/dev/null
-
-      - name: Report conformance tail (status 2)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          MSG=$(sed -n '1,40p' /tmp/tail.txt | tail -c 130 | tr '\n' ' ' | tr -d '`')
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
-            -f state=failure -f context=conformance/tail2 -f description="$MSG" >/dev/null
+          BODY=$(printf 'conformance failed\n\n```\n%s\n```' "$(tail -c 6000 /tmp/tail.txt)")
+          gh pr comment "${{ github.event.pull_request.number || 7 }}" --body "$BODY" \
+            || gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -f body="$BODY"
 
       - name: MongoDB differential (real mongod as reference)
         run: node ./tests/real-db/mongo-diff.js
