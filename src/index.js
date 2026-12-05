@@ -6,7 +6,7 @@
 // Minimal utilities (inline to reduce imports)
 const isObject = (obj) => typeof obj === 'object' && obj !== null && !Array.isArray(obj);
 const is$ = (str) => typeof str === 'string' && str.startsWith('$');
-const PATTERN = { COL: /^[\w.]+$/, W: /[^\w]/g, NUM: /\.(\d+)/g };
+const PATTERN = { W: /[^\w]/g, NUM: /\.(\d+)/g };
 
 // ============================================
 // VALIDATORS (~400 bytes)
@@ -313,11 +313,9 @@ export const filterOps = {
 
     // String
     $like: (v, db) => `LIKE ${escape(v, db)}`,
-    $ilike: (v, db, f) => isPg(db) ? `ILIKE ${escape(v, db)}` : `${f ? '' : ''}LIKE LOWER(${escape(v, db)})`,
-    $nilike: (v, db, f) => isPg(db) ? `NOT ILIKE ${escape(v, db)}` : `${f ? '' : ''}NOT LIKE LOWER(${escape(v, db)})`,
-    // $ilike: (v, db, f) => isPg(db) ? `ILIKE ${escape(v, db)}` : `LOWER(${f}) LIKE LOWER(${escape(v, db)})`,
+    $ilike: (v, db) => isPg(db) ? `ILIKE ${escape(v, db)}` : `LIKE LOWER(${escape(v, db)})`,
+    $nilike: (v, db) => isPg(db) ? `NOT ILIKE ${escape(v, db)}` : `NOT LIKE LOWER(${escape(v, db)})`,
     $nlike: (v, db) => `NOT LIKE ${escape(v, db)}`,
-    // $nilike: (v, db, f) => isPg(db) ? `NOT ILIKE ${escape(v, db)}` : `LOWER(${f}) NOT LIKE LOWER(${escape(v, db)})`,
     $regex: (v, db, f) => {
         // `{ $regex, $options }` arrives wrapped so its flags travel with the
         // pattern; a bare RegExp carries its own ignoreCase.
