@@ -24,6 +24,14 @@ for (const db of dbs) {
   runStringTest(`escape string ${db}`, () => escape("O'Hara", db), "'O''Hara'");
   runStringTest(`escape date ${db}`, () => { const d = new Date('2024-01-01T00:00:00.000Z'); return escape(d, db); }, db==='pg' ? "'2024-01-01T00:00:00.000Z'::timestamp" : db==='mysql' ? "'2024-01-01 00:00:00'" : "'2024-01-01T00:00:00.000Z'" );
   runStringTest(`escape object ${db}`, () => escape({ a: 1 }, db), db==='pg' ? "'{" + '"a"' + ":1}'::jsonb" : "'{" + '"a"' + ":1}'");
+  // MySQL's default mode treats a backslash as an escape character, so it must
+  // be doubled or `a\' OR 1=1` closes the literal early. Other engines follow
+  // the standard and only recognise ''.
+  runStringTest(
+    `escape backslash ${db}`,
+    () => escape('a\\b', db),
+    db === 'mysql' ? "'a\\\\b'" : "'a\\b'"
+  );
 }
 
 // jsonPath for field and nested

@@ -23,3 +23,28 @@ export const PAYLOADS = [
   { label: 'newline and tab', value: 'line1\nline2\tend' },
   { label: 'json-looking', value: '{"a":1}' },
 ];
+
+// The MySQL column cannot start in every environment (its portable server
+// binary needs a network download), so the backslash rule is verified against
+// the MySQL lexer instead of a live server. NO_BACKSLASH_ESCAPES is *off* by
+// default, so `\x` decodes to `x` and only `''` may close the literal.
+//
+// This is the case quote-doubling alone gets wrong: `a\' OR 1=1 -- ` renders as
+// 'a\'' OR 1=1 -- ', the backslash swallows the first doubled quote and the
+// literal ends after `a\'`, handing the rest of the payload to the parser.
+const mysqlLex = (sql) => {
+  const body = sql.slice(1, -1);
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\\') { out += body[i + 1] ?? ''; i++; }
+    else out += body[i];
+  }
+  return out.replace(/''/g, "'");
+};
+
+export const MYSQL_LEX_CASES = PAYLOADS.map((p) => ({
+  label: `${p.label} MySQL literal`,
+  value: p.value,
+  // Returns the decoded literal so the caller can compare it to the input.
+  decode: (sql) => mysqlLex(sql),
+}));

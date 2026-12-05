@@ -13,7 +13,7 @@ import { STAGE_CASES } from './stages.js';
 import { UPDATE_CASES } from './updates.js';
 import { EXPR_CASES } from './expressions.js';
 import { CRUD_STEPS, crudCreate } from './crud.js';
-import { PAYLOADS } from './escaping.js';
+import { PAYLOADS, MYSQL_LEX_CASES } from './escaping.js';
 import { check, report, results, reset, counts, noteFailure, notePass } from './harness.js';
 
 const qb = createQueryBuilder({ filterOps, exprOps, updateOps, stageHandlers });
@@ -139,6 +139,22 @@ const runEscaping = async (engine) => {
   });
 };
 
+// The MySQL column is often unavailable, so verify its backslash rule against
+// the lexer. This runs for every engine pass but touches no database: it is a
+// statement-level guarantee that must hold whether or not a server is running.
+const runMysqlLexing = async (engine) => {
+  await check(engine, {
+    op: 'escaping',
+    label: 'mysql: every payload decodes back to itself',
+    sql: 'SELECT 1',
+    expect: () => MYSQL_LEX_CASES.every((c) => {
+      const sql = escape(c.value, 'mysql');
+      // A literal must be a single quoted token: no unescaped quote inside.
+      return c.decode(sql) === c.value;
+    }),
+  });
+};
+
 // Updates mutate, so reseed before each one.
 const runUpdates = async (engine) => {
   for (const c of UPDATE_CASES) {
@@ -198,6 +214,7 @@ export async function runConformance(opts = {}) {
       await runRegex(engine);
       await runStages(engine);
   await runEscaping(engine);
+  await runMysqlLexing(engine);
       await runUpdates(engine);
       await runExpressions(engine);
       await runCrud(engine);

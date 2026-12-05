@@ -101,6 +101,7 @@
 	"scripts": {
 		"build": "rollup --config rollup.config.js",
 		"test": "node ./tests/run-all.js",
+		"test:real-db": "node ./tests/real-db/run.js",
 		"test:db": "node ./tests/schemaless.pg.spec.js && node ./tests/pg.schema.types.spec.js && node ./tests/schemaless.mysql.spec.js && node ./tests/mysql.schema.types.spec.js && node ./tests/admin.unified.spec.js",
 		"coverage": "c8 --reporter=text-summary --reporter=lcov npm run test",
 		"db:up": "docker compose up -d",

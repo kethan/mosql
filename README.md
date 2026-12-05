@@ -2946,6 +2946,47 @@ it is not). Pass `{ debug: true }` to log each generated statement.
 
 ---
 
+## 🧪 Testing
+
+Two layers, both runnable without Docker:
+
+```bash
+npm test              # full suite: unit + routing, runs every *.spec.js
+npm run test:real-db  # execute generated SQL against real engines
+```
+
+`npm test` covers statement *construction* — it asserts the SQL string a query
+builds. That catches typos but cannot catch a statement the engine refuses to
+run, so a second layer executes it.
+
+`tests/real-db/` boots real engines in-process and runs the entire operator,
+stage, update and CRUD surface against them:
+
+| Engine | Implementation | Notes |
+| --- | --- | --- |
+| `sqlite` | `node:sqlite` | JSON1 built in; no boolean type |
+| `pg` | `@electric-sql/pglite` | real PostgreSQL 18, Wasm; ~3 s |
+| `duckdb` | `@duckdb/node-api` | DuckDB 2.0; ~160 ms |
+| `mysql` | `MYSQL_HOST` | **skipped** without a server |
+
+Expectations are written as **id sets and post-apply rows**, never as SQL
+strings, so a wrong `WHERE` clause cannot agree with itself. Coverage is
+asserted against the exported operator tables: 12/12 stages, 8/8 update
+operators, 58/58 expressions, 16/16 filters, a 16-step CRUD lifecycle, and ten
+injection payloads that must round-trip byte-identically.
+
+To include MySQL, point it at a server:
+
+```bash
+MYSQL_HOST=127.0.0.1 MYSQL_USER=root MYSQL_PASSWORD=secret npm run test:real-db
+```
+
+The suite is deliberately thin on dialect ports — each engine is dispatched by
+the same `db` argument the library takes, so a test only needs the dialect
+name. `node tests/real-db/run.js --engine pg --verbose` runs one column.
+
+---
+
 ## 📁 Examples Tour (`examples/`)
 
 Runnable end-to-end scripts (all guarded — they no-op without their env vars):

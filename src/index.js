@@ -108,6 +108,22 @@ const Validate = {
 // ESCAPE (~300 bytes)
 // ============================================
 
+// Escape the inside of a single-quoted SQL literal.
+//
+// Doubling quotes is enough for engines that follow the standard (SQLite,
+// PostgreSQL, DuckDB, and MySQL in NO_BACKSLASH_ESCAPES mode). It is NOT enough
+// for MySQL's default mode, where a backslash begins an escape sequence: the
+// value `a\' OR 1=1 -- ` becomes 'a\'' OR 1=1 -- ', the backslash swallows the
+// first doubled quote, and the literal closes early -- extracting a raw quote
+// from user input. Doubling backslashes first restores the invariant that only
+// `''` can close the literal. Every engine decodes `''` back to one quote, so
+// the round-trip is unchanged elsewhere.
+const quoteLiteral = (str, db) => {
+    const q = str.indexOf("'") === -1 ? str : str.replace(/'/g, "''");
+    if (db !== 'mysql' || q.indexOf('\\') === -1) return q;
+    return q.replace(/\\/g, '\\\\');
+};
+
 const escape = (value, db = 'sqlite') => {
     if (value === null) return 'NULL';
     if (value === undefined) throw new Error('Cannot escape undefined');
@@ -135,14 +151,16 @@ const escape = (value, db = 'sqlite') => {
 
     if (isObject(value) || Array.isArray(value)) {
         const j = JSON.stringify(value);
-        const q = j.indexOf("'") === -1 ? j : j.replace(/'/g, "''");
-        return db === 'duckdb' ? `'${q}'::JSON` : isPg(db) ? `'${q}'::jsonb` : `'${q}'`;
+        return db === 'duckdb' ? `'${quoteLiteral(j, db)}'::JSON`
+            : isPg(db) ? `'${quoteLiteral(j, db)}'::jsonb`
+                : `'${quoteLiteral(j, db)}'`;
     }
 
-    // Fast path: the vast majority of strings contain no quote, so skip the
-    // replace() allocation entirely.
+    // Fast path: the vast majority of strings contain no quote or backslash, so
+    // skip the replace() allocations entirely.
     const str = String(value);
-    return str.indexOf("'") === -1 ? `'${str}'` : `'${str.replace(/'/g, "''")}'`;
+    const plain = str.indexOf("'") === -1 && str.indexOf('\\') === -1;
+    return plain ? `'${str}'` : `'${quoteLiteral(str, db)}'`;
 };
 
 // ============================================
