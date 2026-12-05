@@ -308,13 +308,11 @@ jobs:
         run: |
           set -o pipefail
           node ./tests/real-db/mongo-diff.js 2>&1 | tee /tmp/mongo-diff.log
-          # Surface the failures where the API can read them.
-          {
-            echo '## mongo-diff failures'
-            echo '```'
-            grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -40 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          # Annotations are readable through the check-runs API even when the
+          # job log and step summary are not.
+          grep -E '^(DIFF|FAIL)' /tmp/mongo-diff.log | head -8 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
 
       - name: Upload mongo-diff log
         if: always()
