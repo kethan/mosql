@@ -53,6 +53,10 @@ jobs:
             # Strip ANSI colour codes first: the runner emits them even when
             # stdout is not a tty, and they make the annotation unreadable.
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            # Raw tail too: `ld` reports its cause after the command echo and
+            # does not prefix it with "error", so the annotation can miss it.
+            echo "--- last 15 lines ---"
+            tail -15 /tmp/plain.log
             msg=$(grep -E '^error' -A3 /tmp/plain.log | head -6 | tr '\n' ' ')
             [ -z "$msg" ] && msg=$(grep -E '^error' /tmp/plain.log | head -3 | tr '\n' ' ')
             [ -z "$msg" ] && msg=$(tail -c 500 /tmp/plain.log | tr '\n' ' ')
