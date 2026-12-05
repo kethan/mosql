@@ -965,8 +965,13 @@ mod unix {
     use alloc::vec::Vec;
 
     extern "C" {
+        // Declared variadic: `open` IS variadic in POSIX, and on arm64 Darwin
+        // the mode argument must go on the stack like any other variadic
+        // argument. Declaring it as a fixed third parameter passed it in w2,
+        // which libc never reads -- files came out mode 0 on macOS and every
+        // subsequent open() of them failed.
         #[link_name = "open"]
-        fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
+        fn c_open(path: *const u8, flags: i32, ...) -> i32;
         #[link_name = "close"]
         fn c_close(fd: i32) -> i32;
         #[link_name = "read"]
@@ -1086,7 +1091,7 @@ mod unix {
     fn open_read(path: &str) -> Result<i32, String> {
         let c = cstr(path)?;
         loop {
-            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY, 0) };
+            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY) };
             if fd < 0 {
                 if errno() == EINTR {
                     continue;
@@ -1162,7 +1167,7 @@ mod unix {
 
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o666) };
+        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o666u32) };
         if fd < 0 {
             return Err(format_no_std("cannot create file"));
         }
@@ -1220,20 +1225,14 @@ mod unix {
     }
 
     pub fn is_file(path: &str) -> bool {
-        // Opening for read succeeds for files and fifos, fails for dirs.
-        let fd = match open_read(path) {
-            Ok(fd) => fd,
-            Err(_) => return false,
-        };
-        // Distinguish a directory (c_open() succeeds on Linux for O_RDONLY dirs).
-        let mut probe = [0u8; 1];
-        let n = unsafe { c_read(fd, probe.as_mut_ptr(), 1) };
-        let e = errno();
-        unsafe {
-            c_close(fd);
+        // Opening for read succeeds for a file and fails for a directory.
+        match open_read(path) {
+            Ok(fd) => {
+                unsafe { c_close(fd) };
+                true
+            }
+            Err(_) => false,
         }
-        // Directories fail with EISDIR (21) on Linux and macOS.
-        n >= 0 || e != 21
     }
 
     pub fn list_dir(path: &str) -> Result<Vec<String>, String> {
@@ -1248,8 +1247,10 @@ mod unix {
             if ent.is_null() {
                 break;
             }
-            let d = unsafe { &*ent };
-            let name = dirent_name(d);
+            // `readdir` returns a buffer only `d_reclen` bytes long, so
+            // `&*ent` claims the full 1048-byte Dirent -- UB that arm64 LLVM
+            // may act on. Read the name through raw pointers instead.
+            let name = unsafe { dirent_name(ent) };
             if name == "." || name == ".." {
                 continue;
             }
@@ -1261,19 +1262,35 @@ mod unix {
         Ok(out)
     }
 
-    #[cfg(target_os = "linux")]
-    fn dirent_name(d: &Dirent) -> String {
-        let mut len = 0;
-        while len < d.d_name.len() && d.d_name[len] != 0 {
-            len += 1;
-        }
-        String::from_utf8_lossy(&d.d_name[..len]).into_owned()
-    }
+    // Never forms a reference to the whole (over-sized) `Dirent`: `d_reclen`
+    // bounds what the kernel actually wrote, and `d_name` is only an upper
+    // bound. `d_name` sits at 19 on Linux (2+2+1 header after the 16-byte
+    // inode/offset pair) and 21 on Darwin, which also carries d_seekoff.
+    fn dirent_name(ent: *const Dirent) -> String {
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let name_off: usize = 19;
+            #[cfg(not(target_os = "linux"))]
+            let name_off: usize = 21;
 
-    #[cfg(not(target_os = "linux"))]
-    fn dirent_name(d: &Dirent) -> String {
-        let len = (d.d_namlen as usize).min(d.d_name.len());
-        String::from_utf8_lossy(&d.d_name[..len]).into_owned()
+            let base = ent as *const u8;
+            let max = core::mem::size_of::<Dirent>() - name_off;
+
+            #[cfg(not(target_os = "linux"))]
+            let len = (core::ptr::read_unaligned(core::ptr::addr_of!((*ent).d_namlen)) as usize).min(max);
+
+            #[cfg(target_os = "linux")]
+            let len = {
+                let mut i = 0usize;
+                while i < max && core::ptr::read(base.add(name_off + i)) != 0 {
+                    i += 1;
+                }
+                i
+            };
+
+            let bytes = core::slice::from_raw_parts(base.add(name_off), len);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
     }
 
     fn format_no_std(msg: &str) -> String {
@@ -1325,12 +1342,17 @@ mod windows {
         fn CommandLineToArgvW(cmd: *const u16, argc: *mut i32) -> *mut *mut u16;
     }
 
+    // WIN32_FIND_DATAW. The FILETIME fields are two DWORDs each, NOT a u64:
+    // they sit at 4-byte alignment, so declaring them u64 makes Rust align them
+    // to 8 and pushes `name` from offset 44 to 72. Windows then writes the file
+    // name at 44 while we read from 72, and list_dir() returns empty strings --
+    // which is exactly what the CI diagnostic showed: Ok(["", "", "", ""]).
     #[repr(C)]
     struct FindData {
         attributes: u32,
-        creation: [u64; 2],
-        access: [u64; 2],
-        write: [u64; 2],
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
         size_high: u32,
         size_low: u32,
         reserved: u32,
@@ -1338,6 +1360,10 @@ mod windows {
         name: [u16; 260],
         alt_name: [u16; 14],
     }
+
+    // Pins the layout: WIN32_FIND_DATAW is 592 bytes with cFileName at 44.
+    // Without this the mistake above is silent -- list_dir just returns blanks.
+    const _: () = assert!(core::mem::size_of::<FindData>() == 592);
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
