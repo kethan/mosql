@@ -270,11 +270,16 @@ jobs:
           done
           echo "mysql did not become ready"; exit 1
 
+      # mongosh is not installed on the runner (the service container's own
+      # healthcheck runs inside the image). Probe with the driver the tests use.
       - name: Wait for MongoDB
         run: |
           for i in $(seq 1 30); do
-            if mongosh --quiet --host 127.0.0.1 --username root --password secret \
-                 --authenticationDatabase admin --eval 'db.runCommand({ping:1})' >/dev/null 2>&1; then
+            if node -e "
+              const { MongoClient } = require('mongodb');
+              const c = new MongoClient('mongodb://root:secret@127.0.0.1:27017/?authSource=admin', { serverSelectionTimeoutMS: 3000 });
+              c.connect().then(() => c.close()).then(() => process.exit(0)).catch(() => process.exit(1));
+            " >/dev/null 2>&1; then
               echo "mongodb ready"; exit 0
             fi
             sleep 2
