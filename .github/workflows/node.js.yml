@@ -305,7 +305,17 @@ jobs:
           if-no-files-found: warn
 
       - name: MongoDB differential (real mongod as reference)
-        run: node ./tests/real-db/mongo-diff.js
+        run: |
+          set -o pipefail
+          node ./tests/real-db/mongo-diff.js 2>&1 | tee /tmp/mongo-diff.log
+
+      - name: Upload mongo-diff log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongo-diff-log
+          path: /tmp/mongo-diff.log
+          if-no-files-found: warn
 
       - name: Dump MySQL container logs
         if: failure()
