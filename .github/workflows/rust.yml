@@ -57,9 +57,11 @@ jobs:
             # does not prefix it with "error", so the annotation can miss it.
             echo "--- last 15 lines ---"
             tail -15 /tmp/plain.log
-            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -6 | tr '\n' ' ')
-            [ -z "$msg" ] && msg=$(grep -E '^error' /tmp/plain.log | head -3 | tr '\n' ' ')
-            [ -z "$msg" ] && msg=$(tail -c 500 /tmp/plain.log | tr '\n' ' ')
+            # Linker and harness failures put the cause after the summary, so
+            # include the tail in the annotation itself (the job log is not
+            # readable everywhere).
+            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
           fi
           exit "$rc"
