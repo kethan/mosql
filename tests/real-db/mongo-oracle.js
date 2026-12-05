@@ -62,6 +62,11 @@ export const MONGO_FILTERS = [
   { label: '$and', q: { $and: [{ n: { $gt: 5 } }, { grp: 'a' }] } },
   { label: '$or', q: { $or: [{ n: 5 }, { grp: 'c' }] } },
   { label: '$not', q: { n: { $not: { $gt: 5 } } } },
+  // Nested forms where $not wraps a null-admitting operator. $nin already
+  // matches null values, so negating it must NOT re-admit them, while $in/$gt
+  // exclude null and so $not has to include it.
+  { label: '$not $in', q: { n: { $not: { $in: [5] } } } },
+  { label: '$not $nin', q: { n: { $not: { $nin: [5] } } } },
 ];
 
 // --- aggregation stages ------------------------------------------------

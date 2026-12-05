@@ -338,6 +338,7 @@ export const filterOps = {
     // hoisted into its own `IS NULL` branch.
     $in: (v, db, F) => {
         Validate.arr(v, '$in');
+        F = F || '?';
         if (v.length === 0) return '= 1 AND 1 = 0';
         const hasNull = v.indexOf(null) !== -1;
         const rest = v.filter(x => x !== null);
@@ -350,6 +351,7 @@ export const filterOps = {
     // `NOT IN (10)` is never true for NULL, so the field must be tested first.
     $nin: (v, db, F) => {
         Validate.arr(v, '$nin');
+        F = F || '?';
         if (v.length === 0) return '= 1 OR 1 = 1';
         const hasNull = v.indexOf(null) !== -1;
         const rest = v.filter(x => x !== null);
@@ -910,14 +912,24 @@ export const createQueryBuilder = (config = {}) => {
                         let inner = '';
                         for (const op2 in val) {
                             if (!fOps[op2]) throw new Error(`Unknown operator: ${op2}`);
-                            inner += (inner ? ' AND ' : '') + `${f2} ${fOps[op2](val[op2], db, f2)}`;
+                            const part = fOps[op2](val[op2], db, f2);
+                            // $in/$nin return a self-contained predicate that
+                            // already names the field; prefixing them again
+                            // produced `n (n IS NULL OR ...)`.
+                            const qualified = part.startsWith(`${f2} `) || part.startsWith(`(${f2} `);
+                            inner += (inner ? ' AND ' : '') + (qualified ? part : `${f2} ${part}`);
                         }
                         // MongoDB's $not is "does not match this predicate" and
                         // therefore INCLUDES documents whose field is null or
                         // absent. SQL's `NOT (n > 5)` is NULL for a null column
                         // and silently drops those rows, so the null case has to
                         // be admitted explicitly.
-                        conds.push(`(${f2} IS NULL OR NOT (${inner}))`);
+                        //
+                        // The exception is an inner $nin: it already matches null
+                        // values (null != 5), so negating it must not re-admit
+                        // them -- `$not{$nin:[5]}` excludes null rows in MongoDB.
+                        const admitsNull = !Object.prototype.hasOwnProperty.call(val, '$nin');
+                        conds.push(admitsNull ? `(${f2} IS NULL OR NOT (${inner}))` : `NOT (${inner})`);
                         continue;
                     }
                     const fn = fOps[op];
