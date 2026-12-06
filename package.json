@@ -51,6 +51,14 @@
 			"require": "./dist/memory.cjs",
 			"default": "./dist/memory.es.js"
 		},
+		"./couch": {
+			"types": "./couch.d.ts",
+			"browser": "./dist/couch.es.js",
+			"umd": "./dist/couch.umd.js",
+			"import": "./dist/couch.es.js",
+			"require": "./dist/couch.cjs",
+			"default": "./dist/couch.es.js"
+		},
 		"./client": {
 			"types": "./client.d.ts",
 			"browser": "./dist/client.es.js",

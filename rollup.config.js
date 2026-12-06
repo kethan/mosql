@@ -66,4 +66,5 @@ export default [
     resolve({ name: 'umosqlSchemaless', input: 'src/schemaless', output: 'dist/schemaless', types: 'schemaless.d.ts' }),
     resolve({ name: 'umosqlMemory', input: 'src/memory', output: 'dist/memory', types: 'memory.d.ts' }),
     resolve({ name: 'umosqlClient', input: 'src/client', output: 'dist/client', types: 'client.d.ts', external: OPTIONAL_DEPS }),
+    resolve({ name: 'umosqlCouch', input: 'src/adapter/couch', output: 'dist/couch', types: 'couch.d.ts' }),
 ]

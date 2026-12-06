@@ -26,6 +26,8 @@ Every entry point ships in that one package — import the ones you need:
 | **Schemaless** | `import { createSchemalessAdapter } from "umosql/schemaless"` | Executes queries: wraps a `better-sqlite3` / `pg` / `mysql2` handle        |
 | **Memory**     | `import { collection } from "umosql/memory"`               | In-memory MongoDB-style engine (no SQL, no driver)                            |
 | **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
+| **CouchDB**    | `import { couch } from "umosql/couch"`             | CouchDB / PouchDB over Mango `_find`; paged reads and checked writes |
+| **Rust CLI**   | `mosql-file` (separate binary)                             | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
@@ -47,6 +49,8 @@ Every entry point ships in that one package — import the ones you need:
 | **FindQuery**            | ✅                 | ✅                 | ✅                 |
 | **Extend/Add**           | ✅                 | ✅                 | ✅                 |
 | **Multi-DB**             | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB |
+| **Execution backends**   | ✅ memory/sqlite/pg/mysql/duckdb/mongodb/couch | ✅ same, via `umosql/schemaless` | ✅ same |
+| **Flat-file querying**   | — | — | — |
 
 
 ## 🎯 When to Use Which Version?
@@ -120,23 +124,45 @@ curl -fsSL -o mosql-file \
 chmod +x mosql-file
 ```
 
+**Two modes.** Point it at a *file* and it queries the file; point it at a
+*directory* (`--db`) and it behaves like a MongoDB-style store.
+
 ```bash
+# 1. Query a flat file directly — no import step, no server, no Node
+$ mosql-file sales.csv count '{"city":"Pune"}'
+$ mosql-file sales.csv find '{"amount":{"$gt":899}}' 'id,city' --limit 5
+$ mosql-file logs.ndjson aggregate '[{"$group":{"_id":"$level","n":{"$sum":1}}}]'
+
+# 2. Headerless files: pass --no-header, then $1, $2, … are positional columns
+$ mosql-file access.log find '{"$2":"ERROR"}' --no-header --select '{"$1":1,"$3":1}'
+
+# 3. Database mode over a directory of collections
 $ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
 {"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
 
 $ mosql-file --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
 [{"name":"Ann","age":30}]
-
-$ mosql-file access.txt find '{"$2":"ERROR"}' --select '{"$1":1,"$3":1}'
 ```
 
-**Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt`.
+**Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in
+both modes, auto-detected from the extension.
+
+**Where it fits**
+
+| You want to query… | Use |
+| --- | --- |
+| A CSV/TSV/NDJSON/JSON file on disk | `mosql-file <file> <op>` |
+| A directory of collections, no server | `mosql-file --db <dir> …` |
+| PostgreSQL / MySQL / SQLite / DuckDB | `umosql` + `umosql/client` |
+| MongoDB, in memory or a server | `umosql/memory`, or the `mongodb` backend |
+| CouchDB / PouchDB | `umosql/couch` |
+| A browser, no backend | `umosql` (it returns SQL strings; nothing executes) |
 
 **What it covers:** the same filter operators, CRUD verbs, update modifiers and
 aggregation stages as `umosql` (see the reference sections below), plus
 positional `$0`/`$1`/`$2`… fields for headerless `.txt` and CSV/TSV files.
 
-**Size:** the whole thing is `249 KB` — `#![no_std]` + `alloc`, **zero
+**Size:** the whole thing is `240 KB` — `#![no_std]` + `alloc`, **zero
 crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
 macOS (arm64, x86-64) and Windows are on the
 [releases page](https://github.com/kethan/mosql/releases); source lives in
@@ -374,6 +400,7 @@ This approach lets you tailor the library to your use case and keep bundles extr
 - [Schemaless Adapters](#schemaless-adapters)
 - [SQL Adapter Reference](#-sql-adapter-reference-createsqladapter)
 - [In-Memory Engine Reference](#-in-memory-engine-reference-umosqlmemory)
+- [CouchDB / PouchDB Adapter Reference](#️-couchdb--pouchdb-adapter-reference)
 - [MongoDB Adapter Reference](#-mongodb-adapter-reference)
 - [Builder Utilities](#-builder-utilities--standalone-functions-umosql)
 - [Lite & Tiny Lists](#-lite--tiny-operator-lists)
@@ -1702,7 +1729,7 @@ curl -X POST http://localhost:3000/users -H 'Content-Type: application/json' -d 
 ```javascript
 import { createSchemalessClient } from "umosql/client";
 
-// 'memory' | 'sqlite' | 'pg' | 'mysql' | 'mongodb' | 'sql'
+// 'memory' | 'sqlite' | 'pg' | 'mysql' | 'duckdb' | 'mongodb' | 'sql'
 const client = await createSchemalessClient("pg", {
 	host: "localhost",
 	database: "mydb",
@@ -1744,6 +1771,7 @@ Only the backend you ask for is imported, so the other drivers do not need to be
 | `pg`      | `npm i pg`            | `{ client: pgClient }` (adopted as-is, never re-connected) or `{ driver }`|
 | `mysql`   | `npm i mysql2`        | `{ conn }` / `{ client }` or `{ driver }`                                |
 | `mongodb` | `npm i mongodb`       | `{ client: mongoClient }` or `{ driver }`                                |
+| `duckdb`  | `npm i @duckdb/node-api` | `{ conn }` / `{ client }` or `{ driver }`; `:memory:` or a file      |
 
 ```javascript
 // umosql never resolves the package itself:
@@ -2698,6 +2726,47 @@ there is no `upsertOne`/`findMany`/DDL (see the [methods matrix](#mongodb-compat
 
 ---
 
+## 🛋️ CouchDB / PouchDB Adapter Reference
+
+CouchDB speaks Mango, not SQL, so this is the one backend that does not go
+through the SQL compiler — it translates the same query objects to `_find`
+selectors instead.
+
+```javascript
+import { couch } from "umosql/couch";
+
+const db = couch({ url: "http://127.0.0.1:5984", db: "shop" }, "users");
+
+await db.insertMany([{ name: "Ann", age: 30 }]);
+await db.updateMany({ age: { $gte: 18 } }, { $set: { adult: true } });
+const rows = await db.find({ city: "Pune" }).sort({ age: -1 }).limit(10).exec();
+```
+
+Pass a PouchDB handle instead of `{ url }` and the same API works in-process
+(needs the `pouchdb-find` plugin).
+
+**Three things worth knowing:**
+
+- **Reads page to exhaustion.** Mango has no cursor and `_find` caps results, so
+  a single-shot read over 200k matches silently returns one page. Every read
+  here walks the whole result set, and `countDocuments` walks it rather than
+  trusting one page.
+- **Writes are checked.** `_bulk_docs` answers `200` with per-document errors, so
+  a `409` conflict is indistinguishable from success unless you inspect the
+  body. This adapter throws, naming the first error.
+- **Updates walk by `_id`, not by skip.** Mutating a result set you are paging
+  with skip/bookmark drops rows. The cursor is `_id > last`, which is stable
+  because `_id` is immutable.
+
+> **Not for browsers.** `auth` becomes a Basic header, which means the
+> credentials ship to the user's machine. Run this adapter server-side and keep
+> CouchDB behind your backend or a per-user-database gateway.
+
+A `field` option renames the collection discriminator (default `col`); CouchDB
+rejects any top-level name starting with `_`, so `_col` is refused.
+
+---
+
 ## 🍃 MongoDB Adapter Reference
 
 A thin native-driver pass-through — queries run through the real `mongodb` driver, so
@@ -2991,6 +3060,7 @@ release — because a leaked handle hangs the process:
 | pg | `new Client(…)` → **`await client.connect()`** | `await client.end()` | never `connect()` twice — adopted clients are used as-is |
 | mysql | `await mysql.createConnection(…)` | `await conn.end()` | connects during creation |
 | mongodb | `await createMongoSchemaless(…)` (connects inside) | `await client.close()` | fails fast after 5s `serverSelectionTimeoutMS` |
+| duckdb | `DuckDBInstance.create(':memory:' \| path)` → `inst.connect()` | `conn.close()` then `inst.close()` | embedded like sqlite; pass `{ client }` to share one instance |
 | `sql` executor | yours | `close` from config (or no-op) | `raw` is your `client` or `null` |
 
 ```javascript
