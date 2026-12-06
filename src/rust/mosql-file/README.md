@@ -51,7 +51,34 @@ possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 
 ---
 
-## Install & build
+## Install
+
+Prebuilt binaries are attached to each
+[`mosql-file-v*` release](https://github.com/kethan/mosql/releases) — no Rust
+toolchain needed:
+
+| platform | asset |
+| --- | --- |
+| Linux x86-64 (static, recommended) | `mosql-file-linux-x86_64-static` |
+| Linux x86-64 (glibc) | `mosql-file-linux-x86_64` |
+| Linux arm64 | `mosql-file-linux-aarch64` |
+| macOS Apple Silicon | `mosql-file-macos-arm64` |
+| macOS Intel | `mosql-file-macos-x86_64` |
+| Windows x86-64 | `mosql-file-windows-x86_64.exe` |
+
+```bash
+curl -fsSL -o mosql-file \
+  https://github.com/kethan/mosql/releases/latest/download/mosql-file-linux-x86_64-static
+chmod +x mosql-file
+./mosql-file --version
+```
+
+Every published binary is under 300 KB, checked per target during the build
+(see `.github/workflows/release.yml`). The macOS builds are unsigned, so
+Gatekeeper needs `xattr -d com.apple.quarantine mosql-file` before the first
+run.
+
+## Build from source
 
 ```bash
 cd src/rust/mosql-file
@@ -63,8 +90,8 @@ scripts/check-size.sh                    # enforces < 300 KB + zero deps
 Tests:
 
 ```bash
-cargo test                               # 72 unit tests (incl. the size gate)
-cargo t                                  # + 11 integration tests
+cargo test                               # 77 unit tests (incl. the size gate)
+cargo t                                  # + 32 integration tests
 cargo test --features std-panic          # same thing, spelled out
 ```
 
