@@ -104,7 +104,8 @@
 		"tiny/index.d.ts",
 		"schemaless.d.ts",
 		"memory.d.ts",
-		"client.d.ts"
+		"client.d.ts",
+		"couch.d.ts"
 	],
 	"scripts": {
 		"build": "rollup --config rollup.config.js",
