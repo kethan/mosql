@@ -94,6 +94,44 @@ jobs:
           fi
           exit "$rc"
 
+      # Timings, on a fixed corpus, printed as annotations so they are readable
+      # from outside CI. Only Linux: the numbers are only comparable to
+      # themselves, and the other runners are slower and noisier.
+      - name: Benchmark (2M rows)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          python3 bench/gen.py /tmp/bench 2000000 >/dev/null
+          BIN=target/release/mosql-file
+          MB_ND=$(( $(wc -c < /tmp/bench/users.ndjson) / 1048576 ))
+          MB_CSV=$(( $(wc -c < /tmp/bench/big.csv) / 1048576 ))
+          echo "corpus: ndjson ${MB_ND} MB, csv ${MB_CSV} MB, 2,000,000 rows each"
+
+          # Best of 3, so a noisy neighbour does not set the headline number.
+          t() {
+            local label="$1"; shift
+            local best=999999
+            for _ in 1 2 3; do
+              local a b ms
+              a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N)
+              ms=$(( (b - a) / 1000000 ))
+              [ "$ms" -lt "$best" ] && best=$ms
+            done
+            echo "::notice title=bench::$label ${best} ms"
+          }
+
+          t "csv   count {city:Pune}"        "$BIN" /tmp/bench/big.csv count '{"city":"Pune"}'
+          t "csv   count {}"                 "$BIN" /tmp/bench/big.csv count '{}'
+          t "csv   find-one {id:500}"        "$BIN" /tmp/bench/big.csv find-one '{"id":500}'
+          t "csv   find-one {amount:{\$gt:899.99}}" "$BIN" /tmp/bench/big.csv find-one '{"amount":{"$gt":899.99}}'
+          t "csv   group by city"            "$BIN" /tmp/bench/big.csv aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          t "csv   count no-bom"             "$BIN" /tmp/bench/big.csv count '{"id":{"$lt":1000}}'
+          t "ndjson count {city:Pune}"       "$BIN" /tmp/bench/users.ndjson count '{"city":"Pune"}'
+          t "ndjson count {}"                "$BIN" /tmp/bench/users.ndjson count '{}'
+          t "ndjson group by city"           "$BIN" /tmp/bench/users.ndjson aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          exit 0
+
       # Hand the artifact out of CI: the runner images are the only place this
       # crate is ever compiled, so this is how a release build gets benchmarked
       # or smoke-tested without a local Rust toolchain.
