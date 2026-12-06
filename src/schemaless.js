@@ -231,10 +231,41 @@ export const createSQLAdapter = (config = {}) => {
         collection(name, config) { return new SQLCollection(name, this, config); },
         async dropCollection(name) { const sql = this.database === 'pg' ? `DROP TABLE IF EXISTS ${name} CASCADE` : this.database === 'mysql' ? `DROP TABLE IF EXISTS ${qi(name, this.database)}` : `DROP TABLE IF EXISTS ${name}`; await this.execute(sql); return { acknowledged: true }; },
         async listCollections() { const sql = database === 'pg' || database === 'duckdb' ? `SELECT table_name FROM information_schema.tables WHERE table_schema = '${database === 'duckdb' ? 'main' : 'public'}'` : database === 'mysql' ? `SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE()` : `SELECT name FROM sqlite_master WHERE type='table'`; const result = await this.execute(sql); const rows = result.rows || result; return rows.map(row => row.table_name || row.TABLE_NAME || row.name); },
-        async createTableWithSchema(tableName, schema = {}) { let mapped = schema; if (schema && schema.properties) { const props = schema.properties; const req = Array.isArray(schema.required) ? new Set(schema.required) : new Set(); const toType = (p) => { if (p.type === 'string') { if (p.format === 'date-time') return database === 'pg' ? 'TIMESTAMP' : database === 'mysql' ? 'DATETIME' : 'TEXT'; if (p.maxLength && database === 'pg') return `VARCHAR(${p.maxLength})`; if (p.maxLength && database === 'mysql') return `VARCHAR(${p.maxLength})`; return database === 'pg' ? 'TEXT' : database === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; } if (p.type === 'integer') return database === 'pg' ? 'INTEGER' : database === 'mysql' ? 'INT' : 'INTEGER'; if (p.type === 'number') return database === 'pg' ? 'DECIMAL(20,6)' : database === 'mysql' ? 'DECIMAL(20,6)' : 'REAL'; if (p.type === 'boolean') return database === 'pg' ? 'BOOLEAN' : database === 'mysql' ? 'TINYINT(1)' : 'INTEGER'; if (p.type === 'array' || p.type === 'object') return database === 'pg' ? 'JSONB' : database === 'mysql' ? 'JSON' : 'TEXT'; return database === 'pg' ? 'TEXT' : database === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; }; const m = {}; for (const [k, p] of Object.entries(props)) { m[k] = { type: toType(p), required: req.has(k), default: p.default }; } mapped = m; } const coll = new SQLCollection(tableName, this, { schema: mapped }); await coll.createTable({}); return { acknowledged: true }; },
+        async createTableWithSchema(tableName, schema = {}) { let mapped = schema; if (schema && schema.properties) { const props = schema.properties; const req = Array.isArray(schema.required) ? new Set(schema.required) : new Set(); // DuckDB is typed like pg (real JSON, BOOLEAN, TIMESTAMP, VARCHAR(n)), but has
+// no JSONB, so `array`/`object` map to JSON rather than TEXT as they did when
+// this fell through to the sqlite branch. `d === 'duckdb'` keeps the pg-shaped
+// answers without repeating every ternary.
+            const d = database === 'duckdb' ? 'pg' : database;
+            const toType = (p) => { if (p.type === 'string') { if (p.format === 'date-time') return d === 'pg' ? 'TIMESTAMP' : d === 'mysql' ? 'DATETIME' : 'TEXT'; if (p.maxLength && d === 'pg') return `VARCHAR(${p.maxLength})`; if (p.maxLength && d === 'mysql') return `VARCHAR(${p.maxLength})`; return d === 'pg' ? 'TEXT' : d === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; } if (p.type === 'integer') return d === 'pg' ? 'INTEGER' : d === 'mysql' ? 'INT' : 'INTEGER'; if (p.type === 'number') return d === 'pg' ? 'DECIMAL(20,6)' : d === 'mysql' ? 'DECIMAL(20,6)' : 'REAL'; if (p.type === 'boolean') return d === 'pg' ? 'BOOLEAN' : d === 'mysql' ? 'TINYINT(1)' : 'INTEGER'; if (p.type === 'array' || p.type === 'object') return d === 'pg' ? (database === 'pg' ? 'JSONB' : 'JSON') : d === 'mysql' ? 'JSON' : 'TEXT'; return d === 'pg' ? 'TEXT' : d === 'mysql' ? 'VARCHAR(255)' : 'TEXT'; }; const m = {}; for (const [k, p] of Object.entries(props)) { m[k] = { type: toType(p), required: req.has(k), default: p.default }; } mapped = m; } const coll = new SQLCollection(tableName, this, { schema: mapped }); await coll.createTable({}); return { acknowledged: true }; },
         async addColumn(tableName, columnName, type, options = {}) { const nullable = options.required ? ' NOT NULL' : ''; const unique = options.unique ? ' UNIQUE' : ''; const def = options.default !== undefined ? ` DEFAULT ${escapeValue(typeof options.default === 'function' ? options.default() : options.default, database)}` : ''; const addKw = 'ADD COLUMN'; const sql = `ALTER TABLE ${qi(tableName, database)} ${addKw} ${qi(columnName, database)} ${type}${nullable}${unique}${def}`; await this.execute(sql); return { acknowledged: true }; },
         async renameColumn(tableName, oldName, newName) { const sql = `ALTER TABLE ${qi(tableName, database)} RENAME COLUMN ${qi(oldName, database)} TO ${qi(newName, database)}`; await this.execute(sql); return { acknowledged: true }; },
-        async modifyColumn(tableName, columnName, newType, options = {}) { if (database === 'sqlite') throw new Error('SQLite does not support MODIFY COLUMN'); const nullable = options.required ? ' NOT NULL' : ''; const unique = options.unique ? ' UNIQUE' : ''; const def = options.default !== undefined ? ` DEFAULT ${escapeValue(typeof options.default === 'function' ? options.default() : options.default, database)}` : ''; const sql = database === 'pg' ? `ALTER TABLE ${tableName} ALTER COLUMN ${columnName} TYPE ${newType}` : `ALTER TABLE ${qi(tableName, database)} MODIFY COLUMN ${qi(columnName, database)} ${newType}${nullable}${unique}${def}`; await this.execute(sql); return { acknowledged: true }; },
+        async modifyColumn(tableName, columnName, newType, options = {}) {
+            if (database === 'sqlite') throw new Error('SQLite does not support MODIFY COLUMN');
+            const nullable = options.required ? ' NOT NULL' : '';
+            const unique = options.unique ? ' UNIQUE' : '';
+            const def = options.default !== undefined
+                ? ` DEFAULT ${escapeValue(typeof options.default === 'function' ? options.default() : options.default, database)}`
+                : '';
+            const tbl = qi(tableName, database);
+            const col = qi(columnName, database);
+            // DuckDB has no MODIFY COLUMN; it uses the pg spelling, but unlike MySQL
+            // it cannot fold NOT NULL/UNIQUE into the type change, so the extras go
+            // out as their own statements. Sending them separately also means a
+            // constraint failure cannot leave the new type half-applied.
+            if (database === 'duckdb') {
+                const stmts = [`ALTER TABLE ${tbl} ALTER COLUMN ${col} TYPE ${newType}`];
+                if (options.required) stmts.push(`ALTER TABLE ${tbl} ALTER COLUMN ${col} SET NOT NULL`);
+                if (options.unique) stmts.push(`ALTER TABLE ${tbl} ADD CONSTRAINT ${qi(`uq_${tableName}_${columnName}`, database)} UNIQUE (${col})`);
+                if (def) stmts.push(`ALTER TABLE ${tbl} ALTER COLUMN ${col} SET ${def.trim()}`);
+                await this.execute(stmts.join('; '));
+                return { acknowledged: true };
+            }
+            const sql = database === 'pg'
+                ? `ALTER TABLE ${tableName} ALTER COLUMN ${columnName} TYPE ${newType}`
+                : `ALTER TABLE ${qi(tableName, database)} MODIFY COLUMN ${qi(columnName, database)} ${newType}${nullable}${unique}${def}`;
+            await this.execute(sql);
+            return { acknowledged: true };
+        },
         async dropIndex(tableName, indexName) { const sql = database === 'pg' ? `DROP INDEX IF EXISTS ${indexName}` : database === 'mysql' ? `DROP INDEX ${qi(indexName, database)} ON ${qi(tableName, database)}` : `DROP INDEX IF EXISTS ${indexName}`; await this.execute(sql); return { acknowledged: true }; },
         async dropColumn(tableName, columnName) { return this.collection(tableName).dropColumn(columnName); },
         async createIndex(tableName, field, options = {}) { return this.collection(tableName).createIndex(field, options); },

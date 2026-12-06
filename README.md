@@ -2312,14 +2312,11 @@ in [mosql-file commands](#-mosql-file--the-zero-dependency-rust-cli).
 | `getTableSchema` | ❌ | ✅ | ✅ | ✅ | ✅ |
 | `addColumn` | ❌ | ✅ | ✅ | ✅ | ✅ |
 | `renameColumn` | ❌ | ✅ | ✅ | ✅ | ✅ |
-| `modifyColumn` | ❌ | ❌ | ✅ | ✅ | ⚠️ |
+| `modifyColumn` | ❌ | ❌ | ✅ | ✅ | ✅ |
 
 Notes:
 - Memory adapter is a drop-in for core CRUD, query, and aggregation. Administrative DDL is SQL-only.
 - `findMany` is a convenience on SQL adapters for pagination plus total count.
-- ⚠️ **DuckDB `modifyColumn`** renders MySQL's `ALTER TABLE … MODIFY COLUMN`, which
-  DuckDB rejects. Use `addColumn` + copy, or recreate the table. The rest of the
-  DDL surface (`addColumn`, `renameColumn`, `dropColumn`) is valid DuckDB.
 - Memory has no `upsertOne` method — use `updateOne(query, update, { upsert: true })` (plus `$setOnInsert`) or `replaceOne(query, doc, { upsert: true })` on the memory engine.
 - The memory engine additionally exposes `findById`, `replaceOne`, `drop`, `getAll`, `size`, `stats`, `dropDatabase` and the standalone `project(doc, projection)` helper (see [In-memory engine](#-in-memory-engine-reference-umosqlmemory)).
 
@@ -2558,21 +2555,17 @@ already-mapped `{ col: { type, required, default } }` object. Property mapping:
 | JSON Schema | PostgreSQL | MySQL | SQLite | DuckDB |
 | ----------- | ---------- | ----- | ------ | ------ |
 | `string` | `TEXT` | `VARCHAR(255)` | `TEXT` | `TEXT` |
-| `string` + `maxLength: N` | `VARCHAR(N)` | `VARCHAR(N)` | `TEXT` | `TEXT` |
-| `string` + `format: date-time` | `TIMESTAMP` | `DATETIME` | `TEXT` | `TEXT` |
+| `string` + `maxLength: N` | `VARCHAR(N)` | `VARCHAR(N)` | `TEXT` | `VARCHAR(N)` |
+| `string` + `format: date-time` | `TIMESTAMP` | `DATETIME` | `TEXT` | `TIMESTAMP` |
 | `integer` | `INTEGER` | `INT` | `INTEGER` | `INTEGER` |
-| `number` | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` | `REAL` |
-| `boolean` | `BOOLEAN` | `TINYINT(1)` | `INTEGER` | `INTEGER` |
-| `array` / `object` | `JSONB` | `JSON` | `TEXT` | `TEXT` |
+| `number` | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` | `DECIMAL(20,6)` |
+| `boolean` | `BOOLEAN` | `TINYINT(1)` | `INTEGER` | `BOOLEAN` |
+| `array` / `object` | `JSONB` | `JSON` | `TEXT` | `JSON` |
 
-> DuckDB has no dedicated branch in this mapper: it takes the SQLite-style
-> fallback joined to a dialect that is otherwise pg-like, so `date-time` becomes
-> `TEXT`/`VARCHAR`, `object` becomes `TEXT`/`VARCHAR` (not `JSON`), and `boolean`
-> becomes `INTEGER` — verified against a live DuckDB. Prefer plain inserts (which
-> use the type-inference table above) if you want DuckDB's real
-> `JSON`/`BOOLEAN`/`TIMESTAMP` types. (DuckDB reports `TEXT` as `VARCHAR` and
-> `REAL` as `FLOAT` in `information_schema`, so introspection names differ from
-> the DDL you wrote — they are the same types.)
+> DuckDB is mapped pg-style but has no `JSONB`, so `array`/`object` become `JSON`
+> rather than `TEXT`. Verified against a live DuckDB: every type above lands as
+> written and `required` becomes `NOT NULL`. (DuckDB reports `TEXT` as `VARCHAR`
+> and `REAL` as `FLOAT` in `information_schema` — same types, different names.)
 
 ```javascript
 await adapter.createTableWithSchema("users", {
@@ -3119,6 +3112,13 @@ Beyond [Caveats](#caveats-and-differences), these sharp edges are worth knowing 
   with modern sqlite).
 - **MySQL quoting:** identifiers equal to reserved words (`longText` = `LONGTEXT`, …)
   are backtick-quoted in DDL *and* DML automatically; everything else is unquoted.
+- **DuckDB `modifyColumn` sends more than one statement.** It has no `MODIFY
+  COLUMN`, so a type change is `ALTER COLUMN … TYPE`, and `required`/`unique`/
+  `default` follow as separate `SET NOT NULL` / `ADD CONSTRAINT … UNIQUE` /
+  `SET DEFAULT` statements. Sending them separately means a constraint failure
+  cannot leave the new type half-applied, but it also means the call is not a
+  single atomic DDL statement. Lossy conversions are rejected by DuckDB itself
+  (`ALTER COLUMN b TYPE INTEGER` on a text column throws rather than truncating).
 - **DuckDB quoting:** the same treatment with double quotes, for the 68 keywords
   DuckDB refuses as bare identifiers — `at`, `order`, `group`, `end`, `from`,
   `to`, `type`, `table`, `column`, `select`, `where`, `default`, and so on. These

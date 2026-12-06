@@ -4,6 +4,7 @@
 import { createQueryBuilder, filterOps, exprOps, updateOps, stageHandlers } from '../index.js';
 import { escape, jsonPath } from '../src/index.js';
 import { runStringTest } from './common.js';
+import { createSchemalessAdapter } from '../src/schemaless.js';
 
 const qb = createQueryBuilder({ filterOps, exprOps, updateOps, stageHandlers });
 const db = 'duckdb';
@@ -227,3 +228,62 @@ runStringTest('duckdb quotes the column segment inside a JSON path',
 runStringTest('duckdb leaves ordinary columns bare',
   () => qb.filter({ name: 'x', age: { $gte: 18 } }, 'duckdb'),
   "name = 'x' AND age >= 18");
+
+// ------------------------------------------------- DDL (driver-free)
+
+// The duckdb adapter only needs something with `conn.runAndReadAll`, so DDL can
+// be asserted without installing @duckdb/node-api.
+const duckAdapter = () => {
+  const seen = [];
+  const conn = {
+    runAndReadAll: async (sql) => {
+      seen.push(sql);
+      if (/information_schema\.tables/.test(sql)) return { getRowObjects: () => [{ exists: true }] };
+      if (/information_schema\.columns/.test(sql)) return { getRowObjects: () => [{ column_name: '_id', data_type: 'BIGINT' }] };
+      return { getRowObjects: () => [], getRowObjectsJson: () => [], rowsChanged: 0 };
+    },
+  };
+  return { adapter: createSchemalessAdapter({ conn }, 'duckdb').adapter, seen };
+};
+
+// runStringTest is synchronous, so run the async DDL once here and assert on
+// the captured text.
+const ddl = {};
+{
+  const a = duckAdapter(); await a.adapter.modifyColumn('t', 'a', 'BIGINT');
+  ddl.plain = a.seen.at(-1);
+  const b = duckAdapter(); await b.adapter.modifyColumn('t', 'a', 'BIGINT', { required: true });
+  ddl.required = b.seen.at(-1);
+  const c = duckAdapter(); await c.adapter.modifyColumn('t', 'a', 'BIGINT', { unique: true, default: 7 });
+  ddl.uniqDef = c.seen.at(-1);
+  const d = duckAdapter();
+  await d.adapter.createTableWithSchema('sc', { properties: {
+    at: { type: 'string', format: 'date-time' }, who: { type: 'string', maxLength: 20 },
+    ok: { type: 'boolean' }, meta: { type: 'object' }, amt: { type: 'number' },
+  } });
+  ddl.schema = d.seen.filter((x) => /ADD COLUMN/.test(x)).join(' | ');
+}
+
+// `ALTER TABLE ... MODIFY COLUMN` is MySQL syntax; DuckDB rejects it outright
+// and has no equivalent, so the type change uses the pg spelling.
+runStringTest('duckdb modifyColumn uses ALTER COLUMN ... TYPE',
+  () => ddl.plain,
+  'ALTER TABLE t ALTER COLUMN a TYPE BIGINT');
+
+// DuckDB cannot fold these into the type change, so they follow as their own
+// statements -- a constraint failure must not leave the new type half-applied.
+runStringTest('duckdb modifyColumn adds NOT NULL separately',
+  () => ddl.required,
+  'ALTER TABLE t ALTER COLUMN a TYPE BIGINT; ALTER TABLE t ALTER COLUMN a SET NOT NULL');
+
+runStringTest('duckdb modifyColumn adds UNIQUE and DEFAULT separately',
+  () => ddl.uniqDef,
+  'ALTER TABLE t ALTER COLUMN a TYPE BIGINT; ALTER TABLE t ADD CONSTRAINT uq_t_a UNIQUE (a); ALTER TABLE t ALTER COLUMN a SET DEFAULT 7');
+
+// createTableWithSchema had no duckdb branch, so date-time/object/boolean fell
+// through to TEXT/TEXT/INTEGER. Every type below is verified against a live
+// DuckDB 2.0.1.
+runStringTest('duckdb createTableWithSchema maps pg-style types',
+  // `at` is a reserved word, so it is quoted -- that quoting is asserted separately above.
+  () => [/"at" TIMESTAMP/, /ok BOOLEAN/, /meta JSON/, /who VARCHAR\(20\)/, /amt DECIMAL\(20,6\)/].every((re) => re.test(ddl.schema)) ? 'MAPPED' : ddl.schema,
+  'MAPPED');
