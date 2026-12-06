@@ -38,7 +38,7 @@ assertAll(client, [
     'createSchemalessAdapter', 'createSQLAdapter', 'createMemorySchemaless', 'createMongoSchemaless',
 ], 'client exports');
 assert.equal(typeof client.default, 'function', 'client default export is createSchemalessClient');
-assert.deepEqual(client.CLIENT_TYPES, ['memory', 'sqlite', 'pg', 'mysql', 'mongodb', 'sql']);
+assert.deepEqual(client.CLIENT_TYPES, ['memory', 'sqlite', 'pg', 'mysql', 'duckdb', 'mongodb', 'sql']);
 
 const core = await import('../index.js');
 assertAll(core, [

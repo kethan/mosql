@@ -18,14 +18,16 @@ npm i umosql
 
 Every entry point ships in that one package — import the ones you need:
 
-| Entry point    | Import                                                     | What you get                                                                  |
-| -------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Full**       | `import { collection } from "umosql"`                      | MongoDB → SQL query builder (SQL strings, no driver)                          |
-| **Lite**       | `import lite from "umosql/lite"`                           | Smaller builder: JSON paths + basic aggregation                               |
-| **Tiny**       | `import tiny from "umosql/tiny"`                           | Smallest builder: basic filters/expressions, `$set` only (dotted paths work)  |
-| **Schemaless** | `import { createSchemalessAdapter } from "umosql/schemaless"` | Executes queries: wraps a `better-sqlite3` / `pg` / `mysql2` handle        |
-| **Memory**     | `import { collection } from "umosql/memory"`               | In-memory MongoDB-style engine (no SQL, no driver)                            |
-| **Client**     | `import { createSchemalessClient } from "umosql/client"`   | One factory for `memory` / `sqlite` / `pg` / `mysql` / `mongodb` / any executor |
+| Entry point    | Import                                                        | What you get                                                                               |
+| -------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **Full**       | `import { collection } from "umosql"`                         | MongoDB → SQL query builder (SQL strings, no driver)                                       |
+| **Lite**       | `import lite from "umosql/lite"`                              | Smaller builder: JSON paths + basic aggregation                                            |
+| **Tiny**       | `import tiny from "umosql/tiny"`                              | Smallest builder: basic filters/expressions, `$set` only (dotted paths work)               |
+| **Schemaless** | `import { createSchemalessAdapter } from "umosql/schemaless"` | Executes queries: wraps a `better-sqlite3` / `pg` / `mysql2` handle                        |
+| **Memory**     | `import { collection } from "umosql/memory"`                  | In-memory MongoDB-style engine (no SQL, no driver)                                         |
+| **Client**     | `import { createSchemalessClient } from "umosql/client"`      | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
+| **CouchDB**    | `import { couch } from "umosql/couch"`                        | CouchDB / PouchDB over Mango `_find`; paged reads, checked writes                          |
+| **Rust CLI**   | `mosql-file` (separate binary)                                | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime                     |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
@@ -46,7 +48,9 @@ Every entry point ships in that one package — import the ones you need:
 | **Collection API**       | ✅                 | ✅                 | ✅                 |
 | **FindQuery**            | ✅                 | ✅                 | ✅                 |
 | **Extend/Add**           | ✅                 | ✅                 | ✅                 |
-| **Multi-DB**             | ✅ PG/MySQL/SQLite | ✅ PG/MySQL/SQLite | ✅ PG/MySQL/SQLite |
+| **Multi-DB**             | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB |
+| **Execution backends**   | ✅ memory/sqlite/pg/mysql/duckdb/mongodb/couch | ✅ same, via `umosql/schemaless` | ✅ same |
+| **Flat-file querying**   | ✅ via `mosql-file` | ✅ via `mosql-file` | ✅ via `mosql-file` |
 
 
 ## 🎯 When to Use Which Version?
@@ -87,10 +91,10 @@ Transform MongoDB queries into SQL (PostgreSQL, MySQL, SQLite) with a universal 
 ## 🌟 Features
 
 - ✅ **MongoDB-compatible query syntax**
-- ✅ **SQL generation** for PostgreSQL, MySQL, SQLite
+- ✅ **SQL generation** for PostgreSQL, MySQL, SQLite, DuckDB
 - ✅ **JSON field support** for nested objects (Full & Lite)
 - ✅ **Aggregation pipelines** ($group, $match, $project, etc. in Full)
-- ✅ **Schemaless adapters** for memory, MongoDB, SQLite, PostgreSQL, MySQL
+- ✅ **Schemaless adapters** for memory, MongoDB, SQLite, PostgreSQL, MySQL, DuckDB
 - ✅ **Auto ID creation strategies** (`auto`, `mongo`, `custom`) with default `_id`
 - ✅ **Serverless friendly** — works anywhere JavaScript runs
 - ✅ **Three versions** — choose your feature set and bundle size
@@ -104,6 +108,108 @@ Transform MongoDB queries into SQL (PostgreSQL, MySQL, SQLite) with a universal 
 | **Full** | ~6.61 kB    | ✅ Paths + all ops | ✅ 12 stages | Complete MongoDB compatibility |
 | **Lite** | ~5.99 kB    | ✅ Paths + all updates | ✅ Basic (7 stages) | Full filters/updates, trimmed expressions |
 | **Tiny** | ~4.95 kB    | ✅ Paths + `$set` | ✅ Basic (7 stages) | Minimal ops, smallest bundle   |
+
+---
+
+## 🦀 mosql-file — the zero-dependency Rust CLI
+
+`mosql-file` is a standalone, single-binary companion: it runs the same MongoDB
+query language **directly against flat files**, with no Node, no server and no
+Rust toolchain at runtime.
+
+```bash
+# macOS / Linux — static build, no libc dependency
+curl -fsSL -o mosql-file \
+  https://github.com/kethan/mosql/releases/latest/download/mosql-file-linux-x86_64-static
+chmod +x mosql-file
+```
+
+**Two modes.** Point it at a *file* and it queries the file; point it at a
+*directory* (`--db`) and it behaves like a MongoDB-style store.
+
+```bash
+# 1. Query a flat file directly — no import step, no server, no Node
+$ mosql-file sales.csv count '{"city":"Pune"}'
+$ mosql-file sales.csv find '{"amount":{"$gt":899}}' 'id,city' --limit 5
+$ mosql-file logs.ndjson aggregate '[{"$group":{"_id":"$level","n":{"$sum":1}}}]'
+
+# 2. Headerless files: pass --no-header, then $1, $2, … are positional columns
+$ mosql-file access.log find '{"$2":"ERROR"}' --no-header --select '{"$1":1,"$3":1}'
+
+# 3. Database mode over a directory of collections
+$ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
+{"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
+
+$ mosql-file --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
+[{"name":"Ann","age":30}]
+```
+
+**Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in
+both modes, auto-detected from the extension.
+
+**Where it fits**
+
+| You want to query… | Use |
+| --- | --- |
+| A CSV/TSV/NDJSON/JSON file on disk | `mosql-file <file> <op>` |
+| A directory of collections, no server | `mosql-file --db <dir> …` |
+| PostgreSQL / MySQL / SQLite / DuckDB | `umosql` + `umosql/client` |
+| MongoDB, in memory or a server | `umosql/memory`, or the `mongodb` backend |
+| CouchDB / PouchDB | `umosql/couch` |
+| A browser, no backend | `umosql` (it returns SQL strings; nothing executes) |
+
+**What it covers.** `mosql-file` implements the *subset* of the query language a
+flat file can support, and it has its own operator vocabulary — read the four
+lists below rather than assuming `umosql` parity. Two differences bite:
+`$type`/`$size`/`$elemMatch`/`$all` work as filters, but `$between`, `$like`,
+`$ilike` and the `$n*` negations do not exist; and case conversion is spelled
+`$toLower`/`$toUpper`, not `$lower`/`$upper`.
+
+**Filter operators** — everything the CLI accepts under a field.
+
+| `$eq` | `$ne` | `$gt` | `$gte` | `$lt` | `$lte` | `$in` | `$nin` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+| `$exists` | `$type` | `$size` | `$regex` | `$not` | `$elemMatch` | `$all` |
+| --- | --- | --- | --- | --- | --- | --- |
+| ✅ | ✅ | ✅ | ✅ (`$options` for flags) | ✅ | ✅ | ✅ |
+
+Top-level logical operators: `$and`, `$or`, `$nor`, `$not`, `$expr`.
+`$where` is rejected with an explicit error (there is no JS runtime to call a
+predicate). Dot notation reads nested fields; `_id` is matched by value.
+
+**Expression operators** — `$add`, `$subtract`, `$multiply`, `$divide`, `$mod`,
+`$concat`, `$toLower`, `$toUpper`, `$cond`, `$ifNull`, `$size`, `$literal`,
+`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`.
+No date-part operators, no casts, no array-transformation operators
+(`$map`, `$filter`, `$reduce`, `$slice`, `$arrayElemAt`).
+
+**Update operators** — `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`,
+`$rename`, `$push` (`$each` / `$slice` / `$sort` / `$position`), `$pull`,
+`$addToSet`. A non-operator document is a full replacement, preserving `_id`.
+Absent: `$pop`, `$pullAll`, `$currentDate`, `$setOnInsert`.
+
+**Aggregation stages** — `$match`, `$project`, `$addFields`, `$set`, `$unset`,
+`$group`, `$sort`, `$skip`, `$limit`, `$count`, `$unwind` (all eleven verified in
+`aggregate()`).
+`$group` accumulators: `$sum`, `$avg`, `$min`, `$max`, `$count`, `$first`,
+`$last`, `$push`, `$addToSet`.
+Absent: `$sample`, `$bucket`, `$sortByCount`.
+
+**Commands:** `find`, `find-one`, `count`, `distinct`, `insert`, `insert-one`,
+`insert-many`, `update`, `update-one`, `delete`, `delete-one`, `aggregate`,
+`collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields for headerless
+`.txt` and CSV/TSV files.
+
+**Size:** the whole thing is `240 KB` — `#![no_std]` + `alloc`, **zero
+crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
+macOS (arm64, x86-64) and Windows are on the
+[releases page](https://github.com/kethan/mosql/releases); source lives in
+[`mosql-file/`](mosql-file) with its own README.
+
+> Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
+> CLI over files on disk? That's `mosql-file`.
 
 ---
 
@@ -129,7 +235,7 @@ import { createSchemalessClient } from "umosql/client";      // unified client
 ```javascript
 import { collection } from "umosql";
 
-const users = collection("users", "pg"); // 'pg', 'mysql', or 'sqlite'
+const users = collection("users", "pg"); // 'pg', 'mysql', 'sqlite', or 'duckdb'
 
 // Generate SQL from MongoDB-style queries
 users.find({ age: { $gte: 18 } }).toSQL();
@@ -193,6 +299,18 @@ console.log(await users.estimatedDocumentCount());
 await client.close();
 ```
 
+DuckDB (embedded analytical engine, no server — same model as sqlite):
+
+```javascript
+import { createSchemalessClient } from 'umosql/client';
+const client = await createSchemalessClient('duckdb');          // :memory:
+const client2 = await createSchemalessClient('duckdb', { filename: 'analytics.duckdb' });
+const orders = client.db('main').collection('orders');
+await orders.insertMany([{ sku: 'a', qty: 2 }, { sku: 'b', qty: 7 }]);
+console.log(await orders.aggregate([{ $group: { _id: '$sku', total: { $sum: '$qty' } } }]));
+await client.close();
+```
+
 In-memory (no driver, great for tests and edge runtimes):
 
 ```javascript
@@ -248,7 +366,7 @@ Env vars:
 
 Notes:
 - Uses `createSQLAdapter` with a custom `execute(sql, params)` that calls the provider’s HTTP API.
-- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite')`.
+- Compose queries using the QueryBuilder: `qb.collection('users', 'pg'|'mysql'|'sqlite'|'duckdb')`.
 - DDL and JSON operators vary by backend; see vendor docs above.
 
 ### Drizzle Serverless
@@ -358,6 +476,7 @@ This approach lets you tailor the library to your use case and keep bundles extr
 - [Installation](#installation)
 - [Cloudflare Workers](#-cloudflare-workers)
 - [The native server](#-the-native-server)
+- [mosql-file (Rust CLI)](#-mosql-file--the-zero-dependency-rust-cli)
 - [Query Examples](#query-examples)
   - [Basic Queries](#basic-queries)
   - [Array Operators ($in, $nin)](#array-operators-in-nin)
@@ -379,6 +498,7 @@ This approach lets you tailor the library to your use case and keep bundles extr
 - [Schemaless Adapters](#schemaless-adapters)
 - [SQL Adapter Reference](#-sql-adapter-reference-createsqladapter)
 - [In-Memory Engine Reference](#-in-memory-engine-reference-umosqlmemory)
+- [CouchDB / PouchDB Adapter Reference](#️-couchdb--pouchdb-adapter-reference)
 - [MongoDB Adapter Reference](#-mongodb-adapter-reference)
 - [Builder Utilities](#-builder-utilities--standalone-functions-umosql)
 - [Lite & Tiny Lists](#-lite--tiny-operator-lists)
@@ -1707,7 +1827,7 @@ curl -X POST http://localhost:3000/users -H 'Content-Type: application/json' -d 
 ```javascript
 import { createSchemalessClient } from "umosql/client";
 
-// 'memory' | 'sqlite' | 'pg' | 'mysql' | 'mongodb' | 'sql'
+// 'memory' | 'sqlite' | 'pg' | 'mysql' | 'duckdb' | 'mongodb' | 'sql'
 const client = await createSchemalessClient("pg", {
 	host: "localhost",
 	database: "mydb",
@@ -1749,6 +1869,7 @@ Only the backend you ask for is imported, so the other drivers do not need to be
 | `pg`      | `npm i pg`            | `{ client: pgClient }` (adopted as-is, never re-connected) or `{ driver }`|
 | `mysql`   | `npm i mysql2`        | `{ conn }` / `{ client }` or `{ driver }`                                |
 | `mongodb` | `npm i mongodb`       | `{ client: mongoClient }` or `{ driver }`                                |
+| `duckdb`  | `npm i @duckdb/node-api` | `{ conn }` / `{ client }` or `{ driver }`; `:memory:` or a file      |
 
 ```javascript
 // umosql never resolves the package itself:
@@ -1970,118 +2091,118 @@ users.updateOne(
 
 ### Filter Operators
 
-| Operator | Memory | SQLite | MySQL | PostgreSQL | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `$eq` | ✅ | ✅ | ✅ | ✅ | `=` |
-| `$ne` | ✅ | ✅ | ✅ | ✅ | `!=` / `<>` |
-| `$gt` | ✅ | ✅ | ✅ | ✅ | `>` |
-| `$gte` | ✅ | ✅ | ✅ | ✅ | `>=` |
-| `$lt` | ✅ | ✅ | ✅ | ✅ | `<` |
-| `$lte` | ✅ | ✅ | ✅ | ✅ | `<=` |
-| `$in` | ✅ | ✅ | ✅ | ✅ | Empty array handled: `= 1 AND 1 = 0` |
-| `$nin` | ✅ | ✅ | ✅ | ✅ | Empty array handled: `= 1 OR 1 = 1` |
-| `$like` | ✅ | ✅ | ✅ | ✅ | `%` `_` patterns |
-| `$ilike` | ✅ | ✅ | ✅ | ✅ | PG: `ILIKE`; others: `LOWER(field) LIKE LOWER(value)` |
-| `$nlike` | ✅ | ✅ | ✅ | ✅ | `NOT LIKE` |
-| `$nilike` | ✅ | ✅ | ✅ | ✅ | PG: `NOT ILIKE`; others: `NOT LIKE LOWER(...)` |
-| `$regex` | ✅ | ✅ | ✅ | ✅ | PG: `~`; MySQL: `REGEXP`; SQLite: anchored patterns rewritten to `LIKE` (`^A` → `'A%'`, `x$` → `'%x'`, else `'%…%'`) |
-| `$exists` | ✅ | ✅ | ✅ | ✅ | `IS NULL` / `IS NOT NULL` |
-| `$between` | ✅ | ✅ | ✅ | ✅ | `BETWEEN a AND b` |
-| `$mod` | ✅ | ✅ | ✅ | ✅ | `field % m = r` |
-| `$and` | ✅ | ✅ | ✅ | ✅ | Parenthesized conjunctions |
-| `$or` | ✅ | ✅ | ✅ | ✅ | Parenthesized disjunctions |
-| `$not` | ✅ | ✅ | ✅ | ✅ | `NOT ( ... )` |
-| `$nor` | ✅ | ✅ | ✅ | ✅ | `NOT ( ... OR ... )` |
-| `$expr` | ✅ | ✅ | ✅ | ✅ | Embed expression in filter |
-| `$type` | ✅ | — | — | — | Memory-only |
-| `$elemMatch` | ✅ | — | — | — | Memory-only |
-| `$all` | ✅ | — | — | — | Memory-only |
-| `$size` | ✅ | — | — | — | Memory-only |
-| `$where` | ✅ | — | — | — | Memory-only (JS predicate `function () { … }`, `this` = doc) |
+| Operator | Memory | SQLite | MySQL | PostgreSQL | DuckDB | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `$eq` | ✅ | ✅ | ✅ | ✅ | ✅ | `=` |
+| `$ne` | ✅ | ✅ | ✅ | ✅ | ✅ | `!=` / `<>` |
+| `$gt` | ✅ | ✅ | ✅ | ✅ | ✅ | `>` |
+| `$gte` | ✅ | ✅ | ✅ | ✅ | ✅ | `>=` |
+| `$lt` | ✅ | ✅ | ✅ | ✅ | ✅ | `<` |
+| `$lte` | ✅ | ✅ | ✅ | ✅ | ✅ | `<=` |
+| `$in` | ✅ | ✅ | ✅ | ✅ | ✅ | Empty array handled: `= 1 AND 1 = 0` |
+| `$nin` | ✅ | ✅ | ✅ | ✅ | ✅ | Empty array handled: `= 1 OR 1 = 1` |
+| `$like` | ✅ | ✅ | ✅ | ✅ | ✅ | `%` `_` patterns |
+| `$ilike` | ✅ | ✅ | ✅ | ✅ | ✅ | PG: `ILIKE`; others: `LOWER(field) LIKE LOWER(value)` |
+| `$nlike` | ✅ | ✅ | ✅ | ✅ | ✅ | `NOT LIKE` |
+| `$nilike` | ✅ | ✅ | ✅ | ✅ | ✅ | PG: `NOT ILIKE`; others: `NOT LIKE LOWER(...)` |
+| `$regex` | ✅ | ✅ | ✅ | ✅ | ✅ | PG: `~`; MySQL: `REGEXP`; SQLite: anchored patterns rewritten to `LIKE` (`^A` → `'A%'`, `x$` → `'%x'`, else `'%…%'`) |
+| `$exists` | ✅ | ✅ | ✅ | ✅ | ✅ | `IS NULL` / `IS NOT NULL` |
+| `$between` | ✅ | ✅ | ✅ | ✅ | ✅ | `BETWEEN a AND b` |
+| `$mod` | ✅ | ✅ | ✅ | ✅ | ✅ | `field % m = r` |
+| `$and` | ✅ | ✅ | ✅ | ✅ | ✅ | Parenthesized conjunctions |
+| `$or` | ✅ | ✅ | ✅ | ✅ | ✅ | Parenthesized disjunctions |
+| `$not` | ✅ | ✅ | ✅ | ✅ | ✅ | `NOT ( ... )` |
+| `$nor` | ✅ | ✅ | ✅ | ✅ | ✅ | `NOT ( ... OR ... )` |
+| `$expr` | ✅ | ✅ | ✅ | ✅ | ✅ | Embed expression in filter |
+| `$type` | ✅ | — | — | — | ❌ | Memory-only |
+| `$elemMatch` | ✅ | — | — | — | ❌ | Memory-only |
+| `$all` | ✅ | — | — | — | ❌ | Memory-only |
+| `$size` | ✅ | — | — | — | ❌ | Memory-only |
+| `$where` | ✅ | — | — | — | ❌ | Memory-only (JS predicate `function () { … }`, `this` = doc) |
 
 ### Expression Operators
 
-| Operator | Memory | SQLite | MySQL | PostgreSQL | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `$add` | ✅ | ✅ | ✅ | ✅ | `+` |
-| `$subtract` | ✅ | ✅ | ✅ | ✅ | `-` |
-| `$multiply` | ✅ | ✅ | ✅ | ✅ | `*` |
-| `$divide` | ✅ | ✅ | ✅ | ✅ | `/ NULLIF(...,0)` |
-| `$mod` | ✅ | ✅ | ✅ | ✅ | `%` |
-| `$abs` | ✅ | ✅ | ✅ | ✅ | `ABS()` |
-| `$ceil` | ✅ | ✅ | ✅ | ✅ | `CEIL()` |
-| `$floor` | ✅ | ✅ | ✅ | ✅ | `FLOOR()` |
-| `$round` | ✅ | ✅ | ✅ | ✅ | `ROUND(x, p)` |
-| `$pow` | ✅ | ✅ | ✅ | ✅ | `POWER()` |
-| `$sqrt` | ✅ | ✅ | ✅ | ✅ | `SQRT()` |
-| `$concat` | ✅ | ✅ | ✅ | ✅ | PG/MySQL: `CONCAT`, SQLite: `||` |
-| `$upper` | ✅ | ✅ | ✅ | ✅ | `UPPER()` |
-| `$lower` | ✅ | ✅ | ✅ | ✅ | `LOWER()` |
-| `$substr` | ✅ | ✅ | ✅ | ✅ | `SUBSTRING()` |
-| `$trim`/`$ltrim`/`$rtrim` | ✅ | ✅ | ✅ | ✅ | `TRIM` variants |
-| `$strLen` | ✅ | ✅ | ✅ | ✅ | `LENGTH()` |
-| `$replace` | ✅ | ✅ | ✅ | ✅ | `REPLACE()` |
-| `$sum` | ✅ | ✅ | ✅ | ✅ | Aggregates; `$sum: 1` maps to `COUNT(*)` |
-| `$avg` | ✅ | ✅ | ✅ | ✅ | `AVG()` |
-| `$min` | ✅ | ✅ | ✅ | ✅ | Single: `MIN()`; multi: `LEAST()` |
-| `$max` | ✅ | ✅ | ✅ | ✅ | Single: `MAX()`; multi: `GREATEST()` |
-| `$count` | ❌ | ✅ | ✅ | ✅ | SQL-only expression (`COUNT(*)`); the `$count` *stage* works on memory |
-| `$stdDevPop`/`$stdDevSamp` | ❌ | ✅ | ✅ | ✅ | SQL-only (`STDDEV_POP` / `STDDEV_SAMP`) |
-| `$eq`,`$ne`,`$gt`,`$gte`,`$lt`,`$lte` | ✅ | ✅ | ✅ | ✅ | Comparison in expressions |
-| `$cmp` | ✅ | ✅ | ✅ | ✅ | Returns -1/0/1 |
-| `$in`/`$nin` | ✅ | ✅ | ✅ | ✅ | Expression `IN`/`NOT IN` |
-| `$size` (JSON array) | ✅ | ✅ | ✅ | ✅ | PG: `jsonb_array_length`, MySQL: `JSON_LENGTH`, SQLite: `json_array_length` |
-| `$and`/`$or`/`$not` | ✅ | ✅ | ✅ | ✅ | Logical composition |
-| `$cond` | ✅ | ✅ | ✅ | ✅ | `CASE WHEN ... THEN ... ELSE ... END` |
-| `$ifNull` | ✅ | ✅ | ✅ | ✅ | `COALESCE()` |
-| `$switch` | ✅ | ✅ | ✅ | ✅ | `CASE` branches |
-| `$exists` | ❌ | ✅ | ✅ | ✅ | SQL-only as an expression (`$exists: [field, bool]`); as a *filter* it works everywhere |
-| Date parts `$year`,`$month`,`$dayOfMonth`,`$dayOfWeek`,`$hour`,`$minute`,`$second`,`$week` | ✅ | ✅ | ✅ | ✅ | DB-specific functions (`EXTRACT`, `YEAR`, `strftime`) |
-| Cast `$toString`,`$toInt`,`$toDouble`,`$toBool`,`$toDate` | ✅ | ✅ | ✅ | ✅ | DB-specific `CAST` |
-| `$literal` | ✅ | ✅ | ✅ | ✅ | Escaped literal |
-| `$split` | ✅ | — | — | — | Memory-only (`[str, separator]` → array) |
-| `$arrayElemAt` | ✅ | — | — | — | Memory-only (`[array, index]`, negatives from end) |
-| `$slice` | ✅ | — | — | — | Memory-only (`[array, n]` / `[array, skip, limit]`) |
-| `$map` / `$filter` | ✅ | — | — | — | Memory-only (`[array, var, expr]`, `$$var` in expr) |
-| `$reduce` | ✅ | — | — | — | Memory-only (`[array, initial, expr]`, `$$value` / `$$this`) |
-| `$type` (expression) | ✅ | — | — | — | Memory-only (returns `'string'`/`'number'`/…; filter `$type` also memory-only) |
-| `$millisecond` | ✅ | — | — | — | Memory-only (SQL has `$year`…`$week` but no `$millisecond`) |
+| Operator | Memory | SQLite | MySQL | PostgreSQL | DuckDB | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `$add` | ✅ | ✅ | ✅ | ✅ | ✅ | `+` |
+| `$subtract` | ✅ | ✅ | ✅ | ✅ | ✅ | `-` |
+| `$multiply` | ✅ | ✅ | ✅ | ✅ | ✅ | `*` |
+| `$divide` | ✅ | ✅ | ✅ | ✅ | ✅ | `/ NULLIF(...,0)` |
+| `$mod` | ✅ | ✅ | ✅ | ✅ | ✅ | `%` |
+| `$abs` | ✅ | ✅ | ✅ | ✅ | ✅ | `ABS()` |
+| `$ceil` | ✅ | ✅ | ✅ | ✅ | ✅ | `CEIL()` |
+| `$floor` | ✅ | ✅ | ✅ | ✅ | ✅ | `FLOOR()` |
+| `$round` | ✅ | ✅ | ✅ | ✅ | ✅ | `ROUND(x, p)` |
+| `$pow` | ✅ | ✅ | ✅ | ✅ | ✅ | `POWER()` |
+| `$sqrt` | ✅ | ✅ | ✅ | ✅ | ✅ | `SQRT()` |
+| `$concat` | ✅ | ✅ | ✅ | ✅ | ✅ | PG/MySQL/DuckDB: `CONCAT`, SQLite: `\|\|` |
+| `$upper` | ✅ | ✅ | ✅ | ✅ | ✅ | `UPPER()` |
+| `$lower` | ✅ | ✅ | ✅ | ✅ | ✅ | `LOWER()` |
+| `$substr` | ✅ | ✅ | ✅ | ✅ | ✅ | `SUBSTRING()` |
+| `$trim`/`$ltrim`/`$rtrim` | ✅ | ✅ | ✅ | ✅ | ✅ | `TRIM` variants |
+| `$strLen` | ✅ | ✅ | ✅ | ✅ | ✅ | `LENGTH()` |
+| `$replace` | ✅ | ✅ | ✅ | ✅ | ✅ | `REPLACE()` |
+| `$sum` | ✅ | ✅ | ✅ | ✅ | ✅ | Aggregates; `$sum: 1` maps to `COUNT(*)` |
+| `$avg` | ✅ | ✅ | ✅ | ✅ | ✅ | `AVG()` |
+| `$min` | ✅ | ✅ | ✅ | ✅ | ✅ | Single: `MIN()`; multi: `LEAST()` |
+| `$max` | ✅ | ✅ | ✅ | ✅ | ✅ | Single: `MAX()`; multi: `GREATEST()` |
+| `$count` | ❌ | ✅ | ✅ | ✅ | ✅ | SQL-only expression (`COUNT(*)`); the `$count` *stage* works on memory |
+| `$stdDevPop`/`$stdDevSamp` | ❌ | ✅ | ✅ | ✅ | ✅ | SQL-only (`STDDEV_POP` / `STDDEV_SAMP`) |
+| `$eq`,`$ne`,`$gt`,`$gte`,`$lt`,`$lte` | ✅ | ✅ | ✅ | ✅ | ✅ | Comparison in expressions |
+| `$cmp` | ✅ | ✅ | ✅ | ✅ | ✅ | Returns -1/0/1 |
+| `$in`/`$nin` | ✅ | ✅ | ✅ | ✅ | ✅ | Expression `IN`/`NOT IN` |
+| `$size` (JSON array) | ✅ | ✅ | ✅ | ✅ | ✅ | PG: `jsonb_array_length`, MySQL: `JSON_LENGTH`, SQLite: `json_array_length` |
+| `$and`/`$or`/`$not` | ✅ | ✅ | ✅ | ✅ | ✅ | Logical composition |
+| `$cond` | ✅ | ✅ | ✅ | ✅ | ✅ | `CASE WHEN ... THEN ... ELSE ... END` |
+| `$ifNull` | ✅ | ✅ | ✅ | ✅ | ✅ | `COALESCE()` |
+| `$switch` | ✅ | ✅ | ✅ | ✅ | ✅ | `CASE` branches |
+| `$exists` | ❌ | ✅ | ✅ | ✅ | ✅ | SQL-only as an expression (`$exists: [field, bool]`); as a *filter* it works everywhere |
+| Date parts `$year`,`$month`,`$dayOfMonth`,`$dayOfWeek`,`$hour`,`$minute`,`$second`,`$week` | ✅ | ✅ | ✅ | ✅ | ✅ | DB-specific functions (`EXTRACT`, `YEAR`, `strftime`) |
+| Cast `$toString`,`$toInt`,`$toDouble`,`$toBool`,`$toDate` | ✅ | ✅ | ✅ | ✅ | ✅ | DB-specific `CAST` |
+| `$literal` | ✅ | ✅ | ✅ | ✅ | ✅ | Escaped literal |
+| `$split` | ✅ | — | — | — | ❌ | Memory-only (`[str, separator]` → array) |
+| `$arrayElemAt` | ✅ | — | — | — | ❌ | Memory-only (`[array, index]`, negatives from end) |
+| `$slice` | ✅ | — | — | — | ❌ | Memory-only (`[array, n]` / `[array, skip, limit]`) |
+| `$map` / `$filter` | ✅ | — | — | — | ❌ | Memory-only (`[array, var, expr]`, `$$var` in expr) |
+| `$reduce` | ✅ | — | — | — | ❌ | Memory-only (`[array, initial, expr]`, `$$value` / `$$this`) |
+| `$type` (expression) | ✅ | — | — | — | ❌ | Memory-only (returns `'string'`/`'number'`/…; filter `$type` also memory-only) |
+| `$millisecond` | ✅ | — | — | — | ❌ | Memory-only (SQL has `$year`…`$week` but no `$millisecond`) |
 
 ### Update Operators
 
-| Operator | Memory | SQLite | MySQL | PostgreSQL | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `$set` | ✅ | ✅ | ✅ | ✅ | Scalar and JSON path updates |
-| `$inc` | ✅ | ✅ | ✅ | ✅ | Scalar and JSON numeric JSON path |
-| `$mul` | ✅ | ✅ | ✅ | ✅ | Scalar and JSON numeric JSON path |
-| `$min` | ✅ | ✅ | ✅ | ✅ | SQLite uses `MIN`, others `LEAST` |
-| `$max` | ✅ | ✅ | ✅ | ✅ | SQLite uses `MAX`, others `GREATEST` |
-| `$unset` | ✅ | ✅ | ✅ | ✅ | JSON path remove or `NULL` for scalars |
-| `$currentDate` | ✅ | ✅ | ✅ | ✅ | PG: `CURRENT_TIMESTAMP`; MySQL: `NOW()`; SQLite: `datetime('now')` |
-| `$rename` | ✅ | ✅ | ✅ | ✅ | Non-JSON fields; sets new = old, old = NULL |
-| `$push`/`$pull`/`$addToSet` | ✅ | — | — | — | Memory-only array mutations (`$push` supports `$each`/`$slice`/`$sort`/`$position`) |
-| `$pullAll` | ✅ | — | — | — | Memory-only (remove every listed value) |
-| `$pop` | ✅ | — | — | — | Memory-only (`1` = last, `-1` = first) |
-| `$setOnInsert` | ✅ | — | — | — | Memory-only (with `updateOne(q, u, { upsert: true })`) |
+| Operator | Memory | SQLite | MySQL | PostgreSQL | DuckDB | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `$set` | ✅ | ✅ | ✅ | ✅ | ✅ | Scalar and JSON path updates |
+| `$inc` | ✅ | ✅ | ✅ | ✅ | ✅ | Scalar and JSON numeric JSON path |
+| `$mul` | ✅ | ✅ | ✅ | ✅ | ✅ | Scalar and JSON numeric JSON path |
+| `$min` | ✅ | ✅ | ✅ | ✅ | ✅ | SQLite uses `MIN`, others `LEAST` |
+| `$max` | ✅ | ✅ | ✅ | ✅ | ✅ | SQLite uses `MAX`, others `GREATEST` |
+| `$unset` | ✅ | ✅ | ✅ | ✅ | ✅ | JSON path remove or `NULL` for scalars |
+| `$currentDate` | ✅ | ✅ | ✅ | ✅ | ✅ | PG: `CURRENT_TIMESTAMP`; MySQL: `NOW()`; SQLite: `datetime('now')` |
+| `$rename` | ✅ | ✅ | ✅ | ✅ | ✅ | Non-JSON fields; sets new = old, old = NULL |
+| `$push`/`$pull`/`$addToSet` | ✅ | — | — | — | ❌ | Memory-only array mutations (`$push` supports `$each`/`$slice`/`$sort`/`$position`) |
+| `$pullAll` | ✅ | — | — | — | ❌ | Memory-only (remove every listed value) |
+| `$pop` | ✅ | — | — | — | ❌ | Memory-only (`1` = last, `-1` = first) |
+| `$setOnInsert` | ✅ | — | — | — | ❌ | Memory-only (with `updateOne(q, u, { upsert: true })`) |
 
 ### Aggregation Stages
 
-| Stage | Memory | SQLite | MySQL | PostgreSQL | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `$match` | ✅ | ✅ | ✅ | ✅ | WHERE/HAVING integration |
-| `$project` | ✅ | ✅ | ✅ | ✅ | SELECT with expressions |
-| `$addFields` / `$set` | ✅ | ✅ | ✅ | ✅ | Adds computed fields |
-| `$group` | ✅ | ✅ | ✅ | ✅ | GROUP BY with aggregates |
-| `$sort` | ✅ | ✅ | ✅ | ✅ | ORDER BY |
-| `$limit` | ✅ | ✅ | ✅ | ✅ | LIMIT |
-| `$skip` | ✅ | ✅ | ✅ | ✅ | OFFSET |
-| `$count` | ✅ | ✅ | ✅ | ✅ | Aggregates count |
-| `$sample` | ❌ | ✅ | ✅ | ✅ | SQL-only (`{ size }` → random `ORDER BY` + `LIMIT`) |
-| `$unset` | ✅ | ❌ | ❌ | ❌ | Memory-only (remove fields, string or array) |
-| `$sortByCount` | ✅ | ✅ | ✅ | ✅ | GROUP BY expr, order by count desc |
-| `$bucket` | ✅ | ✅ | ✅ | ✅ | CASE-based bucketing |
-| `$unwind` | ✅ | — | — | — | Memory-only (string or `{ path, preserveNullAndEmptyArrays, includeArrayIndex }`) |
-| `$group` accumulators `$push`/`$addToSet`/`$first`/`$last` | ✅ | ❌ | ❌ | ❌ | Memory-only; SQL `$group` uses `$sum`/`$avg`/`$min`/`$max`/`$count` + scalar exprs |
+| Stage | Memory | SQLite | MySQL | PostgreSQL | DuckDB | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `$match` | ✅ | ✅ | ✅ | ✅ | ✅ | WHERE/HAVING integration |
+| `$project` | ✅ | ✅ | ✅ | ✅ | ✅ | SELECT with expressions |
+| `$addFields` / `$set` | ✅ | ✅ | ✅ | ✅ | ✅ | Adds computed fields |
+| `$group` | ✅ | ✅ | ✅ | ✅ | ✅ | GROUP BY with aggregates |
+| `$sort` | ✅ | ✅ | ✅ | ✅ | ✅ | ORDER BY |
+| `$limit` | ✅ | ✅ | ✅ | ✅ | ✅ | LIMIT |
+| `$skip` | ✅ | ✅ | ✅ | ✅ | ✅ | OFFSET |
+| `$count` | ✅ | ✅ | ✅ | ✅ | ✅ | Aggregates count |
+| `$sample` | ❌ | ✅ | ✅ | ✅ | ✅ | SQL-only (`{ size }` → random `ORDER BY` + `LIMIT`) |
+| `$unset` | ✅ | ❌ | ❌ | ❌ | ❌ | Memory-only (remove fields, string or array) |
+| `$sortByCount` | ✅ | ✅ | ✅ | ✅ | ✅ | GROUP BY expr, order by count desc |
+| `$bucket` | ✅ | ✅ | ✅ | ✅ | ✅ | CASE-based bucketing |
+| `$unwind` | ✅ | — | — | — | ❌ | Memory-only (string or `{ path, preserveNullAndEmptyArrays, includeArrayIndex }`) |
+| `$group` accumulators `$push`/`$addToSet`/`$first`/`$last` | ✅ | ❌ | ❌ | ❌ | ❌ | Memory-only; SQL `$group` uses `$sum`/`$avg`/`$min`/`$max`/`$count` + scalar exprs |
 
 #### Code References
 
@@ -2219,33 +2340,37 @@ Passing `idGenerator` without `idStrategy` implies `custom` — under `auto` ada
 - Updates can optionally introduce new columns via `$set`; toggle with `migrateOnUpdate` in `collection(name, { migrateOnUpdate: false })`.
 ## MongoDB-Compatible Methods Support Matrix
 
-| Method | Memory | SQLite | MySQL | PostgreSQL |
-| --- | --- | --- | --- | --- |
-| `insertOne` | ✅ | ✅ | ✅ | ✅ |
-| `insertMany` | ✅ | ✅ | ✅ | ✅ |
-| `find` | ✅ | ✅ | ✅ | ✅ |
-| `findOne` | ✅ | ✅ | ✅ | ✅ |
-| `findMany` (SQL-only helper) | ❌ | ✅ | ✅ | ✅ |
-| `sort/skip/limit` in `find()` | ✅ | ✅ | ✅ | ✅ |
-| `updateOne` | ✅ | ✅ | ✅ | ✅ |
-| `updateMany` | ✅ | ✅ | ✅ | ✅ |
-| `upsertOne` | ❌ | ✅ | ✅ | ✅ |
-| `deleteOne` | ✅ | ✅ | ✅ | ✅ |
-| `deleteMany` | ✅ | ✅ | ✅ | ✅ |
-| `countDocuments` | ✅ | ✅ | ✅ | ✅ |
-| `estimatedDocumentCount` | ✅ | ✅ | ✅ | ✅ |
-| `distinct` | ✅ | ✅ | ✅ | ✅ |
-| `aggregate` | ✅ | ✅ | ✅ | ✅ |
-| `createIndex` | ✅ | ✅ | ✅ | ✅ |
-| `dropIndex` | ✅ | ✅ | ✅ | ✅ |
-| `dropColumn` | ❌ | ❌ | ✅ | ✅ |
-| `listCollections` | ✅ | ✅ | ✅ | ✅ |
-| `dropCollection` | ✅ | ✅ | ✅ | ✅ |
-| `createTableWithSchema` | ❌ | ✅ | ✅ | ✅ |
-| `getTableSchema` | ❌ | ✅ | ✅ | ✅ |
-| `addColumn` | ❌ | ✅ | ✅ | ✅ |
-| `renameColumn` | ❌ | ✅ | ✅ | ✅ |
-| `modifyColumn` | ❌ | ❌ | ✅ | ✅ |
+Each cell describes the *adapter* API. `mosql-file` is a separate process with a
+CLI, not a JavaScript adapter, so it gets no column here — its command surface is
+in [mosql-file commands](#-mosql-file--the-zero-dependency-rust-cli).
+
+| Method | Memory | SQLite | MySQL | PostgreSQL | DuckDB |
+| --- | --- | --- | --- | --- | --- |
+| `insertOne` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `insertMany` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `find` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `findOne` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `findMany` (SQL-only helper) | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `sort/skip/limit` in `find()` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `updateOne` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `updateMany` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `upsertOne` | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `deleteOne` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `deleteMany` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `countDocuments` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `estimatedDocumentCount` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `distinct` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `aggregate` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `createIndex` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `dropIndex` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `dropColumn` | ❌ | ❌ | ✅ | ✅ | ✅ |
+| `listCollections` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `dropCollection` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `createTableWithSchema` | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `getTableSchema` | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `addColumn` | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `renameColumn` | ❌ | ✅ | ✅ | ✅ | ✅ |
+| `modifyColumn` | ❌ | ❌ | ✅ | ✅ | ✅ |
 
 Notes:
 - Memory adapter is a drop-in for core CRUD, query, and aggregation. Administrative DDL is SQL-only.
@@ -2387,16 +2512,16 @@ What each piece does:
 
 Values with no schema entry get a column type from this table:
 
-| JS value | PostgreSQL | MySQL | SQLite |
-| -------- | ---------- | ----- | ------ |
-| string ≤ 255 chars | `VARCHAR(255)` | `VARCHAR(255)` | `TEXT` |
-| string > 255 chars | `TEXT` | `TEXT` | `TEXT` |
-| integer | `INTEGER` | `INT` | `INTEGER` |
-| float | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` |
-| boolean | `BOOLEAN` | `TINYINT(1)` | `INTEGER` |
-| Date | `TIMESTAMP` | `DATETIME` | `TEXT` |
-| object / array | `JSONB` | `JSON` | `TEXT` |
-| null / undefined | `VARCHAR(255)` | `VARCHAR(255)` | `TEXT` |
+| JS value | PostgreSQL | MySQL | SQLite | DuckDB |
+| -------- | ---------- | ----- | ------ | ------ |
+| string ≤ 255 chars | `VARCHAR(255)` | `VARCHAR(255)` | `TEXT` | `VARCHAR` |
+| string > 255 chars | `TEXT` | `TEXT` | `TEXT` | `VARCHAR` |
+| integer | `INTEGER` | `INT` | `INTEGER` | `INTEGER` |
+| float | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` | `DOUBLE` |
+| boolean | `BOOLEAN` | `TINYINT(1)` | `INTEGER` | `BOOLEAN` |
+| Date | `TIMESTAMP` | `DATETIME` | `TEXT` | `TIMESTAMP` |
+| object / array | `JSONB` | `JSON` | `TEXT` | `JSON` |
+| null / undefined | `VARCHAR(255)` | `VARCHAR(255)` | `TEXT` | `VARCHAR` |
 
 If a later document needs a *wider* type, the column is widened automatically
 (`INT → DECIMAL → VARCHAR → TEXT` ranks; pg uses `ALTER COLUMN … TYPE`, mysql uses
@@ -2485,15 +2610,20 @@ sqlite throws — see [Caveats](#caveats-and-differences).
 Accepts a JSON-Schema-ish `{ properties, required }` (with `default` passthrough) or an
 already-mapped `{ col: { type, required, default } }` object. Property mapping:
 
-| JSON Schema | PostgreSQL | MySQL | SQLite |
-| ----------- | ---------- | ----- | ------ |
-| `string` | `TEXT` | `VARCHAR(255)` | `TEXT` |
-| `string` + `maxLength: N` | `VARCHAR(N)` | `VARCHAR(N)` | `TEXT` |
-| `string` + `format: date-time` | `TIMESTAMP` | `DATETIME` | `TEXT` |
-| `integer` | `INTEGER` | `INT` | `INTEGER` |
-| `number` | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` |
-| `boolean` | `BOOLEAN` | `TINYINT(1)` | `INTEGER` |
-| `array` / `object` | `JSONB` | `JSON` | `TEXT` |
+| JSON Schema | PostgreSQL | MySQL | SQLite | DuckDB |
+| ----------- | ---------- | ----- | ------ | ------ |
+| `string` | `TEXT` | `VARCHAR(255)` | `TEXT` | `TEXT` |
+| `string` + `maxLength: N` | `VARCHAR(N)` | `VARCHAR(N)` | `TEXT` | `VARCHAR(N)` |
+| `string` + `format: date-time` | `TIMESTAMP` | `DATETIME` | `TEXT` | `TIMESTAMP` |
+| `integer` | `INTEGER` | `INT` | `INTEGER` | `INTEGER` |
+| `number` | `DECIMAL(20,6)` | `DECIMAL(20,6)` | `REAL` | `DECIMAL(20,6)` |
+| `boolean` | `BOOLEAN` | `TINYINT(1)` | `INTEGER` | `BOOLEAN` |
+| `array` / `object` | `JSONB` | `JSON` | `TEXT` | `JSON` |
+
+> DuckDB is mapped pg-style but has no `JSONB`, so `array`/`object` become `JSON`
+> rather than `TEXT`. Verified against a live DuckDB: every type above lands as
+> written and `required` becomes `NOT NULL`. (DuckDB reports `TEXT` as `VARCHAR`
+> and `REAL` as `FLOAT` in `information_schema` — same types, different names.)
 
 ```javascript
 await adapter.createTableWithSchema("users", {
@@ -2700,6 +2830,78 @@ The adapter wrapper — `createMemorySchemaless()` from `umosql/memory`,
 `umosql/schemaless`, or `umosql/client` — returns `{ adapter, database }` where
 `database` is a `Database('unified')`. Its `createIndex`/`dropIndex` simply acknowledge;
 there is no `upsertOne`/`findMany`/DDL (see the [methods matrix](#mongodb-compatible-methods-support-matrix)).
+
+---
+
+## 🛋️ CouchDB / PouchDB Adapter Reference
+
+CouchDB speaks Mango, not SQL, so this is the one backend that does not go
+through the SQL compiler — it translates the same query objects to `_find`
+selectors instead.
+
+```javascript
+import { couch } from "umosql/couch";
+
+const db = couch({ url: "http://127.0.0.1:5984", db: "shop" }, "users");
+
+await db.insertMany([{ name: "Ann", age: 30 }]);
+await db.updateMany({ age: { $gte: 18 } }, { $set: { adult: true } });
+const rows = await db.find({ city: "Pune" }).sort({ age: -1 }).limit(10).exec();
+```
+
+Pass a PouchDB handle instead of `{ url }` and the same API works in-process
+(needs the `pouchdb-find` plugin).
+
+**Three things worth knowing:**
+
+- **Reads page to exhaustion.** Mango has no cursor and `_find` caps results, so
+  a single-shot read over 200k matches silently returns one page. Every read
+  here walks the whole result set, and `countDocuments` walks it rather than
+  trusting one page.
+- **Writes are checked.** `_bulk_docs` answers `200` with per-document errors, so
+  a `409` conflict is indistinguishable from success unless you inspect the
+  body. This adapter throws, naming the first error.
+- **Updates walk by `_id`, not by skip.** Mutating a result set you are paging
+  with skip/bookmark drops rows. The cursor is `_id > last`, which is stable
+  because `_id` is immutable.
+
+**Built for the browser.** The adapter touches nothing Node-specific — no
+`require`, no `process`, no `Buffer` on the happy path (`btoa` handles base64,
+with a `Buffer` fallback for Node). It is the one backend that runs unchanged in
+a page, which is why it is the recommended way to talk to CouchDB or an
+in-browser PouchDB from a frontend.
+
+Credentials are passed **per session, by the user**, never baked into the bundle:
+
+```javascript
+import { couch } from "umosql/couch";
+
+// A login form collects these; keep them in memory, not in source control.
+const db = couch({
+  url: "https://couch.example.com",
+  db: "shop",
+  auth: { username: form.user, password: form.pass },
+}, "users");
+
+const rows = await db.find({ city: "Pune" }).limit(10).exec();
+```
+
+`auth` becomes an `Authorization: Basic …` header on every request. Two rules
+follow from that, and neither is optional:
+
+- **Never commit or hard-code the password.** Take it from a form, keep it in a
+  variable, and let it die with the session. A password in a bundle is readable
+  by anyone who opens devtools.
+- **Serve the page over HTTPS.** Basic auth is base64, not encryption — over
+  `http://` the password is on the wire in a form anyone on the network can
+  decode.
+
+If you would rather the browser never hold a CouchDB credential, put a backend
+in front of it that issues per-user database access; the adapter works either
+way, this is a deployment choice rather than a limitation.
+
+A `field` option renames the collection discriminator (default `col`); CouchDB
+rejects any top-level name starting with `_`, so `_col` is refused.
 
 ---
 
@@ -2934,30 +3136,63 @@ lite.collection("o", "pg").aggregate([{ $group: { _id: "$city", n: { $sum: 1 } }
 
 Beyond [Caveats](#caveats-and-differences), these sharp edges are worth knowing up front:
 
+- **NULL follows MongoDB, not SQL.** A SQL `WHERE` treats `NULL` as "unknown", so
+  `col != 25` is false for a null row and `NOT (col > 5)` is false too. The
+  operator set now preserves MongoDB's meaning, which widens a few predicates:
+  `$ne` and `$nin` emit `col IS NULL OR …` so null rows are still returned,
+  `$not` emits `col IS NULL OR NOT (…)`, and `{ $eq: null }` emits `IS NULL`
+  (a bare `= NULL` is never true). If you were relying on SQL's null-dropping
+  behaviour, write `{ col: { $ne: null } }` explicitly.
+- **A filter `$exists` cannot narrow a query.** MongoDB asks whether the *field*
+  is present, and a SQL column always is — so `{ nickname: { $exists: true } }`
+  compiles to `1 = 1`, and `$exists: false` is the closest thing to "the column
+  is null" (`col IS NULL`). If you need MongoDB's exact absent-vs-null
+  distinction, that difference is not representable in a relational column.
+
 - **PostgreSQL lower-cases unquoted aliases.** `aggregate([{ $group: { _id: null, avgAge: { $avg: "$age" } } }])`
   returns `{ avgage: … }` on pg but `{ avgAge: … }` elsewhere — read both
   (`row.avgAge ?? row.avgage`). Same for `$project`/`$addFields` aliases.
-- **PostgreSQL has no `LIMIT` on `UPDATE`/`DELETE`.** `updateOne`/`deleteOne` append
-  `LIMIT 1` on mysql/sqlite only; on pg they rely on the filter. (The adapters compute
-  `matchedCount` with a pre-`COUNT(*)`, so the reported counts still match Mongo semantics.)
-- **Booleans differ on the wire:** `TRUE`/`FALSE` on pg, `1`/`0` on mysql (`TINYINT(1)`)
-  and sqlite (`INTEGER`). Returned rows may carry `1`/`0` — normalize at the boundary.
-- **Dates differ:** pg `TIMESTAMP` (`'iso'::timestamp`), mysql `DATETIME`
-  (`'YYYY-MM-DD HH:MM:SS'` UTC), sqlite `TEXT` (ISO string), memory/mongo native `Date`.
-- **JSON storage differs:** pg `JSONB` (`#>>`, `jsonb_set`, `@>`-family), mysql `JSON`
-  (`JSON_EXTRACT`/`JSON_SET`/`JSON_REMOVE`), sqlite `TEXT` (`json_extract`/`json_set`/
-  `json_remove` — needs the `json1` extension, bundled with modern sqlite).
+- **`LIMIT` on `UPDATE`/`DELETE` is MySQL-only.** `updateOne`/`deleteOne` append
+  `LIMIT 1` for mysql alone — PostgreSQL, SQLite and DuckDB all reject the
+  clause, so those engines rely on the filter to narrow the write. (The adapters
+  compute `matchedCount` with a pre-`COUNT(*)`, so the reported counts still
+  match Mongo semantics.)
+- **Booleans differ on the wire:** `TRUE`/`FALSE` on pg and DuckDB, `1`/`0` on mysql
+  (`TINYINT(1)`) and sqlite (`INTEGER`). Returned rows may carry `1`/`0` — normalize
+  at the boundary.
+- **Dates differ:** pg `TIMESTAMP` (`'iso'::timestamp`), DuckDB `TIMESTAMP`, mysql
+  `DATETIME` (`'YYYY-MM-DD HH:MM:SS'` UTC), sqlite `TEXT` (ISO string), memory/mongo
+  native `Date`.
+- **JSON storage differs:** pg `JSONB` (`#>>`, `jsonb_set`, `@>`-family), DuckDB `JSON`
+  (`->>`, `json_merge_patch` for writes — it has no `jsonb_set` and no `#-`),
+  mysql `JSON` (`JSON_EXTRACT`/`JSON_SET`/`JSON_REMOVE`), sqlite `TEXT`
+  (`json_extract`/`json_set`/`json_remove` — needs the `json1` extension, bundled
+  with modern sqlite).
 - **MySQL quoting:** identifiers equal to reserved words (`longText` = `LONGTEXT`, …)
   are backtick-quoted in DDL *and* DML automatically; everything else is unquoted.
+- **DuckDB `modifyColumn` sends more than one statement.** It has no `MODIFY
+  COLUMN`, so a type change is `ALTER COLUMN … TYPE`, and `required`/`unique`/
+  `default` follow as separate `SET NOT NULL` / `ADD CONSTRAINT … UNIQUE` /
+  `SET DEFAULT` statements. Sending them separately means a constraint failure
+  cannot leave the new type half-applied, but it also means the call is not a
+  single atomic DDL statement. Lossy conversions are rejected by DuckDB itself
+  (`ALTER COLUMN b TYPE INTEGER` on a text column throws rather than truncating).
+- **DuckDB quoting:** the same treatment with double quotes, for the 68 keywords
+  DuckDB refuses as bare identifiers — `at`, `order`, `group`, `end`, `from`,
+  `to`, `type`, `table`, `column`, `select`, `where`, `default`, and so on. These
+  are ordinary field names in real documents, and unquoted they fail hard
+  (`Parser Error: syntax error at or near "at"`) rather than returning a wrong
+  answer. Dotted paths quote only the column segment: `"order".id`, leaving the
+  JSON key unquoted. Ordinary columns are emitted bare, byte for byte.
 - **MySQL `information_schema` reports `VARCHAR` without length** (`DATA_TYPE = 'varchar'`);
   the adapter compares base types so `VARCHAR` ≡ `VARCHAR(255)`, and `$rename` pre-adds
   the target with a valid `VARCHAR(255)` instead of copying the bare type.
 - **`SERIAL` reports as `integer`.** pg `SERIAL` / mysql `AUTO_INCREMENT` columns read
   back as plain integers, so null-stripping consults your declared `schema`, not the
   live introspection.
-- **Sort nulls:** pg sorts `ASC NULLS FIRST` / `DESC NULLS LAST`; mysql/sqlite emulate it
-  with `CASE WHEN <col> IS NULL …` (plain `ASC`/`DESC` when mysql meets `DISTINCT`).
-  Memory sorts nulls last in both directions.
+- **Sort nulls:** pg and DuckDB sort `ASC NULLS FIRST` / `DESC NULLS LAST`; mysql/sqlite
+  emulate it with `CASE WHEN <col> IS NULL …` (plain `ASC`/`DESC` when mysql meets
+  `DISTINCT`). Memory sorts nulls last in both directions.
 - **`$substr` is 0-based** (Mongo semantics) — `+1` is added for SQL automatically.
 - **Memory `find()` ignores its projection argument** — use `project(doc, proj)` or an
   aggregate `$project`. Memory `$in`/`$eq` compare whole values; use `$elemMatch` for
@@ -2981,7 +3216,9 @@ release — because a leaked handle hangs the process:
 | pg | `new Client(…)` → **`await client.connect()`** | `await client.end()` | never `connect()` twice — adopted clients are used as-is |
 | mysql | `await mysql.createConnection(…)` | `await conn.end()` | connects during creation |
 | mongodb | `await createMongoSchemaless(…)` (connects inside) | `await client.close()` | fails fast after 5s `serverSelectionTimeoutMS` |
+| duckdb | `DuckDBInstance.create(':memory:' \| path)` → `inst.connect()` | `conn.close()` then `inst.close()` | embedded like sqlite; pass `{ client }` to share one instance |
 | `sql` executor | yours | `close` from config (or no-op) | `raw` is your `client` or `null` |
+| couch | `couch({ url, db, auth? }, coll)` | nothing to close | stateless `fetch`; credentials per session, never stored |
 
 ```javascript
 import { createSchemalessClient } from "umosql/client";
@@ -2995,12 +3232,96 @@ try {
 }
 ```
 
-`CLIENT_TYPES` (`['memory', 'sqlite', 'pg', 'mysql', 'mongodb', 'sql']`) enumerates the
+`CLIENT_TYPES` (`['memory', 'sqlite', 'pg', 'mysql', 'duckdb', 'mongodb', 'sql']`) enumerates the
 valid `createSchemalessClient` types. `loadDriver(backend, specifier, () => import(…))`
 (re-exported from `umosql/client`) gives custom backends the same
 lazy-load-with-install-hint behavior, and every async factory calls `loadEnv()` first so
 a local `.env` is picked up when `dotenv` happens to be installed (quietly skipped when
 it is not). Pass `{ debug: true }` to log each generated statement.
+
+---
+
+## 🧪 Testing
+
+Two layers, both runnable without Docker:
+
+```bash
+npm test              # full suite: unit + routing, runs every *.spec.js
+npm run test:real-db  # execute generated SQL against real engines
+```
+
+`npm test` covers statement *construction* — it asserts the SQL string a query
+builds. That catches typos but cannot catch a statement the engine refuses to
+run, so a second layer executes it.
+
+`tests/real-db/` boots real engines in-process and runs the entire operator,
+stage, update and CRUD surface against them:
+
+| Engine | Implementation | Notes |
+| --- | --- | --- |
+| `sqlite` | `node:sqlite` | JSON1 built in; no boolean type |
+| `pg` | `@electric-sql/pglite` | real PostgreSQL 18, Wasm; ~3 s |
+| `duckdb` | `@duckdb/node-api` | DuckDB 2.0; ~160 ms |
+| `mysql` | `MYSQL_HOST` | **skipped** without a server |
+
+Expectations are written as **id sets and post-apply rows**, never as SQL
+strings, so a wrong `WHERE` clause cannot agree with itself. Coverage is
+asserted against the exported operator tables: 12/12 stages, 8/8 update
+operators, 58/58 expressions, 16/16 filters, a 16-step CRUD lifecycle, and ten
+injection payloads that must round-trip byte-identically.
+
+### MongoDB parity (differential testing)
+
+The MongoDB adapter forwards every call to the official driver, so testing it
+against a live mongod would only be the server grading itself. What needs a
+reference is the **translation** — the Mongo query language → SQL. That is what
+`npm run test:mongo-diff` checks: `mingo`, an independent implementation of the
+MongoDB query language, computes the answer for a set of documents, mosql
+translates the same query to SQL, and a real engine runs it. Both sides see
+identical input, so a divergence is a translation bug.
+
+```bash
+npm run test:mongo-diff     # differential: 28 cases x 3 engines
+```
+
+This found four NULL-handling bugs that string tests could not: `$ne` and
+`$nin` dropped rows whose field was null (`NULL != 25` is NULL, not true),
+`$eq: null` emitted `= NULL` (never true), `$not` was plain SQL negation, and
+`$exists: true` was mapped to `IS NOT NULL` when MongoDB means "the field is
+present" — which is true for a null value.
+
+Two things stay honest about the limits:
+
+* `mongodb-memory-server` is **not** used, because its mongod binary is
+  downloaded at first use. Set `MONGODB_URI` if you have a server.
+* `$exists: false` is listed in `tests/real-db/mongo-oracle.js` as
+  **unsupported**: a SQL column always exists, and NULL is the only stand-in for
+  absent, so `true` and `false` cannot be distinguished from an absent field.
+
+### MySQL: Docker or a server
+
+MySQL's portable server binary is fetched from `cdn.mysql.com`, so it skips when
+that host is unreachable. **Docker works and the repo already ships the file:**
+
+```bash
+docker compose up -d mysql         # mysqld on 127.0.0.1:3306, db testdb
+MYSQL_HOST=127.0.0.1 MYSQL_USER=test MYSQL_PASSWORD=secret MYSQL_DB=testdb \
+  npm run test:real-db             # includes the mysql column
+```
+
+Any reachable server works the same way — the suite does not care where it runs.
+If `MYSQL_HOST` is set but the connection fails, the run **exits non-zero**
+rather than reporting success with the column silently missing.
+
+To include MySQL, point it at a server:
+
+```bash
+MYSQL_HOST=127.0.0.1 MYSQL_USER=root MYSQL_PASSWORD=secret npm run test:real-db
+```
+
+The suite is deliberately thin on dialect ports — each engine is dispatched by
+the same `db` argument the library takes, so a test only needs the dialect
+name. `node tests/real-db/run.js --engine pg --verbose` runs one column.
 
 ---
 
@@ -3078,10 +3399,12 @@ Each entry point ships a hand-written `.d.ts` next to its ESM/CJS/UMD/minified b
 | `umosql/schemaless`   | `createSchemalessAdapter`, `createSQLAdapter`, `createMemorySchemaless`                                                                                                                                                                       |
 | `umosql/memory`       | `collection` (default), `db`, `Database`, `Collection`, `FindQuery`, `filter`, `expression`, `aggregate`, `project`, `extend`, `createMemoryDB`, `createMemorySchemaless`, `filterOps`, `exprOps`, `updateOps`, `stageOps`, `deepEquals`, `getPath`, `setPath`, `deletePath`, `clone` |
 | `umosql/client`       | `createSchemalessClient` (default), `CLIENT_TYPES`, `createSchemalessAdapter`, `createSQLAdapter`, `createMemorySchemaless`, `createMongoSchemaless`                                                                                          |
+| `umosql/couch`        | `couch(target, collection, options?)` — Mango adapter for CouchDB / PouchDB, browser-safe                                                                                                                       |
 
 Each entry point is published as ESM (`.es.js`), CommonJS (`.cjs`), UMD, minified IIFE, and a matching `.d.ts`.
 The query-builder entries (`umosql`, `/lite`, `/tiny`) only produce SQL strings; the adapter entries
-(`/schemaless`, `/memory`, `/client`) execute them.
+(`/schemaless`, `/memory`, `/client`) execute them. `umosql/couch` is separate: it targets Mango,
+not SQL, and executes in the browser or in Node.
 
 ### createSchemalessClient(type?, config?)
 

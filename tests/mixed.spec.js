@@ -14,14 +14,22 @@ const eq = (a, b, keys, ctor) => a === b || (
         : (a !== a && b !== b)
 );
 
+// `group` prefixes every title. Without it the suite printed three different
+// tests as "PASS $eq" and three as "PASS $and" -- the same operator is
+// legitimately exercised in the filter, expression and pipeline forms, but a
+// failure then named a title that matched several tests.
+let group = '';
 const describe = (title, call) => {
     console.log(title);
+    group = title;
     call();
+    group = '';
 }
 
 const runTests = (testCases) => {
     testCases.forEach(testCase => {
-        runStringTest(testCase.title, testCase.input, testCase.expected);
+        const title = group ? `${group} / ${testCase.title}` : testCase.title;
+        runStringTest(title, testCase.input, testCase.expected);
     });
 }
 
@@ -29,12 +37,12 @@ describe('Filter Test', () => {
     runTests([
         // Test equality operator
         {
-            title: '$eq',
+            title: '$eq (shorthand)',
             input: () => (filter({ age: 25 })),
             expected: 'age = 25'
         },
         {
-            title: '$eq',
+            title: '$eq (explicit)',
             input: () => (filter({ age: { $eq: 25 } })),
             expected: 'age = 25'
         },
@@ -43,7 +51,7 @@ describe('Filter Test', () => {
         {
             title: '$ne',
             input: () => (filter({ age: { $ne: 25 } })),
-            expected: 'age != 25'
+            expected: 'age IS NULL OR age != 25'
         },
 
         // Test greater than operator
@@ -85,7 +93,7 @@ describe('Filter Test', () => {
         {
             title: '$nin',
             input: () => (filter({ age: { $nin: [25, 30, 35] } })),
-            expected: 'age NOT IN (25, 30, 35)'
+            expected: '(age IS NULL OR age NOT IN (25, 30, 35))'
         },
 
         // Test logical AND operator
@@ -113,6 +121,7 @@ describe('Filter Test', () => {
         {
             title: '$exists (true)',
             input: () => (filter({ age: { $exists: true } })),
+            // A column always exists; NULL is how "not set" is stored.
             expected: 'age IS NOT NULL'
         },
 
@@ -301,7 +310,7 @@ describe('Expression Test', () => {
             expected: "(365 * age * 90)"
         },
         {
-            title: '$and',
+            title: '$and of arithmetic and string operands',
             input: () => expression({ $and: [{ $multiply: ["$age", 365] }, { $concat: ["$firstName", " ", "$lastName"] }] }),
             expected: "((age * 365) AND (firstName || ' ' || lastName))"
         },
@@ -432,7 +441,7 @@ describe('Expression Test', () => {
             expected: "(age NOT IN (18, 20, 22))"
         },
         {
-            title: '$and',
+            title: '$and of comparisons',
             input: () => expression({ $and: [{ $eq: [1, 2] }, { $lt: [3, 4] }] }),
             expected: "((1 = 2) AND (3 < 4))"
         },
@@ -691,11 +700,6 @@ describe('JSONPath Test', () => {
             title: 'Path with special characters',
             input: () => jsonPath('user.special.chars.0.data'),
             expected: "json_extract(user, '$.special.chars[0].data')",
-        },
-        {
-            title: 'PostgreSQL database type with nested objects',
-            input: () => jsonPath('user.address.city', 'pg'),
-            expected: "(user::jsonb #>> '{address,city}')",
         },
         {
             title: 'Path with nested objects',

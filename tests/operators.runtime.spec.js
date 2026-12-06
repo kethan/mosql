@@ -40,6 +40,20 @@ const setups = [];
   }
 }
 
+// DuckDB: embedded, so unlike pg and mysql it needs no server -- only the
+// optional driver. Guarded so a missing optional dependency skips cleanly.
+{
+  try {
+    const { DuckDBInstance } = await import('@duckdb/node-api');
+    const inst = await DuckDBInstance.create(':memory:');
+    const conn = await inst.connect();
+    const { adapter } = createSchemalessAdapter(conn, 'duckdb');
+    setups.push({ name: 'duckdb', adapter, users: adapter.collection('users'), conn });
+  } catch (e) {
+    console.log('[operators.runtime] DuckDB unavailable, skipping duckdb tests:', e?.message || e);
+  }
+}
+
 // Memory
 {
   const { adapter } = createSchemalessAdapter();
@@ -432,6 +446,9 @@ for (const s of setups) {
 
   // expr $exists exists in the SQL query builder; the memory adapter exposes
   // $exists only as a filter operator.
+  // duckdb is strongly typed: `$exists` on a column the table does not have is
+  // a Binder Error ("Referenced column not found"), not NULL. The other three
+  // SQL engines resolve the unknown column to NULL and answer false.
   if (s.name === 'sqlite' || s.name === 'pg' || s.name === 'mysql') {
     await runTest(`runtime/${s.name} expr $exists`, async () => {
       const rows = await u.aggregate([
@@ -459,7 +476,9 @@ for (const s of setups) {
   }, [{ total: 118, cnt: 4 }]);
 
   // SQLite has no STDDEV_* function without extensions, so this is pg/mysql-only.
-  if (s.name === 'pg' || s.name === 'mysql') {
+  // stddev_pop/stddev_samp exist in Postgres, MySQL and DuckDB; sqlite has no
+  // such aggregate.
+  if (s.name === 'pg' || s.name === 'mysql' || s.name === 'duckdb') {
     await runTest(`runtime/${s.name} expr $stdDevPop/$stdDevSamp`, async () => {
       const rows = await u.aggregate([
         { $group: { _id: null, sd: { $stdDevPop: '$age' }, ss: { $stdDevSamp: '$age' } } }

@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
-import { getSkipCount } from './common.js';
+import { getSkipCount, getSeenBackends } from './common.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -60,6 +60,26 @@ for (const spec of specs) {
 
 const skipped = getSkipCount();
 console.log(`\n[run-all] ${specs.length} spec files, ${skipped} skipped tests${failed ? ', FAILURES' : ''}`);
+
+// A skipped test is a test that did not run. That is fine locally, where no
+// server is reachable, but the CI `db` job provisions real Postgres, MySQL and
+// MongoDB -- so there a SKIP means the suite silently lost its coverage and
+// still went green. REQUIRE_BACKENDS=pg,mysql,mongodb turns that into a
+// failure. It is set only by the job that has the servers.
+const required = (process.env.REQUIRE_BACKENDS || '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+if (required.length) {
+  const seenBackends = getSeenBackends();
+  const missing = required.filter((name) => !seenBackends.has(name));
+  const covered = [...seenBackends].sort();
+  console.log(`[run-all] backends exercised: ${covered.length ? covered.join(', ') : '(none)'}`);
+  if (missing.length) {
+    console.error(`[run-all] REQUIRED backends never ran a test: ${missing.join(', ')}`);
+    process.exit(1);
+  }
+}
 // Always exit explicitly: open DB driver handles (e.g. an unclosed mongodb
 // client's heartbeat timers) would otherwise keep the event loop alive and
 // hang CI until the 15m timeout, even after every spec has completed.

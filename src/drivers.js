@@ -10,6 +10,7 @@ export const DRIVER_INSTALL = {
     'pg': 'npm i pg',
     'mysql2/promise': 'npm i mysql2',
     'mongodb': 'npm i mongodb',
+    '@duckdb/node-api': 'npm i @duckdb/node-api',
 };
 
 const isMissingModule = (e) => {

@@ -38,6 +38,17 @@ if (pgCtx) {
   }
 }
 
+// DuckDB is embedded, so it needs no server -- only the optional driver.
+try {
+  const { DuckDBInstance } = await import('@duckdb/node-api');
+  const inst = await DuckDBInstance.create(':memory:');
+  const conn = await inst.connect();
+  const dInit = createSchemalessAdapter(conn, 'duckdb');
+  dbs.push({ name: 'duckdb', adapter: dInit.adapter, conn });
+} catch (e) {
+  console.log('[admin.unified] DuckDB unavailable, skipping duckdb tests:', e?.message || e);
+}
+
 const myCtx = await createMySQLConn();
 if (myCtx) {
   // Real server when MYSQL_HOST is set; otherwise ephemeral embedded mysqld (no Docker).
@@ -69,7 +80,11 @@ for (const db of dbs) {
   const adapter = db.adapter;
   await adapter.dropCollection(tname).catch(() => { });
   let users;
-  if (db.name === 'pg' || db.name === 'mysql' || db.name === 'sqlite') {
+  // duckdb supports the DDL here too (CREATE TABLE, ADD COLUMN, RENAME COLUMN,
+  // DROP COLUMN). The one gap is modifyColumn, which emits MySQL's ALTER
+  // COLUMN ... MODIFY -- duckdb rejects it with a Parser Error. The test wraps
+  // that in try/catch, so it degrades there rather than failing the run.
+  if (db.name === 'pg' || db.name === 'mysql' || db.name === 'sqlite' || db.name === 'duckdb') {
     await adapter.createTableWithSchema(tname, schema);
     users = adapter.collection(tname);
     await users.insertOne({ name: 'Alice', age: 25, tags: ['a'] });
@@ -190,7 +205,7 @@ for (const db of dbs) {
   await runTest(`unified/${db.name} default active`, async () => {
     const rows = await (await users.find({ active: true }, null, { order: { name: 1 } })).toArray();
     return rows.map(r => ({ name: r.name })).sort((a, b) => a.name.localeCompare(b.name));
-  }, db.name === 'pg' || db.name === 'sqlite' || db.name === 'mysql'
+  }, db.name === 'pg' || db.name === 'sqlite' || db.name === 'mysql' || db.name === 'duckdb'
     ? [{ name: 'Alice' }, { name: 'Dave' }, { name: 'Eve' }]
     : [{ name: 'Alice' }, { name: 'Dave' }]);
 
@@ -234,7 +249,7 @@ for (const db of dbs) {
     }, [{ nameUpper: 'BOB' }]);
   }
 
-  if (db.name === 'sqlite' || db.name === 'pg' || db.name === 'mysql' || db.name === 'mongodb' || db.name === 'memory') {
+  if (db.name === 'sqlite' || db.name === 'pg' || db.name === 'mysql' || db.name === 'duckdb' || db.name === 'mongodb' || db.name === 'memory') {
     await runTest(`unified/${db.name} idStrategy mongo _id`, async () => {
       const coll = adapter.collection(`ids_${db.name}`, { idStrategy: 'mongo' });
       await coll.insertOne({ name: 'Zach' });
@@ -244,7 +259,7 @@ for (const db of dbs) {
     }, [{ ok: true }]);
   }
 
-  if (db.name === 'memory' || db.name === 'sqlite' || db.name === 'pg' || db.name === 'mysql') {
+  if (db.name === 'memory' || db.name === 'sqlite' || db.name === 'pg' || db.name === 'mysql' || db.name === 'duckdb') {
     await runTest(`unified/${db.name} auto increment id`, async () => {
       const coll = adapter.collection(`ids_auto_${db.name}`);
       const r1 = await coll.insertOne({ name: 'A' });
@@ -284,7 +299,7 @@ for (const db of dbs) {
   await runTest(`unified/${db.name} update matchedCount`, async () => {
     const res = await users.updateMany({ active: true }, { $set: { alias: 'alias2' } });
     return [{ matchedCount: res.matchedCount }];
-  }, db.name === 'pg' || db.name === 'sqlite' || db.name === 'mysql' ? [{ matchedCount: 3 }] : [{ matchedCount: 2 }]);
+  }, db.name === 'pg' || db.name === 'sqlite' || db.name === 'mysql' || db.name === 'duckdb' ? [{ matchedCount: 3 }] : [{ matchedCount: 2 }]);
 
   // Drop alias column only for PG/MySQL and verify absence
   if (db.name === 'pg' || db.name === 'mysql') {
