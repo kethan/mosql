@@ -303,13 +303,20 @@ const main = async () => {
     console.log('No real database engines available.');
     process.exit(1);
   }
-  // A server the caller explicitly named (MYSQL_HOST) but that could not be
-  // used must not be reported as "all passed": that is how a broken column
-  // ships unnoticed.
-  const requested = process.env.MYSQL_HOST ? 'mysql' : null;
-  const missing = requested && !summary.engines.some((e) => e.label === requested);
-  if (missing) {
-    console.log(`\n${requested.toUpperCase()} was requested via ${requested.toUpperCase()}_HOST but did not run.`);
+  // Any server the caller explicitly named must actually run. Reporting
+  // "all passed" for an engine that never connected is how a broken column
+  // ships unnoticed -- and it is the difference between a suite that proves
+  // something and one that only proves the process exited 0.
+  //
+  // DuckDB needs no host: it is an embedded library, always expected to load.
+  const requested = [];
+  if (process.env.PG_HOST) requested.push('pg');
+  if (process.env.MYSQL_HOST) requested.push('mysql');
+  if (process.env.REQUIRE_DUCKDB) requested.push('duckdb');
+  const ran = new Set(summary.engines.map((e) => e.label));
+  const missing = requested.filter((r) => !ran.has(r));
+  if (missing.length) {
+    console.log(`\nRequested but did not run: ${missing.join(', ')}`);
     process.exit(1);
   }
   // GitHub Actions exposes a job summary through this file. Write the failing

@@ -12,6 +12,31 @@ let skipCount = 0;
 export const getSkipCount = () => skipCount;
 export const resetSkipCount = () => { skipCount = 0; };
 
+/// Backends that actually executed at least one assertion.
+///
+/// Test titles are `<suite>/<backend> ...` (see the unified specs), so the
+/// backend is recoverable from the title of any test that passed. A backend
+/// that only ever appeared in a SKIP is absent -- which is the whole point:
+/// `run-all.js` fails when a backend CI provisioned never ran.
+const seenBackends = new Set();
+const BACKEND_NAMES = ['pg', 'mysql', 'mongodb', 'sqlite', 'duckdb', 'memory', 'pglite'];
+export const getSeenBackends = () => seenBackends;
+const recordBackend = (title) => {
+  // Two title shapes are in use: `<suite>/<backend> ...` (the /unified\` and
+  // /runtime\` families) and `<Suite> <backend> ...` (QB, Unified).
+  const slash = /^[^/]*\/([a-z]+)[/ ]/.exec(title) || /^[^/]*\/([a-z]+)$/.exec(title);
+  if (slash && BACKEND_NAMES.includes(slash[1])) {
+    seenBackends.add(slash[1]);
+    return;
+  }
+  for (const word of title.split(/[^a-z]+/)) {
+    if (BACKEND_NAMES.includes(word)) {
+      seenBackends.add(word);
+      return;
+    }
+  }
+};
+
 export const eq = (a, b, keys, ctor) => a === b || (
   a && b && (ctor = a.constructor) === b.constructor
     ? ctor === Array ? a.length === b.length && a.every((val, idx) => eq(val, b[idx]))
@@ -50,6 +75,7 @@ export const runTest = async (title, exec, expected) => {
     throw e;
   }
   assert.deepStrictEqual(actual, expected);
+  recordBackend(title);
   console.log('PASS ' + title);
 };
 
@@ -77,5 +103,6 @@ export const runStringTest = (title, exec, expected) => {
   }
   if (expected instanceof RegExp) assert.match(actual, expected);
   else assert.strictEqual(actual, expected);
+  recordBackend(title);
   console.log(`PASS ${title}`);
 };

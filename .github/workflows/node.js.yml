@@ -125,6 +125,11 @@ jobs:
       MONGO_DB: testdb
       MONGO_AUTH_SOURCE: admin
 
+      # This job provides real servers, so a backend reporting itself
+      # unavailable here is a coverage regression, not an environment quirk:
+      # without this the suite goes green having silently skipped it.
+      REQUIRE_BACKENDS: pg,mysql,mongodb
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -211,6 +216,11 @@ jobs:
             diff=$(grep -A10 'AssertionError\|Expected values to be strictly' /tmp/dbplain.log | head -22 | tr '\n' ' ')
             echo "::error title=full suite failed [$spec]::last passed test: $lastpass | $diff"
           fi
+          # The skip count is the number that says whether "green" meant
+          # anything; surface it where it cannot be lost in an unreadable log.
+          skips=$(grep -oE '[0-9]+ skipped tests' /tmp/db.log | tail -1)
+          backends=$(grep -oE 'backends exercised: .*' /tmp/db.log | tail -1)
+          echo "::notice title=db coverage::${skips:-skips not reported} | ${backends:-backends not reported}"
           exit "$rc"
 
       - name: Dump PostgreSQL container logs
@@ -286,6 +296,11 @@ jobs:
       MONGO_PASSWORD: secret
       MONGO_DB: testdb
       MONGO_AUTH_SOURCE: admin
+
+      # DuckDB is an embedded library (a devDependency), so it is always
+      # expected to load here; a silent "engine unavailable" would drop a
+      # whole column of the matrix.
+      REQUIRE_DUCKDB: 1
 
     steps:
       - name: Checkout
