@@ -50,6 +50,8 @@ jobs:
 
       - name: Test
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         # Surface the real compiler/cargo error as a step annotation: the job
         # log is not reachable from every environment, but annotations are.
         run: |
@@ -63,15 +65,29 @@ jobs:
           # trip, so the wall clock has to be enforced here.
           # `--nocapture` + `--test-threads=1` so a hang names its test in the
           # log before the timeout fires, instead of dying silently.
+          # `PIPESTATUS[0]` is `timeout`'s status. `$?` after the pipeline is
+          # `tee`'s, which is always 0 -- that is why the 124 branch below
+          # never fired and the hang was reported as a generic failure.
           timeout 300 cargo test --features std-panic -- --test-threads=1 --nocapture 2>&1 | tee /tmp/test.log
-          rc=$?
+          rc=${PIPESTATUS[0]}
+          echo "cargo test exit=$rc"
           if [ "$rc" -eq 124 ]; then
             # 124 is `timeout`'s own status: the suite was killed, it did not
             # fail. With --test-threads=1 the last "test <name> ..." line names
             # the test that never returned.
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
-            hung=$(grep -oE 'test [a-zA-Z0-9_:]+ \.\.\.' /tmp/plain.log | tail -1)
-            echo "::error title=cargo test HUNG (timed out)::last started: ${hung:-unknown} -- tail: $(tail -5 /tmp/plain.log | tr '\n' ' ')"
+            # The test harness prints "test <name> ..." and only appends "ok"
+            # when it returns, so the last line without "ok" is the one that
+            # never came back.
+            hung=$(grep -oE 'test [a-zA-Z0-9_:]+ \.\.\.' /tmp/plain.log | tail -1 | sed 's/ \.\.\.$//')
+            echo "last started: ${hung:-unknown}"
+            echo "::error title=cargo test HUNG (timed out)::last started: ${hung:-unknown} -- tail: $(tail -6 /tmp/plain.log | tr '\n' ' ')"
+            # A commit status carries a short description through the API, which
+            # is readable where the job log is not.
+            gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+              -f state=failure \
+              -f context="rust/hung-test" \
+              -f description="${hung:-unknown test hung}" >/dev/null 2>&1 || true
           fi
           if [ "$rc" -ne 0 ]; then
             # Strip ANSI colour codes first: the runner emits them even when
