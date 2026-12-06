@@ -57,8 +57,22 @@ jobs:
           # skip the reporting below. Disable it so the failure is captured.
           set +e
           set -o pipefail
-          cargo test --features std-panic 2>&1 | tee /tmp/test.log
+          # Bounded: an infinite loop in a scan hung this step for 32 minutes
+          # once. A timeout turns that into a fast, obvious failure. The
+          # per-test default is 60 s of *silence*, which a hung test cannot
+          # trip, so the wall clock has to be enforced here.
+          # `--nocapture` + `--test-threads=1` so a hang names its test in the
+          # log before the timeout fires, instead of dying silently.
+          timeout 300 cargo test --features std-panic -- --test-threads=1 --nocapture 2>&1 | tee /tmp/test.log
           rc=$?
+          if [ "$rc" -eq 124 ]; then
+            # 124 is `timeout`'s own status: the suite was killed, it did not
+            # fail. With --test-threads=1 the last "test <name> ..." line names
+            # the test that never returned.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            hung=$(grep -oE 'test [a-zA-Z0-9_:]+ \.\.\.' /tmp/plain.log | tail -1)
+            echo "::error title=cargo test HUNG (timed out)::last started: ${hung:-unknown} -- tail: $(tail -5 /tmp/plain.log | tr '\n' ' ')"
+          fi
           if [ "$rc" -ne 0 ]; then
             # Strip ANSI colour codes first: the runner emits them even when
             # stdout is not a tty, and they make the annotation unreadable.
