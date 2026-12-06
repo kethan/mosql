@@ -2,8 +2,13 @@
 //!
 //! These drive the *streaming* path deliberately: `decode()` already stripped a
 //! BOM, which is why the bug only ever showed up through `find`/`find-one` on a
-//! real file. Every case therefore goes through `scan_file_filtered`, the
-//! function the CLI actually calls.
+//! real file. Most cases go through `scan_file_filtered` -- the function the
+//! CLI actually calls -- and the end-to-end block goes through
+//! `store::execute`, one level higher.
+//!
+//! Note that `scan_file_filtered` applies a *prefilter*: the plan can only rule
+//! rows out, never rule them in. Anything asserting a query result therefore
+//! runs `engine::matches` on what the scan yields, exactly as `store.rs` does.
 
 use crate::codec::{self, Format, ReadOpts};
 use crate::columns::Projection;
@@ -371,6 +376,87 @@ fn projection_matches_last_duplicate_column() {
     let hits = scan_all(&path, Format::Csv, r#"{"a": 1}"#);
     assert!(hits.is_empty(), "read the first duplicate instead of the last");
     let _ = std::fs::remove_file(raw_path);
+}
+
+// ---------------------------------------------------------------------------
+// End to end, through the same executor the CLI uses.
+// ---------------------------------------------------------------------------
+
+/// The bug report, verbatim: `find-one '{id: 500}'` on a BOM CSV must return
+/// the Chennai row rather than null. This goes through `store::execute`, which
+/// is what `cli.rs` calls, so it covers the whole path including `find-one`'s
+/// limit handling.
+#[test]
+fn find_one_finds_first_column_in_bom_csv() {
+    use crate::store::{self, Request, Target};
+    let (path, raw_path) = temp_file("e2e", "csv", &alloc::format!("{}{}", BOM, REPRO));
+
+    let req = |op: &str, q: &str| Request {
+        target: Target::File { path: path.clone() },
+        op: String::from(op),
+        query: query(q),
+        ..Request::new(Target::File { path: path.clone() }, op)
+    };
+
+    // find-one: the exact failing case.
+    let got = store::execute(&req("find-one", r#"{"id": 500}"#)).unwrap();
+    let row = got.as_obj().expect("find-one returned null");
+    assert_eq!(row["id"].as_f64(), Some(500.0));
+    assert_eq!(row["city"].as_str(), Some("Chennai"));
+    assert_eq!(row["status"].as_str(), Some("CANCELLED"));
+    assert_eq!(row["amount"].as_f64(), Some(3600.0));
+
+    // find: the same query as a list.
+    let got = store::execute(&req("find", r#"{"id": 500}"#)).unwrap();
+    let rows = got.as_arr().expect("find did not return an array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].as_obj().unwrap()["city"].as_str(), Some("Chennai"));
+
+    // A middle column, same file.
+    let got = store::execute(&req("find-one", r#"{"city": "Chennai"}"#)).unwrap();
+    assert_eq!(got.as_obj().unwrap()["id"].as_f64(), Some(500.0));
+
+    // A value that is not there is still null, not a false hit.
+    let got = store::execute(&req("find-one", r#"{"city": "Nowhere"}"#)).unwrap();
+    assert!(got.is_null(), "find-one invented a row");
+
+    // count must agree with the number of rows find returns.
+    let got = store::execute(&req("count", r#"{"status": "PENDING"}"#)).unwrap();
+    assert_eq!(got.as_f64(), Some(1.0));
+
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// The same end-to-end check for TSV and NDJSON, first and middle columns.
+#[test]
+fn find_one_works_across_formats() {
+    use crate::store::{self, Request, Target};
+    let cases = [
+        ("tsv", "id\tcity\tstatus\tamount\n1\tBengaluru\tPENDING\t117\n500\tChennai\tCANCELLED\t3600\n"),
+        ("ndjson", "{\"id\":1,\"city\":\"Bengaluru\",\"status\":\"PENDING\",\"amount\":117}\n{\"id\":500,\"city\":\"Chennai\",\"status\":\"CANCELLED\",\"amount\":3600}\n"),
+    ];
+    for (tag, body) in cases {
+        for with_bom in [false, true] {
+            let full = if with_bom {
+                alloc::format!("{}{}", BOM, body)
+            } else {
+                String::from(body)
+            };
+            let label = alloc::format!("{}{}", tag, if with_bom { "+bom" } else { "" });
+            // The extension is what selects the format for the executor.
+            let (path, raw_path) = temp_file(tag, tag, &full);
+            let req = |q: &str| Request {
+                op: String::from("find-one"),
+                query: query(q),
+                ..Request::new(Target::File { path: path.clone() }, "find-one")
+            };
+            let got = store::execute(&req(r#"{"id": 500}"#)).unwrap();
+            assert_eq!(got.as_obj().unwrap()["city"].as_str(), Some("Chennai"), "{}: first column", label);
+            let got = store::execute(&req(r#"{"city": "Bengaluru"}"#)).unwrap();
+            assert_eq!(got.as_obj().unwrap()["id"].as_f64(), Some(1.0), "{}: middle column", label);
+            let _ = std::fs::remove_file(raw_path);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
