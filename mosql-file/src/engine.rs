@@ -1430,11 +1430,6 @@ pub struct GroupFolder {
     states: Vec<AccState>,
     groups: Vec<(Val, Vec<Val>)>,
     index: BTreeMap<String, usize>,
-    /// Reused when rendering a string group key for lookup. `index_get` runs
-    /// once per input row, and allocating a fresh String there meant one
-    /// allocation per row -- 2M of them on the benchmark corpus, for a key that
-    /// takes one of a handful of distinct values.
-    scratch: String,
 }
 
 impl GroupFolder {
@@ -1453,13 +1448,7 @@ impl GroupFolder {
             let (op, arg) = acc_obj.iter().next().unwrap();
             states.push(AccState::new(name.clone(), op, arg)?);
         }
-        Ok(GroupFolder {
-            id_expr,
-            states,
-            groups: Vec::new(),
-            index: BTreeMap::new(),
-            scratch: String::new(),
-        })
+        Ok(GroupFolder { id_expr, states, groups: Vec::new(), index: BTreeMap::new() })
     }
 
     pub fn feed(&mut self, doc: &Val) -> EngineResult<()> {
@@ -1485,16 +1474,15 @@ impl GroupFolder {
     }
 
     /// Index lookup without materialising the key when it is a plain string.
-    fn index_get(&mut self, key: &Val) -> Option<usize> {
+    fn index_get(&self, key: &Val) -> Option<usize> {
         match key {
             Val::Str(s) => {
-                // Reuse the buffer: this runs once per row and the rendering is
-                // thrown away immediately, so allocating here cost one
-                // allocation per row.
-                self.scratch.clear();
-                crate::json::write_string(&mut self.scratch, s);
-                let hit = self.index.get(&self.scratch).copied();
-                hit
+                let quoted = {
+                    let mut buf = String::with_capacity(s.len() + 2);
+                    crate::json::write_string(&mut buf, s);
+                    buf
+                };
+                self.index.get(&quoted).copied()
             }
             _ => self.index.get(&key.to_json()).copied(),
         }
