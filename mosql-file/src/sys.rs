@@ -93,7 +93,6 @@ mod runtime {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Allocation (no_std needs a global allocator; it simply forwards to the OS)
 // ---------------------------------------------------------------------------
@@ -387,10 +386,23 @@ pub struct LineStream {
 
 enum LineSource {
     #[cfg(unix)]
-    Unix { fd: i32, buf: Vec<u8>, pos: usize, len: usize },
+    Unix {
+        fd: i32,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    },
     #[cfg(windows)]
-    Windows { handle: isize, buf: Vec<u8>, pos: usize, len: usize },
-    Memory { data: Vec<u8>, pos: usize },
+    Windows {
+        handle: isize,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    },
+    Memory {
+        data: Vec<u8>,
+        pos: usize,
+    },
 }
 
 // Without this the descriptor/handle opened by `open_lines` is never
@@ -415,13 +427,25 @@ impl LineStream {
         match source {
             #[cfg(unix)]
             FileSource::Fd(fd) => LineStream {
-                inner: LineSource::Unix { fd, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+                inner: LineSource::Unix {
+                    fd,
+                    buf: alloc::vec![0u8; 64 * 1024],
+                    pos: 0,
+                    len: 0,
+                },
             },
             #[cfg(windows)]
             FileSource::Handle(handle) => LineStream {
-                inner: LineSource::Windows { handle, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+                inner: LineSource::Windows {
+                    handle,
+                    buf: alloc::vec![0u8; 64 * 1024],
+                    pos: 0,
+                    len: 0,
+                },
             },
-            FileSource::Memory(data) => LineStream { inner: LineSource::Memory { data, pos: 0 } },
+            FileSource::Memory(data) => LineStream {
+                inner: LineSource::Memory { data, pos: 0 },
+            },
         }
     }
 
@@ -430,7 +454,9 @@ impl LineStream {
         out.clear();
         match &mut self.inner {
             #[cfg(unix)]
-            LineSource::Unix { fd, buf, pos, len } => read_line_buffered(buf, pos, len, out, |buf, cap| unix::line_read(*fd, buf, cap)),
+            LineSource::Unix { fd, buf, pos, len } => {
+                read_line_buffered(buf, pos, len, out, |buf, cap| unix::line_read(*fd, buf, cap))
+            }
             #[cfg(windows)]
             LineSource::Windows { handle, buf, pos, len } => {
                 read_line_buffered(buf, pos, len, out, |buf, cap| windows::line_read(*handle, buf, cap))
@@ -803,10 +829,7 @@ pub fn join(dir: &str, name: &str) -> String {
 
 /// Lower-cased extension of a path ("" when there is none).
 pub fn extension(path: &str) -> String {
-    let name_start = path
-        .rfind(['/', '\\'])
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let name_start = path.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     let name = &path[name_start..];
     match name.rfind('.') {
         Some(i) if i > 0 && i + 1 < name.len() => name[i + 1..].to_ascii_lowercase(),
@@ -816,10 +839,7 @@ pub fn extension(path: &str) -> String {
 
 /// Path without its final extension.
 pub fn strip_extension(path: &str) -> String {
-    let name_start = path
-        .rfind(['/', '\\'])
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let name_start = path.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     match path.rfind('.') {
         Some(i) if i > name_start => path[..i].into(),
         _ => String::from(path),
@@ -828,10 +848,7 @@ pub fn strip_extension(path: &str) -> String {
 
 /// Final path component.
 pub fn file_name(path: &str) -> String {
-    let name_start = path
-        .rfind(['/', '\\'])
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let name_start = path.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     String::from(&path[name_start..])
 }
 
@@ -849,7 +866,10 @@ unsafe impl<T: 'static> Sync for GlobalSlot<T> {}
 
 impl<T: 'static> GlobalSlot<T> {
     pub const fn new(value: T) -> Self {
-        GlobalSlot { locked: core::sync::atomic::AtomicBool::new(false), cell: core::cell::UnsafeCell::new(value) }
+        GlobalSlot {
+            locked: core::sync::atomic::AtomicBool::new(false),
+            cell: core::cell::UnsafeCell::new(value),
+        }
     }
 }
 
@@ -918,7 +938,11 @@ impl Default for LineReader {
 
 impl LineReader {
     pub fn new() -> Self {
-        LineReader { buf: Vec::new(), pos: 0, eof: false }
+        LineReader {
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
     }
 
     /// Read the next line (without the trailing newline). `None` at EOF.
@@ -1366,8 +1390,20 @@ mod windows {
             flags: u32,
             template: isize,
         ) -> isize;
-        fn ReadFile(handle: isize, buf: *mut u8, to_read: u32, read: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
-        fn WriteFile(handle: isize, buf: *const u8, to_write: u32, written: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
+        fn ReadFile(
+            handle: isize,
+            buf: *mut u8,
+            to_read: u32,
+            read: *mut u32,
+            overlapped: *const core::ffi::c_void,
+        ) -> i32;
+        fn WriteFile(
+            handle: isize,
+            buf: *const u8,
+            to_write: u32,
+            written: *mut u32,
+            overlapped: *const core::ffi::c_void,
+        ) -> i32;
         fn CloseHandle(handle: isize) -> i32;
         fn DeleteFileW(name: *const u16) -> i32;
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
@@ -1380,8 +1416,24 @@ mod windows {
         fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> isize;
         fn FindNextFileW(handle: isize, data: *mut FindData) -> i32;
         fn FindClose(handle: isize) -> i32;
-        fn MultiByteToWideChar(code_page: u32, flags: u32, src: *const u8, src_len: i32, dst: *mut u16, dst_len: i32) -> i32;
-        fn WideCharToMultiByte(code_page: u32, flags: u32, src: *const u16, src_len: i32, dst: *mut u8, dst_len: i32, def: *const u8, used: *mut i32) -> i32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            src: *const u8,
+            src_len: i32,
+            dst: *mut u16,
+            dst_len: i32,
+        ) -> i32;
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            src: *const u16,
+            src_len: i32,
+            dst: *mut u8,
+            dst_len: i32,
+            def: *const u8,
+            used: *mut i32,
+        ) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -1434,11 +1486,27 @@ mod windows {
     fn wide(s: &str) -> Vec<u16> {
         let mut out: Vec<u16> = Vec::with_capacity(s.len() + 1);
         let bytes = s.as_bytes();
-        let need = unsafe { MultiByteToWideChar(CP_UTF8, UTF8_CP_FLAGS, bytes.as_ptr(), bytes.len() as i32, core::ptr::null_mut(), 0) };
+        let need = unsafe {
+            MultiByteToWideChar(
+                CP_UTF8,
+                UTF8_CP_FLAGS,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
         if need > 0 {
             out.resize(need as usize, 0);
             unsafe {
-                MultiByteToWideChar(CP_UTF8, UTF8_CP_FLAGS, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), need);
+                MultiByteToWideChar(
+                    CP_UTF8,
+                    UTF8_CP_FLAGS,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    out.as_mut_ptr(),
+                    need,
+                );
             }
         }
         out.push(0);
@@ -1446,20 +1514,50 @@ mod windows {
     }
 
     fn from_wide(s: &[u16]) -> String {
-        let n = unsafe { WideCharToMultiByte(CP_UTF8, UTF8_CP_FLAGS, s.as_ptr(), s.len() as i32, core::ptr::null_mut(), 0, core::ptr::null(), core::ptr::null_mut()) };
+        let n = unsafe {
+            WideCharToMultiByte(
+                CP_UTF8,
+                UTF8_CP_FLAGS,
+                s.as_ptr(),
+                s.len() as i32,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            )
+        };
         if n <= 0 {
             return String::new();
         }
         let mut buf = alloc::vec![0u8; n as usize];
         unsafe {
-            WideCharToMultiByte(CP_UTF8, UTF8_CP_FLAGS, s.as_ptr(), s.len() as i32, buf.as_mut_ptr(), n, core::ptr::null(), core::ptr::null_mut());
+            WideCharToMultiByte(
+                CP_UTF8,
+                UTF8_CP_FLAGS,
+                s.as_ptr(),
+                s.len() as i32,
+                buf.as_mut_ptr(),
+                n,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            );
         }
         String::from_utf8_lossy(&buf).into_owned()
     }
 
     fn open_file(path: &str, access: u32, disposition: u32) -> Result<isize, String> {
         let w = wide(path);
-        let h = unsafe { CreateFileW(w.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, core::ptr::null(), disposition, FILE_ATTRIBUTE_NORMAL, 0) };
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                disposition,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+            )
+        };
         if h == INVALID_HANDLE {
             Err(format!("cannot open {}", path))
         } else {
@@ -1526,7 +1624,15 @@ mod windows {
         let mut ok = true;
         while pos < data.len() {
             let mut wrote: u32 = 0;
-            let rc = unsafe { WriteFile(h, data[pos..].as_ptr(), (data.len() - pos) as u32, &mut wrote, core::ptr::null()) };
+            let rc = unsafe {
+                WriteFile(
+                    h,
+                    data[pos..].as_ptr(),
+                    (data.len() - pos) as u32,
+                    &mut wrote,
+                    core::ptr::null(),
+                )
+            };
             if rc == 0 || wrote == 0 {
                 ok = false;
                 break;
@@ -1688,5 +1794,4 @@ mod windows {
         // bytes once per process is fine for a short-lived CLI.
         out
     }
-
 }

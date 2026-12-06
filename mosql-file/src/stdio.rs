@@ -68,7 +68,9 @@ fn error_response(id: &Val, message: &str) -> String {
 
 /// Translate one JSON object into a [`Request`].
 pub fn build_request(v: &Val) -> Result<Request, String> {
-    let obj = v.as_obj().ok_or_else(|| String::from("request must be a JSON object"))?;
+    let obj = v
+        .as_obj()
+        .ok_or_else(|| String::from("request must be a JSON object"))?;
     let op = obj
         .get("op")
         .and_then(|o| o.as_str())
@@ -79,7 +81,9 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
     // `collection` is optional for them (it names the collection to drop).
     let dir_level = op == "collections" || op == "drop";
     let target = match obj.get("file").and_then(|f| f.as_str()) {
-        Some(path) => Target::File { path: String::from(path) },
+        Some(path) => Target::File {
+            path: String::from(path),
+        },
         None => {
             let dir = obj
                 .get("db")
@@ -90,7 +94,10 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
                 None if dir_level => String::new(),
                 None => return Err(String::from("request requires \"collection\" when \"db\" is set")),
             };
-            Target::Db { dir: String::from(dir), collection }
+            Target::Db {
+                dir: String::from(dir),
+                collection,
+            }
         }
     };
     let mut req = Request::new(target, &op);
@@ -128,7 +135,11 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
             // Derive from a file target extension so inserts into `x.csv` work.
             obj.get("file").and_then(|f| f.as_str()).and_then(|p| {
                 let ext = sys::extension(p);
-                if ext.is_empty() { None } else { Some(ext) }
+                if ext.is_empty() {
+                    None
+                } else {
+                    Some(ext)
+                }
             })
         }
     };
@@ -180,7 +191,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("users.ndjson");
-        std::fs::write(&file, "{\"_id\":\"1\",\"name\":\"Ann\",\"age\":30}\n{\"_id\":\"2\",\"name\":\"Bob\",\"age\":15}\n").unwrap();
+        std::fs::write(
+            &file,
+            "{\"_id\":\"1\",\"name\":\"Ann\",\"age\":30}\n{\"_id\":\"2\",\"name\":\"Bob\",\"age\":15}\n",
+        )
+        .unwrap();
 
         // Escape the path as a JSON string: a Windows path is full of
         // backslashes, and `C:\Users\...` inside a JSON literal is an invalid

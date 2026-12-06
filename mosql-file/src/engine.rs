@@ -71,10 +71,19 @@ fn set_path_segments(v: &mut Val, segs: &[&str], val: Val) {
                 return;
             }
             let next_is_index = segs[1].bytes().all(|b| b.is_ascii_digit());
-            let entry = map
-                .get_or_insert(String::from(seg), || if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(Obj::new()) });
+            let entry = map.get_or_insert(String::from(seg), || {
+                if next_is_index {
+                    Val::Arr(Vec::new())
+                } else {
+                    Val::Obj(Obj::new())
+                }
+            });
             if !matches!(entry, Val::Obj(_) | Val::Arr(_)) {
-                *entry = if next_is_index { Val::Arr(Vec::new()) } else { Val::Obj(Obj::new()) };
+                *entry = if next_is_index {
+                    Val::Arr(Vec::new())
+                } else {
+                    Val::Obj(Obj::new())
+                };
             }
             set_path_segments(entry, &segs[1..], val);
         }
@@ -138,7 +147,8 @@ pub fn values_equal(a: &Val, b: &Val) -> bool {
         (Val::Arr(x), Val::Arr(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| values_equal(l, r)),
         (Val::Obj(x), Val::Obj(y)) => {
             x.len() == y.len()
-                && x.iter().all(|(k, v)| y.get(k).map(|o| values_equal(v, o)).unwrap_or(false))
+                && x.iter()
+                    .all(|(k, v)| y.get(k).map(|o| values_equal(v, o)).unwrap_or(false))
         }
         _ => a == b,
     }
@@ -284,17 +294,29 @@ fn is_logical_operator(key: &str) -> bool {
 fn is_field_operator(op: &str) -> bool {
     matches!(
         op,
-        "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$in" | "$nin" | "$exists" | "$type" | "$size"
-            | "$regex" | "$options" | "$not" | "$elemMatch" | "$all"
+        "$eq"
+            | "$ne"
+            | "$gt"
+            | "$gte"
+            | "$lt"
+            | "$lte"
+            | "$in"
+            | "$nin"
+            | "$exists"
+            | "$type"
+            | "$size"
+            | "$regex"
+            | "$options"
+            | "$not"
+            | "$elemMatch"
+            | "$all"
     )
 }
 
 fn guard_operator(op: &str) -> EngineResult<()> {
     match op {
-        "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$in" | "$nin" | "$exists" | "$type" | "$size"
-        | "$regex" | "$options" | "$not" | "$elemMatch" | "$all" | "$and" | "$or" | "$nor" | "$expr" | "$where" => {
-            Ok(())
-        }
+        "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$in" | "$nin" | "$exists" | "$type" | "$size" | "$regex"
+        | "$options" | "$not" | "$elemMatch" | "$all" | "$and" | "$or" | "$nor" | "$expr" | "$where" => Ok(()),
         other => Err(alloc::format!("unknown query operator {}", other)),
     }
 }
@@ -305,13 +327,11 @@ pub fn is_match_all(query: &Val) -> bool {
     match query {
         Val::Null => true,
         Val::Obj(map) if map.is_empty() => true,
-        Val::Obj(map) if map.len() == 1 => {
-            match map.iter().next() {
-                Some((k, Val::Bool(true))) if k == "$expr" => true,
-                Some((k, Val::Arr(items))) if k == "$and" => items.is_empty(),
-                _ => false,
-            }
-        }
+        Val::Obj(map) if map.len() == 1 => match map.iter().next() {
+            Some((k, Val::Bool(true))) if k == "$expr" => true,
+            Some((k, Val::Arr(items))) if k == "$and" => items.is_empty(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -474,7 +494,11 @@ fn match_condition(actual: Option<&Val>, cond: &Val, doc: &Val) -> EngineResult<
                         Some(Val::Arr(items)) => {
                             let mut any = false;
                             for item in items {
-                                let hit = if arg.as_obj().map(|o| o.keys().any(|k| is_field_operator(k))).unwrap_or(false) {
+                                let hit = if arg
+                                    .as_obj()
+                                    .map(|o| o.keys().any(|k| is_field_operator(k)))
+                                    .unwrap_or(false)
+                                {
                                     match_condition(Some(item), arg, item)?
                                 } else {
                                     matches(item, arg)?
@@ -590,7 +614,11 @@ fn regex_match(actual: Option<&Val>, arg: &Val, options: Option<&str>, whole: &O
                 // {field: {$regex: "x", $options: "i"}} handled above, but some
                 // callers nest the options inside the regex argument object.
                 let pat = obj.get("$regex").and_then(|v| v.as_str()).unwrap_or("");
-                let ic = obj.get("$options").and_then(|v| v.as_str()).map(|o| o.contains('i')).unwrap_or(ignore_case);
+                let ic = obj
+                    .get("$options")
+                    .and_then(|v| v.as_str())
+                    .map(|o| o.contains('i'))
+                    .unwrap_or(ignore_case);
                 let _ = whole;
                 Ok(pattern::is_match(pat, &text_of(actual), ic))
             } else {
@@ -621,8 +649,14 @@ pub fn text_of(actual: Option<&Val>) -> String {
 
 fn eval_expr_cond(doc: &Val, expr: &Val) -> EngineResult<bool> {
     let obj = expr.as_obj().ok_or_else(|| String::from("$expr requires an object"))?;
-    let op = obj.keys().next().ok_or_else(|| String::from("$expr requires an operator"))?;
-    let args = match obj.get(op) { Some(v) => v, None => return Err(alloc::format!("unknown operator {}", op)) };
+    let op = obj
+        .keys()
+        .next()
+        .ok_or_else(|| String::from("$expr requires an operator"))?;
+    let args = match obj.get(op) {
+        Some(v) => v,
+        None => return Err(alloc::format!("unknown operator {}", op)),
+    };
     match op.as_str() {
         "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" => {
             let (a, b) = two_args(args)?;
@@ -641,7 +675,9 @@ fn eval_expr_cond(doc: &Val, expr: &Val) -> EngineResult<bool> {
             })
         }
         "$and" | "$or" => {
-            let list = args.as_arr().ok_or_else(|| alloc::format!("{} requires an array", op))?;
+            let list = args
+                .as_arr()
+                .ok_or_else(|| alloc::format!("{} requires an array", op))?;
             let mut acc = op == "$and";
             for item in list {
                 let v = eval_expr_cond(doc, item)?;
@@ -662,7 +698,9 @@ fn eval_expr_cond(doc: &Val, expr: &Val) -> EngineResult<bool> {
 }
 
 fn two_args(args: &Val) -> EngineResult<(&Val, &Val)> {
-    let list = args.as_arr().ok_or_else(|| String::from("comparison requires a two-element array"))?;
+    let list = args
+        .as_arr()
+        .ok_or_else(|| String::from("comparison requires a two-element array"))?;
     if list.len() < 2 {
         return Err(String::from("comparison requires two operands"));
     }
@@ -699,7 +737,10 @@ pub fn eval_value(doc: &Val, expr: &Val) -> EngineResult<Val> {
                 }
                 return Ok(Val::Obj(out));
             }
-            let arg = match map.get(key) { Some(v) => v, None => return Err(alloc::format!("missing key {}", key)) };
+            let arg = match map.get(key) {
+                Some(v) => v,
+                None => return Err(alloc::format!("missing key {}", key)),
+            };
             let num = |x: &Val| match x {
                 Val::Num(n) => Some(*n),
                 _ => None,
@@ -772,14 +813,20 @@ pub fn eval_value(doc: &Val, expr: &Val) -> EngineResult<Val> {
                 "$cond" => {
                     // Array form [$cond, then, else] or object {if, then, else}.
                     if let Some(obj) = arg.as_obj() {
-                        let if_ = obj.get("if").map(|v| eval_value(doc, v).map(|x| x.truthy())).transpose()?.unwrap_or(false);
+                        let if_ = obj
+                            .get("if")
+                            .map(|v| eval_value(doc, v).map(|x| x.truthy()))
+                            .transpose()?
+                            .unwrap_or(false);
                         return if if_ {
                             eval_value(doc, obj.get("then").unwrap_or(&Val::Null))
                         } else {
                             eval_value(doc, obj.get("else").unwrap_or(&Val::Null))
                         };
                     }
-                    let list = arg.as_arr().ok_or_else(|| String::from("$cond requires [$cond, then, else]"))?;
+                    let list = arg
+                        .as_arr()
+                        .ok_or_else(|| String::from("$cond requires [$cond, then, else]"))?;
                     if list.len() < 3 {
                         return Err(String::from("$cond requires [$cond, then, else]"));
                     }
@@ -841,7 +888,8 @@ pub fn eval_value(doc: &Val, expr: &Val) -> EngineResult<Val> {
 
 fn first_arg(arg: &Val) -> EngineResult<&Val> {
     if let Val::Arr(list) = arg {
-        list.first().ok_or_else(|| String::from("expression requires an argument"))
+        list.first()
+            .ok_or_else(|| String::from("expression requires an argument"))
     } else {
         Ok(arg)
     }
@@ -1038,7 +1086,9 @@ pub fn reorder_keys(doc: &mut Val, preferred: &[String]) {
 /// Apply an update document (`{$set: {...}, $inc: {...}}` or a whole-object
 /// replacement) to `doc` in place. Returns `true` when something changed.
 pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
-    let spec = update.as_obj().ok_or_else(|| String::from("update must be a JSON object"))?;
+    let spec = update
+        .as_obj()
+        .ok_or_else(|| String::from("update must be a JSON object"))?;
     let all_ops = !spec.is_empty() && spec.keys().all(|k| k.starts_with('$'));
     if !all_ops {
         if let Val::Obj(map) = update {
@@ -1053,7 +1103,9 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
     }
     let before = doc.clone();
     for (op, arg) in spec {
-        let fields = arg.as_obj().ok_or_else(|| alloc::format!("{} requires an object", op))?;
+        let fields = arg
+            .as_obj()
+            .ok_or_else(|| alloc::format!("{} requires an object", op))?;
         match op.as_str() {
             "$set" => {
                 for (k, v) in fields {
@@ -1067,7 +1119,9 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
             }
             "$inc" | "$mul" => {
                 for (k, v) in fields {
-                    let delta = v.as_f64().ok_or_else(|| alloc::format!("{} value for '{}' must be numeric", op, k))?;
+                    let delta = v
+                        .as_f64()
+                        .ok_or_else(|| alloc::format!("{} value for '{}' must be numeric", op, k))?;
                     // numeric_value, not as_f64: a --raw cell is a string and
                     // as_f64 would report it absent, resetting the column.
                     let current = get_path(doc, k).and_then(|c| c.numeric_value()).unwrap_or(0.0);
@@ -1096,7 +1150,9 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
             }
             "$rename" => {
                 for (from, to) in fields {
-                    let target = to.as_str().ok_or_else(|| String::from("$rename target must be a string"))?;
+                    let target = to
+                        .as_str()
+                        .ok_or_else(|| String::from("$rename target must be a string"))?;
                     if let Some(v) = unset_path(doc, from) {
                         set_path(doc, target, v);
                     }
@@ -1146,7 +1202,11 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
                     if let Some(Val::Arr(items)) = get_path(doc, k) {
                         let mut kept = Vec::new();
                         for item in items {
-                            let remove = if cond.as_obj().map(|o| o.keys().any(|kk| is_field_operator(kk))).unwrap_or(false) {
+                            let remove = if cond
+                                .as_obj()
+                                .map(|o| o.keys().any(|kk| is_field_operator(kk)))
+                                .unwrap_or(false)
+                            {
                                 match_condition(Some(item), cond, doc)?
                             } else {
                                 values_equal(item, cond)
@@ -1191,7 +1251,11 @@ pub fn apply_update(doc: &mut Val, update: &Val) -> EngineResult<bool> {
 /// Build the document inserted by `--upsert` from the query + update spec.
 pub fn build_upsert_doc(query: &Val, update: &Val) -> EngineResult<Val> {
     let mut doc = query_to_doc(query);
-    if update.as_obj().map(|o| o.keys().all(|k| !k.starts_with('$'))).unwrap_or(false) {
+    if update
+        .as_obj()
+        .map(|o| o.keys().all(|k| !k.starts_with('$')))
+        .unwrap_or(false)
+    {
         let mut merged = update.clone();
         if let (Val::Obj(q), Val::Obj(u)) = (&doc, &mut merged) {
             for (k, v) in q {
@@ -1283,10 +1347,14 @@ pub fn sort_docs(docs: &mut [Val], keys: &[(String, bool)]) {
 
 /// Execute an aggregation pipeline over `docs`.
 pub fn aggregate(docs: Vec<Val>, pipeline: &Val) -> EngineResult<Vec<Val>> {
-    let stages = pipeline.as_arr().ok_or_else(|| String::from("pipeline must be a JSON array"))?;
+    let stages = pipeline
+        .as_arr()
+        .ok_or_else(|| String::from("pipeline must be a JSON array"))?;
     let mut current = docs;
     for stage in stages {
-        let obj = stage.as_obj().ok_or_else(|| String::from("each pipeline stage must be an object"))?;
+        let obj = stage
+            .as_obj()
+            .ok_or_else(|| String::from("each pipeline stage must be an object"))?;
         if obj.is_empty() {
             return Err(String::from("empty pipeline stage"));
         }
@@ -1309,7 +1377,9 @@ pub fn aggregate(docs: Vec<Val>, pipeline: &Val) -> EngineResult<Vec<Val>> {
                 out
             }
             "$addFields" | "$set" => {
-                let fields = arg.as_obj().ok_or_else(|| alloc::format!("{} requires an object", op))?;
+                let fields = arg
+                    .as_obj()
+                    .ok_or_else(|| alloc::format!("{} requires an object", op))?;
                 let mut out = Vec::with_capacity(current.len());
                 for doc in &current {
                     let mut next = doc.clone();
@@ -1355,7 +1425,9 @@ pub fn aggregate(docs: Vec<Val>, pipeline: &Val) -> EngineResult<Vec<Val>> {
             }
             "$unwind" => unwind_stage(&current, arg)?,
             "$count" => {
-                let field = arg.as_str().ok_or_else(|| String::from("$count requires a field name string"))?;
+                let field = arg
+                    .as_str()
+                    .ok_or_else(|| String::from("$count requires a field name string"))?;
                 if field.is_empty() {
                     return Err(String::from("$count field name must not be empty"));
                 }
@@ -1383,7 +1455,9 @@ fn group_stage(docs: &[Val], spec: &Val) -> EngineResult<Vec<Val>> {
         if name == "_id" {
             continue;
         }
-        let acc_obj = acc.as_obj().ok_or_else(|| alloc::format!("accumulator '{}' must be an object", name))?;
+        let acc_obj = acc
+            .as_obj()
+            .ok_or_else(|| alloc::format!("accumulator '{}' must be an object", name))?;
         if acc_obj.is_empty() {
             return Err(alloc::format!("accumulator '{}' is empty", name));
         }
@@ -1435,20 +1509,30 @@ pub struct GroupFolder {
 impl GroupFolder {
     pub fn new(spec: &Val) -> EngineResult<GroupFolder> {
         let spec = spec.as_obj().ok_or_else(|| String::from("$group requires an object"))?;
-        let id_expr = spec.get("_id").ok_or_else(|| String::from("$group requires an _id"))?.clone();
+        let id_expr = spec
+            .get("_id")
+            .ok_or_else(|| String::from("$group requires an _id"))?
+            .clone();
         let mut states: Vec<AccState> = Vec::new();
         for (name, acc) in spec {
             if name == "_id" {
                 continue;
             }
-            let acc_obj = acc.as_obj().ok_or_else(|| alloc::format!("accumulator '{}' must be an object", name))?;
+            let acc_obj = acc
+                .as_obj()
+                .ok_or_else(|| alloc::format!("accumulator '{}' must be an object", name))?;
             if acc_obj.is_empty() {
                 return Err(alloc::format!("accumulator '{}' is empty", name));
             }
             let (op, arg) = acc_obj.iter().next().unwrap();
             states.push(AccState::new(name.clone(), op, arg)?);
         }
-        Ok(GroupFolder { id_expr, states, groups: Vec::new(), index: BTreeMap::new() })
+        Ok(GroupFolder {
+            id_expr,
+            states,
+            groups: Vec::new(),
+            index: BTreeMap::new(),
+        })
     }
 
     pub fn feed(&mut self, doc: &Val) -> EngineResult<()> {
@@ -1465,7 +1549,8 @@ impl GroupFolder {
         let rendered = key.to_json();
         let i = self.groups.len();
         self.index.insert(rendered, i);
-        self.groups.push((key, self.states.iter().map(|s| s.initial()).collect()));
+        self.groups
+            .push((key, self.states.iter().map(|s| s.initial()).collect()));
         let row = &mut self.groups[i].1;
         for (j, state) in self.states.iter().enumerate() {
             state.fold(&mut row[j], doc)?;
@@ -1487,8 +1572,6 @@ impl GroupFolder {
             _ => self.index.get(&key.to_json()).copied(),
         }
     }
-
-
 
     pub fn finish(self) -> EngineResult<Vec<Val>> {
         let mut out = Vec::with_capacity(self.groups.len());
@@ -1517,7 +1600,11 @@ impl AccState {
             "$sum" | "$avg" | "$min" | "$max" | "$count" | "$first" | "$last" | "$push" | "$addToSet" => {}
             other => return Err(alloc::format!("unsupported accumulator {}", other)),
         }
-        Ok(AccState { name, op: String::from(op), arg: arg.clone() })
+        Ok(AccState {
+            name,
+            op: String::from(op),
+            arg: arg.clone(),
+        })
     }
 
     fn initial(&self) -> Val {
@@ -1751,7 +1838,10 @@ mod tests {
 
     #[test]
     fn regex_and_options() {
-        assert!(check(r#"{"status":{"$regex":"^act","$options":"i"}}"#, r#"{"status":"ACTIVE"}"#));
+        assert!(check(
+            r#"{"status":{"$regex":"^act","$options":"i"}}"#,
+            r#"{"status":"ACTIVE"}"#
+        ));
         assert!(!check(r#"{"status":{"$regex":"^act"}}"#, r#"{"status":"ACTIVE"}"#));
         assert!(check(r#"{"name":{"$regex":"^a.*z$"}}"#, r#"{"name":"abcz"}"#));
         assert!(check(r#"{"name":{"$not":{"$regex":"^a"}}}"#, r#"{"name":"zzz"}"#));
@@ -1759,15 +1849,23 @@ mod tests {
 
     #[test]
     fn expr_field_comparisons() {
-        assert!(check(r#"{"$expr":{"$gt":["$spent","$budget"]}}"#, r#"{"spent":120,"budget":100}"#));
-        assert!(!check(r#"{"$expr":{"$lt":["$spent","$budget"]}}"#, r#"{"spent":120,"budget":100}"#));
+        assert!(check(
+            r#"{"$expr":{"$gt":["$spent","$budget"]}}"#,
+            r#"{"spent":120,"budget":100}"#
+        ));
+        assert!(!check(
+            r#"{"$expr":{"$lt":["$spent","$budget"]}}"#,
+            r#"{"spent":120,"budget":100}"#
+        ));
         assert!(check(r#"{"$expr":{"$eq":["$a",3]}}"#, r#"{"a":3}"#));
     }
 
     #[test]
     fn update_modifiers() {
         let mut d = doc(r#"{"_id":"x","count":1,"tags":["a"],"old":"v","score":10}"#);
-        let upd = doc(r#"{"$set":{"name":"Ann"},"$inc":{"count":2},"$mul":{"score":2},"$push":{"tags":"b"},"$addToSet":{"tags":"a"},"$rename":{"old":"renamed"},"$unset":{"score":""}}"#);
+        let upd = doc(
+            r#"{"$set":{"name":"Ann"},"$inc":{"count":2},"$mul":{"score":2},"$push":{"tags":"b"},"$addToSet":{"tags":"a"},"$rename":{"old":"renamed"},"$unset":{"score":""}}"#,
+        );
         apply_update(&mut d, &upd).unwrap();
         assert_eq!(d.as_obj().unwrap()["name"].as_str(), Some("Ann"));
         assert_eq!(d.as_obj().unwrap()["count"].as_f64(), Some(3.0));
@@ -1826,7 +1924,9 @@ mod tests {
     #[test]
     fn projection_computed_expressions() {
         let d = doc(r#"{"first":"Ann","last":"Lee","price":100,"qty":3}"#);
-        let proj = doc(r#"{"name":{"$concat":["$first"," ","$last"]},"upper":{"$toUpper":"$first"},"total":{"$multiply":["$price","$qty"]},"share":{"$divide":["$qty","$price"]},"big":{"$cond":[{"$gt":["$price",50]},"yes","no"]}}"#);
+        let proj = doc(
+            r#"{"name":{"$concat":["$first"," ","$last"]},"upper":{"$toUpper":"$first"},"total":{"$multiply":["$price","$qty"]},"share":{"$divide":["$qty","$price"]},"big":{"$cond":[{"$gt":["$price",50]},"yes","no"]}}"#,
+        );
         let out = project(&d, &proj).unwrap().as_obj().unwrap().clone();
         assert_eq!(out["name"].as_str(), Some("Ann Lee"));
         assert_eq!(out["upper"].as_str(), Some("ANN"));
@@ -1843,12 +1943,10 @@ mod tests {
             doc(r#"{"role":"ops","salary":120,"year":2024}"#),
             doc(r#"{"role":"dev","salary":999,"year":2023}"#),
         ];
-        let pipeline = doc(
-            r#"[{"$match":{"year":2024}},
+        let pipeline = doc(r#"[{"$match":{"year":2024}},
                 {"$group":{"_id":"$role","total":{"$sum":"$salary"},"avg":{"$avg":"$salary"},"count":{"$sum":1}}},
                 {"$sort":{"total":-1}},
-                {"$limit":1}]"#,
-        );
+                {"$limit":1}]"#);
         let out = aggregate(docs, &pipeline).unwrap();
         assert_eq!(out.len(), 1);
         let row = out[0].as_obj().unwrap();
@@ -1865,15 +1963,16 @@ mod tests {
             doc(r#"{"year":2024,"role":"dev","name":"b","score":5}"#),
             doc(r#"{"year":2024,"role":"ops","name":"c","score":1}"#),
         ];
-        let pipeline = doc(
-            r#"[{"$group":{"_id":{"year":"$year","role":"$role"},
+        let pipeline = doc(r#"[{"$group":{"_id":{"year":"$year","role":"$role"},
                  "first":{"$first":"$name"},"last":{"$last":"$name"},
                  "names":{"$push":"$name"},"roles":{"$addToSet":"$role"},
-                 "min":{"$min":"$score"},"max":{"$max":"$score"}}}]"#,
-        );
+                 "min":{"$min":"$score"},"max":{"$max":"$score"}}}]"#);
         let out = aggregate(docs, &pipeline).unwrap();
         assert_eq!(out.len(), 2);
-        let dev = out.iter().find(|r| r.as_obj().unwrap()["_id"].as_obj().unwrap()["role"].as_str() == Some("dev")).unwrap();
+        let dev = out
+            .iter()
+            .find(|r| r.as_obj().unwrap()["_id"].as_obj().unwrap()["role"].as_str() == Some("dev"))
+            .unwrap();
         let row = dev.as_obj().unwrap();
         assert_eq!(row["first"].as_str(), Some("a"));
         assert_eq!(row["last"].as_str(), Some("b"));
@@ -1884,7 +1983,11 @@ mod tests {
 
     #[test]
     fn unwind_and_count_stages() {
-        let docs = vec![doc(r#"{"tags":["a","b"]}"#), doc(r#"{"tags":[]}"#), doc(r#"{"other":1}"#)];
+        let docs = vec![
+            doc(r#"{"tags":["a","b"]}"#),
+            doc(r#"{"tags":[]}"#),
+            doc(r#"{"other":1}"#),
+        ];
         let out = aggregate(docs, &doc(r#"[{"$unwind":"$tags"},{"$count":"total"}]"#)).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].as_obj().unwrap()["total"].as_f64(), Some(2.0));

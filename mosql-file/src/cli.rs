@@ -90,7 +90,8 @@ fn parse_select_arg(text: &str) -> Result<Val, String> {
 
 /// Map a `--in/--out/--format` value to a [`Format`].
 fn parse_format(name: &str) -> Result<Format, String> {
-    Format::from_name(name).ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
+    Format::from_name(name)
+        .ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
 }
 
 fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
@@ -102,8 +103,19 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
 
 /// Commands accepted in the command slot.
 const COMMANDS: [&str; 13] = [
-    "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
-    "delete", "delete-one", "aggregate", "collections",
+    "find",
+    "find-one",
+    "count",
+    "distinct",
+    "insert",
+    "insert-one",
+    "insert-many",
+    "update",
+    "update-one",
+    "delete",
+    "delete-one",
+    "aggregate",
+    "collections",
 ];
 
 /// A positional that is not a command is the file target (first one) or an
@@ -140,7 +152,9 @@ impl Parsed {
 
     fn set_target(&mut self, target: Target) -> Result<(), String> {
         if self.target.is_some() {
-            return Err(String::from("specify either --db <dir> <collection> or a single file, not both"));
+            return Err(String::from(
+                "specify either --db <dir> <collection> or a single file, not both",
+            ));
         }
         self.target = Some(target);
         Ok(())
@@ -225,7 +239,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "-d" | "--delim" | "--delimiter" => {
                 let v = parsed.take_value("-d", args, &mut i)?;
-                let ch = v.chars().next().ok_or_else(|| String::from("-d requires a delimiter character"))?;
+                let ch = v
+                    .chars()
+                    .next()
+                    .ok_or_else(|| String::from("-d requires a delimiter character"))?;
                 parsed.opts.delimiter = Some(ch);
             }
             "--no-header" => parsed.opts.no_header = true,
@@ -260,7 +277,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         if parsed.target.is_none() {
             match parsed.command.take() {
                 Some(cmd) if cmd == "collections" => {
-                    parsed.target = Some(Target::Db { dir, collection: String::new() });
+                    parsed.target = Some(Target::Db {
+                        dir,
+                        collection: String::new(),
+                    });
                     parsed.command = Some(cmd);
                 }
                 Some(cmd) if cmd == "drop" => {
@@ -328,7 +348,9 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             }
         }
         "distinct" => {
-            let field = pos.next().ok_or_else(|| String::from("distinct requires a field name"))?;
+            let field = pos
+                .next()
+                .ok_or_else(|| String::from("distinct requires a field name"))?;
             req.field = Some(field);
             if let Some(q) = pos.next() {
                 req.query = json::load_arg(&q)?;
@@ -342,8 +364,12 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             req.doc = Some(v);
         }
         "update" | "update-one" => {
-            let q = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
-            let u = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
+            let q = pos
+                .next()
+                .ok_or_else(|| String::from("update requires <query> <update>"))?;
+            let u = pos
+                .next()
+                .ok_or_else(|| String::from("update requires <query> <update>"))?;
             req.query = json::load_arg(&q)?;
             req.update = Some(json::load_arg(&u)?);
         }
@@ -352,12 +378,17 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             req.query = json::load_arg(&q)?;
         }
         "aggregate" => {
-            let p = pos.next().ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
+            let p = pos
+                .next()
+                .ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
             req.pipeline = Some(json::load_arg(&p)?);
         }
         "collections" => {
             if let Target::File { path } = &target {
-                return Err(alloc::format!("'collections' requires --db <directory> (got '{}')", path));
+                return Err(alloc::format!(
+                    "'collections' requires --db <directory> (got '{}')",
+                    path
+                ));
             }
         }
         "drop" => {

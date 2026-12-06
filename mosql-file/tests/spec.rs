@@ -28,13 +28,19 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn binary() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "mosql-file.exe" } else { "mosql-file" };
-    let candidates = [Path::new("target/release").join(exe), Path::new("target/debug").join(exe)];
+    let candidates = [
+        Path::new("target/release").join(exe),
+        Path::new("target/debug").join(exe),
+    ];
     candidates.into_iter().find(|p| p.exists())
 }
 
 fn db_request(dir: &Path, collection: &str, op: &str) -> Request {
     Request::new(
-        Target::Db { dir: dir.to_string_lossy().into_owned(), collection: collection.into() },
+        Target::Db {
+            dir: dir.to_string_lossy().into_owned(),
+            collection: collection.into(),
+        },
         op,
     )
 }
@@ -58,8 +64,18 @@ fn csv_quoted_commas_and_header_auto_expansion() {
     update.update = Some(parse(r#"{"$set":{"city":"Chennai"}}"#));
     store::execute(&update).unwrap();
     let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written.lines().next().unwrap_or("<no first line>"), "name,note,city", "whole file: {:?}", written);
-    assert_eq!(written.lines().nth(2).unwrap_or("<no third line>"), "Ann,plain,Chennai", "whole file: {:?}", written);
+    assert_eq!(
+        written.lines().next().unwrap_or("<no first line>"),
+        "name,note,city",
+        "whole file: {:?}",
+        written
+    );
+    assert_eq!(
+        written.lines().nth(2).unwrap_or("<no third line>"),
+        "Ann,plain,Chennai",
+        "whole file: {:?}",
+        written
+    );
 
     // Output keeps the file's column order (not alphabetical).
     let mut find = Request::new(Target::File { path: path_str.clone() }, "find");
@@ -67,19 +83,16 @@ fn csv_quoted_commas_and_header_auto_expansion() {
     find.opts.out_format = Some(Format::Json);
     let outcome = store::execute_full(&find).unwrap();
     // Documents themselves are BTreeMaps, so the order travels alongside them.
-    assert_eq!(outcome.order.as_deref(), Some(&["name".to_string(), "note".to_string(), "city".to_string()][..]));
-    let rendered = store::render_output_ordered(
-        &outcome.data,
-        &find.opts,
+    assert_eq!(
         outcome.order.as_deref(),
-    )
-    .unwrap();
+        Some(&["name".to_string(), "note".to_string(), "city".to_string()][..])
+    );
+    let rendered = store::render_output_ordered(&outcome.data, &find.opts, outcome.order.as_deref()).unwrap();
     assert_eq!(rendered.trim(), r#"[{"name":"Ann","note":"plain","city":"Chennai"}]"#);
 
     // `--out csv` follows the same order.
     find.opts.out_format = Some(Format::Csv);
-    let rendered =
-        store::render_output_ordered(&outcome.data, &find.opts, outcome.order.as_deref()).unwrap();
+    let rendered = store::render_output_ordered(&outcome.data, &find.opts, outcome.order.as_deref()).unwrap();
     assert_eq!(rendered, "name,note,city\nAnn,plain,Chennai\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -110,7 +123,9 @@ fn limit_and_skip_return_the_same_rows_with_early_stop() {
         body.push_str(&format!("{},{}\n", i, i * 2));
     }
     std::fs::write(&path, &body).unwrap();
-    let target = Target::File { path: path.to_string_lossy().into_owned() };
+    let target = Target::File {
+        path: path.to_string_lossy().into_owned(),
+    };
 
     let run = |op: &str, query: &str, limit: Option<i64>, skip: Option<i64>| {
         let mut req = Request::new(target.clone(), op);
@@ -180,7 +195,12 @@ fn no_header_queries_use_dollar_fields() {
     let dir = temp_dir("noheader");
     let path = dir.join("rows.csv");
     std::fs::write(&path, "Ann,42\nBob,7\n").unwrap();
-    let mut find = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "find");
+    let mut find = Request::new(
+        Target::File {
+            path: path.to_string_lossy().into_owned(),
+        },
+        "find",
+    );
     find.opts.no_header = true;
     find.query = parse(r#"{"$2":{"$lt":10}}"#);
     let rows = store::execute(&find).unwrap();
@@ -226,7 +246,9 @@ fn upsert_returning_and_distinct() {
     assert_eq!(doc["runs"].as_f64(), Some(2.0));
 
     let mut insert = db_request(&dir, "players", "insert");
-    insert.docs = Some(parse(r#"[{"player":"bob","team":"red"},{"player":"cara","team":"red"}]"#));
+    insert.docs = Some(parse(
+        r#"[{"player":"bob","team":"red"},{"player":"cara","team":"red"}]"#,
+    ));
     store::execute(&insert).unwrap();
 
     let mut distinct = db_request(&dir, "players", "distinct");
@@ -249,7 +271,12 @@ fn multi_stage_aggregation() {
 "#,
     )
     .unwrap();
-    let mut agg = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "aggregate");
+    let mut agg = Request::new(
+        Target::File {
+            path: path.to_string_lossy().into_owned(),
+        },
+        "aggregate",
+    );
     agg.pipeline = Some(parse(
         r#"[{"$match":{"year":2024}},
             {"$group":{"_id":"$region","total":{"$sum":"$amount"},"n":{"$sum":1}}},
@@ -272,7 +299,10 @@ fn database_directory_mode_lists_creates_and_drops() {
     let mut insert = db_request(&dir, "users", "insert");
     insert.doc = Some(parse(r#"{"name":"Ann"}"#));
     store::execute(&insert).unwrap();
-    assert!(dir.join("users.ndjson").exists(), "insert auto-creates <collection>.ndjson");
+    assert!(
+        dir.join("users.ndjson").exists(),
+        "insert auto-creates <collection>.ndjson"
+    );
 
     let mut insert = db_request(&dir, "orders", "insert");
     insert.doc = Some(parse(r#"{"total":5}"#));
@@ -333,7 +363,13 @@ fn binary_cli_contract_when_built() {
     let db = dir.join("shop");
 
     let ok = Command::new(&bin)
-        .args(["--db", db.to_str().unwrap(), "users", "insert", r#"{"name":"Ann","age":30}"#])
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "users",
+            "insert",
+            r#"{"name":"Ann","age":30}"#,
+        ])
         .output()
         .unwrap();
     assert!(ok.status.success());
@@ -351,7 +387,14 @@ fn binary_cli_contract_when_built() {
     assert!(!refused.status.success(), "empty delete must exit non-zero");
 
     let allowed = Command::new(&bin)
-        .args(["--db", db.to_str().unwrap(), "users", "delete", "{}", "--allow-delete-all"])
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "users",
+            "delete",
+            "{}",
+            "--allow-delete-all",
+        ])
         .output()
         .unwrap();
     assert!(allowed.status.success());
@@ -369,18 +412,30 @@ fn binary_cli_contract_when_built() {
 #[test]
 fn codecs_roundtrip_all_formats() {
     let rows = vec![parse(r#"{"a":1,"b":"x"}"#), parse(r#"{"a":2,"b":"y,z"}"#)];
-    let table = codec::Table { docs: rows, header: None, format: Format::Csv };
+    let table = codec::Table {
+        docs: rows,
+        header: None,
+        format: Format::Csv,
+    };
     let encoded = codec::encode(&table, &codec::WriteOpts::default());
     let decoded = codec::decode(&encoded, Format::Csv, &ReadOpts::default()).unwrap();
     assert_eq!(decoded.docs.len(), 2);
     assert_eq!(decoded.docs[1].as_obj().unwrap()["b"].as_str(), Some("y,z"));
 
-    let table = codec::Table { docs: decoded.docs, header: None, format: Format::Ndjson };
+    let table = codec::Table {
+        docs: decoded.docs,
+        header: None,
+        format: Format::Ndjson,
+    };
     let encoded = codec::encode(&table, &codec::WriteOpts::default());
     let decoded = codec::decode(&encoded, Format::Ndjson, &ReadOpts::default()).unwrap();
     assert_eq!(decoded.docs.len(), 2);
 
-    let table = codec::Table { docs: decoded.docs, header: None, format: Format::Json };
+    let table = codec::Table {
+        docs: decoded.docs,
+        header: None,
+        format: Format::Json,
+    };
     let encoded = codec::encode(&table, &codec::WriteOpts::default());
     assert!(encoded.starts_with(b"[\n"));
     let decoded = codec::decode(&encoded, Format::Json, &ReadOpts::default()).unwrap();
@@ -393,7 +448,12 @@ fn dry_run_never_touches_disk() {
     let path = dir.join("d.ndjson");
     std::fs::write(&path, "{\"_id\":\"1\",\"v\":1}\n").unwrap();
     let before = std::fs::read_to_string(&path).unwrap();
-    let mut delete = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "delete");
+    let mut delete = Request::new(
+        Target::File {
+            path: path.to_string_lossy().into_owned(),
+        },
+        "delete",
+    );
     delete.query = parse(r#"{"_id":"1"}"#);
     delete.opts.dry_run = true;
     let out = store::execute(&delete).unwrap();
@@ -405,9 +465,11 @@ fn dry_run_never_touches_disk() {
 #[test]
 fn regex_operator_and_expr_field_compare() {
     let docs = vec![parse(r#"{"name":"Ann","spent":120,"budget":100}"#)];
-    let query =
-        parse(r#"{"$and":[{"name":{"$regex":"^an","$options":"i"}},{"$expr":{"$gt":["$spent","$budget"]}}]}"#);
-    let matched: Vec<_> = docs.into_iter().filter(|d| engine::matches(d, &query).unwrap()).collect();
+    let query = parse(r#"{"$and":[{"name":{"$regex":"^an","$options":"i"}},{"$expr":{"$gt":["$spent","$budget"]}}]}"#);
+    let matched: Vec<_> = docs
+        .into_iter()
+        .filter(|d| engine::matches(d, &query).unwrap())
+        .collect();
     assert_eq!(matched.len(), 1);
 }
 
@@ -461,13 +523,21 @@ fn every_format_can_be_written_and_read_back() {
         let dir = temp_dir(&format!("matrix-roundtrip-{ext}"));
         let path = dir.join(format!("people.{ext}"));
         let docs = seed();
-        let table = codec::Table { docs, header: None, format: fmt };
+        let table = codec::Table {
+            docs,
+            header: None,
+            format: fmt,
+        };
         let bytes = codec::encode(&table, &codec::WriteOpts::default());
         mosql_file::sys::write_file(&path.to_string_lossy(), &bytes).unwrap();
 
         let back = codec::load_file(&path.to_string_lossy(), &ReadOpts::default()).unwrap();
         assert_eq!(back.docs.len(), 3, "{ext} lost rows on round-trip");
-        assert_eq!(back.docs[0].as_obj().unwrap()["name"].as_str(), Some("Ann"), "{ext} lost a field value");
+        assert_eq!(
+            back.docs[0].as_obj().unwrap()["name"].as_str(),
+            Some("Ann"),
+            "{ext} lost a field value"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -478,17 +548,30 @@ fn every_format_answers_the_same_filter() {
     for &(ext, fmt) in NAMED_FORMATS {
         let dir = temp_dir(&format!("matrix-filter-{ext}"));
         let path = dir.join(format!("people.{ext}"));
-        let table = codec::Table { docs: seed(), header: None, format: fmt };
+        let table = codec::Table {
+            docs: seed(),
+            header: None,
+            format: fmt,
+        };
         mosql_file::sys::write_file(
             &path.to_string_lossy(),
             &codec::encode(&table, &codec::WriteOpts::default()),
         )
         .unwrap();
 
-        let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "find");
+        let mut req = Request::new(
+            Target::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            "find",
+        );
         req.query = parse(r#"{"city":"Paris"}"#);
         let rows = store::execute(&req).unwrap();
-        assert_eq!(rows.as_arr().unwrap().len(), 2, "{ext}: city filter selected the wrong rows");
+        assert_eq!(
+            rows.as_arr().unwrap().len(),
+            2,
+            "{ext}: city filter selected the wrong rows"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -501,7 +584,11 @@ fn every_format_compares_numbers_not_strings() {
     for &(ext, fmt) in NAMED_FORMATS {
         let dir = temp_dir(&format!("matrix-numeric-{ext}"));
         let path = dir.join(format!("people.{ext}"));
-        let table = codec::Table { docs: seed(), header: None, format: fmt };
+        let table = codec::Table {
+            docs: seed(),
+            header: None,
+            format: fmt,
+        };
         mosql_file::sys::write_file(
             &path.to_string_lossy(),
             &codec::encode(&table, &codec::WriteOpts::default()),
@@ -510,7 +597,12 @@ fn every_format_compares_numbers_not_strings() {
 
         // Nought to 100: if "30" were compared as text, "15" < "30" still
         // holds, so use a query that separates text order from number order.
-        let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "find");
+        let mut req = Request::new(
+            Target::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            "find",
+        );
         req.query = parse(r#"{"age":{"$gt":9}}"#);
         let rows = store::execute(&req).unwrap();
         // Text comparison would match "15" but not "9" vs 15 confusion; number
@@ -550,7 +642,12 @@ fn auto_id_is_injected_only_for_document_formats() {
         let dir = temp_dir(&format!("auto-id-{tag}"));
         let path = dir.join(format!("t.{}", format.extension()));
         std::fs::write(&path, body).unwrap();
-        let mut insert = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "insert");
+        let mut insert = Request::new(
+            Target::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            "insert",
+        );
         // Positional fields keep the txt write guard from rejecting the insert.
         insert.doc = Some(match format {
             Format::Ndjson | Format::Json => parse(r#"{"name":"Ann"}"#),
@@ -590,7 +687,11 @@ fn txt_survives_a_mutate_and_persist_cycle() {
     delete.query = parse(r#"{"$1":"alice"}"#);
     store::execute(&delete).unwrap();
     let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written, "bob 41 ops\n", "txt rewrite lost or reshaped the row: {:?}", written);
+    assert_eq!(
+        written, "bob 41 ops\n",
+        "txt rewrite lost or reshaped the row: {:?}",
+        written
+    );
 
     // And it still reads back as one row.
     let mut find = Request::new(Target::File { path: path_str }, "find");
@@ -608,7 +709,11 @@ fn txt_survives_a_mutate_and_persist_cycle() {
 fn txt_update_of_a_cell_is_persisted() {
     let dir = temp_dir("txt-set");
     let path = dir.join("log.txt");
-    std::fs::write(&path, "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n").unwrap();
+    std::fs::write(
+        &path,
+        "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n",
+    )
+    .unwrap();
     let path_str = path.to_string_lossy().into_owned();
 
     let mut update = Request::new(Target::File { path: path_str.clone() }, "update");
@@ -618,8 +723,7 @@ fn txt_update_of_a_cell_is_persisted() {
 
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
-        written,
-        "2026-12-05 ACK 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n",
+        written, "2026-12-05 ACK 503 /api/checkout\n2026-12-05 INFO 200 /api/health\n",
         "the $set did not reach the file"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -634,19 +738,32 @@ fn txt_update_of_a_cell_is_persisted() {
 fn txt_positional_columns_work_in_aggregation() {
     let dir = temp_dir("txt-agg");
     let path = dir.join("log.txt");
-    std::fs::write(&path, "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 ERROR 500 /api/orders\n2026-12-05 INFO 200 /api/health\n").unwrap();
+    std::fs::write(
+        &path,
+        "2026-12-05 ERROR 503 /api/checkout\n2026-12-05 ERROR 500 /api/orders\n2026-12-05 INFO 200 /api/health\n",
+    )
+    .unwrap();
     let path_str = path.to_string_lossy().into_owned();
 
     // Group by the status-code column.
     let mut agg = Request::new(Target::File { path: path_str.clone() }, "aggregate");
-    agg.pipeline = Some(parse(r#"[{"$group":{"_id":"$$3","count":{"$count":1}}},{"$sort":{"_id":1}}]"#));
+    agg.pipeline = Some(parse(
+        r#"[{"$group":{"_id":"$$3","count":{"$count":1}}},{"$sort":{"_id":1}}]"#,
+    ));
     let rows = store::execute(&agg).unwrap();
     let arr = rows.as_arr().unwrap();
     // Three distinct codes (503, 500, 200): a single "$3" would strip to the
     // path "3" and collapse all three rows into one null group.
     assert_eq!(arr.len(), 3, "$$ is required to address a positional column: {arr:?}");
-    let ids: Vec<f64> = arr.iter().map(|r| r.as_obj().unwrap()["_id"].as_f64().unwrap()).collect();
-    assert_eq!(ids, vec![200.0, 500.0, 503.0], "grouped by the status column, ascending");
+    let ids: Vec<f64> = arr
+        .iter()
+        .map(|r| r.as_obj().unwrap()["_id"].as_f64().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![200.0, 500.0, 503.0],
+        "grouped by the status column, ascending"
+    );
 
     // `$$1` addresses the date column, the same on all three rows.
     let mut agg = Request::new(Target::File { path: path_str }, "aggregate");
@@ -720,7 +837,11 @@ fn every_format_survives_its_own_delimiter_in_a_value() {
         let dir = temp_dir(&format!("matrix-delim-{ext}"));
         let path = dir.join(format!("tricky.{ext}"));
         let docs = vec![parse(&format!(r#"{{"id":1,"text":"{tricky}"}}"#))];
-        let table = codec::Table { docs, header: None, format: fmt };
+        let table = codec::Table {
+            docs,
+            header: None,
+            format: fmt,
+        };
         mosql_file::sys::write_file(
             &path.to_string_lossy(),
             &codec::encode(&table, &codec::WriteOpts::default()),
@@ -793,7 +914,11 @@ fn cell_coercion_covers_the_documented_forms() {
     use codec::coerce_cell;
     assert_eq!(coerce_cell("30"), Val::Num(30.0));
     assert_eq!(coerce_cell("-4.5"), Val::Num(-4.5));
-    assert_eq!(coerce_cell("  7  "), Val::Num(7.0), "surrounding space should not stop coercion");
+    assert_eq!(
+        coerce_cell("  7  "),
+        Val::Num(7.0),
+        "surrounding space should not stop coercion"
+    );
     assert_eq!(coerce_cell("true"), Val::Bool(true));
     assert_eq!(coerce_cell("TRUE"), Val::Bool(true), "case-insensitive");
     assert_eq!(coerce_cell("False"), Val::Bool(false));
@@ -810,9 +935,16 @@ fn cell_coercion_covers_the_documented_forms() {
     // Pinned deliberately -- it is a real limitation of the cell model, and
     // --raw is the documented way to keep such columns as text.
     assert_eq!(coerce_cell("01234"), Val::Num(1234.0));
-    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let opts = ReadOpts {
+        raw: true,
+        ..ReadOpts::default()
+    };
     let kept = codec::decode(b"zip\n01234\n", Format::Csv, &opts).unwrap();
-    assert_eq!(kept.docs[0].as_obj().unwrap()["zip"].as_str(), Some("01234"), "--raw must preserve a leading zero");
+    assert_eq!(
+        kept.docs[0].as_obj().unwrap()["zip"].as_str(),
+        Some("01234"),
+        "--raw must preserve a leading zero"
+    );
 }
 
 #[test]
@@ -823,7 +955,10 @@ fn raw_keeps_every_cell_a_string() {
     assert_eq!(row["age"].as_f64(), Some(30.0));
     assert_eq!(row["flag"].as_bool(), Some(true));
 
-    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let opts = ReadOpts {
+        raw: true,
+        ..ReadOpts::default()
+    };
     let raw = codec::decode(csv, Format::Csv, &opts).unwrap();
     let row = raw.docs[0].as_obj().unwrap();
     assert_eq!(row["age"].as_str(), Some("30"), "--raw must not coerce numbers");
@@ -843,7 +978,12 @@ fn raw_input_does_not_make_update_results_strings() {
     let path = dir.join("t.csv");
     std::fs::write(&path, "id,age\n1,30\n").unwrap();
 
-    let mut req = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "update");
+    let mut req = Request::new(
+        Target::File {
+            path: path.to_string_lossy().into_owned(),
+        },
+        "update",
+    );
     // The read path takes raw from the request's own options.
     req.opts.raw = true;
     req.query = parse(r#"{"id":"1"}"#);
@@ -899,14 +1039,23 @@ fn malformed_json_is_an_error_not_silent_truncation() {
 fn csv_preserves_quoted_commas_and_quotes() {
     let csv = "name,address\n\"Ann\",\"1 Main St, Apt 2\"\n\"Bob\",\"He said \"\"hi\"\"\"\n";
     let table = codec::decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
-    assert_eq!(table.docs[0].as_obj().unwrap()["address"].as_str(), Some("1 Main St, Apt 2"));
-    assert_eq!(table.docs[1].as_obj().unwrap()["address"].as_str(), Some("He said \"hi\""));
+    assert_eq!(
+        table.docs[0].as_obj().unwrap()["address"].as_str(),
+        Some("1 Main St, Apt 2")
+    );
+    assert_eq!(
+        table.docs[1].as_obj().unwrap()["address"].as_str(),
+        Some("He said \"hi\"")
+    );
 
     // Re-encoding and re-reading must be a fixed point.
     let out = codec::encode(&table, &codec::WriteOpts::default());
     let again = codec::decode(&out, Format::Csv, &ReadOpts::default()).unwrap();
     assert_eq!(again.docs.len(), 2);
-    assert_eq!(again.docs[1].as_obj().unwrap()["address"].as_str(), Some("He said \"hi\""));
+    assert_eq!(
+        again.docs[1].as_obj().unwrap()["address"].as_str(),
+        Some("He said \"hi\"")
+    );
 }
 
 /// A UTF-8 BOM is what Excel writes. It must not become part of the first
@@ -916,7 +1065,11 @@ fn utf8_bom_is_stripped_from_the_first_header() {
     let csv = "\u{feff}id,name\n1,Ann\n";
     let table = codec::decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
     let row = table.docs[0].as_obj().unwrap();
-    assert!(row.contains_key("id"), "BOM leaked into the first column name: {:?}", row.keys().collect::<Vec<_>>());
+    assert!(
+        row.contains_key("id"),
+        "BOM leaked into the first column name: {:?}",
+        row.keys().collect::<Vec<_>>()
+    );
 }
 
 /// Range queries do not see a numeric string as a number.
@@ -941,9 +1094,16 @@ fn raw_cells_do_not_participate_in_range_comparisons() {
         "typed: 30 should be greater than 9"
     );
 
-    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let opts = ReadOpts {
+        raw: true,
+        ..ReadOpts::default()
+    };
     let raw = codec::decode(csv, Format::Csv, &opts).unwrap();
-    assert_eq!(raw.docs[0].as_obj().unwrap()["age"].as_str(), Some("30"), "raw keeps the cell as text");
+    assert_eq!(
+        raw.docs[0].as_obj().unwrap()["age"].as_str(),
+        Some("30"),
+        "raw keeps the cell as text"
+    );
     assert!(
         !engine::matches(&raw.docs[0], &range).unwrap(),
         "current behaviour: a raw numeric string does not satisfy a numeric range"
