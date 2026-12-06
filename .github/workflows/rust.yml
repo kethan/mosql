@@ -94,6 +94,17 @@ jobs:
           fi
           exit "$rc"
 
+      # Hand the artifact out of CI: the runner images are the only place this
+      # crate is ever compiled, so this is how a release build gets benchmarked
+      # or smoke-tested without a local Rust toolchain.
+      - name: Upload binary
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mosql-file-linux-x64
+          path: mosql-file/target/release/mosql-file
+          if-no-files-found: error
+
       - name: Binary size (< 300 KB)
         shell: bash
         run: |
