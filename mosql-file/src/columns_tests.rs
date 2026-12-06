@@ -34,12 +34,20 @@ fn query(s: &str) -> Val {
     json::parse(s).unwrap()
 }
 
-/// Collect every document the streamed scan yields for `q`.
+/// Collect every document that actually matches `q`, the way the CLI does.
+///
+/// `scan_file_filtered` takes a *prefilter*: a plan only rules rows out, it
+/// never decides a row is a match. `store.rs` therefore calls
+/// `engine::matches` on whatever survives the scan. Tests that want "the query
+/// result" have to do the same, or they measure the prefilter instead.
 fn scan_all(path: &str, format: Format, q: &str) -> Vec<Val> {
-    let plan = prefilter::compile(&query(q));
+    let want = query(q);
+    let plan = prefilter::compile(&want);
     let mut out = Vec::new();
     codec::scan_file_filtered(path, format, &ReadOpts::default(), None, Some(&plan), &mut |d: &Val| {
-        out.push(d.clone());
+        if crate::engine::matches(d, &want)? {
+            out.push(d.clone());
+        }
         Ok(codec::Flow::Continue)
     })
     .unwrap();
@@ -286,6 +294,7 @@ fn projection_never_changes_the_answer() {
                 .into_iter()
                 .filter(|d| crate::engine::matches(d, &want).unwrap())
                 .collect();
+            // `projected` already had `matches` applied inside `scan_all`.
             assert_eq!(
                 projected.len(),
                 plain.len(),

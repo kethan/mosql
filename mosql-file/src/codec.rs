@@ -315,13 +315,15 @@ pub fn scan_source_filtered(
                 Ok(l) => l.trim_matches(|c: char| c == '\r' || c == '\n'),
                 Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
             };
+            // See the delimited reader below: strip before the empty check so a
+            // BOM-only line is treated as blank.
+            if !saw_content {
+                line = line.strip_prefix('\u{feff}').unwrap_or(line);
+            }
             if line.is_empty() {
                 continue;
             }
-            if !saw_content {
-                saw_content = true;
-                line = line.strip_prefix('\u{feff}').unwrap_or(line);
-            }
+            saw_content = true;
             if let Some(plan) = plan {
                 if !plan.may_match_bytes(line.as_bytes()) {
                     continue;
@@ -357,18 +359,22 @@ pub fn scan_source_filtered(
         }
         line_no += 1;
         let mut line = buf.trim_matches(|c: char| c == '\r' || c == '\n');
-        if line.is_empty() {
-            continue;
-        }
         // A UTF-8 BOM must be dropped from the first *content* line, or the
         // first column name becomes "\u{feff}id" and every query for `id`
         // misses. `decode()` strips it up front, but the streaming path only
         // trimmed line endings -- so `find`/`find-one` over a BOM-prefixed
         // file silently saw no first column at all.
+        //
+        // Doing this *before* the empty check means a stray BOM on its own
+        // line counts as a blank line rather than an empty header, and the
+        // flag stays unset so the real header is still the one stripped.
         if !saw_content {
-            saw_content = true;
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
+        if line.is_empty() {
+            continue;
+        }
+        saw_content = true;
         match format {
             Format::Ndjson => {
                 // Window: skip lines that cannot match before paying for JSON.
@@ -1520,15 +1526,15 @@ fn scan_ndjson_chunked(
                     Ok(t) => t.trim_matches(|c: char| c == '\r'),
                     Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
                 };
-                if text.is_empty() {
-                    continue;
-                }
                 // Same BOM rule as the incremental reader: only the first
                 // content line can carry one, and JSON would reject it.
                 if !saw_content {
-                    saw_content = true;
                     text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 }
+                if text.is_empty() {
+                    continue;
+                }
+                saw_content = true;
                 if !plan.may_match_bytes(text.as_bytes()) {
                     continue;
                 }
