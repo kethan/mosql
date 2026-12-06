@@ -1,5 +1,5 @@
 # Developer convenience only — the production binary is built with plain
-# `cargo build --release` (zero external crates, see ../Cargo.toml).
+# `cargo build --release` (zero external crates, see ./Cargo.toml).
 
 # Integration tests (`tests/`) link the standard library, which supplies the
 # panic handler and entry glue. Test builds therefore enable the crate's

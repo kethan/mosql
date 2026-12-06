@@ -46,7 +46,7 @@ Every entry point ships in that one package — import the ones you need:
 | **Collection API**       | ✅                 | ✅                 | ✅                 |
 | **FindQuery**            | ✅                 | ✅                 | ✅                 |
 | **Extend/Add**           | ✅                 | ✅                 | ✅                 |
-| **Multi-DB**             | ✅ PG/MySQL/SQLite | ✅ PG/MySQL/SQLite | ✅ PG/MySQL/SQLite |
+| **Multi-DB**             | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB |
 
 
 ## 🎯 When to Use Which Version?
@@ -87,10 +87,10 @@ Transform MongoDB queries into SQL (PostgreSQL, MySQL, SQLite) with a universal 
 ## 🌟 Features
 
 - ✅ **MongoDB-compatible query syntax**
-- ✅ **SQL generation** for PostgreSQL, MySQL, SQLite
+- ✅ **SQL generation** for PostgreSQL, MySQL, SQLite, DuckDB
 - ✅ **JSON field support** for nested objects (Full & Lite)
 - ✅ **Aggregation pipelines** ($group, $match, $project, etc. in Full)
-- ✅ **Schemaless adapters** for memory, MongoDB, SQLite, PostgreSQL, MySQL
+- ✅ **Schemaless adapters** for memory, MongoDB, SQLite, PostgreSQL, MySQL, DuckDB
 - ✅ **Auto ID creation strategies** (`auto`, `mongo`, `custom`) with default `_id`
 - ✅ **Serverless friendly** — works anywhere JavaScript runs
 - ✅ **Three versions** — choose your feature set and bundle size
@@ -104,6 +104,46 @@ Transform MongoDB queries into SQL (PostgreSQL, MySQL, SQLite) with a universal 
 | **Full** | ~6.61 kB    | ✅ Paths + all ops | ✅ 12 stages | Complete MongoDB compatibility |
 | **Lite** | ~5.99 kB    | ✅ Paths + all updates | ✅ Basic (7 stages) | Full filters/updates, trimmed expressions |
 | **Tiny** | ~4.95 kB    | ✅ Paths + `$set` | ✅ Basic (7 stages) | Minimal ops, smallest bundle   |
+
+---
+
+## 🦀 mosql-file — the zero-dependency Rust CLI
+
+`mosql-file` is a standalone, single-binary companion: it runs the same MongoDB
+query language **directly against flat files**, with no Node, no server and no
+Rust toolchain at runtime.
+
+```bash
+# macOS / Linux — static build, no libc dependency
+curl -fsSL -o mosql-file \
+  https://github.com/kethan/mosql/releases/latest/download/mosql-file-linux-x86_64-static
+chmod +x mosql-file
+```
+
+```bash
+$ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
+{"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
+
+$ mosql-file --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
+[{"name":"Ann","age":30}]
+
+$ mosql-file access.txt find '{"$2":"ERROR"}' --select '{"$1":1,"$3":1}'
+```
+
+**Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt`.
+
+**What it covers:** the same filter operators, CRUD verbs, update modifiers and
+aggregation stages as `umosql` (see the reference sections below), plus
+positional `$0`/`$1`/`$2`… fields for headerless `.txt` and CSV/TSV files.
+
+**Size:** the whole thing is `249 KB` — `#![no_std]` + `alloc`, **zero
+crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
+macOS (arm64, x86-64) and Windows are on the
+[releases page](https://github.com/kethan/mosql/releases); source lives in
+[`mosql-file/`](mosql-file) with its own README.
+
+> Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
+> CLI over files on disk? That's `mosql-file`.
 
 ---
 
@@ -312,6 +352,7 @@ This approach lets you tailor the library to your use case and keep bundles extr
 ## 📖 Table of Contents
 
 - [Installation](#installation)
+- [mosql-file (Rust CLI)](#-mosql-file--the-zero-dependency-rust-cli)
 - [Query Examples](#query-examples)
   - [Basic Queries](#basic-queries)
   - [Array Operators ($in, $nin)](#array-operators-in-nin)

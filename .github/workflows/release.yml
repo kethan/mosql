@@ -59,7 +59,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: src/rust/mosql-file
+        working-directory: mosql-file
 
     steps:
       - uses: actions/checkout@v4
@@ -179,7 +179,7 @@ jobs:
         run: |
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           version="${tag#mosql-file-v}"
-          declared=$(grep -m1 '^version' src/rust/mosql-file/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          declared=$(grep -m1 '^version' mosql-file/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           echo "tag:        $tag"
           echo "version:    $version"
           echo "Cargo.toml: $declared"

@@ -1,6 +1,6 @@
 # mosql-file
 
-**Zero-dependency Rust companion CLI & flat-file driver for [`mosql`](../..).**
+**Zero-dependency Rust companion CLI & flat-file driver for [`mosql`](..).**
 
 `mosql-file` speaks the MongoDB query language — filters, CRUD, update modifiers and
 aggregation pipelines — directly against flat files: `.ndjson`, `.jsonl`, `.json`,
@@ -41,11 +41,11 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **272,680 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **249,328 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
 has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
-regex-ish matching, the allocator and the CLI all fit in 250 KB. Deeper cuts are
+regex-ish matching, the allocator and the CLI all fit in 250 KB (249,328 B as published). Deeper cuts are
 possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 `scripts/smallest.sh`), which is optional and not required by the size gate.
 
@@ -81,9 +81,9 @@ run.
 ## Build from source
 
 ```bash
-cd src/rust/mosql-file
+cd mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 266 KB on x86_64-linux (272,680 bytes)
+ls -l target/release/mosql-file          # 244 KB on x86_64-linux (249,328 bytes)
 scripts/check-size.sh                    # enforces < 300 KB + zero deps
 ```
 
@@ -411,7 +411,7 @@ These were considered and are **out of scope for v1** — the engine, CLI and
 ## Architecture
 
 ```text
-src/rust/mosql-file/
+mosql-file/
 ├── Cargo.toml          0 dependencies + size-optimised profiles
 ├── tests/spec.rs       integration tests for every spec-mandated behaviour
 ├── src/

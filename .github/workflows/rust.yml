@@ -3,10 +3,10 @@ name: mosql-file (rust)
 on:
   push:
     branches: ["main"]
-    paths: ["src/rust/**", ".github/workflows/rust.yml"]
+    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
   pull_request:
     branches: ["main"]
-    paths: ["src/rust/**", ".github/workflows/rust.yml"]
+    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
 
 jobs:
   test:
@@ -18,7 +18,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: src/rust/mosql-file
+        working-directory: mosql-file
 
     steps:
       - name: Checkout
