@@ -22,10 +22,16 @@ const BOM: &str = "\u{feff}";
 
 /// Write `body` to a fresh temp file with the given extension.
 fn temp_file(tag: &str, ext: &str, body: &str) -> (String, std::path::PathBuf) {
+    // Every call gets its own directory. Tests run in parallel, so two subtests
+    // that share a `tag` would otherwise race on the same `data.<ext>`: one
+    // removes the file while the other is still reading it.
+    static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(alloc::format!(
-        "mosql-n-{}-{}",
+        "mosql-n-{}-{}-{}",
         tag,
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(alloc::format!("data.{}", ext));
