@@ -98,6 +98,11 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
             tail -20 /tmp/bplain.log
+            # The cause of a link failure is the `undefined reference` line,
+            # which sits past any reasonable annotation length. Pull just those
+            # out so the real symbols are visible.
+            syms=$(grep -oE 'undefined reference to `[^'"'"']*'"'"'' /tmp/bplain.log | sort -u | head -8 | tr '\n' ' ')
+            [ -n "$syms" ] && echo "::error title=undefined symbols (${{ matrix.target }})::$syms"
             echo "::error title=cargo build failed (${{ matrix.target }})::$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')"
           fi
           exit "$rc"
@@ -123,7 +128,7 @@ jobs:
         run: |
           base="target/${{ matrix.target }}/release/mosql-file"
           [ -f "$base" ] || base="$base.exe"
-          out="$RUNNER_TEMP/asset"
+          out="$GITHUB_WORKSPACE/_asset"
           mkdir -p "$out"
           cp "$base" "$out/${{ matrix.asset }}"
           ls -l "$out/${{ matrix.asset }}"
@@ -151,7 +156,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ env.RUNNER_TEMP }}/asset/${{ matrix.asset }}
+          path: _asset/${{ matrix.asset }}
           if-no-files-found: error
 
   publish:
