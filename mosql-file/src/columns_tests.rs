@@ -536,6 +536,35 @@ fn count_delimited_agrees_with_decoding() {
     }
 }
 
+/// Regression: `read_line_buffered` used to hand out the final unterminated
+/// line forever. `pos`/`len` still pointed at it after the refill returned
+/// EOF, so every later call returned the same bytes and `Ok(true)`, and any
+/// caller looping to EOF spun until the CI job timed out (it did: 32 minutes).
+///
+/// A file whose last line has no `\n` is the trigger, which is why the older
+/// counter test (every body ended in `\n`) never saw it.
+#[test]
+fn scan_file_terminates_without_a_trailing_newline() {
+    for body in ["a,b\n1,2\n3,4", "a,b\n1,2", "x", "a,b\n1,2\n3,4\n"] {
+        let (path, raw_path) = temp_file("noterm", "csv", body);
+        let mut rows = 0usize;
+        codec::scan_file(&path, Format::Csv, &ReadOpts::default(), None, &mut |_d: &Val| {
+            rows += 1;
+            Ok(codec::Flow::Continue)
+        })
+        .expect("scan_file must terminate and succeed");
+        // header + data rows, minus the header
+        let expected = body.matches('\n').count() + usize::from(!body.ends_with('\n'));
+        assert_eq!(
+            rows,
+            expected.saturating_sub(1),
+            "{:?}: wrong row count (and it must not hang)",
+            body
+        );
+        let _ = std::fs::remove_file(raw_path);
+    }
+}
+
 /// The same, for TSV, and for a file with no trailing newline at all.
 #[test]
 fn count_delimited_handles_tsv() {

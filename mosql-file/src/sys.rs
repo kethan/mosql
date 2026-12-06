@@ -558,9 +558,16 @@ where
             *pos = end + 1;
             return Ok(true);
         }
-        if *len > 0 {
+        if *len > *pos {
             out.push_str(&String::from_utf8_lossy(&buf[*pos..*len]));
         }
+        // The buffered bytes are now in `out`; mark them consumed *before* the
+        // refill. Without this, a last line with no trailing newline is handed
+        // out again on every call -- `pos`/`len` still point at it, `fetch`
+        // keeps returning 0, and the caller loops forever. That is exactly what
+        // hung the suite for 32 minutes on a file ending in "1,2" with no
+        // newline.
+        *pos = *len;
         // refill
         buf.resize(LINE_CHUNK, 0);
         match fetch(buf, LINE_CHUNK) {
