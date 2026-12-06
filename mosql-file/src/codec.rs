@@ -508,6 +508,10 @@ pub fn scan_source_filtered(
                     // row bound below is a backstop, not the trigger.
                     if on_doc(&doc)?.into_flow() == Flow::Break {
                         truncated = true;
+                        // Leaves the `for` over the rows decoded from this
+                        // line; the check below then ends the scan. Breaking
+                        // only this loop would go on reading lines and calling
+                        // the callback, which has already said it is done.
                         break;
                     }
                     idx += 1;
@@ -535,6 +539,11 @@ pub fn scan_source_filtered(
                 idx += 1;
             }
             Format::Json => unreachable!(),
+        }
+        if truncated {
+            // An inner `break` (the callback's Flow::Break) only leaves the
+            // per-line loop; the scan itself has to end here.
+            break;
         }
         if let Some(cap) = max_rows {
             if cap > 0 && idx >= cap {
