@@ -84,14 +84,22 @@ fn csv_quoted_commas_and_header_auto_expansion() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The scan stops early once `skip + limit` documents have been collected, so
-/// the cap has to be provably answer-preserving. It is not an optimisation
-/// detail: an off-by-one here changes results only on the *last* page of a
-/// file, which is exactly the case a hand test misses.
+/// The scan stops early once `skip + limit` documents have *matched*, so the
+/// stop has to be provably answer-preserving, and it has to count the right
+/// thing. It is not an optimisation detail: getting it wrong changes the
+/// answer, not just the speed.
 ///
-/// Before this test the cap was `skip + limit + 1`, which was merely slow. The
-/// version that prompted the test was `skip + limit` with the window applied
-/// afterwards -- correct, but nothing pinned it.
+/// History, because both failure modes are easy to reintroduce:
+///   * `skip + limit + 1` as a *scan* bound: find-one kept reading the whole
+///     file after its only match, waiting for a second one to fill the slot.
+///     Correct answers, ~4000x the work.
+///   * `skip + limit` as a *scan* bound: the bound counts rows *scanned*, so
+///     `find {filter} --limit 3` stopped after three rows of the file and
+///     returned however many of them matched -- two, in the case below. The
+///     older +1 had hidden this on short fixtures.
+///
+/// The stop now lives in the callback, which is the only place the matched
+/// count is known.
 #[test]
 fn limit_and_skip_return_the_same_rows_with_early_stop() {
     let dir = temp_dir("earlystop");
@@ -130,6 +138,19 @@ fn limit_and_skip_return_the_same_rows_with_early_stop() {
             assert_eq!(one.as_obj().unwrap()["v"].as_i64(), Some(14));
         }
     }
+
+    // Selective filter + limit: the scan bound must count matches, not rows.
+    // Half the rows match, so a `skip + limit` bound on *scanned* rows stops
+    // after too few matches and returns a short page.
+    let page = run("find", r#"{"v":{"$lt":10}}"#, Some(3), None);
+    let ids: Vec<i64> = page
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_obj().unwrap()["id"].as_i64().unwrap())
+        .collect();
+    // v = 2*id, so v < 10 is ids 0..=4 -- five matches for a limit of three.
+    assert_eq!(ids, vec![0, 1, 2]);
 
     // A filter that skips the first row: `v` is `2 * id`, so `{"$gt":0}`
     // excludes `id:0` and the first two *matches* are ids 1 and 2. Skipping two

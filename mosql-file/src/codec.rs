@@ -392,8 +392,20 @@ pub fn scan_source_filtered(
                     }
                 }
                 visited += 1;
-                on_doc(&doc)?;
+                // Honour the callback's stop. `max_rows` is a bound on
+                // *scanned* rows, but the caller's decision to stop is about
+                // *matched* ones -- the query is evaluated inside the
+                // callback. Dropping this meant a capped scan only stopped at
+                // the row bound, which for a selective filter is far too late.
+                if on_doc(&doc)?.into_flow() == Flow::Break {
+                    truncated = true;
+                    break;
+                }
                 idx += 1;
+                if cap > 0 && idx >= cap {
+                    truncated = true;
+                    break;
+                }
             }
             Format::Csv | Format::Tsv => {
                 // Cheapest test first: judge the raw line against the queried
@@ -495,7 +507,13 @@ pub fn scan_source_filtered(
                     }
                     let doc = Val::Obj(m);
                     visited += 1;
-                    on_doc(&doc)?;
+                    // Same as the NDJSON branch: the stop signal comes from the
+                    // callback, because only it has evaluated the query. The
+                    // row bound below is a backstop, not the trigger.
+                    if on_doc(&doc)?.into_flow() == Flow::Break {
+                        truncated = true;
+                        break;
+                    }
                     idx += 1;
                 }
             }

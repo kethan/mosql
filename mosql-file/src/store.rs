@@ -563,24 +563,28 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
     } else {
         state.opts.limit
     };
-    // Scan stop condition. This used to be a hardcoded `None`, which made the
-    // early-exit path dead: `--limit 5` on a 63 MB file still read and decoded
-    // every line. The cap is only known after `matched_cap` is computed below,
-    // so the scan is issued after it.
+    // Sorting is parsed before the scan so `matched_cap` can tell whether an
+    // early stop is allowed: with a sort or a distinct, the whole file has to
+    // be read before the answer is known.
     let sort_keys = match (&state.opts.sort, state.opts.distinct) {
         (Some(spec), false) => Some(engine::parse_sort(spec)?),
         _ => None,
     };
-    // Stop decoding once the window is full.
+    // Stop deciding once the window is full -- in the *callback*, on the
+    // matched count.
     //
-    // The callback tests `matched.len() >= cap` *before* pushing, so at most
-    // `cap` documents are collected and `skip + limit` is exactly the number
-    // needed. This used to add one "safety" extra, which was not harmless:
-    // `find-one {id:500}` has one match in the whole file (ids are unique), so
-    // after matching row 500 the scan still had to reach EOF looking for the
-    // second match that the extra slot asked for -- a full 2M-row scan to
-    // return a row found in the first 500. The answer was right, the work was
-    // 4000x what it needed to be.
+    // This must NOT be pushed down as the scan's max_rows. That bound counts
+    // rows *scanned*, while the query is evaluated here, in the callback, so a
+    // scan capped at skip+limit stops after that many rows of the file, not
+    // that many matches. `find {even:true} --limit 3` then returns two rows.
+    // For `find-one {id:500}` the old +1 slack was just enough to hide it on a
+    // two-row fixture; without the slack the scan stopped on the header's first
+    // data row and returned null. Before that, the same +1 made find-one read
+    // the whole 2M-row file hunting for a match it had already found.
+    //
+    // So: one stop condition, where the predicate is known. The callback checks
+    // it before pushing, so it collects at most `cap` documents -- exactly
+    // skip+limit, which is all the window needs.
     let matched_cap = if sort_keys.is_none() && !state.opts.distinct && !state.opts.upsert {
         effective_limit
             .filter(|l| *l >= 0)
@@ -617,7 +621,8 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
         &path,
         format,
         &state.opts.read_opts(),
-        matched_cap,
+        // No row cap: only the callback knows how many rows have *matched*.
+        None,
         Some(&plan),
         &mut |doc: &Val| -> Result<codec::Flow, String> {
             if engine::matches(doc, query)? {
