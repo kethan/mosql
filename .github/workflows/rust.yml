@@ -18,23 +18,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Linux is the gate: it runs the tests, the size budget and the
-          # benchmark on every relevant change.
-          - os: ubuntu-latest
-            full: true
-          # The other platforms only prove the code compiles and the tests pass
-          # cross-platform. They are skipped on branch pushes (dispatches and
-          # PRs still cover them) because they triple the cost for a signal the
-          # Linux leg already gives on the algorithms themselves.
-          - os: macos-latest
-            full: false
-          - os: windows-latest
-            full: false
-
-    # Non-Linux legs are compile+test only, and only when someone is looking
-    # (a PR, or a dispatch). A branch push gets the Linux gate alone.
-    if: matrix.full || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        # All three run. Trimming the matrix is tempting, but `matrix` is not
+        # readable from a job-level `if`, and a dynamic `exclude` expression is
+        # the kind of cleverness that fails at parse time (it did once already).
+        # The budget is saved by *when* this runs instead: branch pushes are the
+        # only trigger that fires without anyone asking, so keep it cheap and
+        # use workflow_dispatch for anything else.
+        os: [ubuntu-latest, macos-latest, windows-latest]
 
     defaults:
       run:

@@ -86,6 +86,15 @@ else
   fail=1
 fi
 
+# ---------------------------------------------------------------- lint ----
+# Targeted static checks for mistakes this crate has already made once.
+if python3 scripts/lint.py; then
+  say "ok   lint"
+else
+  say "FAIL lint"
+  fail=1
+fi
+
 # ----------------------------------------------------------- behaviour ----
 # Transpiled copies of the hot paths, exercised against the same cases the
 # Rust unit tests use. This is a logic check, not a compile check: it catches a
