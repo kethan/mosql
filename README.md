@@ -2567,9 +2567,12 @@ already-mapped `{ col: { type, required, default } }` object. Property mapping:
 
 > DuckDB has no dedicated branch in this mapper: it takes the SQLite-style
 > fallback joined to a dialect that is otherwise pg-like, so `date-time` becomes
-> `TEXT` and objects become `TEXT` rather than `TIMESTAMP`/`JSON`. Prefer plain
-> inserts (which use the type-inference table above) if you want DuckDB's real
-> `JSON`/`TIMESTAMP` types.
+> `TEXT`/`VARCHAR`, `object` becomes `TEXT`/`VARCHAR` (not `JSON`), and `boolean`
+> becomes `INTEGER` — verified against a live DuckDB. Prefer plain inserts (which
+> use the type-inference table above) if you want DuckDB's real
+> `JSON`/`BOOLEAN`/`TIMESTAMP` types. (DuckDB reports `TEXT` as `VARCHAR` and
+> `REAL` as `FLOAT` in `information_schema`, so introspection names differ from
+> the DDL you wrote — they are the same types.)
 
 ```javascript
 await adapter.createTableWithSchema("users", {
@@ -3116,6 +3119,13 @@ Beyond [Caveats](#caveats-and-differences), these sharp edges are worth knowing 
   with modern sqlite).
 - **MySQL quoting:** identifiers equal to reserved words (`longText` = `LONGTEXT`, …)
   are backtick-quoted in DDL *and* DML automatically; everything else is unquoted.
+- **DuckDB quoting:** the same treatment with double quotes, for the 68 keywords
+  DuckDB refuses as bare identifiers — `at`, `order`, `group`, `end`, `from`,
+  `to`, `type`, `table`, `column`, `select`, `where`, `default`, and so on. These
+  are ordinary field names in real documents, and unquoted they fail hard
+  (`Parser Error: syntax error at or near "at"`) rather than returning a wrong
+  answer. Dotted paths quote only the column segment: `"order".id`, leaving the
+  JSON key unquoted. Ordinary columns are emitted bare, byte for byte.
 - **MySQL `information_schema` reports `VARCHAR` without length** (`DATA_TYPE = 'varchar'`);
   the adapter compares base types so `VARCHAR` ≡ `VARCHAR(255)`, and `$rename` pre-adds
   the target with a valid `VARCHAR(255)` instead of copying the bare type.

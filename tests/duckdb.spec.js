@@ -182,3 +182,48 @@ runStringTest('pg still uses #- for remove',
 runStringTest('pg still casts objects to ::jsonb',
   () => qb.insertMany('users', [{ o: { a: 1 } }], 'pg'),
   'INSERT INTO users (o) VALUES (\'{"a":1}\'::jsonb)');
+
+// `$exists` compares a path against NULL. It must never cast the path to the
+// operand's type: `$exists: true` carries a boolean operand, and casting a
+// numeric JSON member to BOOLEAN makes DuckDB raise
+// "Could not convert string '90' to BOOL" (Postgres rejects it too).
+runStringTest('duckdb $exists does not cast the path to boolean',
+  () => find({ 'profile.score': { $exists: true } }),
+  "SELECT * FROM users WHERE (profile->>'score') IS NOT NULL");
+
+runStringTest('duckdb $exists:false does not cast either',
+  () => find({ 'profile.score': { $exists: false } }),
+  "SELECT * FROM users WHERE (profile->>'score') IS NULL");
+
+runStringTest('pg $exists does not cast the path to boolean',
+  () => qb.collection('users', 'pg').find({ 'profile.score': { $exists: true } }).toSQL(),
+  "SELECT * FROM users WHERE (profile::jsonb #>> '{score}') IS NOT NULL");
+
+// DuckDB rejects keywords as bare identifiers, so a field called `at` or
+// `order` has to be double-quoted everywhere it appears. Unquoted this is a
+// hard `Parser Error: syntax error at or near "at"`, not a wrong answer.
+runStringTest('duckdb quotes a reserved word in INSERT',
+  () => qb.insertMany('t', [{ order: 1, at: 2 }], 'duckdb'),
+  'INSERT INTO t ("order", "at") VALUES (1, 2)');
+
+runStringTest('duckdb quotes a reserved word in a filter',
+  () => qb.filter({ order: 1 }, 'duckdb'),
+  '"order" = 1');
+
+runStringTest('duckdb quotes a reserved word in ORDER BY',
+  () => qb.collection('t', 'duckdb').find({}).sort({ order: 1 }).toSQL(),
+  'SELECT * FROM t ORDER BY "order" ASC NULLS FIRST');
+
+runStringTest('duckdb quotes a reserved word in SET',
+  () => qb.updateMany('t', { order: 1 }, { $set: { at: 2 } }, 'duckdb'),
+  'UPDATE t SET "at" = 2 WHERE "order" = 1');
+
+// A dotted path resolves to JSON extraction, and the column segment inside it
+// is quoted too -- the operator could not parse `order->>'id'` at all.
+runStringTest('duckdb quotes the column segment inside a JSON path',
+  () => qb.filter({ 'order.id': 5 }, 'duckdb'),
+  `(("order"->>'id'))::numeric = 5`);
+
+runStringTest('duckdb leaves ordinary columns bare',
+  () => qb.filter({ name: 'x', age: { $gte: 18 } }, 'duckdb'),
+  "name = 'x' AND age >= 18");

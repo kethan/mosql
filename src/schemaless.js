@@ -35,8 +35,10 @@ const schemaKey = (schema, name) => {
     return undefined;
 };
 
+// `Validate.col` quotes where the dialect needs it (mysql backticks, duckdb
+// double quotes for keywords like `at`/`order`); sqlite and pg pass through.
 const qi = (name, database) => {
-    if (database !== 'mysql') return name;
+    if (database !== 'mysql' && database !== 'duckdb') return name;
     try { return Validate.col(name, database); } catch { return name; }
 };
 

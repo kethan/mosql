@@ -79,6 +79,21 @@ const dObj = (ks, leaf) => ks.reduceRight((acc, k) => `json_object('${jsonSeg(k)
 // or backslash inside, which is what would turn a table name into SQL.
 const DUCKDB_FILE = /^(?:'[^'\\;]*\.(?:parquet|csv|tsv|json|ndjson|jsonl)'|read_(?:csv(?:_auto)?|json(?:_auto)?|parquet)\('[^'\\;]*'\))$/;
 
+// DuckDB keywords that cannot be used as a bare identifier. Derived by running
+// `ALTER TABLE probe ADD COLUMN <name> TEXT` against DuckDB 2.x and keeping every
+// name it rejected -- 68 of ~150 tried, including `at`, `order`, `group`, `end`
+// and `type`, which are ordinary field names in real documents. Unquoted they
+// raise `Parser Error: syntax error at or near "at"`, so leaving an INSERT on
+// that path is a hard failure rather than a wrong answer.
+const DUCKDB_RESERVED = new Set(
+    ('at,order,group,from,to,table,column,select,where,end,offset,limit,default,' +
+     'check,primary,references,constraint,desc,asc,case,when,then,else,and,or,' +
+     'not,null,true,false,all,any,some,like,in,is,distinct,union,create,having,' +
+     'qualify,pivot,unpivot,window,array,lateral,natural,using,on,join,left,right,' +
+     'inner,outer,full,cross,as,by,do,for,describe,show,analyze,only,both,leading,' +
+     'trailing,similar,glob').split(',')
+);
+
 // Validating an identifier is pure and the same handful of names recur on
 // every query, so cache the answer. Errors are deliberately not cached: a
 // rejected name is rare and throwing is the expensive path anyway.
@@ -105,7 +120,12 @@ const Validate = {
         // hottest call in the builder.
         if (!name.includes('.') && !/[`"']/.test(name)) {
             if (!/^\w+$/.test(name)) throw new Error(`Invalid column: ${name}`);
-            return db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase()) ? `\`${name}\`` : name;
+            if (db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase())) return `\`${name}\``;
+            // DuckDB rejects keywords as bare identifiers, so a field named `at`
+            // or `order` must be double-quoted -- same idea as the MySQL branch
+            // above, different quote character.
+            if (db === 'duckdb' && DUCKDB_RESERVED.has(name.toLowerCase())) return `"${name}"`;
+            return name;
         }
         // Idempotent: collection() pre-validates the table name and CRUD helpers
         // validate it again, so strip an existing quoting pair before validating.
@@ -115,6 +135,11 @@ const Validate = {
         if (db === 'mysql') {
             return p.map((part) => MYSQL_RESERVED.has(part.toLowerCase()) ? `\`${part}\`` : part).join('.');
         }
+        // Only the first segment is a real column; the rest index into JSON, so
+        // quoting a later segment would change what DuckDB parses.
+        if (db === 'duckdb' && DUCKDB_RESERVED.has(p[0].toLowerCase())) {
+            p[0] = `"${p[0]}"`;
+        }
         return p.join('.');
     },
     // An alias becomes an output column name, so it obeys exactly the same
@@ -123,7 +148,9 @@ const Validate = {
     // sqlite/pg/duckdb, but `SELECT ... AS double` is a syntax error in MySQL 8.
     alias: (str, db) => {
         const name = String(str).replace(PATTERN.W, '_');
-        return db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase()) ? `\`${name}\`` : name;
+        if (db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase())) return `\`${name}\``;
+        if (db === 'duckdb' && DUCKDB_RESERVED.has(name.toLowerCase())) return `"${name}"`;
+        return name;
     },
     arr: (value, op) => { if (!Array.isArray(value)) throw new Error(`${op} requires array`); return value; },
     int: (v, op) => {
@@ -942,7 +969,14 @@ export const createQueryBuilder = (config = {}) => {
                 for (const op in v) {
                     if (opt && op === '$options') continue;
                     const val = v[op];
-                    const castType = typeof val === 'number' ? 'numeric'
+                    // `$exists` asks whether the path holds a value, so it
+                    // compares against NULL -- casting the path to the operand's
+                    // type is pointless and actively wrong for a boolean operand:
+                    // `(profile->>'score')::boolean` makes DuckDB raise
+                    // "Could not convert string '90' to BOOL" and Postgres
+                    // reject the same statement.
+                    const castType = op === '$exists' ? undefined
+                        : typeof val === 'number' ? 'numeric'
                         : typeof val === 'boolean' ? 'boolean' : undefined;
                     const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
                     if (op === '$not' && isObject(val)) {
