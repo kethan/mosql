@@ -61,6 +61,20 @@ mod runtime {
     #[no_mangle]
     pub extern "C" fn rust_eh_personality() {}
 
+    /// musl ships no `libgcc_s.a`, so nothing supplies `_Unwind_Resume` there
+    /// and the link fails on `alloc::fmt::format` -- the one place `alloc`'s
+    /// prebuilt objects still reference it. With aborting panics it can never
+    /// be reached: every `core::panicking` call aborts, and no frame is
+    /// unwound.
+    ///
+    /// `-> !` rather than `()` because a resume never returns; the abort is
+    /// what lets that be honest rather than a lie to the optimizer.
+    #[cfg(all(unix, target_env = "musl"))]
+    #[no_mangle]
+    pub extern "C" fn _Unwind_Resume(_exception: *mut u8) -> ! {
+        super::abort_process()
+    }
+
     #[cfg(unix)]
     /// Deliberately minimal: formatting `PanicInfo` (file, line, message) pulls
     /// in the location machinery and costs ~32 KB of binary. Callers should
