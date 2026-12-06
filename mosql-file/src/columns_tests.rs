@@ -1,0 +1,453 @@
+//! Tests for the BOM fix and the column projection.
+//!
+//! These drive the *streaming* path deliberately: `decode()` already stripped a
+//! BOM, which is why the bug only ever showed up through `find`/`find-one` on a
+//! real file. Every case therefore goes through `scan_file_filtered`, the
+//! function the CLI actually calls.
+
+use crate::codec::{self, Format, ReadOpts};
+use crate::columns::Projection;
+use crate::json::{self, Val};
+use crate::prefilter;
+use alloc::string::String;
+use alloc::vec::Vec;
+use std::io::Write;
+
+const BOM: &str = "\u{feff}";
+
+/// Write `body` to a fresh temp file with the given extension.
+fn temp_file(tag: &str, ext: &str, body: &str) -> (String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(alloc::format!(
+        "mosql-n-{}-{}",
+        tag,
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(alloc::format!("data.{}", ext));
+    let mut f = std::fs::File::create(&path).unwrap();
+    f.write_all(body.as_bytes()).unwrap();
+    f.sync_all().unwrap();
+    (path.to_string_lossy().into_owned(), path)
+}
+
+fn query(s: &str) -> Val {
+    json::parse(s).unwrap()
+}
+
+/// Collect every document the streamed scan yields for `q`.
+fn scan_all(path: &str, format: Format, q: &str) -> Vec<Val> {
+    let plan = prefilter::compile(&query(q));
+    let mut out = Vec::new();
+    codec::scan_file_filtered(path, format, &ReadOpts::default(), None, Some(&plan), &mut |d: &Val| {
+        out.push(d.clone());
+        Ok(codec::Flow::Continue)
+    })
+    .unwrap();
+    out
+}
+
+/// The repro from the bug report, as a file body.
+const REPRO: &str = "id,city,status,amount\n1,Bengaluru,PENDING,117\n500,Chennai,CANCELLED,3600\n";
+
+// ---------------------------------------------------------------------------
+// The bug: a UTF-8 BOM must not become part of the first column's name.
+// ---------------------------------------------------------------------------
+
+/// Both `find` and `find-one` share one code path, so if the first column
+/// resolves, both work. This is the case that returned `[]`/`null`.
+#[test]
+fn bom_csv_finds_first_column() {
+    let (path, raw_path) = temp_file("bom-first", "csv", &alloc::format!("{}{}", BOM, REPRO));
+    let hits = scan_all(&path, Format::Csv, r#"{"id": 500}"#);
+    assert_eq!(hits.len(), 1, "BOM-prefixed CSV lost its first column");
+    let row = hits[0].as_obj().unwrap();
+    assert_eq!(row["id"].as_f64(), Some(500.0));
+    assert_eq!(row["city"].as_str(), Some("Chennai"));
+    assert_eq!(row["status"].as_str(), Some("CANCELLED"));
+    assert_eq!(row["amount"].as_f64(), Some(3600.0));
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// A BOM must not leak into the value of the first cell either.
+#[test]
+fn bom_does_not_leak_into_first_value() {
+    let (path, raw_path) = temp_file("bom-value", "csv", &alloc::format!("{}{}", BOM, REPRO));
+    let hits = scan_all(&path, Format::Csv, r#"{"city": "Bengaluru"}"#);
+    assert_eq!(hits.len(), 1);
+    let row = hits[0].as_obj().unwrap();
+    // The value, not just the key, has to be clean of U+FEFF.
+    assert_eq!(row["id"].as_f64(), Some(1.0), "BOM survived into the first cell");
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// The header reported to the caller is the contract `--no-header` and the
+/// writers rely on, so it must be BOM-free too.
+#[test]
+fn bom_header_is_stripped() {
+    let (path, raw_path) = temp_file("bom-header", "csv", &alloc::format!("{}{}", BOM, REPRO));
+    let (header, _, _) = codec::scan_file(
+        &path,
+        Format::Csv,
+        &ReadOpts::default(),
+        None,
+        &mut |_d: &Val| Ok(codec::Flow::Continue),
+    )
+    .unwrap();
+    assert_eq!(header.unwrap()[0], "id");
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// A BOM on a file whose first line is blank still attaches to the first
+/// *content* line, not to line 1 by number.
+#[test]
+fn bom_after_leading_blank_line() {
+    let body = alloc::format!("{bom}\n{rest}", bom = BOM, rest = REPRO);
+    let (path, raw_path) = temp_file("bom-blank", "csv", &body);
+    let hits = scan_all(&path, Format::Csv, r#"{"id": 500}"#);
+    assert_eq!(hits.len(), 1);
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// No BOM at all must keep working, and a BOM in the *middle* of the file is
+/// data, not a marker to strip.
+#[test]
+fn bom_is_not_stripped_midfile() {
+    let body = "id,city\n1,Chennai\n2,\u{feff}Bengaluru\n";
+    let (path, raw_path) = temp_file("bom-mid", "csv", body);
+    let hits = scan_all(&path, Format::Csv, r#"{"id": 2}"#);
+    assert_eq!(hits.len(), 1);
+    let row = hits[0].as_obj().unwrap();
+    assert_eq!(row["city"].as_str(), Some("\u{feff}Bengaluru"));
+    let _ = std::fs::remove_file(raw_path);
+}
+
+// ---------------------------------------------------------------------------
+// The quote-free splitter must agree with the RFC-4180 reader.
+// ---------------------------------------------------------------------------
+
+/// Differential test: one body with quoting, one without, both must decode to
+/// exactly the same table. This is what makes the fast path safe.
+#[test]
+fn plain_splitter_agrees_with_rfc4180() {
+    // No quotes: the fast path is taken.
+    let plain = "a,b,c\n1,2,3\n4,,6\n\n7,8,9\n";
+    // The same data with one cell quoted, forcing the general reader.
+    let quoted = "a,b,c\n\"1\",2,3\n4,,6\n\n7,8,9\n";
+    let a = codec::parse_delimited(plain, ',');
+    let b = codec::parse_delimited(quoted, ',');
+    assert_eq!(a, b, "plain split and RFC-4180 reader disagree");
+
+    // CRLF, and a chunk with no trailing newline.
+    let crlf = "a,b\r\n1,2\r\n";
+    assert_eq!(codec::parse_delimited(crlf, ','), alloc::vec![
+        alloc::vec![String::from("a"), String::from("b")],
+        alloc::vec![String::from("1"), String::from("2")],
+    ]);
+    let no_tail = "a,b\n1,2";
+    assert_eq!(codec::parse_delimited(no_tail, ',').len(), 2);
+
+    // A lone CR is a record terminator for the general reader; the fast path
+    // must not be taken there.
+    let lone_cr = "a,b\r1,2\r";
+    let rows = codec::parse_delimited(lone_cr, ',');
+    assert_eq!(rows.len(), 2, "lone CR was not treated as a line break");
+    assert_eq!(rows[1][0], "1");
+}
+
+/// Quoted cells, embedded newlines and escaped quotes all still work.
+#[test]
+fn quoted_cells_survive_the_splitter() {
+    let text = "a,b\n\"x,y\",\"line1\nline2\"\n\"he said \"\"hi\"\"\",z\n";
+    let rows = codec::parse_delimited(text, ',');
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1][0], "x,y");
+    assert_eq!(rows[1][1], "line1\nline2");
+    assert_eq!(rows[2][0], "he said \"hi\"");
+}
+
+// ---------------------------------------------------------------------------
+// First column, middle column, every flat format.
+// ---------------------------------------------------------------------------
+
+/// The acceptance test: the same two queries must match on the first and a
+/// middle column, in CSV, TSV and NDJSON, with and without a BOM.
+#[test]
+fn first_and_middle_column_match_across_formats() {
+    struct Case {
+        tag: &'static str,
+        ext: &'static str,
+        format: Format,
+        body: &'static str,
+    }
+    let cases = [
+        Case { tag: "csv", ext: "csv", format: Format::Csv, body: REPRO },
+        Case { tag: "tsv", ext: "tsv", format: Format::Tsv, body: "id\tcity\tstatus\tamount\n1\tBengaluru\tPENDING\t117\n500\tChennai\tCANCELLED\t3600\n" },
+        Case {
+            tag: "ndjson",
+            ext: "ndjson",
+            format: Format::Ndjson,
+            body: "{\"id\":1,\"city\":\"Bengaluru\",\"status\":\"PENDING\",\"amount\":117}\n{\"id\":500,\"city\":\"Chennai\",\"status\":\"CANCELLED\",\"amount\":3600}\n",
+        },
+    ];
+    for case in cases {
+        for with_bom in [false, true] {
+            let body = if with_bom {
+                alloc::format!("{}{}", BOM, case.body)
+            } else {
+                String::from(case.body)
+            };
+            let label = alloc::format!("{}{}", case.tag, if with_bom { "+bom" } else { "" });
+            let (path, raw_path) = temp_file(case.tag, case.ext, &body);
+            let path = path.as_str();
+
+            // First column.
+            let hits = scan_all(path, case.format, r#"{"id": 500}"#);
+            assert_eq!(hits.len(), 1, "{}: first column query missed", label);
+            assert_eq!(
+                hits[0].as_obj().unwrap()["city"].as_str(),
+                Some("Chennai"),
+                "{}: wrong row for first column",
+                label
+            );
+
+            // Middle column.
+            let hits = scan_all(path, case.format, r#"{"city": "Chennai"}"#);
+            assert_eq!(hits.len(), 1, "{}: middle column query missed", label);
+            assert_eq!(
+                hits[0].as_obj().unwrap()["id"].as_f64(),
+                Some(500.0),
+                "{}: wrong row for middle column",
+                label
+            );
+
+            // Last column, for good measure.
+            let hits = scan_all(path, case.format, r#"{"amount": 117}"#);
+            assert_eq!(hits.len(), 1, "{}: last column query missed", label);
+
+            // A query for a value that is not there must still match nothing.
+            let hits = scan_all(path, case.format, r#"{"city": "Nowhere"}"#);
+            assert!(hits.is_empty(), "{}: matched a value that is not present", label);
+
+            let _ = std::fs::remove_file(raw_path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The projection must not change any answer.
+// ---------------------------------------------------------------------------
+
+const QUERIES: &[&str] = &[
+    r#"{"id": 500}"#,
+    r#"{"city": "Chennai"}"#,
+    r#"{"amount": {"$gt": 200}}"#,
+    r#"{"amount": {"$gte": 117, "$lt": 3600}}"#,
+    r#"{"status": {"$in": ["PENDING", "HOLD"]}}"#,
+    r#"{"status": {"$nin": ["PENDING"]}}"#,
+    r#"{"city": {"$ne": "Chennai"}}"#,
+    r#"{"city": {"$regex": "enn"}}"#,
+    r#"{"city": {"$regex": "CHENNAI", "$options": "i"}}"#,
+    r#"{"id": {"$exists": true}}"#,
+    r#"{"missing": null}"#,
+    r#"{"$and": [{"city": "Chennai"}, {"amount": 3600}]}"#,
+    r#"{"$or": [{"id": 1}, {"id": 500}]}"#,
+    r#"{"$nor": [{"id": 1}]}"#,
+    r#"{"id": {"$not": {"$gt": 100}}}"#,
+    r#"{"$expr": {"$gt": ["$amount", 1000]}}"#,
+    r#"{}"#,
+    "null",
+];
+
+/// Whatever the projection does, the documents handed to the callback must be
+/// identical to the ones an unprojected scan produces. This is the test that
+/// makes the optimization safe to ship.
+#[test]
+fn projection_never_changes_the_answer() {
+    for ext_body in [
+        ("csv", REPRO),
+        ("tsv", "id\tcity\tstatus\tamount\n1\tBengaluru\tPENDING\t117\n500\tChennai\tCANCELLED\t3600\n"),
+        ("csv", "id,city,status,amount\n1,Bengaluru,PENDING,117\n500,Chennai,CANCELLED,3600\n7,Chennai,OPEN,0\n"),
+    ] {
+        let (ext, body) = ext_body;
+        let format = if ext == "tsv" { Format::Tsv } else { Format::Csv };
+        let (path, raw_path) = temp_file("equiv", ext, body);
+
+        for q in QUERIES {
+            let projected = scan_all(&path, format, q);
+            // Same scan with no plan at all: no prefilter, no projection.
+            let mut plain = Vec::new();
+            codec::scan_file(&path, format, &ReadOpts::default(), None, &mut |d: &Val| {
+                plain.push(d.clone());
+                Ok(codec::Flow::Continue)
+            })
+            .unwrap();
+            let want = query(q);
+            let plain: Vec<Val> = plain
+                .into_iter()
+                .filter(|d| crate::engine::matches(d, &want).unwrap())
+                .collect();
+            assert_eq!(
+                projected.len(),
+                plain.len(),
+                "{} {}: projected scan returned a different number of rows",
+                ext,
+                q
+            );
+            for (a, b) in projected.iter().zip(plain.iter()) {
+                assert_eq!(
+                    crate::json::serialize(a),
+                    crate::json::serialize(b),
+                    "{} {}: projected scan returned a different document",
+                    ext,
+                    q
+                );
+            }
+        }
+        let _ = std::fs::remove_file(raw_path);
+    }
+}
+
+/// `--raw` leaves cells as strings, which changes what a query matches. The
+/// projection has to coerce the same way or numeric queries would start
+/// hitting string cells.
+#[test]
+fn projection_honours_raw() {
+    let (path, raw_path) = temp_file("raw", "csv", REPRO);
+    let plan = prefilter::compile(&query(r#"{"amount": 3600}"#));
+    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let mut hits = 0;
+    codec::scan_file_filtered(&path, Format::Csv, &opts, None, Some(&plan), &mut |_d: &Val| {
+        hits += 1;
+        Ok(codec::Flow::Continue)
+    })
+    .unwrap();
+    // With `--raw` the cell is the string "3600", so a numeric query misses --
+    // exactly as it does without the projection.
+    assert_eq!(hits, 0);
+
+    let mut string_hits = 0;
+    let plan = prefilter::compile(&query(r#"{"amount": "3600"}"#));
+    codec::scan_file_filtered(&path, Format::Csv, &opts, None, Some(&plan), &mut |_d: &Val| {
+        string_hits += 1;
+        Ok(codec::Flow::Continue)
+    })
+    .unwrap();
+    assert_eq!(string_hits, 1);
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// A row shorter than the header must be tested the way the row builder would
+/// build it: the missing field is simply absent.
+#[test]
+fn projection_handles_short_rows() {
+    let (path, raw_path) = temp_file("short", "csv", "id,city,status\n1,Chennai\n2,Bengaluru,OPEN\n");
+    let hits = scan_all(&path, Format::Csv, r#"{"id": 1}"#);
+    assert_eq!(hits.len(), 1);
+    let row = hits[0].as_obj().unwrap();
+    assert!(!row.contains_key("status"), "short row grew a status field");
+
+    // `{"status": null}` matches a missing field in Mongo semantics.
+    let hits = scan_all(&path, Format::Csv, r#"{"status": null}"#);
+    assert_eq!(hits.len(), 1, "null must match a missing field");
+    let _ = std::fs::remove_file(raw_path);
+}
+
+/// A duplicated header name: the row builder keeps the last value, so the
+/// projection must read the last column too.
+#[test]
+fn projection_matches_last_duplicate_column() {
+    let (path, raw_path) = temp_file("dup", "csv", "a,b,a\n1,2,3\n4,5,6\n");
+    let hits = scan_all(&path, Format::Csv, r#"{"a": 3}"#);
+    assert_eq!(hits.len(), 1, "duplicate header column resolved to the wrong one");
+    let hits = scan_all(&path, Format::Csv, r#"{"a": 1}"#);
+    assert!(hits.is_empty(), "read the first duplicate instead of the last");
+    let _ = std::fs::remove_file(raw_path);
+}
+
+// ---------------------------------------------------------------------------
+// Projection compilation, in isolation.
+// ---------------------------------------------------------------------------
+
+fn header() -> Vec<String> {
+    alloc::vec![
+        String::from("id"),
+        String::from("city"),
+        String::from("status"),
+        String::from("amount"),
+    ]
+}
+
+#[test]
+fn projection_resolves_first_and_middle_columns() {
+    let p = Projection::compile(&query(r#"{"id": 500}"#), &header()).unwrap();
+    assert_eq!(p.width(), 1);
+    let p = Projection::compile(&query(r#"{"city": "Chennai"}"#), &header()).unwrap();
+    assert_eq!(p.width(), 1);
+}
+
+#[test]
+fn projection_covers_logical_operators() {
+    let p = Projection::compile(&query(r#"{"$or": [{"id": 1}, {"city": "X"}]}"#), &header()).unwrap();
+    assert_eq!(p.width(), 2);
+    let p = Projection::compile(&query(r#"{"$and": [{"id": 1, "city": "X"}]}"#), &header()).unwrap();
+    assert_eq!(p.width(), 2);
+}
+
+/// Shapes the projection cannot represent must disable it, never approximate
+/// it. A dotted path is the important one: it needs a nested object.
+#[test]
+fn projection_rejects_unrepresentable_queries() {
+    for q in [
+        r#"{"a.b": 1}"#,
+        r#"{"$expr": {"$gt": ["$amount", 1]}}"#,
+        r#"{"$where": "true"}"#,
+        r#"{"unknown_field": 1}"#,
+        r#"{"": 1}"#,
+    ] {
+        assert!(
+            Projection::compile(&query(q), &header()).is_none(),
+            "{} should not be projected",
+            q
+        );
+    }
+}
+
+/// `{}` and `null` match everything, so there is nothing to project.
+#[test]
+fn projection_rejects_match_all() {
+    assert!(Projection::compile(&query("{}"), &header()).is_none());
+    assert!(Projection::compile(&query("null"), &header()).is_none());
+}
+
+/// The projection must agree with `engine::matches` on a scratch doc it built
+/// itself -- the property the whole optimization rests on.
+#[test]
+fn projection_agrees_with_engine() {
+    let header = header();
+    let row: Vec<String> = alloc::vec![
+        String::from("500"),
+        String::from("Chennai"),
+        String::from("CANCELLED"),
+        String::from("3600"),
+    ];
+    // The full document, built the way the slow path builds it.
+    let mut full = crate::json::Obj::new();
+    for (i, cell) in row.iter().enumerate() {
+        full.insert(header[i].clone(), codec::coerce_cell(cell));
+    }
+    let full = Val::Obj(full);
+
+    for q in QUERIES {
+        let want = query(q);
+        let expected = crate::engine::matches(&full, &want).unwrap();
+        match Projection::compile(&want, &header) {
+            Some(p) => {
+                let mut scratch = p.scratch();
+                let got = p.matches_row(&mut scratch, &want, &row, false).unwrap();
+                assert_eq!(got, expected, "projection disagreed with the engine on {}", q);
+            }
+            // Not projectable is fine; the scan then uses the full row.
+            None => {}
+        }
+    }
+}

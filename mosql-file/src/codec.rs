@@ -288,8 +288,17 @@ pub fn scan_source_filtered(
     let mut line_no = 0usize;
     let mut idx = 0usize;
 
+    // Whether the first content line has been seen (BOM stripping target).
+    let mut saw_content = false;
+
     // Delimited state
     let mut field_names: Vec<String> = Vec::new();
+    // Query fields resolved to column indices, plus the scratch doc they are
+    // written into. Built once, after the header line is read.
+    let mut projection: Option<(crate::columns::Projection, Val)> = None;
+    // The query the prefilter plan was compiled from, if any. It rides along on
+    // the plan so the scan signature does not need a parameter just for it.
+    let query: Option<&Val> = plan.and_then(|p| p.query());
     let mut pending: Vec<Vec<String>> = Vec::new();
     let mut pending_width: usize = 0;
     let delimiter = match format {
@@ -302,12 +311,16 @@ pub fn scan_source_filtered(
         // Fast path: raw line slices, no per-line `String` copy.
         while let Some(raw) = lines.next_line()? {
             line_no += 1;
-            let line = match core::str::from_utf8(raw) {
+            let mut line = match core::str::from_utf8(raw) {
                 Ok(l) => l.trim_matches(|c: char| c == '\r' || c == '\n'),
                 Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
             };
             if line.is_empty() {
                 continue;
+            }
+            if !saw_content {
+                saw_content = true;
+                line = line.strip_prefix('\u{feff}').unwrap_or(line);
             }
             if let Some(plan) = plan {
                 if !plan.may_match_bytes(line.as_bytes()) {
@@ -343,9 +356,18 @@ pub fn scan_source_filtered(
             break;
         }
         line_no += 1;
-        let line = buf.trim_matches(|c: char| c == '\r' || c == '\n');
+        let mut line = buf.trim_matches(|c: char| c == '\r' || c == '\n');
         if line.is_empty() {
             continue;
+        }
+        // A UTF-8 BOM must be dropped from the first *content* line, or the
+        // first column name becomes "\u{feff}id" and every query for `id`
+        // misses. `decode()` strips it up front, but the streaming path only
+        // trimmed line endings -- so `find`/`find-one` over a BOM-prefixed
+        // file silently saw no first column at all.
+        if !saw_content {
+            saw_content = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
         match format {
             Format::Ndjson => {
@@ -402,10 +424,34 @@ pub fn scan_source_filtered(
                         None => {}
                     }
                     header = Some(field_names.clone());
+                    // Resolve the query's fields to column positions once, now
+                    // that the header is known, so rows can be tested without
+                    // building (and throwing away) a full document each time.
+                    if let Some(q) = query {
+                        if let Some(p) = crate::columns::Projection::compile(q, &field_names) {
+                            let scratch = p.scratch();
+                            projection = Some((p, scratch));
+                        }
+                    }
                 }
                 for row in pending.drain(..) {
                     if row.len() == 1 && row[0].is_empty() {
                         continue;
+                    }
+                    // Test the projected columns first: when they already rule
+                    // the row out, the full document (a cloned key per cell) is
+                    // never built at all.
+                    if let (Some((proj, scratch)), Some(q)) = (projection.as_mut(), query) {
+                        let ok = match proj.matches_row(scratch, q, &row, opts.raw) {
+                            Ok(ok) => ok,
+                            // A malformed query must fail here exactly as it
+                            // would in the callback below.
+                            Err(e) => return Err(alloc::format!("line {}: {}", line_no, e)),
+                        };
+                        if !ok {
+                            visited += 1;
+                            continue;
+                        }
                     }
                     let mut m = Obj::new();
                     for (i, cell) in row.into_iter().enumerate() {
@@ -512,6 +558,20 @@ fn normalize_doc(v: Val) -> Val {
     }
 }
 
+/// Coerce a cell exactly as the row builder does, honouring `--raw`.
+///
+/// The streamed projection and the full row builder must agree cell for cell,
+/// or a projected match could disagree with the unprojected one. Keeping the
+/// branch in one function is what guarantees that.
+#[inline]
+pub fn coerce_cell_raw(cell: &str, raw: bool) -> Val {
+    if raw {
+        Val::Str(String::from(cell))
+    } else {
+        coerce_cell(cell)
+    }
+}
+
 /// Type coercion for CSV/TSV/TXT cells (disabled by `--raw`).
 pub fn coerce_cell(cell: &str) -> Val {
     let t = cell.trim();
@@ -534,8 +594,45 @@ pub fn coerce_cell(cell: &str) -> Val {
 }
 
 
+/// True when `bytes` holds a CR that is not part of a CRLF pair.
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split unquoted delimited text, without the RFC-4180 machinery.
+///
+/// Only valid when `text` contains no `"` -- [`parse_delimited`] checks that
+/// before calling. Line endings (LF and CRLF) and blank-line skipping match
+/// the general reader, so both paths agree row for row.
+fn parse_delimited_plain(text: &str, delimiter: char) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    // `split_terminator` drops only the empty piece after a trailing newline;
+    // a blank line inside the data still yields the `[""]` row the general
+    // reader produces, so the two paths stay interchangeable.
+    for line in text.split_terminator('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        rows.push(line.split(delimiter).map(String::from).collect());
+    }
+    rows
+}
+
 /// RFC-4180 record splitter. Returns rows of raw cell text.
 pub fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
+    // Fast path: no `"` anywhere means no quoting to honour, so a plain split
+    // is equivalent -- and skips both the `Vec<char>` copy and the per-char
+    // state machine. This is the common case for machine-written CSV/TSV.
+    //
+    // A lone CR is the one shape the plain splitter cannot reproduce: the
+    // general reader treats it as a record terminator on its own, which no
+    // per-line split does. Those (rare) chunks take the slow path.
+    if !text.as_bytes().contains(&b'"') && !has_lone_cr(text.as_bytes()) {
+        return parse_delimited_plain(text, delimiter);
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -1393,6 +1490,7 @@ fn scan_ndjson_chunked(
     let mut idx = 0usize;
     let mut line_no = 0usize;
     let mut truncated = false;
+    let mut saw_content = false;
 
     const WINDOW: usize = 256 * 1024;
     let mut start = 0usize;
@@ -1418,12 +1516,18 @@ fn scan_ndjson_chunked(
                 };
                 pos = next;
                 line_no += 1;
-                let text = match core::str::from_utf8(line) {
+                let mut text = match core::str::from_utf8(line) {
                     Ok(t) => t.trim_matches(|c: char| c == '\r'),
                     Err(_) => return Err(alloc::format!("line {}: invalid UTF-8", line_no)),
                 };
                 if text.is_empty() {
                     continue;
+                }
+                // Same BOM rule as the incremental reader: only the first
+                // content line can carry one, and JSON would reject it.
+                if !saw_content {
+                    saw_content = true;
+                    text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 }
                 if !plan.may_match_bytes(text.as_bytes()) {
                     continue;

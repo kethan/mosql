@@ -13,6 +13,7 @@
 //! * [`json`]    — strict + relaxed JSON parser/serializer and `Val`
 //! * [`pattern`] — compact `$regex` wildcard/anchor matcher
 //! * [`codec`]   — NDJSON/JSON/CSV/TSV/TXT codecs, coercion, atomic writer
+//! * [`columns`] — query-field → column projection for streamed CSV/TSV scans
 //! * [`engine`]  — query filters, `$expr`, updates, aggregation stages
 //! * [`store`]   — database-directory / single-file resolution + executor
 //! * [`stdio`]   — persistent `--stdio` JSON-RPC loop
@@ -29,6 +30,7 @@ extern crate std;
 
 pub mod cli;
 pub mod codec;
+pub mod columns;
 pub mod engine;
 pub mod json;
 pub mod pattern;
@@ -36,6 +38,10 @@ pub mod prefilter;
 pub mod stdio;
 pub mod store;
 pub mod sys;
+
+#[cfg(test)]
+#[path = "columns_tests.rs"]
+mod columns_tests;
 
 #[cfg(test)]
 mod size_gate {

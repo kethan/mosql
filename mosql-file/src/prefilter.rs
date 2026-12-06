@@ -104,6 +104,9 @@ pub enum Fact {
 pub struct Plan {
     facts: Vec<Fact>,
     enabled: bool,
+    /// The query the facts were derived from. The delimited scan reuses it to
+    /// project rows down to the columns the query actually reads.
+    query: Option<Val>,
 }
 
 impl Plan {
@@ -111,6 +114,12 @@ impl Plan {
     /// parse path).
     pub fn is_noop(&self) -> bool {
         !self.enabled || self.facts.is_empty()
+    }
+
+    /// The query this plan was compiled from, for callers that need the
+    /// original shape rather than the derived needles.
+    pub fn query(&self) -> Option<&Val> {
+        self.query.as_ref()
     }
 
     /// True when *any* line inside `chunk` could match.
@@ -282,7 +291,7 @@ fn safe_needle(s: &str, min_len: usize) -> Option<&str> {
 
 /// Build a plan from a query object.
 pub fn compile(query: &Val) -> Plan {
-    let mut plan = Plan { facts: Vec::new(), enabled: true };
+    let mut plan = Plan { facts: Vec::new(), enabled: true, query: Some(query.clone()) };
     collect(query, &mut plan.facts);
     plan
 }
