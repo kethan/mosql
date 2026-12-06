@@ -327,6 +327,76 @@ fn projection_never_changes_the_answer() {
     }
 }
 
+/// `try_line` judges a raw line without splitting it. It must never disagree
+/// with `matches_row` on the split row, and it must decline (return `None`)
+/// whenever it cannot be sure -- a quoted line, a lone CR, a short row.
+#[test]
+fn try_line_agrees_with_the_split_path() {
+    let header = header();
+    let lines = [
+        "500,Chennai,CANCELLED,3600",
+        "1,Bengaluru,PENDING,117",
+        "1,Chennai",                 // short row
+        "500,Chennai,CANCELLED",     // short by one
+        "500,Chennai,,3600",         // empty middle cell
+        ",Chennai,CANCELLED,3600",   // empty first cell
+        "500,\"Chennai\",CANCELLED,3600", // quoted
+    ];
+    for q in QUERIES {
+        let want = query(q);
+        let proj = match Projection::compile(&want, &header, ',') {
+            Some(p) => p,
+            None => continue,
+        };
+        let mut scratch = proj.scratch();
+        let mut cells: Vec<String> = Vec::new();
+        for line in lines {
+            let by_line = proj.try_line(&mut cells, &mut scratch, &want, line, false);
+            // The independent path: split the line, then test the whole row.
+            let row: Vec<String> = codec::parse_delimited(line, ',')
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let by_split = proj.matches_row(&mut scratch, &want, &row, false).unwrap();
+            match by_line {
+                // `try_line` declined: no claim to check.
+                None => {}
+                Some(got) => {
+                    assert_eq!(
+                        got.unwrap(),
+                        by_split,
+                        "{q} on {line:?}: try_line disagreed with the split path"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The line-level shortcut must bail out on anything it cannot judge.
+#[test]
+fn try_line_declines_ambiguous_lines() {
+    let header = header();
+    let proj = Projection::compile(&query(r#"{"amount": 3600}"#), &header, ',').unwrap();
+    let want = query(r#"{"amount": 3600}"#);
+    let mut scratch = proj.scratch();
+    let mut cells: Vec<String> = Vec::new();
+
+    // Quoted: cell text is not raw text.
+    assert!(proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,\"3600\"", false).is_none());
+    // Short: cannot tell absent from null.
+    assert!(proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X", false).is_none());
+    // A plain match and a plain miss are both judged.
+    assert_eq!(
+        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,3600", false).unwrap().unwrap(),
+        true
+    );
+    assert_eq!(
+        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,1", false).unwrap().unwrap(),
+        false
+    );
+}
+
 /// `--raw` leaves cells as strings, which changes what a query matches. The
 /// projection has to coerce the same way or numeric queries would start
 /// hitting string cells.
@@ -480,17 +550,17 @@ fn header() -> Vec<String> {
 
 #[test]
 fn projection_resolves_first_and_middle_columns() {
-    let p = Projection::compile(&query(r#"{"id": 500}"#), &header()).unwrap();
+    let p = Projection::compile(&query(r#"{"id": 500}"#), &header(), ',').unwrap();
     assert_eq!(p.width(), 1);
-    let p = Projection::compile(&query(r#"{"city": "Chennai"}"#), &header()).unwrap();
+    let p = Projection::compile(&query(r#"{"city": "Chennai"}"#), &header(), ',').unwrap();
     assert_eq!(p.width(), 1);
 }
 
 #[test]
 fn projection_covers_logical_operators() {
-    let p = Projection::compile(&query(r#"{"$or": [{"id": 1}, {"city": "X"}]}"#), &header()).unwrap();
+    let p = Projection::compile(&query(r#"{"$or": [{"id": 1}, {"city": "X"}]}"#), &header(), ',').unwrap();
     assert_eq!(p.width(), 2);
-    let p = Projection::compile(&query(r#"{"$and": [{"id": 1, "city": "X"}]}"#), &header()).unwrap();
+    let p = Projection::compile(&query(r#"{"$and": [{"id": 1, "city": "X"}]}"#), &header(), ',').unwrap();
     assert_eq!(p.width(), 2);
 }
 
@@ -506,7 +576,7 @@ fn projection_rejects_unrepresentable_queries() {
         r#"{"": 1}"#,
     ] {
         assert!(
-            Projection::compile(&query(q), &header()).is_none(),
+            Projection::compile(&query(q), &header(), ',').is_none(),
             "{} should not be projected",
             q
         );
@@ -516,8 +586,8 @@ fn projection_rejects_unrepresentable_queries() {
 /// `{}` and `null` match everything, so there is nothing to project.
 #[test]
 fn projection_rejects_match_all() {
-    assert!(Projection::compile(&query("{}"), &header()).is_none());
-    assert!(Projection::compile(&query("null"), &header()).is_none());
+    assert!(Projection::compile(&query("{}"), &header(), ',').is_none());
+    assert!(Projection::compile(&query("null"), &header(), ',').is_none());
 }
 
 /// The projection must agree with `engine::matches` on a scratch doc it built
@@ -541,7 +611,7 @@ fn projection_agrees_with_engine() {
     for q in QUERIES {
         let want = query(q);
         let expected = crate::engine::matches(&full, &want).unwrap();
-        match Projection::compile(&want, &header) {
+        match Projection::compile(&want, &header, ',') {
             Some(p) => {
                 let mut scratch = p.scratch();
                 let got = p.matches_row(&mut scratch, &want, &row, false).unwrap();
