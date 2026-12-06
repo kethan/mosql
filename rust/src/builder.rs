@@ -302,20 +302,54 @@ impl Builder {
                         _ => Cast::None,
                     };
 
+                    // The field, as the JS dispatcher computes it: the column
+                    // with the operand's cast for a JSON path, the plain column
+                    // otherwise. An operator may need to name the field itself
+                    // (`IS NULL OR age != 30`), and the qualification test
+                    // compares the fragment against this string.
+                    let mut field = String::new();
+                    write_column(&mut field, k, is_json, db, cast)?;
+
                     if op == "$not" && val.is_object() {
-                        out.push_str("NOT (");
+                        // MongoDB's $not is "does not match this predicate" and
+                        // therefore INCLUDES documents whose field is null or
+                        // absent. SQL's `NOT (n > 5)` is NULL for a null column
+                        // and silently drops those rows, so the null case has
+                        // to be admitted explicitly.
+                        //
+                        // The exception is an inner $nin: it already matches
+                        // null values (null != 5), so negating it must not
+                        // re-admit them -- `$not{$nin:[5]}` excludes null rows
+                        // in MongoDB.
+                        let inner_obj = val.as_object().unwrap();
+                        let mut inner = String::new();
                         let mut inner_first = true;
-                        for (op2, val2) in val.as_object().unwrap().iter() {
+                        for (op2, val2) in inner_obj.iter() {
                             self.check_filter_op(op2)?;
                             if !inner_first {
-                                out.push_str(" AND ");
+                                inner.push_str(" AND ");
                             }
                             inner_first = false;
-                            write_column(out, k, is_json, db, cast)?;
-                            out.push(' ');
-                            write_filter_op(out, op2, val2, db, "")?;
+                            let mut part = String::new();
+                            write_filter_op(&mut part, op2, val2, db, &field)?;
+                            if !names_the_field(&part, &field) {
+                                inner.push_str(&field);
+                                inner.push(' ');
+                            }
+                            inner.push_str(&part);
                         }
-                        out.push(')');
+                        let admits_null = !inner_obj.iter().any(|(k2, _)| k2 == "$nin");
+                        if admits_null {
+                            out.push('(');
+                            out.push_str(&field);
+                            out.push_str(" IS NULL OR NOT (");
+                            out.push_str(&inner);
+                            out.push_str("))");
+                        } else {
+                            out.push_str("NOT (");
+                            out.push_str(&inner);
+                            out.push(')');
+                        }
                         continue;
                     }
 
@@ -323,24 +357,46 @@ impl Builder {
 
                     if op == "$ilike" || op == "$nilike" {
                         if db == Db::Pg {
-                            write_column(out, k, is_json, db, Cast::None)?;
+                            out.push_str(&field);
                             out.push(' ');
                         } else {
                             out.push_str("LOWER(");
-                            write_column(out, k, is_json, db, Cast::None)?;
+                            out.push_str(&field);
                             out.push_str(") ");
                         }
-                        write_filter_op(out, op, val, db, "")?;
+                        write_filter_op(out, op, val, db, &field)?;
                     } else {
-                        write_column(out, k, is_json, db, cast)?;
-                        out.push(' ');
-                        write_filter_op(out, op, val, db, "")?;
+                        // Operators return either a bare comparison fragment
+                        // that needs the field prepended (`> 5`, `IS NULL`), or
+                        // a complete predicate that already names the field
+                        // (all of $in/$nin).
+                        let mut part = String::new();
+                        write_filter_op(&mut part, op, val, db, &field)?;
+                        if names_the_field(&part, &field) {
+                            out.push_str(&part);
+                        } else {
+                            out.push_str(&field);
+                            out.push(' ');
+                            out.push_str(&part);
+                        }
                     }
                 }
                 if total > 1 {
                     out.push(')');
                 }
             } else {
+                // { field: null } is MongoDB's "equals null", which also matches
+                // a missing field. SQL needs IS NULL for that; `= NULL` is
+                // never true.
+                if v.is_null() {
+                    if !first {
+                        out.push_str(" AND ");
+                    }
+                    first = false;
+                    write_column(out, k, is_json, db, Cast::None)?;
+                    out.push_str(" IS NULL");
+                    continue;
+                }
                 let cast = match v {
                     Value::Int(_) | Value::Float(_) => Cast::Numeric,
                     Value::Bool(_) => Cast::Boolean,
@@ -838,7 +894,7 @@ impl FindQuery {
                     computed.push(format!(
                         "{} AS {}",
                         self.builder.expr(v, self.db)?,
-                        validate::alias(k)
+                        validate::alias(k, self.db)
                     ));
                 }
             }
@@ -989,8 +1045,24 @@ impl core::fmt::Display for FindQuery {
     }
 }
 
-/// The column expression, written into a buffer the caller already owns.
+/// Does the fragment already name the field?
 ///
+/// `$in` and `$nin` return a self-contained predicate that already names the
+/// field; prefixing them again produced `n (n IS NULL OR ...)`. Test for the
+/// field as a whole token: `n` must not match a predicate that merely starts
+/// with the word `NOT`.
+fn names_the_field(part: &str, field: &str) -> bool {
+    if let Some(rest) = part.strip_prefix(field) {
+        return rest.starts_with(' ');
+    }
+    if let Some(rest) = part.strip_prefix('(') {
+        if let Some(rest) = rest.strip_prefix(field) {
+            return rest.starts_with(' ');
+        }
+    }
+    false
+}
+
 /// A dotted path is a JSON path, and a plain name is an identifier. The
 /// cast applies to the JSON case only, which is what the original did.
 fn write_column(out: &mut String, key: &str, is_json: bool, db: Db, cast: Cast) -> Result<()> {

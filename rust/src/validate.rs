@@ -350,10 +350,22 @@ pub fn write_col(out: &mut String, name: &str, db: Db) -> Result<()> {
 }
 
 /// Replace every non-word character with `_` (used for derived aliases).
-pub fn alias(s: &str) -> String {
-    s.chars()
+/// An alias becomes an output column name, so it obeys exactly the same rules
+/// as one: MySQL rejects a reserved word there just as it does in a
+/// predicate. `$addFields: { double: ... }` is legal Mongo and legal in
+/// sqlite and pg, but `SELECT ... AS double` is a syntax error in MySQL 8.
+pub fn alias(s: &str, db: Db) -> String {
+    let name: String = s
+        .chars()
         .map(|c| if is_word_char(c) { c } else { '_' })
-        .collect()
+        .collect();
+    if db == Db::Mysql {
+        let lower = name.to_ascii_lowercase();
+        if MYSQL_RESERVED.contains(&lower.as_str()) {
+            return format!("`{}`", name);
+        }
+    }
+    name
 }
 
 pub fn arr<'a>(value: &'a Value, op: &str) -> Result<&'a Vec<Value>> {

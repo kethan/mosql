@@ -41,9 +41,9 @@ pub fn write_escaped(out: &mut String, value: &Value, db: Db) -> Result<()> {
             }
         }
         Value::Array(_) | Value::Object(_) => {
-            let j = crate::value::to_json(value).replace('\'', "''");
+            let j = crate::value::to_json(value);
             out.push('\'');
-            out.push_str(&j);
+            write_literal_body(out, &j, db);
             out.push('\'');
             if db == Db::Pg {
                 out.push_str("::jsonb");
@@ -51,16 +51,30 @@ pub fn write_escaped(out: &mut String, value: &Value, db: Db) -> Result<()> {
         }
         Value::Str(s) => {
             out.push('\'');
-            for ch in s.chars() {
-                if ch == '\'' {
-                    out.push('\'');
-                }
-                out.push(ch);
-            }
+            write_literal_body(out, s, db);
             out.push('\'');
         }
     }
     Ok(())
+}
+
+/// The inside of a single-quoted SQL literal.
+///
+/// Doubling quotes is enough for engines that follow the standard (SQLite and
+/// PostgreSQL). It is NOT enough for MySQL's default mode, where a backslash
+/// begins an escape sequence: the value `a\' OR 1=1 -- ` becomes 'a\'' OR 1=1
+/// -- ', the backslash swallows the first doubled quote, and the literal
+/// closes early -- extracting a raw quote from user input. Doubling
+/// backslashes as well restores the invariant that only `''` can close the
+/// literal. Every engine decodes `''` back to one quote, so the round-trip is
+/// unchanged everywhere else.
+fn write_literal_body(out: &mut String, s: &str, db: Db) {
+    for ch in s.chars() {
+        if ch == '\'' || (ch == '\\' && db == Db::Mysql) {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
 }
 
 pub fn escape(value: &Value, db: Db) -> Result<String> {

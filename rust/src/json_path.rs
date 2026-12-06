@@ -1,7 +1,7 @@
 //! JSON path extraction and in-place JSON updates — a direct port of
 //! `jsonPath`, `jsonUpdate` and `batchJSONUpdate` from the JS source.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::escape::escape;
 use crate::validate;
 use crate::value::{to_json, Object, Value};
@@ -25,18 +25,70 @@ pub enum JsonOp {
     Remove,
 }
 
-/// `a.0.b` -> `a[0].b` (JS `PATTERN.NUM = /\ (\d+)/g`).
+/// `a.0.b` -> `a[0].b` (JS `PATTERN.NUM = /\.(\d+)/g`).
+///
+/// The rule is the regular expression's, not the segment's: a dot followed by
+/// digits becomes a bracketed index, and everything else is left alone. So
+/// `a.0.b` is `a[0].b`, `a.0b` is `a[0]b`, and a path whose only segment is a
+/// number -- `profile.0` -- keeps the dot, because the pattern needs one to
+/// match: SQLite reads `$.0` as the key "0", and `$.[0]` is not a path it
+/// accepts at all.
 fn bracket_numeric(path: &str) -> String {
-    path.split('.')
-        .map(|seg| {
-            if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
-                format!("[{}]", seg)
-            } else {
-                seg.to_string()
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+            if j > i + 1 {
+                out.push('[');
+                out.push_str(&path[i + 1..j]);
+                out.push(']');
+                i = j;
+                continue;
+            }
+        }
+        let ch = path[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// One path segment, checked before it is interpolated into a SQL literal.
+///
+/// Every JSON path segment ends up inside a SQL *string literal* (`'$.a.b'`,
+/// `'{a,b}'`), so a segment containing a quote or a closing brace can end that
+/// literal and splice SQL:
+///
+///   filter({ "profile.x') OR 1=1 --": { $gt: 1 } })
+///     -> json_extract(profile, '$.x') OR 1=1 --') > 1
+///
+/// The first segment is validated as an identifier; the rest were interpolated
+/// raw. This rejects the characters that can change the structure of the
+/// surrounding SQL while leaving ordinary keys -- including spaces, hyphens
+/// and non-ASCII -- legal. Not an allowlist: JSON keys are unconstrained and
+/// restricting them to `[\w-]` would break valid documents.
+///
+/// `$` is rejected because SQLite and MySQL parse `'$.a'` as a path, so a `$`
+/// inside a key is ambiguous with the path syntax rather than a name.
+fn json_seg(seg: &str) -> Result<&str> {
+    let bad = seg.is_empty()
+        || seg.contains('$')
+        || seg.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"' | '`' | '\\' | ';' | '(' | ')' | '{' | '}' | '[' | ']' | ','
+            ) || (c as u32) < 0x20
+                || (c as u32) == 0x7f
+        });
+    if bad {
+        return Err(Error::new(format!("Invalid JSON path segment: {}", seg)));
+    }
+    Ok(seg)
 }
 
 pub fn json_path(path: &str, db: Db, cast: Cast) -> Result<String> {
@@ -49,6 +101,13 @@ pub fn json_path(path: &str, db: Db, cast: Cast) -> Result<String> {
     if rest.is_empty() {
         return validate::col(col, db);
     }
+    // Validate before anything is interpolated: a segment that survives here
+    // is safe in every output shape below (the SQL string and the pg array
+    // literal), so the check is done once.
+    let rest: Vec<&str> = rest
+        .iter()
+        .map(|s| json_seg(s))
+        .collect::<Result<Vec<_>>>()?;
 
     let a = rest.join(",");
     let b = format!("$.{}", bracket_numeric(&rest.join(".")));
@@ -95,6 +154,12 @@ pub fn write_json_path(out: &mut String, path: &str, db: Db, cast: Cast) -> Resu
         out.push_str(&validate::col(col, db)?);
         return Ok(());
     }
+    // The same rule as `json_path`: these segments are interpolated into
+    // string literals by every branch below.
+    let rest: Vec<&str> = rest
+        .iter()
+        .map(|s| json_seg(s))
+        .collect::<Result<Vec<_>>>()?;
 
     let a = rest.join(",");
     let b = format!("$.{}", bracket_numeric(&rest.join(".")));
@@ -163,7 +228,14 @@ fn build_val(v: &Value, db: Db) -> Result<String> {
         });
     }
     Ok(match db {
-        Db::Pg => format!("to_jsonb({})", escape(v, db)?),
+        // to_jsonb() is polymorphic, so an untyped SQL literal ('Nice' from a
+        // string) makes Postgres reject the statement with "could not
+        // determine polymorphic type". Numbers and booleans carry their own
+        // type.
+        Db::Pg => match v {
+            Value::Str(_) => format!("to_jsonb({}::text)", escape(v, db)?),
+            _ => format!("to_jsonb({})", escape(v, db)?),
+        },
         _ => escape(v, db)?,
     })
 }
@@ -175,6 +247,12 @@ pub fn json_update(path: &str, value: &Value, db: Db, op: JsonOp) -> Result<Opti
     if rest.is_empty() {
         return Ok(None);
     }
+    // Same rule as `json_path`: these segments are interpolated into string
+    // literals by every branch below.
+    let rest: Vec<&str> = rest
+        .iter()
+        .map(|s| json_seg(s))
+        .collect::<Result<Vec<_>>>()?;
 
     let c = validate::col(col, db)?;
     let a = rest.join(",");
@@ -269,10 +347,14 @@ pub fn batch_json_update(fields: &Object, db: Db) -> Result<Vec<String>> {
             };
             let mut pairs = Vec::new();
             for (path, value) in paths {
-                let jp = format!(
-                    "$.{}",
-                    path.split('.').skip(1).collect::<Vec<_>>().join(".")
-                );
+                // The path is interpolated into a SQL string literal, so every
+                // segment is checked before it is used.
+                let segs: Vec<&str> = path
+                    .split('.')
+                    .skip(1)
+                    .map(|s| json_seg(s))
+                    .collect::<Result<Vec<_>>>()?;
+                let jp = format!("$.{}", segs.join("."));
                 let val = if value.is_object_like() {
                     match db {
                         Db::Mysql => format!("CAST('{}' AS JSON)", to_json(value)),

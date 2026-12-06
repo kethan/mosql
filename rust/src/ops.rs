@@ -15,14 +15,14 @@ use alloc::vec::Vec;
 /// The SQL builder writes into one string rather than making one per
 /// fragment: a query with five conditions used to make a dozen
 /// intermediate strings, and the allocations cost more than the parsing.
-pub fn write_filter_op(out: &mut String, op: &str, v: &Value, db: Db, _f: &str) -> Result<()> {
+pub fn write_filter_op(out: &mut String, op: &str, v: &Value, db: Db, f: &str) -> Result<()> {
     match op {
-        "$eq" => write_cmp(out, v, db, "="),
-        "$ne" => write_cmp(out, v, db, "!="),
-        "$gt" => write_cmp(out, v, db, ">"),
-        "$gte" => write_cmp(out, v, db, ">="),
-        "$lt" => write_cmp(out, v, db, "<"),
-        "$lte" => write_cmp(out, v, db, "<="),
+        "$eq" => write_cmp(out, v, db, "=", f),
+        "$ne" => write_cmp(out, v, db, "!=", f),
+        "$gt" => write_cmp(out, v, db, ">", f),
+        "$gte" => write_cmp(out, v, db, ">=", f),
+        "$lt" => write_cmp(out, v, db, "<", f),
+        "$lte" => write_cmp(out, v, db, "<=", f),
 
         "$in" => {
             let arr = validate::arr(v, "$in")?;
@@ -30,14 +30,31 @@ pub fn write_filter_op(out: &mut String, op: &str, v: &Value, db: Db, _f: &str) 
                 out.push_str("= 1 AND 1 = 0");
                 return Ok(());
             }
-            out.push_str("IN (");
-            for (index, item) in arr.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_escaped(out, item, db)?;
+            // MongoDB: $in matches when the field equals any member, and a
+            // `null` member also matches documents where the field is absent.
+            // SQL has no absent column, so NULL covers it. `IN (NULL)` is never
+            // true, so the null member has to be hoisted into its own `IS NULL`
+            // branch.
+            let has_null = arr.iter().any(|x| x.is_null());
+            let rest: Vec<&Value> = arr.iter().filter(|x| !x.is_null()).collect();
+            if !has_null {
+                out.push_str("IN (");
+                write_in_list(out, &rest, db)?;
+                out.push(')');
+                return Ok(());
             }
-            out.push(')');
+            if rest.is_empty() {
+                out.push_str(f);
+                out.push_str(" IS NULL");
+                return Ok(());
+            }
+            out.push('(');
+            out.push_str(f);
+            out.push_str(" IN (");
+            write_in_list(out, &rest, db)?;
+            out.push_str(") OR ");
+            out.push_str(f);
+            out.push_str(" IS NULL)");
             Ok(())
         }
         "$nin" => {
@@ -46,14 +63,38 @@ pub fn write_filter_op(out: &mut String, op: &str, v: &Value, db: Db, _f: &str) 
                 out.push_str("= 1 OR 1 = 1");
                 return Ok(());
             }
-            out.push_str("NOT IN (");
-            for (index, item) in arr.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
+            // $nin is "not any of these". MongoDB is null-safe here: a document
+            // whose field is null (or missing) does NOT match $nin unless null
+            // is listed. `NOT IN (10)` is never true for NULL, so the field has
+            // to be tested first.
+            let has_null = arr.iter().any(|x| x.is_null());
+            let rest: Vec<&Value> = arr.iter().filter(|x| !x.is_null()).collect();
+            if has_null {
+                // null is explicitly excluded, so only non-null values outside
+                // the list match.
+                if rest.is_empty() {
+                    out.push_str(f);
+                    out.push_str(" IS NOT NULL");
+                    return Ok(());
                 }
-                write_escaped(out, item, db)?;
+                out.push('(');
+                out.push_str(f);
+                out.push_str(" IS NOT NULL AND ");
+                out.push_str(f);
+                out.push_str(" NOT IN (");
+                write_in_list(out, &rest, db)?;
+                out.push_str("))");
+                return Ok(());
             }
-            out.push(')');
+            // NULL beats NOT IN (NULL), so a null value has to be matched
+            // explicitly: MongoDB returns such documents because null != 10.
+            out.push('(');
+            out.push_str(f);
+            out.push_str(" IS NULL OR ");
+            out.push_str(f);
+            out.push_str(" NOT IN (");
+            write_in_list(out, &rest, db)?;
+            out.push_str("))");
             Ok(())
         }
 
@@ -150,7 +191,51 @@ pub fn write_filter_op(out: &mut String, op: &str, v: &Value, db: Db, _f: &str) 
     }
 }
 
-fn write_cmp(out: &mut String, v: &Value, db: Db, op: &str) -> Result<()> {
+/// The list inside `IN (...)`.
+///
+/// The parentheses are the caller's: `$in` and `$nin` wrap the list in their
+/// own predicate, so this writes only the members.
+fn write_in_list(out: &mut String, items: &[&Value], db: Db) -> Result<()> {
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_escaped(out, item, db)?;
+    }
+    Ok(())
+}
+
+/// A comparison, with MongoDB's NULL semantics.
+///
+/// `$ne` must also match rows where the column is NULL: MongoDB treats a null
+/// or missing value as "not equal to 10", while SQL's `!=` yields NULL and
+/// drops the row. `IS NULL OR !=` restores the MongoDB meaning. The other
+/// comparisons keep plain SQL semantics, which already agree (NULL never
+/// satisfies >, <, ...).
+fn write_cmp(out: &mut String, v: &Value, db: Db, op: &str, f: &str) -> Result<()> {
+    if v.is_null() {
+        return match op {
+            "=" => {
+                out.push_str("IS NULL");
+                Ok(())
+            }
+            "!=" => {
+                out.push_str("IS NOT NULL");
+                Ok(())
+            }
+            _ => {
+                out.push_str(op);
+                out.push(' ');
+                write_escaped(out, v, db)
+            }
+        };
+    }
+    if op == "!=" {
+        out.push_str("IS NULL OR ");
+        out.push_str(f);
+        out.push_str(" != ");
+        return write_escaped(out, v, db);
+    }
     out.push_str(op);
     out.push(' ');
     write_escaped(out, v, db)

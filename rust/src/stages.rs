@@ -118,7 +118,7 @@ pub fn stage(
                 .ok_or_else(|| Error::new("$project requires an object"))?;
             let mut cols = Vec::new();
             for (k, v) in obj.iter() {
-                let alias = validate::alias(k);
+                let alias = validate::alias(k, db);
                 if is_one_or_true(v) {
                     let f = if k.contains('.') {
                         json_path(k, db, Cast::None)?
@@ -155,7 +155,7 @@ pub fn stage(
             let mut new_fields = Vec::new();
             for (k, v) in obj.iter() {
                 let x = builder.expr(v, db)?;
-                let alias = validate::alias(k);
+                let alias = validate::alias(k, db);
                 s.agg_exprs_set(alias.clone(), x.clone());
                 new_fields.push(format!("{} AS {}", x, alias));
             }
@@ -187,7 +187,7 @@ pub fn stage(
                     let mut grps = Vec::new();
                     for (k, sub) in v.as_object().unwrap().iter() {
                         let x = builder.expr(sub, db)?;
-                        parts.push(format!("{} AS {}", x, validate::alias(k)));
+                        parts.push(format!("{} AS {}", x, validate::alias(k, db)));
                         grps.push(x);
                     }
                     id = Some(parts.join(", "));
@@ -208,7 +208,7 @@ pub fn stage(
                     continue;
                 }
                 let x = builder.expr(v, db)?;
-                let alias = validate::alias(k);
+                let alias = validate::alias(k, db);
                 s.agg_exprs_set(alias.clone(), x.clone());
                 aggs.push(format!("{} AS {}", x, alias));
             }
@@ -230,7 +230,7 @@ pub fn stage(
             let mut clauses = Vec::new();
             for (k, ord) in obj.iter() {
                 let f = if s.agg_exprs_get(k).is_some() {
-                    validate::alias(k)
+                    validate::alias(k, db)
                 } else if k.contains('.') {
                     json_path(k, db, Cast::None)?
                 } else {
@@ -248,13 +248,23 @@ pub fn stage(
 
         "$skip" => {
             s.offset = format!(" OFFSET {}", validate::int(args, "$skip")?);
+            // SQLite (and only SQLite) rejects `OFFSET` without a `LIMIT`; -1 is
+            // its documented "no limit". OFFSET requires LIMIT on sqlite and
+            // mysql as well.
+            if s.limit.is_empty() {
+                match db {
+                    Db::Sqlite => s.limit = " LIMIT -1".to_string(),
+                    Db::Mysql => s.limit = " LIMIT 18446744073709551615".to_string(),
+                    _ => {}
+                }
+            }
         }
 
         "$count" => {
             builder.apply_where(s);
             s.sql = format!(
                 "SELECT COUNT(*) AS {} FROM {}",
-                validate::alias(&args.to_js_string()),
+                validate::alias(&args.to_js_string(), db),
                 builder.wrap(s)
             );
             s.order = String::new();
@@ -305,6 +315,29 @@ pub fn stage(
             let group_by = args.get("groupBy").cloned().unwrap_or(Value::Null);
             let x = builder.expr(&group_by, db)?;
 
+            // A CASE must yield one type. When `default` is a string and the
+            // boundaries are numbers the branches disagree, and PostgreSQL
+            // rejects the statement outright ("could not convert string
+            // 'other' to INT32"). Cast every branch to the group key's own type
+            // so the bucket key stays comparable.
+            let typed = args
+                .get("default")
+                .map(|d| matches!(d, Value::Str(_)))
+                .unwrap_or(false)
+                && boundaries
+                    .iter()
+                    .all(|b| matches!(b, Value::Int(_) | Value::Float(_)));
+            let as_key_type = |expr: &str| -> String {
+                if !typed {
+                    return expr.to_string();
+                }
+                match db {
+                    Db::Pg => format!("CAST({} AS TEXT)", expr),
+                    Db::Mysql => format!("CAST({} AS CHAR)", expr),
+                    _ => format!("CAST({} AS TEXT)", expr),
+                }
+            };
+
             let mut case_expr = String::from("CASE ");
             if !boundaries.is_empty() {
                 for i in 0..boundaries.len() - 1 {
@@ -314,13 +347,13 @@ pub fn stage(
                         boundaries[i].to_js_string(),
                         x,
                         boundaries[i + 1].to_js_string(),
-                        boundaries[i].to_js_string()
+                        as_key_type(&boundaries[i].to_js_string())
                     ));
                 }
             }
             if let Some(def) = args.get("default") {
                 if def.is_truthy() {
-                    case_expr.push_str(&format!("ELSE {} ", escape(def, db)?));
+                    case_expr.push_str(&format!("ELSE {} ", as_key_type(&escape(def, db)?)));
                 }
             }
             case_expr.push_str("END");
@@ -332,7 +365,7 @@ pub fn stage(
                         parts.push(format!(
                             "{} AS {}",
                             builder.expr(v, db)?,
-                            validate::alias(k)
+                            validate::alias(k, db)
                         ));
                     }
                     parts.join(", ")
