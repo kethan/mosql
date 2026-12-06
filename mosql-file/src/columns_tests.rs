@@ -442,6 +442,47 @@ fn projection_handles_short_rows() {
     let _ = std::fs::remove_file(raw_path);
 }
 
+/// Headerless files name their columns `$1`…`$n`, so the projection must
+/// resolve positional keys to indices too -- and `$text`/`$expr` style keys
+/// must still be handed to the engine so its own error surfaces.
+#[test]
+fn projection_handles_positional_columns() {
+    let headerless: Vec<String> = alloc::vec![
+        String::from("$1"),
+        String::from("$2"),
+        String::from("$3"),
+    ];
+    let p = Projection::compile(&query(r#"{"$2": "Chennai"}"#), &headerless, ',').unwrap();
+    assert_eq!(p.width(), 1);
+
+    // Not positional: an operator the engine should reject, not a column.
+    assert!(Projection::compile(&query(r#"{"$text": "x"}"#), &headerless, ',').is_none());
+    assert!(Projection::compile(&query(r#"{"$bogus": 1}"#), &headerless, ',').is_none());
+
+    // End to end: `--no-header` + a positional query, with a BOM.
+    use crate::store::{self, Request, Target};
+    let body = alloc::format!("{}500,Chennai,CANCELLED\n1,Bengaluru,PENDING\n", BOM);
+    let (path, raw_path) = temp_file("nohead", "csv", &body);
+    let mut req = Request::new(Target::File { path: path.clone() }, "find-one");
+    req.query = query(r#"{"$2": "Chennai"}"#);
+    req.opts.no_header = true;
+    let got = store::execute(&req).unwrap();
+    assert_eq!(got.as_obj().unwrap()["$1"].as_f64(), Some(500.0));
+    assert_eq!(got.as_obj().unwrap()["$2"].as_str(), Some("Chennai"));
+
+    // Headerless + BOM: the BOM must not end up glued to the first value.
+    let body = alloc::format!("{}500,Chennai\n", BOM);
+    let (path, raw_path2) = temp_file("nohead-bom", "csv", &body);
+    let mut req = Request::new(Target::File { path: path.clone() }, "find-one");
+    req.query = query(r#"{"$1": 500}"#);
+    req.opts.no_header = true;
+    let got = store::execute(&req).unwrap();
+    assert_eq!(got.as_obj().unwrap()["$1"].as_f64(), Some(500.0));
+
+    let _ = std::fs::remove_file(raw_path);
+    let _ = std::fs::remove_file(raw_path2);
+}
+
 /// A duplicated header name: the row builder keeps the last value, so the
 /// projection must read the last column too.
 #[test]

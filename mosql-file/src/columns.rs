@@ -199,6 +199,14 @@ fn required_fields(query: &Val) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `$1`, `$2`, … -- the column names the headerless reader invents.
+fn is_positional(name: &str) -> bool {
+    match name.strip_prefix('$') {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
 fn collect(query: &Val, out: &mut Vec<String>) -> Option<()> {
     let map = match query {
         Val::Null => return Some(()),
@@ -223,10 +231,21 @@ fn collect(query: &Val, out: &mut Vec<String>) -> Option<()> {
             "$not" => collect(cond, out)?,
             "$comment" => {}
             other => {
-                // A dotted path needs a nested object; a key that is itself an
-                // operator is not a field. Neither is representable as a
-                // column, so hand the whole row to the engine instead.
-                if other.is_empty() || other.contains('.') || other.starts_with('$') {
+                // A dotted path needs a nested object, so it is not a column.
+                // A key beginning with `$` is normally an operator, but the
+                // headerless reader names its columns `$1`..`$n`, and those do
+                // map one-to-one onto a column index -- `required_fields` has
+                // already filtered out the logical operators, so anything
+                // `$`-prefixed reaching here is positional.
+                if other.is_empty() || other.contains('.') {
+                    return None;
+                }
+                // Only `$<digits>` is a positional column. Any other
+                // `$`-prefixed key is an operator the engine will reject when
+                // it evaluates the query -- and it must get the chance to, so
+                // that error is not swallowed by a projection that decided the
+                // key was just a missing field.
+                if other.starts_with('$') && !is_positional(other) {
                     return None;
                 }
                 if !out.iter().any(|f| f == other) {
