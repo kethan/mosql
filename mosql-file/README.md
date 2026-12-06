@@ -363,6 +363,38 @@ Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
 | `$match` → `$count` | 0.21 s | 0.9 MB |
 | `find --sort … --limit 5` (top-K) | 1.03 s | 2.4 MB |
 
+### 2,000,000 rows, three independent runs
+
+The table above is one 1 M-row NDJSON run. The numbers below are the CSV and
+NDJSON paths on a 2 M-row corpus (235 MB), from `bench/gen.py`, measured on
+GitHub's `ubuntu-latest` runners. Each cell is the **median of three whole runs**,
+with the spread shown, because a shared runner is noisy: the same binary
+measured 18 s and 31 s for the same nine queries on two runs.
+
+| Query | Before | Median | Spread |
+| --- | --- | --- | --- |
+| csv `count {}` | 1681 ms | **200 ms** | 167–273 |
+| csv `count {city:"Pune"}` | 812 ms | **639 ms** | 468–861 |
+| csv `find-one {id:500}` | 471 ms | **3 ms** | 3–4 |
+| csv `find-one {amount:{$gt:899.99}}` | 216 ms | **157 ms** | 117–219 |
+| csv `$group` by city | 2134 ms | **1684 ms** | 1338–2295 |
+| csv `count {id:{$lt:1000}}` | 576 ms | **460 ms** | 335–631 |
+| ndjson `count {}` | 221 ms | **178 ms** | 144–204 |
+| ndjson `count {city:"Pune"}` | 435 ms | **385 ms** | 308–488 |
+| ndjson `$group` by city | 2075 ms | **1845 ms** | 1418–2452 |
+
+Two are worth calling out. `count {}` on CSV is **8.4x** faster because counting
+records only needs to know where records end, so the byte counter never builds a
+cell, an object, or a `Val` (`count_delimited`). `find-one` on a unique column
+is **157x** faster because it now stops at the match instead of reading to EOF.
+
+The rest are 1.1–1.4x. That is the honest picture: a full filtered scan or a
+`$group` is dominated by the work every matching row requires, and no amount of
+stopping early changes a scan that has to touch every row. Where a target
+number was not met, it is stated rather than rounded up — `$group` at 1684 ms
+against a 250–450 ms goal is 3.7x over, and that gap is the parser and the
+hash-map insert per row, not scheduling.
+
 Filters get the same answers as before but usually never parse the documents:
 the query is compiled into a **prefilter** of literal needles (field names and
 string values), which is tested against raw line bytes in 256 KB windows with an
@@ -488,6 +520,46 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
 * The CLI is single-process, single-threaded by design.
 * `--sort` without `--limit` materialises the full result set; add `--limit` (or
   `$limit`) for bounded memory on large files.
+
+### What the tests do and do not prove
+
+The suite is 102 unit tests plus a handful of CLI integration tests. They run on
+Ubuntu, macOS and Windows; the last full run was green on all three.
+
+Where it is strong:
+
+* **Differential tests against the slow path.** The delimiter splitter, the
+  record counter and the column projection are each checked against an
+  independent RFC-4180 reader on the same 13-odd awkward bodies: quoted
+  newlines, escaped quotes, CRLF, blank lines, a whitespace-only line, an empty
+  file, and a final line with no trailing newline. `scripts/sim/csv.test.mjs`
+  holds JavaScript mirrors of the same routines so the *algorithm* can be
+  exercised without a Rust toolchain.
+* **"Never changes the answer" properties.** `find`/`find-one`/`count` results
+  are compared with and without the prefilter, with and without the projection,
+  and with 25 skip/limit combinations. These are the tests that pay for
+  themselves — every real bug in this session was found by one of them.
+* **Lint for the CI mistakes that actually happened**, in `scripts/lint.py`: a
+  workflow `if:` that references `matrix`, a `#[test]` that takes arguments, a
+  module that is not declared, and a `cap` used with no `max_rows` in scope.
+
+Where it is weak, stated plainly:
+
+* **No property/fuzz testing.** Everything is example-based. The hangs and the
+  short-page bug were all found by specific bodies someone thought to write; a
+  random byte generator over the delimited readers would have found the
+  unterminated-last-line hang on its own.
+* **No concurrency or crash-safety tests.** Atomic writes are asserted by
+  inspection, not by killing the process mid-write.
+* **Timing is not tested.** The benchmarks are measured out of tree, so a
+  regression in throughput is invisible to `cargo test`.
+* **The 2 M-row corpus is not in CI by default** — it is 235 MB and runs only on
+  dispatch. A speed regression therefore ships silently until someone runs the
+  benchmark.
+* **Format coverage is finite.** CSV/TSV, NDJSON, JSON array and text are
+  covered; there is no cross-format equivalence harness that replays one logical
+  corpus through all of them and compares every query result — which is the test
+  that would best pin "same answers everywhere".
 
 ---
 
