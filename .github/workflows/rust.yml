@@ -121,7 +121,12 @@ jobs:
             {
               grep -A10 'panicked at' /tmp/plain.log
               grep -A14 -- '---- .* stdout ----' /tmp/plain.log
-            } | head -40 | tr '\n' ' ' | fold -w 900 | while IFS= read -r line; do
+              # `assert_eq!` on a struct/Vec prints its diff further down than
+              # ten lines, and the harness may not emit a stdout block at all
+              # for a plain assert. Fall back to everything around the failure.
+              sed -n '/failures:/,$p' /tmp/plain.log | head -20
+              grep -B2 -A20 'assertion' /tmp/plain.log
+            } | head -60 | tr '\n' ' ' | fold -w 900 | while IFS= read -r line; do
               echo "::warning title=assertion::$line"
             done || true
           fi
