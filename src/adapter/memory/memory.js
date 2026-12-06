@@ -782,7 +782,32 @@ export const createMemoryDB = ({ filterOps: fOps = filterOps, exprOps: eOps = ex
         count() { this._cnt = true; return this; }
 
         toArray() {
-            let res = this._data.filter(filter(this._query));
+            // With no sort and no distinct, the first skip+limit matches are the
+            // whole answer, so stop the scan there instead of filtering the
+            // entire collection and slicing afterwards. `findOne` -- which is
+            // `find(q).limit(1).toArray()` -- cost a full 2M-row predicate pass
+            // (446 ms) to return one row that was 500 rows in.
+            //
+            // Sorting and distinct both need every match, so they keep the
+            // full pass.
+            let res;
+            if (!this._sort && !this._dist && this._limit != null && this._limit >= 0) {
+                const want = this._skip + this._limit;
+                res = [];
+                if (want > 0) {
+                    const pred = filter(this._query);
+                    for (let i = 0; i < this._data.length; i++) {
+                        if (pred(this._data[i])) {
+                            res.push(this._data[i]);
+                            if (res.length >= want) break;
+                        }
+                    }
+                }
+                if (this._cnt) return [{ count: res.length }];
+                res = res.slice(this._skip);
+                return this._proj ? res.map(doc => project(doc, this._proj)) : res;
+            }
+            res = this._data.filter(filter(this._query));
             if (this._sort) {
                 const sObj = this._sort;
                 res = [...res].sort((a, b) => {
@@ -833,9 +858,20 @@ export const createMemoryDB = ({ filterOps: fOps = filterOps, exprOps: eOps = ex
         constructor(name, data = [], options = {}) {
             this.name = name;
             this._data = data;
-            this._id = data.length > 0
-                ? Math.max(...data.map(d => d._id || 0).filter(id => typeof id === 'number')) + 1
-                : 1;
+            // Do not spread this: `Math.max(...arr)` passes one argument per
+            // element, and V8 caps arguments at roughly 64k-125k, so a
+            // collection of ~150k rows threw "Maximum call stack size exceeded"
+            // while merely *constructing* it -- before a single query ran.
+            // A loop has no such limit and gives the same number:
+            //   map(d => d._id || 0)  -> falsy _id becomes 0
+            //   filter(number)         -> strings are dropped
+            //   Math.max(empty)        -> -Infinity
+            let maxId = -Infinity;
+            for (const d of data) {
+                const v = d._id || 0;
+                if (typeof v === 'number' && v > maxId) maxId = v;
+            }
+            this._id = data.length > 0 ? maxId + 1 : 1;
             this.options = options || {};
             this.idColumn = this.options.idColumn || '_id';
             this.idStrategy = this.options.idStrategy || 'auto';
