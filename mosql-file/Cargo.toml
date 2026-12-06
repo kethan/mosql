@@ -1,0 +1,60 @@
+[package]
+name = "mosql-file"
+version = "0.2.0"
+edition = "2021"
+description = "Zero-dependency MongoDB-compatible CLI & JSON-RPC engine for flat files (NDJSON, JSON, CSV, TSV, TXT) — companion to mosql"
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["mongodb", "csv", "json", "ndjson", "cli"]
+categories = ["command-line-utilities", "database"]
+
+# ZERO dependencies — pure Rust `core` + `alloc` only. Do not add crates here.
+[dependencies]
+
+[[test]]
+name = "spec"
+path = "tests/spec.rs"
+required-features = ["std-panic"]
+
+[features]
+# Compile the binary against the standard library instead of the crate's own
+# `#[panic_handler]`. Only needed for `cargo test` (integration tests link std)
+# and for tooling that insists on a std-linked binary.
+std-panic = []
+
+[lib]
+name = "mosql_file"
+path = "src/lib.rs"
+# Doc examples would need a std test harness; unit tests live in-module.
+doctest = false
+
+[[bin]]
+name = "mosql-file"
+path = "src/main.rs"
+# CLI tests live in the library (`cargo test`); the bin is a thin no_std shim.
+test = false
+bench = false
+
+# Aggressive size optimization: release binary stays under 300 KB.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+# No debuginfo anywhere (incl. dependencies built for build-scripts).
+
+strip = true
+panic = "abort"
+overflow-checks = false
+debug = false
+debug-assertions = false
+incremental = false
+
+# `mosql-file` is a `#![no_std]` binary: release builds supply their own
+# `#[panic_handler]` and therefore must be compiled with `panic = "abort"`.
+# Test builds enable the `std-panic` feature, which links `std`, so they keep
+# unwinding and `#[should_panic]` works as usual.
+[profile.dev]
+panic = "abort"
+overflow-checks = true
+debug = false

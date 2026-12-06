@@ -1,0 +1,1692 @@
+//! Tiny cross-platform OS layer for `mosql-file`.
+//!
+//! The crate is `#![no_std]` (alloc only) so the release binary can stay far
+//! below 300 KB — `std` alone drags in ~290 KB of panic/backtrace machinery on
+//! Linux. Everything the CLI actually needs (argv, file I/O, stdio, a clock and
+//! the process id) is implemented here with a handful of direct FFI calls.
+//!
+//! Supported targets:
+//!   * unix (Linux / macOS)  — libc symbols from the C runtime
+//!   * windows (msvc / gnu)  — kernel32 + shell32 wide-char APIs
+//!
+//! In `cargo test` builds (`cfg(test)`) the few environment-dependent helpers
+//! fall back to `std` so unit tests behave like a normal Rust library.
+
+// `read`, `write`, `open`, `close`, `malloc`, `free`, `abort` and friends are
+// declared here exactly as libc defines them, because this module *is* the C
+// runtime seam for a `no_std` crate. rustc 1.90+ warns that these names clash
+// with symbols the Rust runtime may also define
+// (`suspicious_runtime_symbol_definitions`); the clash is intended and the
+// signatures are the real ones, so the lint is noise for this file.
+#![allow(unknown_lints)]
+#![allow(suspicious_runtime_symbol_definitions)]
+// rustc 1.100 denies declarations whose *link name* matches a symbol the Rust
+// runtime may emit (`read`, `write`, `open`, `close`, `malloc`, `free`, …).
+// This module exists precisely to declare those, with their real C signatures,
+// so the diagnostic is expected rather than a bug. `deny`-by-default is still
+// overridable by `allow` (it is not `forbid`).
+#![allow(invalid_runtime_symbol_definitions)]
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+// The crate never links `std`, so rustc emits `-nodefaultlibs` with no implied
+// native libraries. These two directives pull in the C runtime (malloc, open,
+// rename, …) and the unwinder used by the precompiled `alloc` rlib.
+// Release builds ship a custom panic handler and C entry point. Test builds
+// (unit tests *and* integration tests in `tests/`) link `std`, which brings its
+// own handler, so the block is compiled out for the whole `cfg(test)` family.
+#[cfg(all(not(any(test, doctest)), not(feature = "std-panic"), any(unix, windows)))]
+mod runtime {
+
+    #[cfg(unix)]
+    #[link(name = "c")]
+    extern "C" {}
+
+    // libgcc_s carries the unwinder `alloc`'s prebuilt objects reference, but
+    // not every Unix ships it as a linkable archive:
+    //   * macOS puts the unwinder in libSystem, which is linked anyway.
+    //   * musl bundles it in libc and ships no `libgcc_s.a`, so requesting it
+    //     fails the link with `cannot find -lgcc_s`.
+    // gcc_s is pointless on musl anyway: that build is static, and the symbol
+    // is only needed for the dynamic glibc link.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_env = "musl")))]
+    #[link(name = "gcc_s")]
+    extern "C" {}
+
+    /// `alloc`'s precompiled object files reference the Itanium unwinder
+    /// personality routine even under `panic = "abort"`. Provide the symbol so
+    /// the linker is satisfied; with aborting panics it is never invoked.
+    #[cfg(unix)]
+    #[no_mangle]
+    pub extern "C" fn rust_eh_personality() {}
+
+    /// musl ships no `libgcc_s.a`, so nothing supplies `_Unwind_Resume` there
+    /// and the link fails on `alloc::fmt::format` -- the one place `alloc`'s
+    /// prebuilt objects still reference it. With aborting panics it can never
+    /// be reached: every `core::panicking` call aborts, and no frame is
+    /// unwound.
+    ///
+    /// `-> !` rather than `()` because a resume never returns; the abort is
+    /// what lets that be honest rather than a lie to the optimizer.
+    #[cfg(all(unix, target_env = "musl"))]
+    #[no_mangle]
+    pub extern "C" fn _Unwind_Resume(_exception: *mut u8) -> ! {
+        super::abort_process()
+    }
+
+    #[cfg(unix)]
+    /// Deliberately minimal: formatting `PanicInfo` (file, line, message) pulls
+    /// in the location machinery and costs ~32 KB of binary. Callers should
+    /// return `Err(String)` instead of panicking for user-facing failures.
+    #[panic_handler]
+    fn panic(_info: &core::panic::PanicInfo) -> ! {
+        super::stderr_write(b"mosql-file: internal error\n");
+        super::abort_process()
+    }
+
+    #[cfg(windows)]
+    #[panic_handler]
+    fn panic(_info: &core::panic::PanicInfo) -> ! {
+        super::stderr_write(b"mosql-file: internal error\n");
+        super::abort_process()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Allocation (no_std needs a global allocator; it simply forwards to the OS)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(not(test), unix))]
+mod alloc_impl {
+    use core::alloc::{GlobalAlloc, Layout};
+
+    extern "C" {
+        #[link_name = "malloc"]
+        fn c_malloc(size: usize) -> *mut u8;
+        #[link_name = "realloc"]
+        fn c_realloc(ptr: *mut u8, size: usize) -> *mut u8;
+        #[link_name = "free"]
+        fn c_free(ptr: *mut u8);
+        fn posix_memalign(out: *mut *mut u8, align: usize, size: usize) -> i32;
+    }
+
+    /// Allocator backed by the C runtime's `malloc`. Never recurses: libc
+    /// allocations do not go through Rust's `GlobalAlloc` trait.
+    pub struct CAlloc;
+
+    unsafe impl GlobalAlloc for CAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe {
+                if layout.align() <= 16 {
+                    c_malloc(layout.size())
+                } else {
+                    let mut out: *mut u8 = core::ptr::null_mut();
+                    if posix_memalign(&mut out, layout.align(), layout.size()) == 0 {
+                        out
+                    } else {
+                        core::ptr::null_mut()
+                    }
+                }
+            }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // `calloc` would save us a memset but is not worth another import.
+            unsafe {
+                let p = self.alloc(layout);
+                if !p.is_null() {
+                    core::ptr::write_bytes(p, 0, layout.size());
+                }
+                p
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            unsafe { c_free(ptr) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            unsafe {
+                if layout.align() <= 16 {
+                    c_realloc(ptr, new_size)
+                } else {
+                    // Over-aligned buffers are rare; allocate + copy + free.
+                    let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
+                    let out = self.alloc(new_layout);
+                    if !out.is_null() {
+                        core::ptr::copy_nonoverlapping(ptr, out, core::cmp::min(layout.size(), new_size));
+                        self.dealloc(ptr, layout);
+                    }
+                    out
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(not(test), unix))]
+#[global_allocator]
+static GLOBAL: alloc_impl::CAlloc = alloc_impl::CAlloc;
+
+#[cfg(all(not(test), windows))]
+mod alloc_impl {
+    use core::alloc::{GlobalAlloc, Layout};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessHeap() -> isize;
+        fn HeapAlloc(heap: isize, flags: u32, bytes: usize) -> *mut u8;
+        fn HeapReAlloc(heap: isize, flags: u32, mem: *mut u8, bytes: usize) -> *mut u8;
+        fn HeapFree(heap: isize, flags: u32, mem: *mut u8) -> i32;
+    }
+
+    const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+
+    pub struct WinHeap;
+
+    unsafe impl GlobalAlloc for WinHeap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // HeapAlloc returns 16-byte aligned memory, which covers every
+            // layout the tool can produce (max scalar/struct alignment is 8).
+            unsafe { HeapAlloc(GetProcessHeap(), 0, layout.size()) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            unsafe { HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, layout.size()) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            unsafe {
+                HeapFree(GetProcessHeap(), 0, ptr);
+            }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            unsafe { HeapReAlloc(GetProcessHeap(), 0, ptr, new_size) }
+        }
+    }
+}
+
+#[cfg(all(not(test), windows))]
+#[global_allocator]
+static GLOBAL: alloc_impl::WinHeap = alloc_impl::WinHeap;
+
+// ---------------------------------------------------------------------------
+// Panic handling & process exit
+// ---------------------------------------------------------------------------
+
+// Only reachable from the release `#[panic_handler]`, which is compiled out of
+// test builds — hence "never used" there.
+#[cfg(all(not(test), unix))]
+#[allow(dead_code)]
+fn abort_process() -> ! {
+    extern "C" {
+        #[link_name = "abort"]
+        fn c_abort() -> !;
+    }
+    unsafe { c_abort() }
+}
+
+#[cfg(all(not(test), windows))]
+fn abort_process() -> ! {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ExitProcess(code: u32) -> !;
+    }
+    unsafe { ExitProcess(3) }
+}
+
+/// Terminate the process with `code` (used by the CLI entry point).
+pub fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            #[link_name = "exit"]
+            fn c_exit(code: i32) -> !;
+        }
+        unsafe { c_exit(code) }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ExitProcess(code: u32) -> !;
+        }
+        unsafe { ExitProcess(code as u32) }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+#[cfg(all(not(test), unix))]
+static mut ARGV: *const *const u8 = core::ptr::null();
+#[cfg(all(not(test), unix))]
+static mut ARGC: i32 = 0;
+
+/// Record `argc`/`argv` captured by the C runtime entry point.
+#[cfg(all(not(test), unix))]
+pub fn set_args(argc: i32, argv: *const *const u8) {
+    unsafe {
+        ARGC = argc;
+        ARGV = argv;
+    }
+}
+
+/// Program arguments as UTF-8 strings (argv[0] included).
+pub fn args() -> Vec<String> {
+    #[cfg(test)]
+    {
+        std::env::args().collect()
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        let (argc, argv) = unsafe { (ARGC, ARGV) };
+        let mut out = Vec::with_capacity(argc.max(0) as usize);
+        if argv.is_null() {
+            return out;
+        }
+        for i in 0..argc.max(0) as usize {
+            let p = unsafe { *argv.add(i) };
+            if p.is_null() {
+                continue;
+            }
+            let mut len = 0usize;
+            while unsafe { *p.add(len) } != 0 {
+                len += 1;
+            }
+            let bytes = unsafe { core::slice::from_raw_parts(p, len) };
+            out.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+        out
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::args()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clock & pid (used for `_id` generation and `$currentDate`)
+// ---------------------------------------------------------------------------
+
+/// Milliseconds since the Unix epoch.
+pub fn now_millis() -> u64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clk: i32, out: *mut Timespec) -> i32;
+        }
+        const CLOCK_REALTIME: i32 = 0;
+        let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let rc = unsafe { clock_gettime(CLOCK_REALTIME, &mut ts) };
+        if rc == 0 {
+            return (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000;
+        }
+        // Fall back to the monotonic clock (still strictly increasing).
+        const CLOCK_MONOTONIC: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
+        let mut mono = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut mono) };
+        if rc == 0 {
+            return (mono.tv_sec as u64) * 1000 + (mono.tv_nsec as u64) / 1_000_000;
+        }
+        0
+    }
+    #[cfg(windows)]
+    {
+        windows::now_millis()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+/// Current process id (used to name atomic-write temp files).
+pub fn pid() -> u32 {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn getpid() -> i32;
+        }
+        unsafe { getpid() as u32 }
+    }
+    #[cfg(windows)]
+    {
+        windows::pid()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/// Buffered line source used by the streaming scan path.
+pub struct LineStream {
+    inner: LineSource,
+}
+
+enum LineSource {
+    #[cfg(unix)]
+    Unix { fd: i32, buf: Vec<u8>, pos: usize, len: usize },
+    #[cfg(windows)]
+    Windows { handle: isize, buf: Vec<u8>, pos: usize, len: usize },
+    Memory { data: Vec<u8>, pos: usize },
+}
+
+// Without this the descriptor/handle opened by `open_lines` is never
+// released. On Unix a leaked descriptor is invisible, but on Windows an open
+// handle blocks MoveFileExW and DeleteFileW on that file -- and the atomic
+// save replaces its target by renaming over it, so every write of a file that
+// had just been read failed with "cannot rename ....tmp.0 -> ....csv".
+impl Drop for LineStream {
+    fn drop(&mut self) {
+        match &self.inner {
+            #[cfg(unix)]
+            LineSource::Unix { fd, .. } => unix::close_fd(*fd),
+            #[cfg(windows)]
+            LineSource::Windows { handle, .. } => windows::close_handle(*handle),
+            LineSource::Memory { .. } => {}
+        }
+    }
+}
+
+impl LineStream {
+    pub fn new(source: FileSource) -> LineStream {
+        match source {
+            #[cfg(unix)]
+            FileSource::Fd(fd) => LineStream {
+                inner: LineSource::Unix { fd, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+            },
+            #[cfg(windows)]
+            FileSource::Handle(handle) => LineStream {
+                inner: LineSource::Windows { handle, buf: alloc::vec![0u8; 64 * 1024], pos: 0, len: 0 },
+            },
+            FileSource::Memory(data) => LineStream { inner: LineSource::Memory { data, pos: 0 } },
+        }
+    }
+
+    /// Append the next line (without `\n`) to `out`. Returns `false` at EOF.
+    pub fn read_line(&mut self, out: &mut String) -> Result<bool, String> {
+        out.clear();
+        match &mut self.inner {
+            #[cfg(unix)]
+            LineSource::Unix { fd, buf, pos, len } => read_line_buffered(buf, pos, len, out, |buf, cap| unix::line_read(*fd, buf, cap)),
+            #[cfg(windows)]
+            LineSource::Windows { handle, buf, pos, len } => {
+                read_line_buffered(buf, pos, len, out, |buf, cap| windows::line_read(*handle, buf, cap))
+            }
+            LineSource::Memory { data, pos } => {
+                if *pos >= data.len() {
+                    return Ok(false);
+                }
+                let start = *pos;
+                let end = match data[start..].iter().position(|b| *b == b'\n') {
+                    Some(i) => start + i,
+                    None => data.len(),
+                };
+                out.push_str(&String::from_utf8_lossy(&data[start..end]));
+                *pos = if end < data.len() { end + 1 } else { end };
+                Ok(true)
+            }
+        }
+    }
+}
+
+impl LineStream {
+    /// Read the next line as raw bytes.
+    ///
+    /// Returns a slice into the reader's buffer, valid until the next call. This
+    /// is the hot path for NDJSON: it avoids copying every line into a `String`
+    /// (and the UTF-8 scan `from_utf8_lossy` performs) before the parser copies
+    /// the fields it actually keeps.
+    pub fn next_line(&mut self) -> Result<Option<&[u8]>, String> {
+        loop {
+            match &mut self.inner {
+                #[cfg(unix)]
+                LineSource::Unix { fd, buf, pos, len } => {
+                    return next_line_buffered(buf, pos, len, |b, c| unix::line_read(*fd, b, c));
+                }
+                #[cfg(windows)]
+                LineSource::Windows { handle, buf, pos, len } => {
+                    return next_line_buffered(buf, pos, len, |b, c| windows::line_read(*handle, b, c));
+                }
+                LineSource::Memory { data, pos } => {
+                    if *pos >= data.len() {
+                        return Ok(None);
+                    }
+                    let start = *pos;
+                    let end = match data[start..].iter().position(|b| *b == b'\n') {
+                        Some(i) => start + i,
+                        None => data.len(),
+                    };
+                    *pos = if end < data.len() { end + 1 } else { end };
+                    return Ok(Some(&data[start..end]));
+                }
+            }
+        }
+    }
+}
+
+/// Split the next line out of `buf`, refilling it as needed.
+///
+/// Invariants: `pos <= len`, bytes `buf[0..len]` hold the unconsumed data and
+/// `buf[pos..len]` is the not-yet-returned remainder of the current line.
+fn next_line_buffered<'a, F>(
+    buf: &'a mut Vec<u8>,
+    pos: &mut usize,
+    len: &mut usize,
+    mut fetch: F,
+) -> Result<Option<&'a [u8]>, String>
+where
+    F: FnMut(&mut [u8], usize) -> Result<usize, String>,
+{
+    loop {
+        if *pos < *len {
+            if let Some(i) = buf[*pos..*len].iter().position(|b| *b == b'\n') {
+                let start = *pos;
+                let end = start + i;
+                *pos = end + 1;
+                return Ok(Some(&buf[start..end]));
+            }
+        }
+        // No newline in the buffer: move the partial line to the front so the
+        // refill can append after it.
+        if *pos > 0 {
+            buf.copy_within(*pos..*len, 0);
+            *len -= *pos;
+            *pos = 0;
+        }
+        if *len == buf.len() {
+            let extra = buf.len().max(4096);
+            buf.resize(buf.len() + extra, 0);
+        }
+        let cap = buf.len() - *len;
+        let n = fetch(&mut buf[*len..], cap)?;
+        if n == 0 {
+            if *pos >= *len {
+                return Ok(None);
+            }
+            // Final line without a trailing newline: hand it out and mark the
+            // buffer empty so the next call reports EOF.
+            let start = *pos;
+            let end = *len;
+            *pos = 0;
+            *len = 0;
+            return Ok(Some(&buf[start..end]));
+        }
+        *len += n;
+    }
+}
+
+const LINE_CHUNK: usize = 64 * 1024;
+
+/// Shared buffered line extractor: `fetch` fills `buf` and returns the count.
+fn read_line_buffered<F>(
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    len: &mut usize,
+    out: &mut String,
+    mut fetch: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut [u8], usize) -> Result<usize, String>,
+{
+    loop {
+        if let Some(i) = buf[*pos..*len].iter().position(|b| *b == b'\n') {
+            let end = *pos + i;
+            out.push_str(&String::from_utf8_lossy(&buf[*pos..end]));
+            *pos = end + 1;
+            return Ok(true);
+        }
+        if *len > *pos {
+            out.push_str(&String::from_utf8_lossy(&buf[*pos..*len]));
+        }
+        // The buffered bytes are now in `out`; mark them consumed *before* the
+        // refill. Without this, a last line with no trailing newline is handed
+        // out again on every call -- `pos`/`len` still point at it, `fetch`
+        // keeps returning 0, and the caller loops forever. That is exactly what
+        // hung the suite for 32 minutes on a file ending in "1,2" with no
+        // newline.
+        *pos = *len;
+        // refill
+        buf.resize(LINE_CHUNK, 0);
+        match fetch(buf, LINE_CHUNK) {
+            Ok(0) => return if out.is_empty() { Ok(false) } else { Ok(true) },
+            Ok(n) => {
+                *pos = 0;
+                *len = n;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Read at most `limit` bytes from the front of a file.
+pub fn read_file_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        return unix::read_prefix(path, limit);
+    }
+    #[cfg(windows)]
+    {
+        return windows::read_prefix(path, limit);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, limit);
+        Err(String::from(unsupported()))
+    }
+}
+
+/// Open a file for line-oriented reading.
+pub fn open_lines(path: &str) -> Result<FileSource, String> {
+    #[cfg(unix)]
+    {
+        unix::open_lines(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::open_lines(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Handle to a file opened for streaming reads.
+pub enum FileSource {
+    #[cfg(unix)]
+    Fd(i32),
+    #[cfg(windows)]
+    Handle(isize),
+    #[allow(dead_code)]
+    Memory(Vec<u8>),
+}
+
+/// Read an entire file into memory.
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        unix::read_file(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::read_file(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Create/truncate `path` and write `data` completely.
+pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        unix::write_file(path, data)
+    }
+    #[cfg(windows)]
+    {
+        windows::write_file(path, data)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, data);
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Atomically replace `to` with `from`.
+pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        unix::rename_file(from, to)
+    }
+    #[cfg(windows)]
+    {
+        windows::rename_file(from, to)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (from, to);
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Remove a regular file.
+pub fn remove_file(path: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        unix::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::remove_file(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Create one directory (parent must exist).
+pub fn create_dir(path: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        unix::create_dir(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_dir(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// `mkdir -p`: create `path` and any missing parents.
+pub fn create_dir_all(path: &str) -> Result<(), String> {
+    if path.is_empty() || path == "." || path == "/" {
+        return Ok(());
+    }
+    if is_dir(path) {
+        return Ok(());
+    }
+    // Build parents iteratively, respecting both `/` and `\` separators.
+    let bytes = path.as_bytes();
+    let mut idx = 1usize;
+    while idx <= bytes.len() {
+        let at_end = idx == bytes.len();
+        let ch = if at_end { b'/' } else { bytes[idx - 1] };
+        if ch == b'/' || ch == b'\\' {
+            let prefix = &path[..if at_end { idx } else { idx - 1 }];
+            if !prefix.is_empty() && !prefix.ends_with(':') && !is_dir(prefix) {
+                create_dir(prefix)?;
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// File names (not paths) inside `dir`, unsorted.
+pub fn list_dir(dir: &str) -> Result<Vec<String>, String> {
+    #[cfg(unix)]
+    {
+        unix::list_dir(dir)
+    }
+    #[cfg(windows)]
+    {
+        windows::list_dir(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// True when `path` exists and is a directory.
+pub fn is_dir(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        unix::is_dir(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::is_dir(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// True when `path` exists and is a regular file.
+pub fn is_file(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        unix::is_file(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::is_file(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// True when `path` exists at all.
+pub fn exists(path: &str) -> bool {
+    is_file(path) || is_dir(path)
+}
+
+/// Join two path fragments with the platform separator when needed.
+pub fn join(dir: &str, name: &str) -> String {
+    let mut out = String::from(dir);
+    if !out.is_empty() && !out.ends_with('/') && !out.ends_with('\\') {
+        out.push(if cfg!(windows) { '\\' } else { '/' });
+    }
+    out.push_str(name);
+    out
+}
+
+/// Lower-cased extension of a path ("" when there is none).
+pub fn extension(path: &str) -> String {
+    let name_start = path
+        .rfind(['/', '\\'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let name = &path[name_start..];
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => name[i + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Path without its final extension.
+pub fn strip_extension(path: &str) -> String {
+    let name_start = path
+        .rfind(['/', '\\'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    match path.rfind('.') {
+        Some(i) if i > name_start => path[..i].into(),
+        _ => String::from(path),
+    }
+}
+
+/// Final path component.
+pub fn file_name(path: &str) -> String {
+    let name_start = path
+        .rfind(['/', '\\'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    String::from(&path[name_start..])
+}
+
+/// Process-wide mutable slot guarded by a spin lock.
+///
+/// The CLI and the `--stdio` loop are single-threaded, but the lock keeps the
+/// type sound when the library is exercised by multi-threaded test harnesses.
+pub struct GlobalSlot<T: 'static> {
+    locked: core::sync::atomic::AtomicBool,
+    cell: core::cell::UnsafeCell<T>,
+}
+
+// Safety: every access goes through the spin lock in `with_slot`.
+unsafe impl<T: 'static> Sync for GlobalSlot<T> {}
+
+impl<T: 'static> GlobalSlot<T> {
+    pub const fn new(value: T) -> Self {
+        GlobalSlot { locked: core::sync::atomic::AtomicBool::new(false), cell: core::cell::UnsafeCell::new(value) }
+    }
+}
+
+/// Access a [`GlobalSlot`] mutably.
+pub fn with_slot<T: 'static, R>(slot: &GlobalSlot<T>, f: impl FnOnce(&mut T) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while slot
+        .locked
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    // Safety: the spin lock is held for the duration of `f`.
+    let value = unsafe { &mut *slot.cell.get() };
+    let out = f(value);
+    slot.locked.store(false, Ordering::Release);
+    out
+}
+
+/// Append a small unsigned integer (avoids `format!` where it matters).
+pub fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap_or("0"));
+}
+
+// ---------------------------------------------------------------------------
+// stdin / stdout / stderr
+// ---------------------------------------------------------------------------
+
+/// Read all of stdin as UTF-8 (lossy on invalid sequences).
+pub fn read_stdin_to_string() -> Result<String, String> {
+    let mut all: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match read_stdin(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => all.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// Blocking line reader for `--stdio` mode (stdin, one command per line).
+pub struct LineReader {
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl Default for LineReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LineReader {
+    pub fn new() -> Self {
+        LineReader { buf: Vec::new(), pos: 0, eof: false }
+    }
+
+    /// Read the next line (without the trailing newline). `None` at EOF.
+    pub fn next_line(&mut self) -> Option<String> {
+        loop {
+            if let Some(rel) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                let end = self.pos + rel;
+                let line = String::from_utf8_lossy(&self.buf[self.pos..end]).into_owned();
+                self.pos = end + 1;
+                return Some(line);
+            }
+            if self.eof {
+                if self.pos < self.buf.len() {
+                    let line = String::from_utf8_lossy(&self.buf[self.pos..]).into_owned();
+                    self.pos = self.buf.len();
+                    return Some(line);
+                }
+                return None;
+            }
+            let mut chunk = [0u8; 8192];
+            match read_stdin(&mut chunk) {
+                Ok(0) => self.eof = true,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(_) => self.eof = true,
+            }
+            if self.pos > 0 && self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn read_stdin(_chunk: &mut [u8]) -> Result<usize, String> {
+    use std::io::Read;
+    std::io::stdin().read(_chunk).map_err(|e| alloc::format!("{}", e))
+}
+
+#[cfg(all(not(test), unix))]
+fn read_stdin(chunk: &mut [u8]) -> Result<usize, String> {
+    unix::read_fd(0, chunk)
+}
+
+#[cfg(all(not(test), windows))]
+fn read_stdin(chunk: &mut [u8]) -> Result<usize, String> {
+    windows::read_stdin(chunk)
+}
+
+/// Write raw bytes to stdout.
+pub fn stdout_write(bytes: &[u8]) {
+    #[cfg(unix)]
+    {
+        let _ = unix::write_fd(1, bytes);
+    }
+    #[cfg(windows)]
+    {
+        windows::write_stdout(bytes);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+    }
+}
+
+/// Write raw bytes to stderr.
+pub fn stderr_write(bytes: &[u8]) {
+    #[cfg(unix)]
+    {
+        let _ = unix::write_fd(2, bytes);
+    }
+    #[cfg(windows)]
+    {
+        windows::write_stderr(bytes);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unix backend
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod unix {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    extern "C" {
+        // Fixed-arity on purpose: declaring `open` variadic breaks the no_std
+        // release build, and the mode argument is a hint (0o666 is masked by
+        // the umask) rather than something the call depends on.
+        #[link_name = "open"]
+        fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
+        // `creat(p, mode)` is exactly `open(p, O_CREAT|O_WRONLY|O_TRUNC, mode)`
+        // and, unlike `open`, it is NOT variadic. That matters on arm64 Darwin,
+        // where variadic arguments go on the stack: declaring `open` with a
+        // fixed mode parameter made libc read garbage and create the file
+        // unreadable, which broke every write test on macOS. Declaring `open`
+        // variadic instead breaks the no_std release build, so the create path
+        // goes through `creat` and the read path through plain `open`.
+        #[link_name = "creat"]
+        fn c_creat(path: *const u8, mode: u32) -> i32;
+        #[link_name = "close"]
+        fn c_close(fd: i32) -> i32;
+        #[link_name = "read"]
+        fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        #[link_name = "write"]
+        fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn rename(from: *const u8, to: *const u8) -> i32;
+        fn unlink(path: *const u8) -> i32;
+        fn mkdir(path: *const u8, mode: u32) -> i32;
+        fn opendir(path: *const u8) -> *mut core::ffi::c_void;
+        fn readdir(dir: *mut core::ffi::c_void) -> *const Dirent;
+        fn closedir(dir: *mut core::ffi::c_void) -> i32;
+        // Where the C library keeps `errno` differs by platform: glibc exposes
+        // `__errno_location()`, while Darwin/macOS exposes `__error()`.
+        #[cfg(target_os = "linux")]
+        fn __errno_location() -> *mut i32;
+        #[cfg(not(target_os = "linux"))]
+        fn __error() -> *mut i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_name: [u8; 256],
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_seekoff: u64,
+        d_reclen: u16,
+        d_namlen: u16,
+        d_type: u8,
+        d_name: [u8; 1024],
+    }
+
+    // Only O_RDONLY is still needed: creating goes through creat(), whose
+    // flags are implied. O_CREAT/O_TRUNC differ between Linux and the BSDs and
+    // were the only platform-specific constants left, so dropping them also
+    // removes a place those tables could drift.
+    const O_RDONLY: i32 = 0;
+
+    const EINTR: i32 = 4;
+    const SEEK_SET: i32 = 0;
+    const SEEK_END: i32 = 2;
+
+    fn errno() -> i32 {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *__errno_location()
+        }
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            *__error()
+        }
+    }
+
+    fn cstr(path: &str) -> Result<Vec<u8>, String> {
+        if path.as_bytes().contains(&0) {
+            return Err(format_no_std("path contains NUL byte"));
+        }
+        let mut v = Vec::with_capacity(path.len() + 1);
+        v.extend_from_slice(path.as_bytes());
+        v.push(0);
+        Ok(v)
+    }
+
+    pub fn read_fd(fd: i32, chunk: &mut [u8]) -> Result<usize, String> {
+        loop {
+            let n = unsafe { c_read(fd, chunk.as_mut_ptr(), chunk.len()) };
+            if n < 0 {
+                if errno() == EINTR {
+                    continue;
+                }
+                return Err(format_no_std("read failed"));
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    pub fn write_fd(fd: i32, mut data: &[u8]) -> Result<(), String> {
+        while !data.is_empty() {
+            let n = unsafe { c_write(fd, data.as_ptr(), data.len()) };
+            if n < 0 {
+                if errno() == EINTR {
+                    continue;
+                }
+                return Err(format_no_std("write failed"));
+            }
+            if n == 0 {
+                return Err(format_no_std("write returned 0"));
+            }
+            data = &data[n as usize..];
+        }
+        Ok(())
+    }
+
+    fn open_read(path: &str) -> Result<i32, String> {
+        let c = cstr(path)?;
+        loop {
+            let fd = unsafe { c_open(c.as_ptr(), O_RDONLY, 0) };
+            if fd < 0 {
+                if errno() == EINTR {
+                    continue;
+                }
+                return Err(format_no_std("cannot open file"));
+            }
+            return Ok(fd);
+        }
+    }
+
+    pub fn read_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let fd = open_read(path)?;
+        let mut out: Vec<u8> = Vec::with_capacity(limit.min(64 * 1024));
+        let mut chunk = [0u8; 16 * 1024];
+        while out.len() < limit {
+            let want = (limit - out.len()).min(chunk.len());
+            match read_fd(fd, &mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    unsafe { c_close(fd) };
+                    return Err(e);
+                }
+            }
+        }
+        unsafe { c_close(fd) };
+        Ok(out)
+    }
+
+    pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+        let fd = open_read(path)?;
+        let size = unsafe { lseek(fd, 0, SEEK_END) };
+        let mut out = Vec::new();
+        if size > 0 {
+            unsafe {
+                if lseek(fd, 0, SEEK_SET) < 0 {
+                    c_close(fd);
+                    return Err(format_no_std("seek failed"));
+                }
+            }
+            out.reserve(size as usize + 1);
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                match read_fd(fd, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                    Err(e) => {
+                        unsafe {
+                            c_close(fd);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unsafe {
+            c_close(fd);
+        }
+        Ok(out)
+    }
+
+    pub fn open_lines(path: &str) -> Result<crate::sys::FileSource, String> {
+        open_read(path).map(crate::sys::FileSource::Fd)
+    }
+
+    pub fn line_read(fd: i32, buf: &mut [u8], cap: usize) -> Result<usize, String> {
+        let n = unsafe { c_read(fd, buf.as_mut_ptr(), cap) };
+        if n < 0 {
+            return Err(format_no_std("read failed"));
+        }
+        Ok(n as usize)
+    }
+
+    pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
+        let c = cstr(path)?;
+        // creat() rather than open(O_CREAT, ...): see the declaration above.
+        let fd = unsafe { c_creat(c.as_ptr(), 0o666) };
+        if fd < 0 {
+            return Err(format_no_std("cannot create file"));
+        }
+        let res = write_fd(fd, data);
+        unsafe {
+            c_close(fd);
+        }
+        res
+    }
+
+    /// Release a descriptor opened by `open_lines`.
+    pub fn close_fd(fd: i32) {
+        unsafe {
+            c_close(fd);
+        }
+    }
+
+    pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
+        let a = cstr(from)?;
+        let b = cstr(to)?;
+        let rc = unsafe { rename(a.as_ptr(), b.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format_no_std("rename failed"))
+        }
+    }
+
+    pub fn remove_file(path: &str) -> Result<(), String> {
+        let c = cstr(path)?;
+        let rc = unsafe { unlink(c.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format_no_std("remove failed"))
+        }
+    }
+
+    pub fn create_dir(path: &str) -> Result<(), String> {
+        let c = cstr(path)?;
+        let rc = unsafe { mkdir(c.as_ptr(), 0o777) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format_no_std("mkdir failed"))
+        }
+    }
+
+    pub fn is_dir(path: &str) -> bool {
+        let c = match cstr(path) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let dir = unsafe { opendir(c.as_ptr()) };
+        if dir.is_null() {
+            return false;
+        }
+        unsafe {
+            closedir(dir);
+        }
+        true
+    }
+
+    pub fn is_file(path: &str) -> bool {
+        // Opening for read succeeds for a file and fails for a directory.
+        match open_read(path) {
+            Ok(fd) => {
+                unsafe { c_close(fd) };
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn list_dir(path: &str) -> Result<Vec<String>, String> {
+        let c = cstr(path)?;
+        let dir = unsafe { opendir(c.as_ptr()) };
+        if dir.is_null() {
+            return Err(format_no_std("cannot open directory"));
+        }
+        let mut out = Vec::new();
+        loop {
+            let ent = unsafe { readdir(dir) };
+            if ent.is_null() {
+                break;
+            }
+            // `readdir` returns a buffer only `d_reclen` bytes long, so
+            // `&*ent` claims the full 1048-byte Dirent -- UB that arm64 LLVM
+            // may act on. Read the name through raw pointers instead.
+            let name = unsafe { dirent_name(ent) };
+            if name == "." || name == ".." {
+                continue;
+            }
+            out.push(name);
+        }
+        unsafe {
+            closedir(dir);
+        }
+        Ok(out)
+    }
+
+    // Never forms a reference to the whole (over-sized) `Dirent`: `d_reclen`
+    // bounds what the kernel actually wrote, and `d_name` is only an upper
+    // bound. `d_name` sits at 19 on Linux (2+2+1 header after the 16-byte
+    // inode/offset pair) and 21 on Darwin, which also carries d_seekoff.
+    fn dirent_name(ent: *const Dirent) -> String {
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let name_off: usize = 19;
+            #[cfg(not(target_os = "linux"))]
+            let name_off: usize = 21;
+
+            let base = ent as *const u8;
+            let max = core::mem::size_of::<Dirent>() - name_off;
+
+            #[cfg(not(target_os = "linux"))]
+            let len = (core::ptr::read_unaligned(core::ptr::addr_of!((*ent).d_namlen)) as usize).min(max);
+
+            #[cfg(target_os = "linux")]
+            let len = {
+                let mut i = 0usize;
+                while i < max && core::ptr::read(base.add(name_off + i)) != 0 {
+                    i += 1;
+                }
+                i
+            };
+
+            let bytes = core::slice::from_raw_parts(base.add(name_off), len);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+
+    fn format_no_std(msg: &str) -> String {
+        String::from(msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// windows backend
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod windows {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn ReadFile(handle: isize, buf: *mut u8, to_read: u32, read: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
+        fn WriteFile(handle: isize, buf: *const u8, to_write: u32, written: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn DeleteFileW(name: *const u16) -> i32;
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        fn CreateDirectoryW(name: *const u16, security: *const core::ffi::c_void) -> i32;
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn GetFileSizeEx(handle: isize, size: *mut i64) -> i32;
+        fn GetStdHandle(which: u32) -> isize;
+        fn GetProcessId() -> u32;
+        fn GetSystemTimeAsFileTime(out: *mut u64);
+        fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> isize;
+        fn FindNextFileW(handle: isize, data: *mut FindData) -> i32;
+        fn FindClose(handle: isize) -> i32;
+        fn MultiByteToWideChar(code_page: u32, flags: u32, src: *const u8, src_len: i32, dst: *mut u16, dst_len: i32) -> i32;
+        fn WideCharToMultiByte(code_page: u32, flags: u32, src: *const u16, src_len: i32, dst: *mut u8, dst_len: i32, def: *const u8, used: *mut i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn CommandLineToArgvW(cmd: *const u16, argc: *mut i32) -> *mut *mut u16;
+    }
+
+    // WIN32_FIND_DATAW. The FILETIME fields are two DWORDs each, NOT a u64:
+    // they sit at 4-byte alignment, so declaring them u64 makes Rust align them
+    // to 8 and pushes `name` from offset 44 to 72. Windows then writes the file
+    // name at 44 while we read from 72, and list_dir() returns empty strings --
+    // which is exactly what the CI diagnostic showed: Ok(["", "", "", ""]).
+    #[repr(C)]
+    struct FindData {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        size_high: u32,
+        size_low: u32,
+        reserved: u32,
+        reserved2: u32,
+        name: [u16; 260],
+        alt_name: [u16; 14],
+    }
+
+    // Pins the layout: WIN32_FIND_DATAW is 592 bytes with cFileName at 44.
+    // Without this the mistake above is silent -- list_dir just returns blanks.
+    const _: () = assert!(core::mem::size_of::<FindData>() == 592);
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    // Without this, any handle we hold (or another process holds) blocks
+    // MoveFileExW and DeleteFileW on the file -- and atomic save *replaces*
+    // the target by renaming over it, so every write failed on Windows with
+    // "cannot rename ....tmp.0 -> ....csv".
+    const FILE_SHARE_DELETE: u32 = 4;
+    const OPEN_EXISTING: u32 = 3;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const INVALID_HANDLE: isize = -1;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const CP_UTF8: u32 = 65001;
+    const UTF8_CP_FLAGS: u32 = 0;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    fn wide(s: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = Vec::with_capacity(s.len() + 1);
+        let bytes = s.as_bytes();
+        let need = unsafe { MultiByteToWideChar(CP_UTF8, UTF8_CP_FLAGS, bytes.as_ptr(), bytes.len() as i32, core::ptr::null_mut(), 0) };
+        if need > 0 {
+            out.resize(need as usize, 0);
+            unsafe {
+                MultiByteToWideChar(CP_UTF8, UTF8_CP_FLAGS, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), need);
+            }
+        }
+        out.push(0);
+        out
+    }
+
+    fn from_wide(s: &[u16]) -> String {
+        let n = unsafe { WideCharToMultiByte(CP_UTF8, UTF8_CP_FLAGS, s.as_ptr(), s.len() as i32, core::ptr::null_mut(), 0, core::ptr::null(), core::ptr::null_mut()) };
+        if n <= 0 {
+            return String::new();
+        }
+        let mut buf = alloc::vec![0u8; n as usize];
+        unsafe {
+            WideCharToMultiByte(CP_UTF8, UTF8_CP_FLAGS, s.as_ptr(), s.len() as i32, buf.as_mut_ptr(), n, core::ptr::null(), core::ptr::null_mut());
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn open_file(path: &str, access: u32, disposition: u32) -> Result<isize, String> {
+        let w = wide(path);
+        let h = unsafe { CreateFileW(w.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, core::ptr::null(), disposition, FILE_ATTRIBUTE_NORMAL, 0) };
+        if h == INVALID_HANDLE {
+            Err(format!("cannot open {}", path))
+        } else {
+            Ok(h)
+        }
+    }
+
+    pub fn read_prefix(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
+        let mut out: Vec<u8> = Vec::with_capacity(limit.min(64 * 1024));
+        let mut chunk = [0u8; 16 * 1024];
+        while out.len() < limit {
+            let want = (limit - out.len()).min(chunk.len());
+            let mut got: u32 = 0;
+            let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), want as u32, &mut got, core::ptr::null()) };
+            if ok == 0 || got == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+        }
+        unsafe { CloseHandle(h) };
+        Ok(out)
+    }
+
+    pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+        }
+        let mut out = Vec::with_capacity(size.max(0) as usize);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let mut got: u32 = 0;
+            let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, core::ptr::null()) };
+            if ok == 0 || got == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        Ok(out)
+    }
+
+    pub fn open_lines(path: &str) -> Result<crate::sys::FileSource, String> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING)?;
+        Ok(crate::sys::FileSource::Handle(h))
+    }
+
+    pub fn line_read(handle: isize, buf: &mut [u8], cap: usize) -> Result<usize, String> {
+        let mut got: u32 = 0;
+        let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), cap as u32, &mut got, core::ptr::null()) };
+        if ok == 0 {
+            return Err(String::from("read failed"));
+        }
+        Ok(got as usize)
+    }
+
+    pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
+        let h = open_file(path, GENERIC_WRITE, CREATE_ALWAYS)?;
+        let mut pos = 0usize;
+        let mut ok = true;
+        while pos < data.len() {
+            let mut wrote: u32 = 0;
+            let rc = unsafe { WriteFile(h, data[pos..].as_ptr(), (data.len() - pos) as u32, &mut wrote, core::ptr::null()) };
+            if rc == 0 || wrote == 0 {
+                ok = false;
+                break;
+            }
+            pos += wrote as usize;
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("cannot write {}", path))
+        }
+    }
+
+    /// Release a handle opened by `open_lines`.
+    pub fn close_handle(handle: isize) {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+
+    pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
+        let a = wide(from);
+        let b = wide(to);
+        let rc = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if rc != 0 {
+            Ok(())
+        } else {
+            Err(format!("cannot rename {} -> {}", from, to))
+        }
+    }
+
+    pub fn remove_file(path: &str) -> Result<(), String> {
+        let w = wide(path);
+        let rc = unsafe { DeleteFileW(w.as_ptr()) };
+        if rc != 0 {
+            Ok(())
+        } else {
+            Err(format!("cannot delete {}", path))
+        }
+    }
+
+    pub fn create_dir(path: &str) -> Result<(), String> {
+        let w = wide(path);
+        let rc = unsafe { CreateDirectoryW(w.as_ptr(), core::ptr::null()) };
+        if rc != 0 {
+            Ok(())
+        } else {
+            Err(format!("cannot create directory {}", path))
+        }
+    }
+
+    pub fn is_dir(path: &str) -> bool {
+        let w = wide(path);
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        attrs != u32::MAX && attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    pub fn is_file(path: &str) -> bool {
+        let w = wide(path);
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        attrs != u32::MAX && attrs & FILE_ATTRIBUTE_DIRECTORY == 0
+    }
+
+    pub fn list_dir(dir: &str) -> Result<Vec<String>, String> {
+        let pattern = super::join(dir, "*");
+        let w = wide(&pattern);
+        let mut data: FindData = unsafe { core::mem::zeroed() };
+        let h = unsafe { FindFirstFileW(w.as_ptr(), &mut data) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(format!("cannot list {}", dir));
+        }
+        let mut out = Vec::new();
+        loop {
+            let n = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
+            let name = from_wide(&data.name[..n]);
+            if name != "." && name != ".." {
+                out.push(name);
+            }
+            if unsafe { FindNextFileW(h, &mut data) } == 0 {
+                break;
+            }
+        }
+        unsafe {
+            FindClose(h);
+        }
+        Ok(out)
+    }
+
+    pub fn read_stdin(chunk: &mut [u8]) -> Result<usize, String> {
+        let h = unsafe { GetStdHandle(0xFFFF_FFF6) }; // STD_INPUT_HANDLE
+        let mut got: u32 = 0;
+        let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, core::ptr::null()) };
+        if ok == 0 {
+            return Ok(0);
+        }
+        Ok(got as usize)
+    }
+
+    pub fn write_stdout(bytes: &[u8]) {
+        let h = unsafe { GetStdHandle(0xFFFF_FFF5) }; // STD_OUTPUT_HANDLE
+        write_handle(h, bytes);
+    }
+
+    pub fn write_stderr(bytes: &[u8]) {
+        let h = unsafe { GetStdHandle(0xFFFF_FFF4) }; // STD_ERROR_HANDLE
+        write_handle(h, bytes);
+    }
+
+    fn write_handle(h: isize, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut wrote: u32 = 0;
+            let rc = unsafe { WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut wrote, core::ptr::null()) };
+            if rc == 0 || wrote == 0 {
+                return;
+            }
+            bytes = &bytes[wrote as usize..];
+        }
+    }
+
+    pub fn pid() -> u32 {
+        unsafe { GetProcessId() }
+    }
+
+    pub fn now_millis() -> u64 {
+        let mut ft: u64 = 0;
+        unsafe {
+            GetSystemTimeAsFileTime(&mut ft);
+        }
+        // 100ns intervals since 1601-01-01 → ms since 1970-01-01.
+        const EPOCH_DIFF_MS: u64 = 11_644_473_600_000;
+        ft / 10_000 - EPOCH_DIFF_MS
+    }
+
+    pub fn args() -> Vec<String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCommandLineW() -> *const u16;
+        }
+        let mut argc: i32 = 0;
+        let line = unsafe { GetCommandLineW() };
+        let argv = unsafe { CommandLineToArgvW(line, &mut argc) };
+        let mut out = Vec::new();
+        if argv.is_null() {
+            return out;
+        }
+        for i in 0..argc.max(0) as usize {
+            let p = unsafe { *argv.add(i) };
+            let mut len = 0usize;
+            while unsafe { *p.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(p, len) };
+            out.push(from_wide(slice));
+        }
+        // CommandLineToArgvW allocates with LocalAlloc; leaking a few hundred
+        // bytes once per process is fine for a short-lived CLI.
+        out
+    }
+
+}

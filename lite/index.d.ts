@@ -1,4 +1,4 @@
-export type DBType = 'sqlite' | 'pg' | 'mysql';
+export type DBType = 'sqlite' | 'pg' | 'mysql' | 'duckdb';
 
 export interface FindQuery {
   select(projection?: Record<string, any> | string | string[]): FindQuery;

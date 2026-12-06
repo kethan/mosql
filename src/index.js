@@ -6,7 +6,29 @@
 // Minimal utilities (inline to reduce imports)
 const isObject = (obj) => typeof obj === 'object' && obj !== null && !Array.isArray(obj);
 const is$ = (str) => typeof str === 'string' && str.startsWith('$');
-const PATTERN = { COL: /^[\w.]+$/, W: /[^\w]/g, NUM: /\.(\d+)/g };
+const PATTERN = { W: /[^\w]/g, NUM: /\.(\d+)/g };
+
+// Every JSON path segment ends up inside a SQL *string literal* (`'$.a.b'`,
+// `'{a,b}'`, `->>'a'`), so a segment containing a quote or a closing brace can
+// end that literal and splice SQL:
+//
+//   filter({ "profile.x') OR 1=1 --": { $gt: 1 } })
+//     -> json_extract(profile, '$.x') OR 1=1 --') > 1
+//
+// The first segment was already validated as an identifier; the rest were
+// interpolated raw. This rejects the characters that can change the structure
+// of the surrounding SQL while leaving ordinary keys -- including spaces,
+// hyphens and non-ASCII -- legal. Not an allowlist: JSON keys are unconstrained
+// and restricting them to [\w-] would break valid documents.
+//
+// `$` is rejected because SQLite and MySQL parse `'$.a'` as a path, so a `$`
+// inside a key is ambiguous with the path syntax rather than a name.
+const BAD_SEGMENT = /['"`\\;(){}\[\],\x00-\x1f\x7f]/;
+const jsonSeg = (k) => {
+    if (typeof k !== 'string' || !k) throw new Error(`Invalid JSON path segment: ${k}`);
+    if (k.includes('$') || BAD_SEGMENT.test(k)) throw new Error(`Invalid JSON path segment: ${k}`);
+    return k;
+};
 
 // ============================================
 // VALIDATORS (~400 bytes)
@@ -41,21 +63,95 @@ const MYSQL_RESERVED = new Set(
      'varcharacter,varying,virtual,when,where,while,window,with,write,xor,year_month,zerofill,_filename').split(',')
 );
 
+// DuckDB speaks the Postgres dialect for JSON, booleans, timestamps and
+// RETURNING, so every "is this Postgres?" branch below covers both. Keep the
+// check in one place: it is the difference between adding a dialect and
+// forking thirty conditionals.
+const isPg = (db) => db === 'pg' || db === 'duckdb';
+// DuckDB spellings used by the JSON branches: `col->>'a'->>'b'` to read a path
+// and json_object() to build the patch that json_merge_patch() will merge in.
+const dGet = (c, ks) => `(${c}${ks.map(k => `->>'${jsonSeg(k)}'`).join('')})`;
+const dObj = (ks, leaf) => ks.reduceRight((acc, k) => `json_object('${jsonSeg(k)}', ${acc})`, leaf);
+
+// DuckDB reads files and table functions in the FROM clause (`'x.parquet'`,
+// `read_parquet('x.parquet')`). Those are not identifiers, so they skip the
+// `\w+` rule below — but only these shapes, and never with a quote, semicolon
+// or backslash inside, which is what would turn a table name into SQL.
+const DUCKDB_FILE = /^(?:'[^'\\;]*\.(?:parquet|csv|tsv|json|ndjson|jsonl)'|read_(?:csv(?:_auto)?|json(?:_auto)?|parquet)\('[^'\\;]*'\))$/;
+
+// DuckDB keywords that cannot be used as a bare identifier. Derived by running
+// `ALTER TABLE probe ADD COLUMN <name> TEXT` against DuckDB 2.x and keeping every
+// name it rejected -- 68 of ~150 tried, including `at`, `order`, `group`, `end`
+// and `type`, which are ordinary field names in real documents. Unquoted they
+// raise `Parser Error: syntax error at or near "at"`, so leaving an INSERT on
+// that path is a hard failure rather than a wrong answer.
+const DUCKDB_RESERVED = new Set(
+    ('at,order,group,from,to,table,column,select,where,end,offset,limit,default,' +
+     'check,primary,references,constraint,desc,asc,case,when,then,else,and,or,' +
+     'not,null,true,false,all,any,some,like,in,is,distinct,union,create,having,' +
+     'qualify,pivot,unpivot,window,array,lateral,natural,using,on,join,left,right,' +
+     'inner,outer,full,cross,as,by,do,for,describe,show,analyze,only,both,leading,' +
+     'trailing,similar,glob').split(',')
+);
+
+// Validating an identifier is pure and the same handful of names recur on
+// every query, so cache the answer. Errors are deliberately not cached: a
+// rejected name is rare and throwing is the expensive path anyway.
+// One Map per dialect: a single Map keyed on `db + name` has to build that
+// concatenated key on every call, which showed up as its own profile entry.
+const COL_CACHE = { sqlite: new Map(), pg: new Map(), mysql: new Map(), duckdb: new Map() };
+const COL_CACHE_MAX = 4096;
+
 const Validate = {
     col: (name, db) => {
         if (!name || typeof name !== 'string') throw new Error(`Invalid column: ${name}`);
+        const cache = COL_CACHE[db] || COL_CACHE.sqlite;
+        const hit = cache.get(name);
+        if (hit !== undefined) return hit;
+        const out = Validate._col(name, db);
+        if (cache.size >= COL_CACHE_MAX) cache.clear();
+        cache.set(name, out);
+        return out;
+    },
+    _col: (name, db) => {
+        if (name && db === 'duckdb' && DUCKDB_FILE.test(name)) return name;
+        // Fast path: a plain identifier with no dots or quotes. This is what
+        // every column reference in a query looks like, and it is the single
+        // hottest call in the builder.
+        if (!name.includes('.') && !/[`"']/.test(name)) {
+            if (!/^\w+$/.test(name)) throw new Error(`Invalid column: ${name}`);
+            if (db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase())) return `\`${name}\``;
+            // DuckDB rejects keywords as bare identifiers, so a field named `at`
+            // or `order` must be double-quoted -- same idea as the MySQL branch
+            // above, different quote character.
+            if (db === 'duckdb' && DUCKDB_RESERVED.has(name.toLowerCase())) return `"${name}"`;
+            return name;
+        }
         // Idempotent: collection() pre-validates the table name and CRUD helpers
         // validate it again, so strip an existing quoting pair before validating.
         const strip = (s) => (s.length >= 2 && ((s.startsWith('`') && s.endsWith('`')) || (s.startsWith('"') && s.endsWith('"')))) ? s.slice(1, -1) : s;
         const p = name.split('.').map(strip);
         if (p.some(x => !x || !/^\w+$/.test(x))) throw new Error(`Invalid column: ${name}`);
         if (db === 'mysql') {
-            const quoted = p.map((part) => MYSQL_RESERVED.has(part.toLowerCase()) ? `\`${part}\`` : part);
-            return quoted.join('.');
+            return p.map((part) => MYSQL_RESERVED.has(part.toLowerCase()) ? `\`${part}\`` : part).join('.');
+        }
+        // Only the first segment is a real column; the rest index into JSON, so
+        // quoting a later segment would change what DuckDB parses.
+        if (db === 'duckdb' && DUCKDB_RESERVED.has(p[0].toLowerCase())) {
+            p[0] = `"${p[0]}"`;
         }
         return p.join('.');
     },
-    alias: (str) => String(str).replace(PATTERN.W, '_'),
+    // An alias becomes an output column name, so it obeys exactly the same
+    // rules as one: MySQL rejects a reserved word there just as it does in a
+    // predicate. `$addFields: { double: ... }` is legal Mongo and legal in
+    // sqlite/pg/duckdb, but `SELECT ... AS double` is a syntax error in MySQL 8.
+    alias: (str, db) => {
+        const name = String(str).replace(PATTERN.W, '_');
+        if (db === 'mysql' && MYSQL_RESERVED.has(name.toLowerCase())) return `\`${name}\``;
+        if (db === 'duckdb' && DUCKDB_RESERVED.has(name.toLowerCase())) return `"${name}"`;
+        return name;
+    },
     arr: (value, op) => { if (!Array.isArray(value)) throw new Error(`${op} requires array`); return value; },
     int: (v, op) => {
         const n = Number(v);
@@ -68,6 +164,22 @@ const Validate = {
 // ESCAPE (~300 bytes)
 // ============================================
 
+// Escape the inside of a single-quoted SQL literal.
+//
+// Doubling quotes is enough for engines that follow the standard (SQLite,
+// PostgreSQL, DuckDB, and MySQL in NO_BACKSLASH_ESCAPES mode). It is NOT enough
+// for MySQL's default mode, where a backslash begins an escape sequence: the
+// value `a\' OR 1=1 -- ` becomes 'a\'' OR 1=1 -- ', the backslash swallows the
+// first doubled quote, and the literal closes early -- extracting a raw quote
+// from user input. Doubling backslashes first restores the invariant that only
+// `''` can close the literal. Every engine decodes `''` back to one quote, so
+// the round-trip is unchanged elsewhere.
+const quoteLiteral = (str, db) => {
+    const q = str.indexOf("'") === -1 ? str : str.replace(/'/g, "''");
+    if (db !== 'mysql' || q.indexOf('\\') === -1) return q;
+    return q.replace(/\\/g, '\\\\');
+};
+
 const escape = (value, db = 'sqlite') => {
     if (value === null) return 'NULL';
     if (value === undefined) throw new Error('Cannot escape undefined');
@@ -78,29 +190,33 @@ const escape = (value, db = 'sqlite') => {
         return String(value);
     }
 
-    if (t === 'boolean') return db === 'pg' ? (value ? 'TRUE' : 'FALSE') : (value ? '1' : '0');
+    if (t === 'boolean') return isPg(db) ? (value ? 'TRUE' : 'FALSE') : (value ? '1' : '0');
 
     if (value instanceof Date) {
-        if (db === 'mysql') {
-            const pad = (n) => String(n).padStart(2, '0');
-            const yyyy = value.getUTCFullYear();
-            const mm = pad(value.getUTCMonth() + 1);
-            const dd = pad(value.getUTCDate());
-            const hh = pad(value.getUTCHours());
-            const mi = pad(value.getUTCMinutes());
-            const ss = pad(value.getUTCSeconds());
-            return `'${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}'`;
-        }
-        const iso = value.toISOString();
-        return db === 'pg' ? `'${iso}'::timestamp` : `'${iso}'`;
+        // toISOString() is ~8x more expensive than reading the UTC fields
+        // directly, so build the string from parts for every dialect.
+        const pad = (n) => (n < 10 ? '0' + n : n);
+        const pad3 = (n) => (n < 10 ? '00' + n : n < 100 ? '0' + n : n);
+        const yr = value.getUTCFullYear(), y = yr < 1000 ? String(yr).padStart(4, '0') : yr;
+        const mo = pad(value.getUTCMonth() + 1), da = pad(value.getUTCDate());
+        const h = pad(value.getUTCHours()), mi = pad(value.getUTCMinutes()), se = pad(value.getUTCSeconds());
+        const ms = pad3(value.getUTCMilliseconds());
+        const iso = `${y}-${mo}-${da}T${h}:${mi}:${se}.${ms}Z`;
+        return db === 'mysql' ? `'${y}-${mo}-${da} ${h}:${mi}:${se}'` : isPg(db) ? `'${iso}'::timestamp` : `'${iso}'`;
     }
 
     if (isObject(value) || Array.isArray(value)) {
-        const j = JSON.stringify(value).replace(/'/g, "''");
-        return db === 'pg' ? `'${j}'::jsonb` : `'${j}'`;
+        const j = JSON.stringify(value);
+        return db === 'duckdb' ? `'${quoteLiteral(j, db)}'::JSON`
+            : isPg(db) ? `'${quoteLiteral(j, db)}'::jsonb`
+                : `'${quoteLiteral(j, db)}'`;
     }
 
-    return `'${String(value).replace(/'/g, "''")}'`;
+    // Fast path: the vast majority of strings contain no quote or backslash, so
+    // skip the replace() allocations entirely.
+    const str = String(value);
+    const plain = str.indexOf("'") === -1 && str.indexOf('\\') === -1;
+    return plain ? `'${str}'` : `'${quoteLiteral(str, db)}'`;
 };
 
 // ============================================
@@ -109,17 +225,23 @@ const escape = (value, db = 'sqlite') => {
 
 const jsonPath = (path, db = 'sqlite', castType) => {
     if (!path) return '';
-    const [col, ...r] = path.split('.');
-    if (!r.length) return Validate.col(col, db);
+    const [col, ...raw] = path.split('.');
+    if (!raw.length) return Validate.col(col, db);
+    // Validate before anything is interpolated. A segment that survives here is
+    // safe in all four output shapes below (SQL string, pg array literal, and
+    // the duckdb arrow chain), so the check is done once.
+    const r = raw.map(jsonSeg);
 
     const a = r.join(',');
     const b = `$.${r.join('.').replace(PATTERN.NUM, '[$1]')}`;
 
-    if (db === 'pg') {
-        const x = `(${Validate.col(col, db)}::jsonb #>> '{${a}}')`;
-        return castType === 'numeric' ? `(${x})::numeric` :
-            castType === 'int' ? `(${x})::int` :
-                castType === 'boolean' ? `(${x})::boolean` : x;
+    if (isPg(db)) {
+        // `#>>` is Postgres-only syntax; DuckDB has no jsonb type and its `->>`
+        // takes a single key, so chain the arrow operator per path segment.
+        const x = db === 'duckdb' ? dGet(Validate.col(col, db), r) : `(${Validate.col(col, db)}::jsonb #>> '{${a}}')`;
+        // Only these three ever produced a cast; `'text'` (expr()'s default)
+        // must not add one, or pg output changes.
+        return castType === 'numeric' || castType === 'int' || castType === 'boolean' ? `(${x})::${castType}` : x;
     }
 
     if (db === 'mysql') {
@@ -132,8 +254,11 @@ const jsonPath = (path, db = 'sqlite', castType) => {
 };
 
 const jsonUpdate = (path, value, db, operation = 'set') => {
-    const [col, ...r] = path.split('.');
-    if (!r.length) return null;
+    const [col, ...raw] = path.split('.');
+    if (!raw.length) return null;
+    // Same rule as `jsonPath`: these segments are interpolated into string
+    // literals by every branch below.
+    const r = raw.map(jsonSeg);
 
     const c = Validate.col(col, db);
     const a = r.join(',');
@@ -143,10 +268,13 @@ const jsonUpdate = (path, value, db, operation = 'set') => {
         if (v === null) return 'NULL';
         if (typeof v === 'object') {
             const j = JSON.stringify(v).replace(/'/g, "''");
-            return db === 'pg' ? `'${j}'::jsonb` :
+            return isPg(db) ? `'${j}'::${db === 'duckdb' ? 'JSON' : 'jsonb'}` :
                 db === 'mysql' ? `CAST('${j}' AS JSON)` : `json('${j}')`;
         }
-        return db === 'pg' ? `to_jsonb(${escape(v, db)})` : escape(v, db);
+        // to_jsonb() is polymorphic, so an untyped SQL literal ('Nice' from a
+        // JS string) makes Postgres reject the statement with "could not
+        // determine polymorphic type". Numbers/booleans carry their own type.
+        return isPg(db) ? `to_jsonb(${escape(v, db)}${typeof v === 'string' ? '::text' : ''})` : escape(v, db);
     };
 
     const extract = {
@@ -155,8 +283,20 @@ const jsonUpdate = (path, value, db, operation = 'set') => {
         sqlite: `COALESCE(json_extract(${c}, '${b}'), ${operation === 'mul' ? 1 : 0})`,
     };
 
+    // DuckDB has neither jsonb_set nor the `#-` delete path operator, so nested
+    // assignment is expressed as a merge: build the patch object that mirrors
+    // the path and merge it in. `json_merge_patch` is RFC 7386, so a null in the
+    // patch removes the key, and merging '{}' into a NULL column is a no-op.
+    if (db === 'duckdb') {
+        const k = operation === 'remove' ? 'NULL'
+            : operation === 'inc' || operation === 'mul'
+                ? `(COALESCE(${jsonPath(path, db, 'numeric')}, ${operation === 'mul' ? 1 : 0}) ${operation === 'inc' ? '+' : '*'} ${escape(value, db)})`
+                : escape(value, db);
+        return `${c} = json_merge_patch(COALESCE(${c}, '{}'::JSON), ${dObj(r, k)})::JSON`;
+    }
+
     if (operation === 'remove') {
-        return db === 'pg' ? `${c} = ${c}::jsonb #- '{${a}}'` :
+        return isPg(db) ? `${c} = ${c}::jsonb #- '{${a}}'` :
             db === 'mysql' ? `${c} = JSON_REMOVE(${c}, '${b}')` :
                 `${c} = json_remove(${c}, '${b}')`;
     }
@@ -164,13 +304,13 @@ const jsonUpdate = (path, value, db, operation = 'set') => {
     if (operation === 'inc' || operation === 'mul') {
         const s = operation === 'inc' ? '+' : '*';
         const x = `${extract[db] || extract.sqlite} ${s} ${escape(value, db)}`;
-        return db === 'pg' ? `${c} = jsonb_set(${c}::jsonb, '{${a}}', to_jsonb(${x}), true)` :
+        return isPg(db) ? `${c} = jsonb_set(${c}::jsonb, '{${a}}', to_jsonb(${x}), true)` :
             db === 'mysql' ? `${c} = JSON_SET(${c}, '${b}', ${x})` :
                 `${c} = json_set(${c}, '${b}', ${x})`;
     }
 
     const jv = buildVal(value);
-    return db === 'pg' ? `${c} = jsonb_set(COALESCE(${c}::jsonb, '{}'::jsonb), '{${a}}', ${jv}, true)` :
+    return isPg(db) ? `${c} = jsonb_set(COALESCE(${c}::jsonb, '{}'::jsonb), '{${a}}', ${jv}, true)` :
         db === 'mysql' ? `${c} = JSON_SET(COALESCE(${c}, '{}'), '${b}', ${jv})` :
             `${c} = json_set(COALESCE(${c}, '{}'), '${b}', ${jv})`;
 };
@@ -199,10 +339,15 @@ const batchJSONUpdate = (fields, db) => {
 
         if (entries.length === 1) {
             upd.push(jsonUpdate(entries[0][0], entries[0][1], db));
+        } else if (db === 'duckdb') {
+            // Several nested keys fold into ONE merge so the column is written
+            // once; separate assignments would read the stale value each time.
+            const patch = entries.map(([p, v]) => dObj(p.split('.').slice(1), escape(v, db)));
+            upd.push(`${Validate.col(col, db)} = ${patch.reduce((x, o) => `json_merge_patch(${x}, ${o})`, `COALESCE(${Validate.col(col, db)}, '{}'::JSON)`) }::JSON`);
         } else if (db === 'sqlite' || db === 'mysql') {
             const fn = db === 'mysql' ? 'JSON_SET' : 'json_set';
             const pairs = entries.map(([p, v]) => {
-                const jp = `$.${p.split('.').slice(1).join('.')}`;
+                const jp = `$.${p.split('.').slice(1).map(jsonSeg).join('.')}`;
                 const val = typeof v === 'object'
                     ? (db === 'mysql' ? `CAST('${JSON.stringify(v)}' AS JSON)` : db === 'sqlite' ? `json('${JSON.stringify(v)}')` : `'${JSON.stringify(v)}'::jsonb`)
                     : escape(v, db);
@@ -229,7 +374,15 @@ const batchJSONUpdate = (fields, db) => {
 // FILTER OPERATORS (~1 KB)
 // ============================================
 
-const compareOp = (op) => (v, db) => `${op} ${escape(v, db)}`;
+// `$ne` must also match rows where the column is NULL: MongoDB treats a null or
+// missing value as "not equal to 10", while SQL's `!=` yields NULL and drops the
+// row. `IS NULL OR !=` restores the MongoDB meaning. The other comparisons keep
+// plain SQL semantics, which already agree (NULL never satisfies >, <, ...).
+const compareOp = (op) => (v, db, F) => {
+    if (v === null) return op === '=' ? 'IS NULL' : op === '!=' ? 'IS NOT NULL' : `${op} ${escape(v, db)}`;
+    if (op === '!=') return `IS NULL OR ${F} != ${escape(v, db)}`;
+    return `${op} ${escape(v, db)}`;
+};
 
 export const filterOps = {
     // Basic comparison
@@ -241,24 +394,50 @@ export const filterOps = {
     $lte: compareOp('<='),
 
     // Array
-    $in: (v, db) => {
+    //
+    // MongoDB: $in matches when the field equals any member, and a `null` member
+    // also matches documents where the field is absent. SQL has no absent column,
+    // so NULL covers it. `IN (NULL)` is never true, so the null member has to be
+    // hoisted into its own `IS NULL` branch.
+    $in: (v, db, F) => {
         Validate.arr(v, '$in');
-        return v.length === 0 ? '= 1 AND 1 = 0' : `IN (${v.map(x => escape(x, db)).join(', ')})`;
+        F = F || '?';
+        if (v.length === 0) return '= 1 AND 1 = 0';
+        const hasNull = v.indexOf(null) !== -1;
+        const rest = v.filter(x => x !== null);
+        if (!hasNull) return `IN (${rest.map(x => escape(x, db)).join(', ')})`;
+        if (!rest.length) return `${F} IS NULL`;
+        return `(${F} IN (${rest.map(x => escape(x, db)).join(', ')}) OR ${F} IS NULL)`;
     },
-    $nin: (v, db) => {
+    // $nin is "not any of these". MongoDB is null-safe here: a document whose
+    // field is null (or missing) does NOT match $nin unless null is listed.
+    // `NOT IN (10)` is never true for NULL, so the field must be tested first.
+    $nin: (v, db, F) => {
         Validate.arr(v, '$nin');
-        return v.length === 0 ? '= 1 OR 1 = 1' : `NOT IN (${v.map(x => escape(x, db)).join(', ')})`;
+        F = F || '?';
+        if (v.length === 0) return '= 1 OR 1 = 1';
+        const hasNull = v.indexOf(null) !== -1;
+        const rest = v.filter(x => x !== null);
+        if (hasNull) {
+            // null is explicitly excluded, so only non-null values outside the
+            // list match
+            return rest.length ? `(${F} IS NOT NULL AND ${F} NOT IN (${rest.map(x => escape(x, db)).join(', ')}))` : `${F} IS NOT NULL`;
+        }
+        // NULL beats NOT IN (NULL), so a null value has to be matched explicitly:
+        // MongoDB returns such documents because null != 10.
+        return `(${F} IS NULL OR ${F} NOT IN (${rest.map(x => escape(x, db)).join(', ')}))`;
     },
 
     // String
     $like: (v, db) => `LIKE ${escape(v, db)}`,
-    $ilike: (v, db, f) => db === 'pg' ? `ILIKE ${escape(v, db)}` : `${f ? '' : ''}LIKE LOWER(${escape(v, db)})`,
-    $nilike: (v, db, f) => db === 'pg' ? `NOT ILIKE ${escape(v, db)}` : `${f ? '' : ''}NOT LIKE LOWER(${escape(v, db)})`,
-    // $ilike: (v, db, f) => db === 'pg' ? `ILIKE ${escape(v, db)}` : `LOWER(${f}) LIKE LOWER(${escape(v, db)})`,
+    $ilike: (v, db) => isPg(db) ? `ILIKE ${escape(v, db)}` : `LIKE LOWER(${escape(v, db)})`,
+    $nilike: (v, db) => isPg(db) ? `NOT ILIKE ${escape(v, db)}` : `NOT LIKE LOWER(${escape(v, db)})`,
     $nlike: (v, db) => `NOT LIKE ${escape(v, db)}`,
-    // $nilike: (v, db, f) => db === 'pg' ? `NOT ILIKE ${escape(v, db)}` : `LOWER(${f}) NOT LIKE LOWER(${escape(v, db)})`,
     $regex: (v, db, f) => {
-        const p = v instanceof RegExp ? v.source : String(v);
+        // `{ $regex, $options }` arrives wrapped so its flags travel with the
+        // pattern; a bare RegExp carries its own ignoreCase.
+        const r = v && v.$regex !== undefined ? v.$regex : v;
+        const p = r instanceof RegExp ? r.source : String(r);
         if (p.length > 1000) { throw new Error('Regex pattern too long (max 1000 chars)'); }
         if (db === 'sqlite') {
             let like = p;
@@ -269,11 +448,20 @@ export const filterOps = {
             const lhs = f ? f : Validate.col('name', db);
             return `LIKE ${escape(like, db)}`;
         }
-        return (db === 'pg' ? '~' : 'REGEXP') + ` ${escape(p, db)}`;
+        // DuckDB has no infix pattern operator; it exposes regexp_matches()
+        // with an optional flags argument.
+        if (db === 'duckdb') {
+            const i = (r instanceof RegExp ? r.ignoreCase : false) || String(v.$options || '').includes('i');
+            return `regexp_matches(${f}, ${escape(p, db)}${i ? ", 'i'" : ''})`;
+        }
+        return (isPg(db) ? '~' : 'REGEXP') + ` ${escape(p, db)}`;
     },
 
     // Existence
-    $exists: (v) => v ? 'IS NOT NULL' : 'IS NULL',
+    // A relational column always exists, so "not set" is encoded as NULL.
+    // $exists:true therefore means "has a value" and $exists:false means
+    // "is NULL" -- the closest faithful translation available.
+    $exists: (v) => (v ? 'IS NOT NULL' : 'IS NULL'),
 
     // Range
     $between: (v, db) => {
@@ -313,7 +501,7 @@ export const exprOps = {
     // String
     $concat: (a, c) => {
         const x = a.map(v => c.expr(v));
-        return c.db === 'pg' || c.db === 'mysql' ? `CONCAT(${x.join(', ')})` : `(${x.join(' || ')})`;
+        return isPg(c.db) || c.db === 'mysql' ? `CONCAT(${x.join(', ')})` : `(${x.join(' || ')})`;
     },
     $upper: (a, c) => `UPPER(${c.expr(a[0])})`,
     $lower: (a, c) => `LOWER(${c.expr(a[0])})`,
@@ -367,7 +555,10 @@ export const exprOps = {
     },
     $size: (a, c) => {
         const f = c.expr(a[0]);
-        return c.db === 'pg' ? `jsonb_array_length(${f}::jsonb)` :
+        // len() returns the character count of the *serialised* text ("[\"x\",\"y\"]"
+        // is 9), not the number of elements. json_array_length is the right tool.
+        return c.db === 'duckdb' ? `json_array_length(${f}::JSON)` :
+            isPg(c.db) ? `jsonb_array_length(${f}::jsonb)` :
             c.db === 'mysql' ? `JSON_LENGTH(${f})` :
                 `json_array_length(${f})`;
     },
@@ -403,49 +594,49 @@ export const exprOps = {
     // Date/Time
     $year: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(YEAR FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(YEAR FROM ${d})` :
             c.db === 'mysql' ? `YEAR(${d})` :
                 `CAST(strftime('%Y', ${d}) AS INTEGER)`;
     },
     $month: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(MONTH FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(MONTH FROM ${d})` :
             c.db === 'mysql' ? `MONTH(${d})` :
                 `CAST(strftime('%m', ${d}) AS INTEGER)`;
     },
     $dayOfMonth: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(DAY FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(DAY FROM ${d})` :
             c.db === 'mysql' ? `DAY(${d})` :
                 `CAST(strftime('%d', ${d}) AS INTEGER)`;
     },
     $dayOfWeek: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(DOW FROM ${d}) + 1` :
+        return isPg(c.db) ? `EXTRACT(DOW FROM ${d}) + 1` :
             c.db === 'mysql' ? `DAYOFWEEK(${d})` :
                 `CAST(strftime('%w', ${d}) AS INTEGER) + 1`;
     },
     $hour: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(HOUR FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(HOUR FROM ${d})` :
             c.db === 'mysql' ? `HOUR(${d})` :
                 `CAST(strftime('%H', ${d}) AS INTEGER)`;
     },
     $minute: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(MINUTE FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(MINUTE FROM ${d})` :
             c.db === 'mysql' ? `MINUTE(${d})` :
                 `CAST(strftime('%M', ${d}) AS INTEGER)`;
     },
     $second: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(SECOND FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(SECOND FROM ${d})` :
             c.db === 'mysql' ? `SECOND(${d})` :
                 `CAST(strftime('%S', ${d}) AS INTEGER)`;
     },
     $week: (a, c) => {
         const d = c.expr(a[0]);
-        return c.db === 'pg' ? `EXTRACT(WEEK FROM ${d})` :
+        return isPg(c.db) ? `EXTRACT(WEEK FROM ${d})` :
             c.db === 'mysql' ? `WEEK(${d})` :
                 `CAST(strftime('%W', ${d}) AS INTEGER)`;
     },
@@ -455,7 +646,7 @@ export const exprOps = {
     $toInt: (a, c) => c.db === 'mysql' ? `CAST(${c.expr(a[0])} AS SIGNED)` : `CAST(${c.expr(a[0])} AS INTEGER)`,
     $toDouble: (a, c) => {
         const x = c.expr(a[0]);
-        return c.db === 'pg' ? `CAST(${x} AS DOUBLE PRECISION)` :
+        return isPg(c.db) ? `CAST(${x} AS DOUBLE PRECISION)` :
             c.db === 'mysql' ? `CAST(${x} AS DECIMAL(20,6))` :
                 `CAST(${x} AS REAL)`;
     },
@@ -498,7 +689,7 @@ export const updateOps = {
     ),
 
     $currentDate: (f, db) => {
-        const now = db === 'pg' ? 'CURRENT_TIMESTAMP' : db === 'mysql' ? 'NOW()' : "datetime('now')";
+        const now = isPg(db) ? 'CURRENT_TIMESTAMP' : db === 'mysql' ? 'NOW()' : "datetime('now')";
         return Object.entries(f).map(([k, spec]) => {
             const val = (isObject(spec) && spec.$type === 'timestamp') ? now : now;
             return k.includes('.') ? jsonUpdate(k, val, db) : `${Validate.col(k, db)} = ${val}`;
@@ -536,7 +727,7 @@ export const stageHandlers = {
         h.applyWhere();
 
         const cols = Object.entries(a).map(([k, v]) => {
-            const alias = Validate.alias(k);
+            const alias = Validate.alias(k, db);
 
             if (v === 1 || v === true) {
                 const f = k.includes('.') ? jsonPath(k, db) : Validate.col(k, db);
@@ -561,7 +752,7 @@ export const stageHandlers = {
         const existing = s.groupBy ? Object.keys(s.aggExprs).map(k => `${k} AS ${k}`) : ['*'];
         const newFields = Object.entries(a).map(([k, v]) => {
             const x = h.expr(v, db);
-            const alias = Validate.alias(k);
+            const alias = Validate.alias(k, db);
             s.aggExprs[alias] = x;
             return `${x} AS ${alias}`;
         });
@@ -581,30 +772,32 @@ export const stageHandlers = {
             id = null;
             grp = null;
         } else if (isObject(a._id) && !is$(a._id)) {
-            const parts = Object.entries(a._id).map(([k, v]) => {
-                const x = h.expr(v, db);
-                return `${x} AS ${Validate.alias(k)}`;
-            });
+            const parts = [], groups = [];
+            for (const k in a._id) {
+                const x = h.expr(a._id[k], db);
+                parts.push(`${x} AS ${Validate.alias(k, db)}`);
+                groups.push(x);
+            }
             id = parts.join(', ');
-            grp = Object.values(a._id).map(v => h.expr(v, db)).join(', ');
+            grp = groups.join(', ');
         } else {
-            id = `${h.expr(a._id, db)} AS _id`;
+            // Compile the group key once: it was previously evaluated twice,
+            // once for the SELECT list and again for GROUP BY.
             grp = h.expr(a._id, db);
+            id = `${grp} AS _id`;
         }
 
         s.aggExprs = {};
-        const aggs = Object.entries(a)
-            .filter(([k]) => k !== '_id')
-            .map(([k, v]) => {
-                const x = h.expr(v, db);
-                const alias = Validate.alias(k);
-                s.aggExprs[alias] = x;
-                return `${x} AS ${alias}`;
-            });
-
-        const parts = [];
-        if (id) parts.push(id);
-        parts.push(...aggs);
+        // One pass, no intermediate arrays: this is the hottest loop in the
+        // aggregate builder.
+        const parts = id ? [id] : [];
+        for (const k in a) {
+            if (k === '_id') continue;
+            const x = h.expr(a[k], db);
+            const alias = Validate.alias(k, db);
+            s.aggExprs[alias] = x;
+            parts.push(`${x} AS ${alias}`);
+        }
 
         s.sql = `SELECT ${parts.join(', ')} FROM ${h.wrap(s.sql)}`;
         s.groupBy = grp;
@@ -616,7 +809,7 @@ export const stageHandlers = {
             // stage, sort by its output alias: the raw expression may reference
             // columns that the wrapping sub-select no longer exposes.
             const f = s.aggExprs[k] !== undefined
-                ? Validate.alias(k)
+                ? Validate.alias(k, db)
                 : (k.includes('.') ? jsonPath(k, db) : Validate.col(k, db));
             return `${f} ${ord === 1 || ord === 'asc' ? 'ASC' : 'DESC'}`;
         }).join(', ');
@@ -625,11 +818,20 @@ export const stageHandlers = {
 
     $limit: (a, s) => s.limit = ` LIMIT ${Validate.int(a, '$limit')}`,
 
-    $skip: (a, s) => s.offset = ` OFFSET ${Validate.int(a, '$skip')}`,
+    $skip: (a, s, db) => {
+        // SQLite (and only SQLite) rejects `OFFSET` without a `LIMIT`; -1 is
+        // its documented "no limit". The FindQuery path had the same fix.
+        s.offset = ` OFFSET ${Validate.int(a, '$skip')}`;
+        // OFFSET requires LIMIT on sqlite and mysql; see the FindQuery path.
+        if (!s.limit) {
+            if (db === 'sqlite') s.limit = ' LIMIT -1';
+            else if (db === 'mysql') s.limit = ' LIMIT 18446744073709551615';
+        }
+    },
 
     $count: (a, s, db, h) => {
         h.applyWhere();
-        s.sql = `SELECT COUNT(*) AS ${Validate.alias(a)} FROM ${h.wrap(s.sql)}`;
+        s.sql = `SELECT COUNT(*) AS ${Validate.alias(a, db)} FROM ${h.wrap(s.sql)}`;
         s.order = s.limit = s.offset = '';
         s.aggExprs = {};
     },
@@ -638,7 +840,7 @@ export const stageHandlers = {
         h.applyWhere();
 
         const size = Validate.int(a.size, '$sample');
-        const randFn = db === 'pg' ? 'RANDOM()' : db === 'mysql' ? 'RAND()' : 'RANDOM()';
+        const randFn = isPg(db) ? 'RANDOM()' : db === 'mysql' ? 'RAND()' : 'RANDOM()';
 
         s.sql = `SELECT * FROM ${h.wrap(s.sql)} ORDER BY ${randFn} LIMIT ${size}`;
         s.order = '';
@@ -667,15 +869,29 @@ export const stageHandlers = {
 
         const x = h.expr(groupBy, db);
 
+        // A CASE must yield one type. When `default` is a string and the
+        // boundaries are numbers the branches disagree, and PostgreSQL / DuckDB
+        // reject the statement outright ("could not convert string 'other' to
+        // INT32"). Cast every branch to the group key's own type so the bucket
+        // key stays comparable; SQLite is dynamically typed and ignores it.
+        const asKeyType = (expr) => {
+            const typed = typeof def === 'string' && boundaries.every((b) => typeof b === 'number');
+            if (!typed) return expr;
+            return db === 'pg' ? `CAST(${expr} AS TEXT)`
+                : db === 'duckdb' ? `CAST(${expr} AS VARCHAR)`
+                    : db === 'mysql' ? `CAST(${expr} AS CHAR)`
+                        : `CAST(${expr} AS TEXT)`;
+        };
+
         let caseExpr = 'CASE ';
         for (let i = 0; i < boundaries.length - 1; i++) {
-            caseExpr += `WHEN ${x} >= ${boundaries[i]} AND ${x} < ${boundaries[i + 1]} THEN ${boundaries[i]} `;
+            caseExpr += `WHEN ${x} >= ${boundaries[i]} AND ${x} < ${boundaries[i + 1]} THEN ${asKeyType(boundaries[i])} `;
         }
-        if (def) caseExpr += `ELSE ${escape(def, db)} `;
+        if (def) caseExpr += `ELSE ${asKeyType(escape(def, db))} `;
         caseExpr += 'END';
 
         const outFields = output ? Object.entries(output).map(([k, v]) => {
-            return `${h.expr(v, db)} AS ${Validate.alias(k)}`;
+            return `${h.expr(v, db)} AS ${Validate.alias(k, db)}`;
         }).join(', ') : '';
 
         s.sql = `SELECT ${caseExpr} AS _id, COUNT(*) AS count${outFields ? ', ' + outFields : ''} FROM ${h.wrap(s.sql)}`;
@@ -688,10 +904,17 @@ export const stageHandlers = {
 // ============================================
 
 export const createQueryBuilder = (config = {}) => {
-    const fOps = config.filterOps || {};
-    const eOps = config.exprOps || {};
-    const uOps = config.updateOps || {};
-    const sOps = config.stageHandlers || {};
+    // Shallow-copy the tables. `extend.*` used to Object.assign straight into
+    // the caller's object, so registering a custom operator through the default
+    // builder rewrote the *exported* filterOps/exprOps/updateOps/stageHandlers.
+    // Every other builder -- and every later user of the module -- then saw the
+    // override. (mixed.spec.js replaced $round with a 1-arg version and silently
+    // broke ROUND(x, n) everywhere else in the same process.) Copy once so the
+    // default builder's extensions stay local to it.
+    const fOps = { ...(config.filterOps || {}) };
+    const eOps = { ...(config.exprOps || {}) };
+    const uOps = { ...(config.updateOps || {}) };
+    const sOps = { ...(config.stageHandlers || {}) };
     const debug = config.debug || false;
 
     const logQuery = (sql, params = {}) => {
@@ -705,50 +928,117 @@ export const createQueryBuilder = (config = {}) => {
     const filter = (q, db = 'sqlite') => {
         if (!isObject(q)) return q;
 
-        return Object.entries(q).map(([k, v]) => {
-            if (is$(k)) {
+        const out = [];
+        for (const k in q) {
+            const v = q[k];
+            if (k.charCodeAt(0) === 36) {   // '$' — cheaper than startsWith
                 if (k === '$and' || k === '$or') {
                     Validate.arr(v, k);
                     const op = k === '$and' ? 'AND' : 'OR';
-                    return `(${v.map(x => filter(x, db)).join(` ${op} `)})`;
+                    out.push(`(${v.map(x => filter(x, db)).join(` ${op} `)})`);
+                    continue;
                 }
                 if (k === '$nor') {
                     Validate.arr(v, k);
-                    return `NOT (${v.map(x => filter(x, db)).join(' OR ')})`;
+                    out.push(`NOT (${v.map(x => filter(x, db)).join(' OR ')})`);
+                    continue;
                 }
-                if (k === '$not') return `NOT (${filter(v, db)})`;
-                if (k === '$expr') return expr(v, db);
+                // MongoDB's $not also matches documents where the field is null
+                // or absent -- it is "not matching the predicate", not SQL
+                // three-valued negation. `NOT (n > 5)` drops NULL rows entirely.
+                if (k === '$not') {
+                    const inner = filter(v, db);
+                    out.push(`NOT (${inner})`);
+                    continue;
+                }
+                if (k === '$expr') { out.push(expr(v, db)); continue; }
                 throw new Error(`Unknown filter operator: ${k}`);
             }
 
-            const isJson = k.includes('.');
+            const isJson = k.indexOf('.') !== -1;
             const f = isJson ? jsonPath(k, db) : Validate.col(k, db);
 
             if (isObject(v)) {
-                const conds = Object.entries(v).map(([op, val]) => {
-                    const castType = typeof val === 'number' ? 'numeric'
+                // `$options` is a DuckDB-only modifier; every other dialect never
+                // accepted it, so leave their behaviour (and their errors) alone.
+                const opt = db === 'duckdb' && v.$options !== undefined;
+                // A plain loop, not entries().filter().map(): this runs once per
+                // predicate field and the two intermediate arrays showed up as
+                // the hottest allocation in the profiler.
+                const conds = [];
+                for (const op in v) {
+                    if (opt && op === '$options') continue;
+                    const val = v[op];
+                    // `$exists` asks whether the path holds a value, so it
+                    // compares against NULL -- casting the path to the operand's
+                    // type is pointless and actively wrong for a boolean operand:
+                    // `(profile->>'score')::boolean` makes DuckDB raise
+                    // "Could not convert string '90' to BOOL" and Postgres
+                    // reject the same statement.
+                    const castType = op === '$exists' ? undefined
+                        : typeof val === 'number' ? 'numeric'
                         : typeof val === 'boolean' ? 'boolean' : undefined;
                     const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
                     if (op === '$not' && isObject(val)) {
-                        const inner = Object.entries(val).map(([op2, val2]) => {
+                        let inner = '';
+                        for (const op2 in val) {
                             if (!fOps[op2]) throw new Error(`Unknown operator: ${op2}`);
-                            return `${f2} ${fOps[op2](val2, db, f2)}`;
-                        }).join(' AND ');
-                        return `NOT (${inner})`;
+                            const part = fOps[op2](val[op2], db, f2);
+                            // $in/$nin return a self-contained predicate that
+                            // already names the field; prefixing them again
+                            // produced `n (n IS NULL OR ...)`.
+                            const qualified = part.startsWith(`${f2} `) || part.startsWith(`(${f2} `);
+                            inner += (inner ? ' AND ' : '') + (qualified ? part : `${f2} ${part}`);
+                        }
+                        // MongoDB's $not is "does not match this predicate" and
+                        // therefore INCLUDES documents whose field is null or
+                        // absent. SQL's `NOT (n > 5)` is NULL for a null column
+                        // and silently drops those rows, so the null case has to
+                        // be admitted explicitly.
+                        //
+                        // The exception is an inner $nin: it already matches null
+                        // values (null != 5), so negating it must not re-admit
+                        // them -- `$not{$nin:[5]}` excludes null rows in MongoDB.
+                        const admitsNull = !Object.prototype.hasOwnProperty.call(val, '$nin');
+                        conds.push(admitsNull ? `(${f2} IS NULL OR NOT (${inner}))` : `NOT (${inner})`);
+                        continue;
                     }
-                    if (!fOps[op]) throw new Error(`Unknown operator: ${op}`);
+                    const fn = fOps[op];
+                    if (!fn) throw new Error(`Unknown operator: ${op}`);
+                    // $exists asks whether the FIELD is present. A SQL column
+                    // always exists, so NULL is the only available stand-in for
+                    // "not set" -- IS NOT NULL is what MongoDB's present-and-
+                    // non-null cases look like in a relational row. (Emitting
+                    // `1 = 1` matched every row, including documents that never
+                    // had the field at all.)
+                    // DuckDB needs the pattern wrapped with its flags, and its
+                    // regexp_matches() is a whole predicate (no field prefix).
+                    if (op === '$regex' && db === 'duckdb') { conds.push(fn({ $regex: val, $options: v.$options }, db, f2)); continue; }
                     if (op === '$ilike' || op === '$nilike') {
-                        return db === 'pg' ? `${f} ${fOps[op](val, db)}` : `LOWER(${f}) ${fOps[op](val, db)}`;
+                        conds.push(isPg(db) ? `${f} ${fn(val, db)}` : `LOWER(${f}) ${fn(val, db)}`);
+                        continue;
                     }
-                    return `${f2} ${fOps[op](val, db, f2)}`;
-                });
-                return conds.length > 1 ? `(${conds.join(' AND ')})` : conds[0];
+                    const cond = fn(val, db, f2);
+                    // Operators return either a bare comparison fragment that
+                    // needs the field prepended (`> 5`, `IS NULL`), or a complete
+                    // predicate that already names the field (all of $in/$nin).
+                    // Test for the field as a whole token: `n` must not match a
+                    // predicate that merely starts with the word `NOT`.
+                    const qualified = cond.startsWith(`${f2} `) || cond.startsWith(`(${f2} `);
+                    conds.push(qualified ? cond : `${f2} ${cond}`);
+                }
+                out.push(conds.length > 1 ? `(${conds.join(' AND ')})` : conds[0]);
+                continue;
             }
 
+            // { field: null } is MongoDB's "equals null", which also matches a
+            // missing field. SQL needs IS NULL for that; `= NULL` is never true.
+            if (v === null) { out.push(`${f} IS NULL`); continue; }
             const castType = typeof v === 'number' ? 'numeric' : typeof v === 'boolean' ? 'boolean' : undefined;
             const f2 = isJson && castType ? jsonPath(k, db, castType) : f;
-            return `${f2} = ${escape(v, db)}`;
-        }).join(' AND ');
+            out.push(`${f2} = ${escape(v, db)}`);
+        }
+        return out.join(' AND ');
     };
 
     // EXPRESSION
@@ -759,14 +1049,17 @@ export const createQueryBuilder = (config = {}) => {
         }
 
         if (isObject(x)) {
-            const [op, args] = Object.entries(x)[0];
+            const op = Object.keys(x)[0], args = x[op];
             if (!eOps[op]) throw new Error(`Unknown expression operator: ${op}`);
             const ctx = { db, expr: (e, i, c) => expr(e, db, i, c) };
             return eOps[op](Array.isArray(args) ? args : [args], ctx);
         }
 
         if (typeof x === 'string') {
-            return x.includes('.') ? jsonPath(x, db, cast) :
+            // A dotted string is a JSON path only when its leading segment is a
+            // real identifier (`a.b`). Otherwise it is a literal: `'2.5'` and
+            // `'v1.2'` were previously shredded into json_extract(2, '$.5').
+            return x.includes('.') && /^[A-Za-z_]\w*\./.test(x) ? jsonPath(x, db, cast) :
                 id ? Validate.col(x, db) : escape(x, db);
         }
 
@@ -812,9 +1105,9 @@ export const createQueryBuilder = (config = {}) => {
 
         pipeline.forEach((stage, i) => {
             if (!isObject(stage)) throw new Error(`Stage ${i} must be an object`);
-            const [op, args] = Object.entries(stage)[0];
+            const op = Object.keys(stage)[0];
             if (!sOps[op]) throw new Error(`Unknown pipeline operator: ${op}`);
-            sOps[op](args, s, db, h);
+            sOps[op](stage[op], s, db, h);
         });
 
         let sql = s.sql;
@@ -833,17 +1126,41 @@ export const createQueryBuilder = (config = {}) => {
         Validate.arr(docs, 'insertMany');
         if (docs.length === 0) throw new Error('insertMany requires at least one document');
 
-        const allKeys = [...new Set(docs.flatMap(d => Object.keys(d)))];
+        // Collect the union of keys in first-seen order without flatMap()+Set:
+        // both allocate a throwaway array per document.
+        const allKeys = [];
+        const seen = new Set();
+        for (let i = 0; i < docs.length; i++) {
+            for (const k in docs[i]) {
+                if (!seen.has(k)) { seen.add(k); allKeys.push(k); }
+            }
+        }
         if (allKeys.length === 0) throw new Error('Documents must have at least one field');
 
-        const columns = allKeys.map((k) => Validate.col(k, db)).join(', ');
-        const rows = docs.map(doc =>
-            `(${allKeys.map(k => doc.hasOwnProperty(k) ? escape(doc[k], db) : 'NULL').join(', ')})`
-        ).join(', ');
+        let columns = '';
+        for (let i = 0; i < allKeys.length; i++) columns += (i ? ', ' : '') + Validate.col(allKeys[i], db);
+
+        // Build the VALUES list by appending into one buffer. The previous
+        // nested map()+join() allocated an array of escaped cells for every
+        // single row, which dominated bulk-insert time.
+        const nk = allKeys.length;
+        let rows = '';
+        for (let r = 0; r < docs.length; r++) {
+            const doc = docs[r];
+            rows += r ? ', (' : '(';
+            for (let i = 0; i < nk; i++) {
+                const k = allKeys[i];
+                // hasOwnProperty, not `!== undefined`: an inherited property
+                // would otherwise be read into the INSERT, and an explicit
+                // `undefined` must still throw (escape() rejects it).
+                rows += (i ? ', ' : '') + (Object.prototype.hasOwnProperty.call(doc, k) ? escape(doc[k], db) : 'NULL');
+            }
+            rows += ')';
+        }
 
         let sql = `INSERT INTO ${Validate.col(table, db)} (${columns}) VALUES ${rows}`;
 
-        if (db === 'pg' && options.returning) {
+        if (isPg(db) && options.returning) {
             const ret = Array.isArray(options.returning) ? options.returning.map((k) => Validate.col(k, db)).join(', ') : '*';
             sql += ` RETURNING ${ret}`;
         }
@@ -880,7 +1197,7 @@ export const createQueryBuilder = (config = {}) => {
             sql += ` WHERE ${filter(query, db)}`;
         }
 
-        if (db === 'pg' && options.returning) {
+        if (isPg(db) && options.returning) {
             const ret = Array.isArray(options.returning) ? options.returning.map((k) => Validate.col(k, db)).join(', ') : '*';
             sql += ` RETURNING ${ret}`;
         }
@@ -899,7 +1216,7 @@ export const createQueryBuilder = (config = {}) => {
             throw new Error('deleteMany requires a filter or allowDeleteAll option');
         }
 
-        if (db === 'pg' && options.returning) {
+        if (isPg(db) && options.returning) {
             const ret = Array.isArray(options.returning) ? options.returning.map((k) => Validate.col(k, db)).join(', ') : '*';
             sql += ` RETURNING ${ret}`;
         }
@@ -933,7 +1250,7 @@ export const createQueryBuilder = (config = {}) => {
 
                 const comp = Object.entries(proj)
                     .filter(([_, v]) => isObject(v) || is$(v))
-                    .map(([k, v]) => `${expr(v, this.db)} AS ${Validate.alias(k)}`);
+                    .map(([k, v]) => `${expr(v, this.db)} AS ${Validate.alias(k, this.db)}`);
 
                 const all = [...inc, ...comp];
                 this._fields = all.length > 0 ? all.join(', ') : null;
@@ -945,9 +1262,12 @@ export const createQueryBuilder = (config = {}) => {
             return this;
         }
 
-        sort(obj) { this._sortObj = obj; return this; }
+        sort(obj) { this._sortObj = obj; this._sort = null; return this; }
 
         skip(n) {
+            // SQLite rejects a bare OFFSET; the documented way to skip without a
+            // limit is `LIMIT -1 OFFSET n`. limiter() fills in the LIMIT when
+            // the caller set one, so only the no-limit case needs it here.
             this._skip = ` OFFSET ${Validate.int(n, 'skip')}`;
             return this;
         }
@@ -974,25 +1294,39 @@ export const createQueryBuilder = (config = {}) => {
             const distinct = this._distinct ? 'DISTINCT ' : '';
             let sql = `SELECT ${distinct}${fields} FROM ${this.table}`;
 
-            if (this.query && Object.keys(this.query).length > 0) {
+            // `for...in` + a flag avoids allocating an array of keys just to
+            // test whether the query object has any.
+            let hasQuery = false;
+            if (this.query) { for (const _ in this.query) { hasQuery = true; break; } }
+            if (hasQuery) {
                 sql += ` WHERE ${filter(this.query, this.db)}`;
             }
 
-            if (this._sortObj) {
+            // ORDER BY is built once and reused: toSQL() is called repeatedly
+            // on the same query object (logging, retries) and used to redo this.
+            if (this._sortObj && this._sort == null) {
                 const clauses = Object.entries(this._sortObj).map(([k, ord]) => {
                     const f = k.includes('.') ? jsonPath(k, this.db) : Validate.col(k, this.db);
                     const asc = ord === 1 || ord === 'asc';
-                    if (this.db === 'pg') return `${f} ${asc ? 'ASC NULLS FIRST' : 'DESC NULLS LAST'}`;
+                    if (isPg(this.db)) return `${f} ${asc ? 'ASC NULLS FIRST' : 'DESC NULLS LAST'}`;
                     if (this.db === 'mysql' && this._distinct) return `${f} ${asc ? 'ASC' : 'DESC'}`;
                     const nullsFirst = asc ? `CASE WHEN ${f} IS NULL THEN 0 ELSE 1 END` : `CASE WHEN ${f} IS NULL THEN 1 ELSE 0 END`;
                     return `${nullsFirst}, ${f} ${asc ? 'ASC' : 'DESC'}`;
                 }).join(', ');
                 this._sort = ` ORDER BY ${clauses}`;
-            } else {
+            } else if (this._sort == null) {
                 this._sort = '';
             }
-            logQuery(sql + this._sort + this._limit + this._skip, { table: this.table, db: this.db, query: this.query });
-            return (sql + this._sort + this._limit + this._skip).trim();
+            // SQLite and MySQL both reject OFFSET without LIMIT. SQLite spells
+            // "no limit" as LIMIT -1; MySQL needs a real row count, and
+            // 18446744073709551615 is its documented "all rows" value.
+            let limit = this._limit;
+            if (!limit && this._skip) {
+                if (this.db === 'sqlite') limit = ' LIMIT -1';
+                else if (this.db === 'mysql') limit = ' LIMIT 18446744073709551615';
+            }
+            logQuery(sql + this._sort + limit + this._skip, { table: this.table, db: this.db, query: this.query });
+            return (sql + this._sort + limit + this._skip).trim();
         }
 
         toString() {
@@ -1016,7 +1350,9 @@ export const createQueryBuilder = (config = {}) => {
 
             updateOne: (query, update, opts = {}) => {
                 let sql = updateMany(table, query, update, db, opts);
-                if (db !== 'pg') sql += ' LIMIT 1';
+                // Only MySQL accepts UPDATE/DELETE ... LIMIT. Postgres, SQLite
+                // and DuckDB all reject it, so the clause is MySQL-only.
+                if (db === 'mysql') sql += ' LIMIT 1';
                 logQuery(sql, { table, db, query, update, opts });
                 return sql;
             },
@@ -1024,7 +1360,7 @@ export const createQueryBuilder = (config = {}) => {
 
             deleteOne: (query, opts = {}) => {
                 let sql = deleteMany(table, query, db, opts);
-                if (db !== 'pg') sql += ' LIMIT 1';
+                if (db === 'mysql') sql += ' LIMIT 1';
                 logQuery(sql, { table, db, query, opts });
                 return sql;
             },

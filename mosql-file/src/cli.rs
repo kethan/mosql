@@ -1,0 +1,550 @@
+//! Command-line grammar, flag parsing and dispatch.
+//!
+//! Recognised shapes:
+//!
+//! ```text
+//! mosql-file <file | -> <command> [args...] [flags...]
+//! mosql-file --db <dir> <collection> <command> [args...] [flags...]
+//! mosql-file --db <dir> collections
+//! mosql-file --db <dir> drop <collection>
+//! mosql-file --stdio
+//! ```
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::codec::Format;
+use crate::json::{self, Val};
+use crate::stdio;
+use crate::store::{self, Options, Request, Target};
+use crate::sys;
+
+/// Help text (`mosql-file --help` / `-h`).
+pub const HELP: &str = r#"mosql-file — MongoDB-compatible queries over flat files
+
+USAGE
+  mosql-file <file | -> <command> [args...] [flags...]
+  mosql-file --db <dir> <collection> <command> [args...] [flags...]
+  mosql-file --db <dir> collections
+  mosql-file --db <dir> drop <collection>
+  mosql-file --stdio
+
+COMMANDS
+  find [query] [select]        find documents
+  find-one [query] [select]    first matching document (null when none)
+  count [query]                number of matching documents
+  distinct <field> [query]     distinct values of a field
+  insert <doc_or_array>        insert one or many documents
+  update <query> <update>      update matching documents
+  update-one <query> <update>  update the first match
+  delete <query>               delete matching documents
+  delete-one <query>           delete the first match
+  aggregate <pipeline>         run an aggregation pipeline
+
+FLAGS
+  --db <dir>                database directory (collections are <name>.<ext>)
+  --select <json|a,b>       projection
+  --sort <json>             sort spec, e.g. {"age":-1}
+  --skip <n> --limit <n>    windowing
+  --distinct                dedupe results (find / count)
+  --upsert                  create the document when update matches nothing
+  --allow-delete-all        required to delete with an empty {} query
+  --returning [*|f1,f2]     return affected documents (bare = all fields)
+  --in <csv|tsv|txt|json|ndjson>   input format override
+  --out <json|ndjson|csv|tsv>      output format for results
+  -d <char>                 TXT split delimiter
+  --no-header               CSV/TSV rows have no header (fields $1,$2,…)
+                            TXT is always headerless: fields are $1,$2,…
+  --raw                     keep CSV/TSV/TXT cells as strings
+  --auto-id                 always inject a generated 24-hex _id
+  --no-id                   never inject an _id
+  --format <ext>            format for newly created collections
+  --dry-run                 compute the mutation without writing to disk
+  --pretty                  pretty-print JSON output
+  --stdio                   persistent newline-delimited JSON-RPC on stdin
+
+JSON arguments accept relaxed syntax (unquoted keys, single quotes, trailing
+commas) and `@file.json` to read the payload from a file.
+"#;
+
+/// `--select`/positional projection: JSON (`{"a":1}`, `["a"]`) or `a,b`.
+fn parse_select_arg(text: &str) -> Result<Val, String> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('@') {
+        return json::load_arg(trimmed);
+    }
+    // An array keeps the order the fields were listed in (BTreeMap would sort).
+    let mut items: Vec<Val> = Vec::new();
+    for part in trimmed.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match name.strip_prefix('-') {
+            Some(rest) => items.push(Val::Str(alloc::format!("-{}", rest.trim()))),
+            None => items.push(Val::Str(String::from(name.strip_prefix('+').unwrap_or(name).trim()))),
+        }
+    }
+    Ok(Val::Arr(items))
+}
+
+/// Map a `--in/--out/--format` value to a [`Format`].
+fn parse_format(name: &str) -> Result<Format, String> {
+    Format::from_name(name).ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
+}
+
+fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
+    value
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| alloc::format!("{} expects an integer, got '{}'", name, value))
+}
+
+/// Commands accepted in the command slot.
+const COMMANDS: [&str; 13] = [
+    "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
+    "delete", "delete-one", "aggregate", "collections",
+];
+
+/// A positional that is not a command is the file target (first one) or an
+/// argument of the command.
+fn is_command(name: &str) -> bool {
+    COMMANDS.contains(&name) || name == "drop"
+}
+
+/// Everything parsed from argv before dispatch.
+struct Parsed {
+    target: Option<Target>,
+    command: Option<String>,
+    positionals: Vec<String>,
+    opts: Options,
+    pretty: bool,
+    stdio: bool,
+    help: bool,
+    version: bool,
+}
+
+impl Parsed {
+    fn new() -> Self {
+        Parsed {
+            target: None,
+            command: None,
+            positionals: Vec::new(),
+            opts: Options::default(),
+            pretty: false,
+            stdio: false,
+            help: false,
+            version: false,
+        }
+    }
+
+    fn set_target(&mut self, target: Target) -> Result<(), String> {
+        if self.target.is_some() {
+            return Err(String::from("specify either --db <dir> <collection> or a single file, not both"));
+        }
+        self.target = Some(target);
+        Ok(())
+    }
+
+    fn take_value(&mut self, flag: &str, args: &[String], i: &mut usize) -> Result<String, String> {
+        if *i + 1 >= args.len() {
+            return Err(alloc::format!("{} requires a value", flag));
+        }
+        *i += 1;
+        Ok(args[*i].clone())
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Parsed, String> {
+    let mut parsed = Parsed::new();
+    let mut i = 1usize; // skip argv[0]
+    let mut db_dir: Option<String> = None;
+    while i < args.len() {
+        let arg = args[i].clone();
+        match arg.as_str() {
+            "--stdio" => parsed.stdio = true,
+            "--help" | "-h" => parsed.help = true,
+            "--version" | "-V" => parsed.version = true,
+            "--db" => {
+                let dir = parsed.take_value("--db", args, &mut i)?;
+                db_dir = Some(dir);
+            }
+            "--collection" | "-c" => {
+                let name = parsed.take_value("--collection", args, &mut i)?;
+                let dir = db_dir
+                    .clone()
+                    .take()
+                    .ok_or_else(|| String::from("--collection requires --db <dir> before it"))?;
+                parsed.set_target(Target::Db { dir, collection: name })?;
+            }
+            "--select" | "--projection" => {
+                let v = parsed.take_value("--select", args, &mut i)?;
+                parsed.opts.select = Some(parse_select_arg(&v)?);
+            }
+            "--sort" => {
+                let v = parsed.take_value("--sort", args, &mut i)?;
+                parsed.opts.sort = Some(json::load_arg(&v)?);
+            }
+            "--skip" => {
+                let v = parsed.take_value("--skip", args, &mut i)?;
+                parsed.opts.skip = Some(parse_i64("--skip", &v)?);
+            }
+            "--limit" => {
+                let v = parsed.take_value("--limit", args, &mut i)?;
+                parsed.opts.limit = Some(parse_i64("--limit", &v)?);
+            }
+            "--distinct" => parsed.opts.distinct = true,
+            "--upsert" => parsed.opts.upsert = true,
+            "--allow-delete-all" => parsed.opts.allow_delete_all = true,
+            "--returning" => {
+                // Bare `--returning` means the whole document.
+                let v = match args.get(i + 1) {
+                    Some(next) if !next.starts_with('-') => {
+                        i += 1;
+                        next.clone()
+                    }
+                    _ => String::from("*"),
+                };
+                parsed.opts.returning = Some(if v == "*" {
+                    Val::Str(String::from("*"))
+                } else {
+                    parse_select_arg(&v)?
+                });
+            }
+            "--in" => {
+                let v = parsed.take_value("--in", args, &mut i)?;
+                parsed.opts.in_format = Some(parse_format(&v)?);
+            }
+            "--out" => {
+                let v = parsed.take_value("--out", args, &mut i)?;
+                parsed.opts.out_format = Some(parse_format(&v)?);
+            }
+            "--format" => {
+                let v = parsed.take_value("--format", args, &mut i)?;
+                parsed.opts.create_format = Some(parse_format(&v)?);
+            }
+            "-d" | "--delim" | "--delimiter" => {
+                let v = parsed.take_value("-d", args, &mut i)?;
+                let ch = v.chars().next().ok_or_else(|| String::from("-d requires a delimiter character"))?;
+                parsed.opts.delimiter = Some(ch);
+            }
+            "--no-header" => parsed.opts.no_header = true,
+            "--raw" => parsed.opts.raw = true,
+            "--auto-id" => parsed.opts.auto_id = true,
+            "--no-id" => parsed.opts.no_id = true,
+            "--dry-run" => parsed.opts.dry_run = true,
+            "--pretty" => parsed.pretty = true,
+            other if other.starts_with("--") && other.len() > 2 => {
+                return Err(alloc::format!("unknown flag '{}' (try --help)", other));
+            }
+            other if other.starts_with('-') && other.len() > 1 && other != "-" => {
+                return Err(alloc::format!("unknown flag '{}' (try --help)", other));
+            }
+            _ => {
+                if parsed.command.is_none() && !is_command(&arg) && parsed.target.is_none() && db_dir.is_none() {
+                    parsed.set_target(Target::File { path: arg })?;
+                } else if parsed.command.is_none() {
+                    parsed.command = Some(arg);
+                } else {
+                    parsed.positionals.push(arg);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // `--db <dir> <collection> <command>` — the collection immediately follows
+    // the command slot when no `--collection` flag was used. Database-level
+    // commands (`collections`, `drop <name>`) are recognised first.
+    if let Some(dir) = db_dir {
+        if parsed.target.is_none() {
+            match parsed.command.take() {
+                Some(cmd) if cmd == "collections" => {
+                    parsed.target = Some(Target::Db { dir, collection: String::new() });
+                    parsed.command = Some(cmd);
+                }
+                Some(cmd) if cmd == "drop" => {
+                    let name = if parsed.positionals.is_empty() {
+                        return Err(String::from(
+                            "drop requires a collection name: mosql-file --db <dir> drop <collection>",
+                        ));
+                    } else {
+                        parsed.positionals.remove(0)
+                    };
+                    parsed.target = Some(Target::Db { dir, collection: name });
+                    parsed.command = Some(cmd);
+                }
+                Some(collection) => {
+                    let command = if parsed.positionals.is_empty() {
+                        None
+                    } else {
+                        Some(parsed.positionals.remove(0))
+                    };
+                    parsed.target = Some(Target::Db { dir, collection });
+                    parsed.command = command;
+                }
+                None => {
+                    return Err(String::from(
+                        "--db requires a collection name: mosql-file --db <dir> <collection> <command>",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Turn parsed argv into a [`Request`], applying command-specific rules.
+fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
+    let target = parsed
+        .target
+        .clone()
+        .ok_or_else(|| String::from("missing target: pass a file, `-` for stdin, or --db <dir> <collection>"))?;
+    let command = parsed
+        .command
+        .clone()
+        .ok_or_else(|| String::from("missing command (find, insert, update, …)"))?;
+    let mut req = Request::new(target.clone(), &command);
+    req.opts = parsed.opts.clone();
+
+    let positionals = parsed.positionals.clone();
+    let mut pos = positionals.into_iter();
+
+    // Commands documented with a [query] [select] pair also accept the select
+    // list as a second positional argument.
+    match command.as_str() {
+        "find" | "find-one" => {
+            if let Some(q) = pos.next() {
+                req.query = json::load_arg(&q)?;
+            }
+            if let Some(sel) = pos.next() {
+                req.opts.select = Some(parse_select_arg(&sel)?);
+            }
+        }
+        "count" => {
+            if let Some(q) = pos.next() {
+                req.query = json::load_arg(&q)?;
+            }
+        }
+        "distinct" => {
+            let field = pos.next().ok_or_else(|| String::from("distinct requires a field name"))?;
+            req.field = Some(field);
+            if let Some(q) = pos.next() {
+                req.query = json::load_arg(&q)?;
+            }
+        }
+        "insert" | "insert-one" | "insert-many" => {
+            let doc = pos
+                .next()
+                .ok_or_else(|| String::from("insert requires a document or an array of documents"))?;
+            let v = json::load_arg(&doc)?;
+            req.doc = Some(v);
+        }
+        "update" | "update-one" => {
+            let q = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
+            let u = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
+            req.query = json::load_arg(&q)?;
+            req.update = Some(json::load_arg(&u)?);
+        }
+        "delete" | "delete-one" => {
+            let q = pos.next().unwrap_or_else(|| String::from("{}"));
+            req.query = json::load_arg(&q)?;
+        }
+        "aggregate" => {
+            let p = pos.next().ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
+            req.pipeline = Some(json::load_arg(&p)?);
+        }
+        "collections" => {
+            if let Target::File { path } = &target {
+                return Err(alloc::format!("'collections' requires --db <directory> (got '{}')", path));
+            }
+        }
+        "drop" => {
+            if let Target::File { path } = &target {
+                return Err(alloc::format!("'drop' requires --db <directory> (got '{}')", path));
+            }
+        }
+        other => return Err(alloc::format!("unknown command '{}' (try --help)", other)),
+    }
+
+    if pos.next().is_some() {
+        return Err(alloc::format!("unexpected extra argument for '{}'", command));
+    }
+    Ok(req)
+}
+
+/// Entry point shared by the real `main` and tests. Always exits.
+pub fn run_and_exit(args: Vec<String>) -> ! {
+    let code = run(args);
+    sys::exit(code)
+}
+
+/// Run the CLI once; returns the process exit code.
+pub fn run(args: Vec<String>) -> i32 {
+    let mut parsed = match parse_args(&args) {
+        Ok(p) => p,
+        Err(e) => return fail(&e, 2),
+    };
+    if parsed.help || args.len() <= 1 {
+        sys::stdout_write(HELP.as_bytes());
+        return if parsed.help { 0 } else { 2 };
+    }
+    if parsed.version {
+        let mut out = String::from("mosql-file ");
+        out.push_str(env!("CARGO_PKG_VERSION"));
+        out.push('\n');
+        sys::stdout_write(out.as_bytes());
+        return 0;
+    }
+    if parsed.stdio {
+        return match stdio::run() {
+            Ok(_) => 0,
+            Err(e) => fail(&e, 1),
+        };
+    }
+
+    let req = match build_request(&mut parsed) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, 2),
+    };
+
+    match store::execute_full(&req) {
+        Ok(outcome) => {
+            if req.opts.dry_run {
+                let mut payload = outcome.data.clone();
+                if let Val::Obj(map) = &mut payload {
+                    map.insert(String::from("dryRun"), Val::Bool(true));
+                }
+                return emit(&payload, &req.opts, parsed.pretty, outcome.order.as_deref());
+            }
+            emit(&outcome.data, &req.opts, parsed.pretty, outcome.order.as_deref())
+        }
+        Err(e) => fail(&e, 1),
+    }
+}
+
+fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
+    let text = if pretty {
+        let order = order.map(|o| o.to_vec()).unwrap_or_else(|| store::payload_order(data));
+        let mut s = json::serialize_pretty_in_order(data, &order, 0);
+        s.push('\n');
+        Ok(s)
+    } else {
+        store::render_output_ordered(data, opts, order)
+    };
+    match text {
+        Ok(text) => {
+            sys::stdout_write(text.as_bytes());
+            0
+        }
+        Err(e) => fail(&e, 1),
+    }
+}
+
+fn fail(message: &str, code: i32) -> i32 {
+    let mut line = String::from("mosql-file: ");
+    line.push_str(message);
+    line.push('\n');
+    sys::stderr_write(line.as_bytes());
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn run_ok(args: &[&str]) -> i32 {
+        let mut v = vec![String::from("mosql-file")];
+        v.extend(args.iter().map(|s| String::from(*s)));
+        run(v)
+    }
+
+    #[test]
+    fn help_and_version_exit_zero() {
+        assert_eq!(run_ok(&["--help"]), 0);
+        assert_eq!(run_ok(&["--version"]), 0);
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_commands() {
+        assert_eq!(run_ok(&["data.ndjson", "find", "--nope"]), 2);
+        assert_eq!(run_ok(&["data.ndjson", "frobnicate"]), 2);
+        assert_eq!(run_ok(&["data.ndjson"]), 2);
+    }
+
+    #[test]
+    fn parses_db_collection_command_shape() {
+        let args = vec![
+            String::from("mosql-file"),
+            String::from("--db"),
+            String::from("./shop"),
+            String::from("users"),
+            String::from("find"),
+            String::from("{age:30}"),
+        ];
+        let mut parsed = parse_args(&args).unwrap();
+        let req = build_request(&mut parsed).unwrap();
+        match req.target {
+            Target::Db { dir, collection } => {
+                assert_eq!(dir, "./shop");
+                assert_eq!(collection, "users");
+            }
+            _ => panic!("expected db target"),
+        }
+        assert_eq!(req.op, "find");
+        assert_eq!(req.query.to_json(), r#"{"age":30}"#);
+    }
+
+    #[test]
+    fn parses_db_drop_shape() {
+        let args = vec![
+            String::from("mosql-file"),
+            String::from("--db"),
+            String::from("./shop"),
+            String::from("drop"),
+            String::from("users"),
+        ];
+        let mut parsed = parse_args(&args).unwrap();
+        assert_eq!(parsed.command.as_deref(), Some("drop"));
+        let req = build_request(&mut parsed).unwrap();
+        assert_eq!(req.op, "drop");
+        match req.target {
+            Target::Db { dir, collection } => {
+                assert_eq!(dir, "./shop");
+                assert_eq!(collection, "users");
+            }
+            _ => panic!("expected db target"),
+        }
+    }
+
+    #[test]
+    fn find_accepts_positional_select() {
+        let args = vec![
+            String::from("mosql-file"),
+            String::from("users.ndjson"),
+            String::from("find"),
+            String::from("{active:true}"),
+            String::from("name,age"),
+        ];
+        let mut parsed = parse_args(&args).unwrap();
+        let req = build_request(&mut parsed).unwrap();
+        // Field order follows the CLI list, so an array is used.
+        assert_eq!(req.opts.select.unwrap().to_json(), r#"["name","age"]"#);
+    }
+
+    #[test]
+    fn delete_requires_allow_flag_via_cli() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.ndjson");
+        std::fs::write(&path, "{\"_id\":\"1\"}\n").unwrap();
+        let p = path.to_string_lossy().into_owned();
+
+        assert_eq!(run_ok(&[&p, "delete", "{}"]), 1);
+        assert_eq!(run_ok(&[&p, "delete", "{}", "--allow-delete-all"]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
