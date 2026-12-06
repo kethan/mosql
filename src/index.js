@@ -8,6 +8,28 @@ const isObject = (obj) => typeof obj === 'object' && obj !== null && !Array.isAr
 const is$ = (str) => typeof str === 'string' && str.startsWith('$');
 const PATTERN = { W: /[^\w]/g, NUM: /\.(\d+)/g };
 
+// Every JSON path segment ends up inside a SQL *string literal* (`'$.a.b'`,
+// `'{a,b}'`, `->>'a'`), so a segment containing a quote or a closing brace can
+// end that literal and splice SQL:
+//
+//   filter({ "profile.x') OR 1=1 --": { $gt: 1 } })
+//     -> json_extract(profile, '$.x') OR 1=1 --') > 1
+//
+// The first segment was already validated as an identifier; the rest were
+// interpolated raw. This rejects the characters that can change the structure
+// of the surrounding SQL while leaving ordinary keys -- including spaces,
+// hyphens and non-ASCII -- legal. Not an allowlist: JSON keys are unconstrained
+// and restricting them to [\w-] would break valid documents.
+//
+// `$` is rejected because SQLite and MySQL parse `'$.a'` as a path, so a `$`
+// inside a key is ambiguous with the path syntax rather than a name.
+const BAD_SEGMENT = /['"`\\;(){}\[\],\x00-\x1f\x7f]/;
+const jsonSeg = (k) => {
+    if (typeof k !== 'string' || !k) throw new Error(`Invalid JSON path segment: ${k}`);
+    if (k.includes('$') || BAD_SEGMENT.test(k)) throw new Error(`Invalid JSON path segment: ${k}`);
+    return k;
+};
+
 // ============================================
 // VALIDATORS (~400 bytes)
 // ============================================
@@ -48,8 +70,8 @@ const MYSQL_RESERVED = new Set(
 const isPg = (db) => db === 'pg' || db === 'duckdb';
 // DuckDB spellings used by the JSON branches: `col->>'a'->>'b'` to read a path
 // and json_object() to build the patch that json_merge_patch() will merge in.
-const dGet = (c, ks) => `(${c}${ks.map(k => `->>'${k}'`).join('')})`;
-const dObj = (ks, leaf) => ks.reduceRight((acc, k) => `json_object('${k}', ${acc})`, leaf);
+const dGet = (c, ks) => `(${c}${ks.map(k => `->>'${jsonSeg(k)}'`).join('')})`;
+const dObj = (ks, leaf) => ks.reduceRight((acc, k) => `json_object('${jsonSeg(k)}', ${acc})`, leaf);
 
 // DuckDB reads files and table functions in the FROM clause (`'x.parquet'`,
 // `read_parquet('x.parquet')`). Those are not identifiers, so they skip the
@@ -176,8 +198,12 @@ const escape = (value, db = 'sqlite') => {
 
 const jsonPath = (path, db = 'sqlite', castType) => {
     if (!path) return '';
-    const [col, ...r] = path.split('.');
-    if (!r.length) return Validate.col(col, db);
+    const [col, ...raw] = path.split('.');
+    if (!raw.length) return Validate.col(col, db);
+    // Validate before anything is interpolated. A segment that survives here is
+    // safe in all four output shapes below (SQL string, pg array literal, and
+    // the duckdb arrow chain), so the check is done once.
+    const r = raw.map(jsonSeg);
 
     const a = r.join(',');
     const b = `$.${r.join('.').replace(PATTERN.NUM, '[$1]')}`;
@@ -201,8 +227,11 @@ const jsonPath = (path, db = 'sqlite', castType) => {
 };
 
 const jsonUpdate = (path, value, db, operation = 'set') => {
-    const [col, ...r] = path.split('.');
-    if (!r.length) return null;
+    const [col, ...raw] = path.split('.');
+    if (!raw.length) return null;
+    // Same rule as `jsonPath`: these segments are interpolated into string
+    // literals by every branch below.
+    const r = raw.map(jsonSeg);
 
     const c = Validate.col(col, db);
     const a = r.join(',');
@@ -291,7 +320,7 @@ const batchJSONUpdate = (fields, db) => {
         } else if (db === 'sqlite' || db === 'mysql') {
             const fn = db === 'mysql' ? 'JSON_SET' : 'json_set';
             const pairs = entries.map(([p, v]) => {
-                const jp = `$.${p.split('.').slice(1).join('.')}`;
+                const jp = `$.${p.split('.').slice(1).map(jsonSeg).join('.')}`;
                 const val = typeof v === 'object'
                     ? (db === 'mysql' ? `CAST('${JSON.stringify(v)}' AS JSON)` : db === 'sqlite' ? `json('${JSON.stringify(v)}')` : `'${JSON.stringify(v)}'::jsonb`)
                     : escape(v, db);
