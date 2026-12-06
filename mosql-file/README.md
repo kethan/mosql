@@ -41,11 +41,11 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **245,680 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **245,760 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
 has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
-regex-ish matching, the allocator and the CLI all fit in 240 KB (245,680 B on x86_64-linux). Deeper cuts are
+regex-ish matching, the allocator and the CLI all fit in 240 KB (245,760 B on x86_64-linux). Deeper cuts are
 possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 `scripts/smallest.sh`), which is optional and not required by the size gate.
 
@@ -83,7 +83,7 @@ run.
 ```bash
 cd mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 239 KB on x86_64-linux (245,680 bytes)
+ls -l target/release/mosql-file          # 240 KB on x86_64-linux (245,760 bytes)
 scripts/check-size.sh                    # enforces < 300 KB + zero deps
 ```
 
