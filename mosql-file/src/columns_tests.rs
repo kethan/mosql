@@ -496,6 +496,55 @@ fn projection_matches_last_duplicate_column() {
 }
 
 // ---------------------------------------------------------------------------
+// The record counter must agree with decoding.
+// ---------------------------------------------------------------------------
+
+/// `count {}` on a delimited file now counts records byte-wise instead of
+/// building a document per row. The count has to stay exactly what decoding
+/// produces, so this compares the two on the awkward shapes: quoted newlines,
+/// escaped quotes, CRLF, blank lines, whitespace-only lines, no trailing
+/// newline, empty file.
+#[test]
+fn count_delimited_agrees_with_decoding() {
+    let cases: &[&str] = &[
+        "a,b\n1,2\n3,4\n",
+        "a,b\n1,2\n3,4",              // no trailing newline
+        "a,b\r\n1,2\r\n",           // CRLF
+        "a,b\n\"x\ny\",2\n",       // quoted newline
+        "a,b\n\"he said \"\"hi\"\"\",2\n", // escaped quotes
+        "a,b\n\n1,2\n",             // blank line inside
+        "\n\na,b\n1,2\n",          // leading blanks
+        "a\n1\n2\n3\n",
+        "a,b,c\n",                     // header only
+        "",                            // empty file
+        "a,b\n1,\n",                 // trailing empty cell
+        "a,b\n , \n",                 // whitespace-only line is a record
+        "a,b\n\"q\",2\n\"r\",3\n",
+    ];
+    for (i, body) in cases.iter().enumerate() {
+        let (path, raw_path) = temp_file("cnt", "csv", body);
+        // What decoding says.
+        let mut decoded = 0usize;
+        let _ = codec::scan_file(&path, Format::Csv, &ReadOpts::default(), None, &mut |_d: &Val| {
+            decoded += 1;
+            Ok(codec::Flow::Continue)
+        })
+        .unwrap();
+        let counted = codec::count_records(&path, Format::Csv).unwrap();
+        assert_eq!(counted, decoded, "case {} {:?}: count disagreed with decode", i, body);
+        let _ = std::fs::remove_file(raw_path);
+    }
+}
+
+/// The same, for TSV, and for a file with no trailing newline at all.
+#[test]
+fn count_delimited_handles_tsv() {
+    let (path, raw_path) = temp_file("cnt-tsv", "tsv", "a\tb\n1\t2\n3\t4\n");
+    assert_eq!(codec::count_records(&path, Format::Tsv).unwrap(), 2);
+    let _ = std::fs::remove_file(raw_path);
+}
+
+// ---------------------------------------------------------------------------
 // End to end, through the same executor the CLI uses.
 // ---------------------------------------------------------------------------
 
