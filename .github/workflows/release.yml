@@ -123,9 +123,11 @@ jobs:
         run: |
           base="target/${{ matrix.target }}/release/mosql-file"
           [ -f "$base" ] || base="$base.exe"
-          mkdir -p /tmp/asset
-          cp "$base" "/tmp/asset/${{ matrix.asset }}"
-          ls -l "/tmp/asset/${{ matrix.asset }}"
+          out="$RUNNER_TEMP/asset"
+          mkdir -p "$out"
+          cp "$base" "$out/${{ matrix.asset }}"
+          ls -l "$out/${{ matrix.asset }}"
+          echo "ASSET=$out/${{ matrix.asset }}" >> "$GITHUB_ENV"
 
       # Prove the artifact runs before it is published, on the host that can
       # execute it. (Skipped for the two targets this job's OS cannot run:
@@ -134,7 +136,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
-          bin="/tmp/asset/${{ matrix.asset }}"
+          bin="$ASSET"
           "$bin" --version
           tmp=$(mktemp -d)
           printf '2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO  200 /api/health\n' > "$tmp/access.txt"
@@ -149,7 +151,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: /tmp/asset/${{ matrix.asset }}
+          path: ${{ env.RUNNER_TEMP }}/asset/${{ matrix.asset }}
           if-no-files-found: error
 
   publish:

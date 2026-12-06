@@ -44,10 +44,13 @@ mod runtime {
     extern "C" {}
 
     // libgcc_s carries the unwinder `alloc`'s prebuilt objects reference, but
-    // macOS does not ship it -- Apple puts the unwinder in libSystem, which is
-    // linked anyway. Requesting gcc_s there fails the release link with
-    // `-lgcc_s` not found.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    // not every Unix ships it as a linkable archive:
+    //   * macOS puts the unwinder in libSystem, which is linked anyway.
+    //   * musl bundles it in libc and ships no `libgcc_s.a`, so requesting it
+    //     fails the link with `cannot find -lgcc_s`.
+    // gcc_s is pointless on musl anyway: that build is static, and the symbol
+    // is only needed for the dynamic glibc link.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_env = "musl")))]
     #[link(name = "gcc_s")]
     extern "C" {}
 
