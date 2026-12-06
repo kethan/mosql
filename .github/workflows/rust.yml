@@ -118,6 +118,14 @@ jobs:
             # `assert_eq!` prints its own "left/right" block a few lines below
             # the "panicked at" header, and the harness puts the test's stdout
             # under a "---- <test> stdout ----" header, so match that too.
+            # Step summary is readable through the API even when the job log
+            # is not, so put the whole failure region there.
+            {
+              echo '### failing-test region'
+              echo '```'
+              sed -n '/^failures:/,$p' /tmp/plain.log | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
             {
               grep -A10 'panicked at' /tmp/plain.log
               grep -A14 -- '---- .* stdout ----' /tmp/plain.log
