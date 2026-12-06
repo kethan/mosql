@@ -63,7 +63,7 @@ const mutate = (doc, upd) => {
   const d = structuredClone(doc);
   // Replacement form: no `$` key means "this document becomes that".
   if (!Object.keys(upd).some((k) => k.startsWith('$'))) {
-    return { ...upd, _id: d._id, _rev: d._rev, _col: d._col };
+    return { ...upd, _id: d._id, _rev: d._rev, [field]: d[field] };
   }
   for (const [op, f] of Object.entries(upd)) {
     for (const [k, v] of Object.entries(f)) {
@@ -112,7 +112,15 @@ const parseProj = (p) => {
   return { ...(inc.length ? { inc } : {}), ...(exc.length ? { exc } : {}) };
 };
 
-export const couch = (target, col) => {
+export const couch = (target, col, { field = 'col' } = {}) => {
+  // CouchDB rejects any top-level member starting with `_` that is not one of
+  // its own ("Bad special document member: _col"), so the collection
+  // discriminator cannot be `_col`. It also cannot be a nested object, because
+  // Mango indexes and sorts only on top-level fields. Hence a plain `col`.
+  // Configurable because PouchDB permits `_col` and existing databases use it.
+  if (field.startsWith('_')) {
+    throw new Error(`collection field "${field}" is reserved by CouchDB; use a name without a leading underscore`);
+  }
   const isPouch = typeof target?.find === 'function';
   const auth = target?.auth ? { Authorization: 'Basic ' + b64(`${target.auth.username}:${target.auth.password}`) } : {};
   const hdrs = { 'Content-Type': 'application/json', ...auth };
@@ -129,7 +137,7 @@ export const couch = (target, col) => {
         return j;
       };
 
-  const sel = (q) => ({ _col: col, ...norm(q) });
+  const sel = (q) => ({ [field]: col, ...norm(q) });
 
   // `_bulk_docs` answers 200 with per-document failures, so every write checks.
   const bulk = async (docs) => {
@@ -154,10 +162,15 @@ export const couch = (target, col) => {
       const res = await rpc('/_find', { selector: s, limit: PAGE, sort: [{ _id: 'asc' }] });
       const docs = res.docs || [];
       if (!docs.length) return seen;
+      // Advance the cursor *before* fn runs. `fn` deletes or rewrites these
+      // documents, so afterwards the page is no longer evidence of where the
+      // next one starts -- and a short page is not evidence of the end: after
+      // deleting 500 of 1500 the next query legitimately returns fewer than
+      // PAGE while one document still lies beyond the cursor. Only an empty
+      // page proves exhaustion. (This is why "deleted 1500" left one behind.)
+      last = docs[docs.length - 1]._id;
       await fn(docs);
       seen += docs.length;
-      if (docs.length < PAGE) return seen;
-      last = docs[docs.length - 1]._id;
     }
   };
 
@@ -165,14 +178,14 @@ export const couch = (target, col) => {
   const sortSpec = async (sort) => {
     const entries = Object.entries(sort);
     const dir = (v) => (v === -1 || v === 'desc' ? 'desc' : 'asc');
-    const fields = ['_col', ...entries.map(([k]) => k)];
+    const fields = [field, ...entries.map(([k]) => k)];
     const key = fields.join('\u0000');
     if (!idx.has(key)) {
       idx.add(key);
       await rpc('/_index', { index: { fields } });
     }
-    // `_col` leads so the selector stays on the index.
-    return [{ _col: dir(entries[0]?.[1]) }, ...entries.map(([k, v]) => ({ [k]: dir(v) }))];
+    // The discriminator leads so the selector stays on the index.
+    return [{ [field]: dir(entries[0]?.[1]) }, ...entries.map(([k, v]) => ({ [k]: dir(v) }))];
   };
 
   const makeFind = (q = {}, proj, isOne = 0) => {
@@ -202,7 +215,7 @@ export const couch = (target, col) => {
         else if (offset) req.skip = offset;
         const res = await rpc('/_find', req);
         const got = res.docs || [];
-        for (const d of got) delete d._col;
+        for (const d of got) delete d[field];
         docs.push(...got);
         offset += got.length;
         if (got.length < n) break;
@@ -237,7 +250,7 @@ export const couch = (target, col) => {
     // Upsert base: equality fields only. Operators and nested conditions cannot
     // be turned into a document.
     const base = Object.fromEntries(Object.entries(q || {}).filter(([k, v]) => !k.startsWith('$') && (v === null || typeof v !== 'object')));
-    return mutate({ ...base, _col: col }, u);
+    return mutate({ ...base, [field]: col }, u);
   };
 
   const api = {
@@ -248,8 +261,8 @@ export const couch = (target, col) => {
       const rows = await makeFind(q, [f]).exec();
       return [...new Set(rows.map((d) => getP(d, f)).filter((v) => v !== undefined))];
     },
-    insertOne: (doc) => bulk([{ ...doc, _col: col }]),
-    insertMany: (docs) => bulk(docs.map((d) => ({ ...d, _col: col }))),
+    insertOne: (doc) => bulk([{ ...doc, [field]: col }]),
+    insertMany: (docs) => bulk(docs.map((d) => ({ ...d, [field]: col }))),
 
     updateMany: async (q, u, { upsert } = {}, single) => {
       const selector = sel(q);

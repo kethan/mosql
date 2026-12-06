@@ -21,7 +21,9 @@ const fresh = (rows = []) => {
   return { server, db: couch(makeTarget(server), 'users') };
 };
 
-const rows = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ _id: `u${String(i).padStart(6, '0')}`, _col: 'users', n: i, ...extra }));
+// The adapter's collection field defaults to `col`; CouchDB rejects any member
+// beginning with `_` that it does not own, which is why it is not `_col`.
+const rows = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ _id: `u${String(i).padStart(6, '0')}`, col: 'users', n: i, ...extra }));
 
 // The bug that started this: a single-shot read capped at the server limit and
 // looked complete.
@@ -103,18 +105,18 @@ await t('upsert inserts when nothing matches', async () => {
   const doc = [...server.store.values()][0].doc;
   assert.strictEqual(doc.email, 'a@b.c');
   assert.strictEqual(doc.plan, 'pro');
-  assert.strictEqual(doc._col, 'users');
+  assert.strictEqual(doc.col, 'users');
 });
 
 // JSON.stringify equality made $addToSet and $pull order-sensitive.
 await t('$addToSet compares structurally, not by key order', async () => {
-  const { db, server } = fresh([{ _id: 'a', _col: 'users', tags: [{ x: 1, y: 2 }] }]);
+  const { db, server } = fresh([{ _id: 'a', col: 'users', tags: [{ x: 1, y: 2 }] }]);
   await db.updateOne({ _id: 'a' }, { $addToSet: { tags: { y: 2, x: 1 } } });
   assert.strictEqual(server.store.get('a').doc.tags.length, 1, 'a duplicate was added');
 });
 
 await t('$pull compares structurally', async () => {
-  const { db, server } = fresh([{ _id: 'a', _col: 'users', tags: [{ x: 1, y: 2 }, { z: 3 }] }]);
+  const { db, server } = fresh([{ _id: 'a', col: 'users', tags: [{ x: 1, y: 2 }, { z: 3 }] }]);
   await db.updateOne({ _id: 'a' }, { $pull: { tags: { y: 2, x: 1 } } });
   const tags = server.store.get('a').doc.tags;
   assert.strictEqual(tags.length, 1);
@@ -131,16 +133,16 @@ await t('$options is rejected rather than sent as an invalid regex', async () =>
 });
 
 await t('$regex without $options still works', async () => {
-  const { db } = fresh([{ _id: 'a', _col: 'users', city: 'pune' }, { _id: 'b', _col: 'users', city: 'delhi' }]);
+  const { db } = fresh([{ _id: 'a', col: 'users', city: 'pune' }, { _id: 'b', col: 'users', city: 'delhi' }]);
   const got = await db.find({ city: { $regex: '^pun' } }).exec();
   assert.deepStrictEqual(got.map((d) => d._id), ['a']);
 });
 
-// _col is an implementation detail of the shared-collection trick.
-await t('_col never leaks into results', async () => {
+// The collection field is an implementation detail of the shared-collection trick.
+await t('the collection field never leaks into results', async () => {
   const { db } = fresh(rows(5));
   const got = await db.find({}).exec();
-  assert.ok(got.every((d) => !('_col' in d)), '_col leaked: ' + JSON.stringify(got[0]));
+  assert.ok(got.every((d) => !('col' in d)), 'collection field leaked: ' + JSON.stringify(got[0]));
 });
 
 await t('limit and skip compose across pages', async () => {
@@ -173,7 +175,7 @@ await t('deleteMany still refuses a bare {} without permission', async () => {
 
 await t('insertMany reports rather than swallowing failures', async () => {
   const { db } = fresh([]);
-  const n = await db.insertMany([{ _id: 'a', _col: 'users' }, { _id: 'b', _col: 'users' }]);
+  const n = await db.insertMany([{ _id: 'a' }, { _id: 'b' }]);
   assert.strictEqual(n, 2);
 });
 
