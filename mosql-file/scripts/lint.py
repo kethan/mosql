@@ -77,6 +77,25 @@ for t in ROOT.glob("src/*_tests.rs"):
     if not re.search(rf"{re.escape(t.stem)}", lib):
         note(t, 1, "test module not registered in lib.rs (tests would never run)")
 
+# --- `cap` must be bound by a `max_rows` let in the same block ------------
+# The CI round trip this saves: an edit copied `if cap > 0 && idx >= cap` into a
+# function where the local was called `max_rows`, so rustc reported E0425 only
+# after compiling every target on every platform. Within one function the only
+# way `cap` is ever bound here is `if let Some(cap) = max_rows` / `let cap =
+# max_rows...`, so require one of those before each use. Narrow on purpose: a
+# general undefined-identifier pass drowns in nested bindings and is useless.
+for path in sources:
+    text = path.read_text()
+    if "cap > 0 && idx >= cap" not in text:
+        continue
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if "cap > 0 && idx >= cap" not in line:
+            continue
+        window = "\n".join(lines[max(0, i - 120) : i])
+        if not re.search(r"(if let Some\(cap\) = max_rows|let cap = max_rows)", window):
+            note(path, i + 1, "`cap` used without a `max_rows` binding in scope (rustc E0425)")
+
 if problems:
     print(f"{len(problems)} problem(s):")
     for p in problems:

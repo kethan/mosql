@@ -402,10 +402,6 @@ pub fn scan_source_filtered(
                     break;
                 }
                 idx += 1;
-                if cap > 0 && idx >= cap {
-                    truncated = true;
-                    break;
-                }
             }
             Format::Csv | Format::Tsv => {
                 // Cheapest test first: judge the raw line against the queried
