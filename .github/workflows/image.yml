@@ -1,0 +1,53 @@
+name: Image
+
+# The image the operator runs.
+#
+# The platform ships as one file, and the image is how most operators
+# will run it: the binary, the two things it needs from the operating
+# system, and the state in a volume. The image is built here and not
+# only when a tag is cut, so a Dockerfile that does not build — or a
+# binary that does not start — is caught while it can still be changed.
+#
+# Nothing is pushed. The release workflow pushes the image; this one
+# only says whether it works.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - arena/18598231-mosql
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: the deployment file is a compose file
+        run: docker compose -f docker-compose.prod.yml config
+
+      - name: build the image
+        run: docker build -f nanobase/Dockerfile -t nanobase:ci .
+
+      - name: it starts, and it answers
+        run: |
+          set -euo pipefail
+          docker run -d --name nanobase -p 8090:8090 nanobase:ci
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8090/api/health > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8090/api/health
+          docker logs nanobase
+
+      - name: it stops when it is told to
+        run: |
+          docker stop nanobase
+          docker logs nanobase

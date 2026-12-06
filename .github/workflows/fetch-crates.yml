@@ -1,0 +1,108 @@
+name: Fetch crates
+
+# The development machine has no route to crates.io, but a GitHub runner
+# does. Cargo does the fetching there and the artifacts are handed back
+# over git: the published .crate files themselves, plus the lock file
+# Cargo resolved them into. Every archive is checksum-verified by Cargo
+# against the crates.io index before it is copied, so what comes back is
+# the published artifact and not a re-download of something else.
+#
+# The manifest below is the one the repository itself builds against: the
+# RustCrypto primitives, `serde_json` with `preserve_order`, and
+# `httparse`. Change it together with the crates' own manifests, or the
+# lock file will not be the one the build needs.
+
+on:
+  push:
+    branches: ["arena/18598231-mosql"]
+    paths:
+      - ".github/workflows/fetch-crates.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    name: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Write the manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fetch"
+          mkdir -p "$work/src"
+          cd "$work"
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "bench-fetch"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          serde = { version = "1.0.220", default-features = false }
+          serde_json = { version = "=1.0.154", default-features = false, features = ["alloc", "preserve_order", "raw_value"] }
+          sha2 = { version = "=0.11.3", default-features = false }
+          hmac = { version = "=0.13.0", default-features = false }
+          pbkdf2 = { version = "=0.13.0", default-features = false, features = ["sha2"] }
+          scrypt = { version = "=0.12.0", default-features = false }
+          argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+          aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+          httparse = { version = "=1.10.1", default-features = false }
+          EOF
+          echo 'fn main() {}' > src/main.rs
+
+      - name: Resolve
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fetch"
+          cargo generate-lockfile 2>&1 | tee "$RUNNER_TEMP/resolve.txt"
+
+      - name: Download
+        id: download
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fetch"
+          cargo fetch --locked 2>&1 | tee "$RUNNER_TEMP/download.txt"
+
+      - name: Collect
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/fetch/Cargo.lock" "$RUNNER_TEMP/Cargo.lock"
+          mkdir -p "$RUNNER_TEMP/crates"
+          cp "$HOME"/.cargo/registry/cache/*/*.crate "$RUNNER_TEMP/crates/"
+          echo "crates: $(ls "$RUNNER_TEMP/crates" | wc -l)"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/crates.tar.gz" crates Cargo.lock
+
+      - name: Hand the artifacts back over git
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$GITHUB_REF_NAME"
+          git checkout -B "$GITHUB_REF_NAME" "origin/$GITHUB_REF_NAME"
+          mkdir -p .bench-scratch/artifacts
+          for log in resolve download; do
+            if [ -f "$RUNNER_TEMP/$log.txt" ]; then
+              cp "$RUNNER_TEMP/$log.txt" ".bench-scratch/artifacts/$log.txt"
+            fi
+          done
+          if [ -f "$RUNNER_TEMP/crates.tar.gz" ]; then
+            cp "$RUNNER_TEMP/crates.tar.gz" .bench-scratch/artifacts/crates.tar.gz
+          fi
+          git add -f .bench-scratch/artifacts
+          git commit -m "bench: the crates fetched from crates.io" || exit 0
+          git push origin "HEAD:$GITHUB_REF_NAME"

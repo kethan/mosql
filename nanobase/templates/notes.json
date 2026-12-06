@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "nanobaseVersion": "1.0.0",
+    "configVersion": 1,
+    "includesData": false,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "notes",
+    "type": "local",
+    "description": "Private notes. Each person sees only their own, and the rows carry their owner."
+  },
+  "config": {
+    "auth": { "features": { "emailPassword": true } },
+    "database": { "type": "sqlite" },
+    "storage": { "type": "local" },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "own-notes",
+          "name": "A person may do anything to their own notes",
+          "permissions": ["user:notes:*"],
+          "check": { "owner": "{{user}}" }
+        }
+      ]
+    },
+    "cors": { "enabled": false }
+  },
+  "schema": {
+    "notes": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "body": { "type": "text" },
+        "owner": { "type": "text", "notNull": true },
+        "pinned": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

@@ -1,0 +1,87 @@
+[package]
+name = "mosql"
+version = "0.1.0"
+edition = "2021"
+description = "MongoDB-style queries -> SQL for PostgreSQL, MySQL and SQLite. Rust port of umosql."
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["mongodb", "sql", "query-builder", "postgres", "mysql", "sqlite"]
+categories = ["database"]
+
+# Ship only the library, its tests, and the docs. Without this the published
+# crate would carry the compiled addons (`node/*.node`, `wasm/*.wasm`) and the
+# benchmark scripts — several hundred KB of Linux binaries that are useless to a
+# consumer.
+include = ["src/**", "tests/**", "README.md", "LICENSE*"]
+
+[lib]
+doctest = false
+name = "mosql"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["std", "memory"]
+# The standard library. It also switches `serde_json` to its own `std` build:
+# the crate is `#![no_std]` + `alloc`, and the JSON layer follows the same
+# rule — on its own it is `no_std` too.
+std = ["serde/std", "serde_json/std"]
+# The in-memory Mongo-style engine. Disable it (together with `std`) for a
+# builder-only wasm binary that is ~40% smaller.
+memory = []
+# Node-API addon (`src/napi.rs`). Off by default so a plain `cargo build`
+# never links the addon surface into an unrelated cdylib.
+napi = []
+
+# The JSON layer is `serde_json`'s: its scanner is 1.5x faster than the one
+# this crate wrote and its writer is 1.7x faster, it allocates less, and it
+# is the parser every other tool in the ecosystem agrees with.
+#
+# Two details make it fit here.
+#
+# `preserve_order` is on, so `serde_json`'s own maps keep the order the
+# document was written in. Without it they are `BTreeMap`s and the keys come
+# out sorted, which would break the SQL this crate generates: the column
+# order of an `INSERT` is the order of the document's keys. The feature
+# pulls in `indexmap`, which is the ordered map underneath — so a document
+# that goes through `serde_json` on the way out comes back with its keys in
+# the order it left in.
+#
+# `raw_value` is on so a number can be written verbatim. JavaScript writes
+# `1` for the double `1.0` and `1e+21` for `1e21`; the shortest form that
+# round-trips writes `1.0` and `1e21`. The SQL this crate generates embeds
+# the text, so the JavaScript form is the one that has to be written.
+#
+# The document model itself — `mosql::Value` and `mosql::Object` — is still
+# this crate's own, and an object is still an ordered vector of pairs rather
+# than an `indexmap`. That was measured, not assumed: with the map behind
+# every document the parse is 30% slower, the query builder 20% slower, and
+# the value twice the size, because a document has a handful of keys and a
+# hash lookup costs more than walking them.
+#
+# Every one of them is `no_std`, so the wasm and the bare-metal builds keep
+# working.
+[dependencies]
+serde = { version = "1.0.229", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = [
+  "alloc",
+  "preserve_order",
+  "raw_value",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Smallest possible wasm binary (used by the JS bridge).
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"

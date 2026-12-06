@@ -1,0 +1,15 @@
+# The JSON layer, measured. `mosql` is a path dependency so the harness
+# measures the crate in this repository rather than a copy of it.
+[package]
+name = "json-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mosql = { path = "../../.." }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
