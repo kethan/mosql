@@ -571,12 +571,20 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
         (Some(spec), false) => Some(engine::parse_sort(spec)?),
         _ => None,
     };
-    // Stop decoding once the window is full. The callback returns before
-    // pushing, so allow one extra match (it is dropped by the window).
+    // Stop decoding once the window is full.
+    //
+    // The callback tests `matched.len() >= cap` *before* pushing, so at most
+    // `cap` documents are collected and `skip + limit` is exactly the number
+    // needed. This used to add one "safety" extra, which was not harmless:
+    // `find-one {id:500}` has one match in the whole file (ids are unique), so
+    // after matching row 500 the scan still had to reach EOF looking for the
+    // second match that the extra slot asked for -- a full 2M-row scan to
+    // return a row found in the first 500. The answer was right, the work was
+    // 4000x what it needed to be.
     let matched_cap = if sort_keys.is_none() && !state.opts.distinct && !state.opts.upsert {
         effective_limit
             .filter(|l| *l >= 0)
-            .map(|limit| state.opts.skip.unwrap_or(0).max(0) as usize + limit as usize + 1)
+            .map(|limit| state.opts.skip.unwrap_or(0).max(0) as usize + limit as usize)
     } else {
         None
     };

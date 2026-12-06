@@ -84,6 +84,68 @@ fn csv_quoted_commas_and_header_auto_expansion() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The scan stops early once `skip + limit` documents have been collected, so
+/// the cap has to be provably answer-preserving. It is not an optimisation
+/// detail: an off-by-one here changes results only on the *last* page of a
+/// file, which is exactly the case a hand test misses.
+///
+/// Before this test the cap was `skip + limit + 1`, which was merely slow. The
+/// version that prompted the test was `skip + limit` with the window applied
+/// afterwards -- correct, but nothing pinned it.
+#[test]
+fn limit_and_skip_return_the_same_rows_with_early_stop() {
+    let dir = temp_dir("earlystop");
+    let path = dir.join("rows.csv");
+    // 30 rows, ids unique so a filter matches exactly once.
+    let mut body = String::from("id,v\n");
+    for i in 0..30 {
+        body.push_str(&format!("{},{}\n", i, i * 2));
+    }
+    std::fs::write(&path, &body).unwrap();
+    let target = Target::File { path: path.to_string_lossy().into_owned() };
+
+    let run = |op: &str, query: &str, limit: Option<i64>, skip: Option<i64>| {
+        let mut req = Request::new(target.clone(), op);
+        req.query = parse(query);
+        req.opts.limit = limit;
+        req.opts.skip = skip;
+        store::execute(&req).unwrap()
+    };
+
+    for skip in 0..5i64 {
+        for limit in 0..5i64 {
+            // A match on every row: the cap has to cut a list that continues.
+            let got = run("find", "{}", Some(limit), Some(skip));
+            let arr = got.as_arr().unwrap();
+            let want: Vec<i64> = (skip..skip + limit).collect();
+            let ids: Vec<i64> = arr
+                .iter()
+                .map(|d| d.as_obj().unwrap()["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(ids, want, "skip={} limit={}", skip, limit);
+
+            // A filter with a single match: this is the find-one shape that
+            // used to scan to EOF for a second match that did not exist.
+            let one = run("find-one", r#"{"id":7}"#, None, None);
+            assert_eq!(one.as_obj().unwrap()["v"].as_i64(), Some(14));
+        }
+    }
+
+    // A filter that skips the first row: `v` is `2 * id`, so `{"$gt":0}`
+    // excludes `id:0` and the first two *matches* are ids 1 and 2. Skipping two
+    // matches therefore starts at id 3 -- skip counts matches, not file rows.
+    let many = run("find", r#"{"v":{"$gt":0}}"#, Some(3), Some(2));
+    let ids: Vec<i64> = many
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_obj().unwrap()["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![3, 4, 5]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn no_header_queries_use_dollar_fields() {
     let dir = temp_dir("noheader");
