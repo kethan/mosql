@@ -26,7 +26,7 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 
 | crate | what it is | tests |
 | --- | --- | --- |
-| `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, and 10 for the JSON layer's own contract |
+| `rust/` — **mosql** | the query builder and the in-memory engine, ported from the JavaScript `umosql`. `#![no_std]` + `alloc`, a hand-written regex and float routines, no libm. Its only dependencies are `serde` and `serde_json` — the JSON layer | 289 builder fixtures + 153 memory fixtures, byte-for-byte against the JavaScript, 10 for the JSON layer's own contract, and 13 that name the rules the JavaScript and the port have to agree on — MongoDB's NULL semantics and the JSON path |
 | `uflite/` | the service layer: databases, tables, ACL evaluation, storage (local files and an S3 trait) | 110 |
 | `schemaless/` | schema-less SQL collections, and the client that talks to them | 33 |
 | `nanobase/` | the platform: app documents, secrets, an owner account, a platform store, a service layer with events and hooks, an HTTP API, a web console, security middleware, and the command line | 802 (full) · 306 (serverless) |
@@ -35,8 +35,14 @@ The in-memory engine — CHECK find=2831 groups=2 city=London
 | `mosql-core/` | the serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and PlanetScale, from one connection URL — or from a cloud the caller names. No driver dependency, no global state, and it builds for WebAssembly | 89 |
 | `mosql-native/` | the authentication engine as a native server: **one common core** and three database variants over SQLite, PostgreSQL and MySQL | 16 (core) + 4 (SQLite) + 2 (PostgreSQL) + 2 (MySQL) |
 
-The JavaScript implementation is untouched and remains the oracle for
-parity.
+The JavaScript implementation is the oracle for parity, and the port
+follows it. When `main` moved the JavaScript forward — DuckDB, the
+CouchDB adapter, `mosql-file`, MongoDB's NULL semantics, the JSON path
+rules — the port followed: the fixture corpus is regenerated from the
+JavaScript and replayed through the Rust, and the two have to agree byte
+for byte. Nineteen of the 289 fixtures disagreed after the merge, and
+the port was brought back into line (`rust/tests/null_semantics.rs` and
+`rust/tests/json_path.rs` name the rules).
 
 ### The two editions of the platform
 
@@ -46,7 +52,7 @@ each one is allowed to reach for.
 
 | | **full** — `nanobase` | **serverless** — `nanobase-serverless` |
 | --- | --- | --- |
-| Release size | 2,997,872 bytes (2.86 MiB) | 1,358,360 bytes (1.30 MiB) — **45 % of the full one** |
+| Release size | 3,006,032 bytes (2.87 MiB) | 1,358,624 bytes (1.30 MiB) — **45 % of the full one** |
 | The same on Windows | 3,359,744 bytes (3.20 MiB) | 1,494,016 bytes (1.42 MiB) — the PE format and its import table are larger |
 | Peak RSS at `--version` | 10,148 KiB | 10,184 KiB |
 | Platform state | one local SQLite file (`--data`) | a serverless database (`--db-url`) |
@@ -54,6 +60,10 @@ each one is allowed to reach for.
 | Local database | SQLite, vendored and compiled in | **none** |
 | Build | `cargo build --release` | `cargo build --release --no-default-features --features serverless` |
 | Tests | 802 | 306 (a second, separate suite) |
+
+The release sizes are from the current tree. The Windows size, the peak
+RSS and the benchmark figures below were measured on commit `e6c4a97`,
+which is the commit the header names.
 
 The split is enforced by Cargo features, not by convention:
 
