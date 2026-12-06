@@ -65,16 +65,27 @@ jobs:
           # trip, so the wall clock has to be enforced here.
           # `--nocapture` + `--test-threads=1` so a hang names its test in the
           # log before the timeout fires, instead of dying silently.
-          # `PIPESTATUS[0]` is `timeout`'s status. `$?` after the pipeline is
-          # `tee`'s, which is always 0 -- that is why the 124 branch below
-          # never fired and the hang was reported as a generic failure.
-          timeout 300 cargo test --features std-panic -- --test-threads=1 --nocapture 2>&1 | tee /tmp/test.log
-          rc=${PIPESTATUS[0]}
+          # Read `$?` from `wait "$pid"` -- the test's own status. Going through
+          # a pipe would give `tee`'s (always 0), which is exactly why the hang
+          # was first reported as a generic failure with no test named.
+          # macOS has no `timeout` (it is GNU coreutils, only `gtimeout` via
+          # brew), and the runner image does not install it -- exit 127. Use a
+          # background watchdog instead, which is portable to all three.
+          (
+            cargo test --features std-panic -- --test-threads=1 --nocapture
+          ) > /tmp/test.log 2>&1 &
+          pid=$!
+          ( sleep 300; kill -9 "$pid" 2>/dev/null ) &
+          watchdog=$!
+          wait "$pid"
+          rc=$?
+          kill "$watchdog" 2>/dev/null || true
+          cat /tmp/test.log
           echo "cargo test exit=$rc"
-          if [ "$rc" -eq 124 ]; then
-            # 124 is `timeout`'s own status: the suite was killed, it did not
-            # fail. With --test-threads=1 the last "test <name> ..." line names
-            # the test that never returned.
+          if [ "$rc" -eq 137 ] || [ "$rc" -eq 124 ]; then
+            # 137 is SIGKILL from the watchdog (124 if `timeout` existed): the
+            # suite was killed, it did not fail. With --test-threads=1 the last
+            # "test <name> ..." line names the test that never returned.
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
             # The test harness prints "test <name> ..." and only appends "ok"
             # when it returns, so the last line without "ok" is the one that
