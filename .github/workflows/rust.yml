@@ -101,4 +101,7 @@ jobs:
           [ -f "$bin" ] || bin="$bin.exe"
           size=$(wc -c < "$bin")
           echo "$bin: $size bytes ($((size / 1024)) KB)"
+          # Job logs are not reachable from every environment; annotations are.
+          # The exact byte count is what the README quotes, so surface it.
+          echo "::notice title=binary size::${{ runner.os }} ${{ runner.arch }}: $size bytes ($((size / 1024)) KB)"
           if [ "$size" -ge 307200 ]; then echo "binary exceeds the 300 KB budget"; exit 1; fi
