@@ -41,11 +41,11 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **249,328 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **245,680 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty, `Cargo.lock`
 has one package) and the crate is `#![no_std]` on top of `alloc`: JSON, CSV,
-regex-ish matching, the allocator and the CLI all fit in 250 KB (249,328 B as published). Deeper cuts are
+regex-ish matching, the allocator and the CLI all fit in 240 KB (245,680 B on x86_64-linux). Deeper cuts are
 possible with a nightly `-Zbuild-std` + `panic_immediate_abort` build (see
 `scripts/smallest.sh`), which is optional and not required by the size gate.
 
@@ -83,7 +83,7 @@ run.
 ```bash
 cd mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 244 KB on x86_64-linux (249,328 bytes)
+ls -l target/release/mosql-file          # 239 KB on x86_64-linux (245,680 bytes)
 scripts/check-size.sh                    # enforces < 300 KB + zero deps
 ```
 
@@ -194,6 +194,10 @@ csv or tsv for data with field names.
 
 CSV/TSV/TXT cells are type-coerced on read: `1` → number, `true`/`false` → bool,
 empty/null → `null`; pass `--raw` to keep everything as strings.
+
+A UTF-8 BOM at the start of a file is stripped before the header row is read, so
+`id` is `id` and not `<BOM>id` — a BOM never becomes part of the first column's
+name or its first value. (Encoding on write does not add one.)
 
 Writes are atomic: data goes to `<path>.tmp.<pid>`, is flushed, then renamed over
 the target (with a remove-and-retry fallback for Windows). `--dry-run` skips the
@@ -388,6 +392,35 @@ Five design choices produce these numbers:
 ~0.6 µs per row; `sort` *without* a limit still has to hold every row (O(n)
 memory) — that is inherent to sorting. `$group` is the slowest path because it
 evaluates the group key and accumulators per row in addition to parsing.
+
+### CSV/TSV scans
+
+Delimited files get two more shortcuts, because on those formats the row split
+itself is the whole cost of a scan:
+
+* **Quote-free split.** A line with no `"` in it needs no RFC-4180 state
+  machine, so it is split directly. A differential test
+  (`columns_tests::plain_splitter_agrees_with_rfc4180`) pins the two readers
+  together, including CRLF and the lone-CR case the shortcut declines.
+* **Column projection.** The query's field names are resolved to column indices
+  once, after the header, and a row is judged by walking delimiters only as far
+  as the last column it needs — the rest of the line is never split, and no
+  document is built for a row that cannot match.
+
+Simulating both algorithms on 2,000,000 rows / 55 MB (`{city:"Chennai"}`, one
+of four columns) gives:
+
+| Row pipeline | Time |
+| --- | --- |
+| per-char quote state machine, object built per row | 1097 ms |
+| split every cell, scratch document | 626 ms |
+| **split only up to the queried column** | **136 ms** |
+
+so the end-to-end change is **~8×** over the previous delimited scan. The
+projection is exact rather than approximate: anything it cannot judge from the
+raw text (a quoted line, a lone CR, a row too short to tell an absent field from
+a null one) falls back to the full split, and a differential test pins the
+projected result to the unprojected one for every query shape.
 
 ## Scope: what v1 deliberately does not do
 
