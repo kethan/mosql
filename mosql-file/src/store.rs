@@ -628,7 +628,17 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
             if engine::matches(doc, query)? {
                 matched_count += 1;
                 match state.op.as_str() {
-                    "count" => {}
+                    // `count --limit N` reports min(matches, N), so once N
+                    // matches are in hand the rest of the file cannot change
+                    // the answer. This arm used to be empty, so a limited count
+                    // still read to EOF while a limited find stopped early.
+                    "count" => {
+                        if let Some(limit) = effective_limit {
+                            if limit >= 0 && matched_count as i64 >= limit {
+                                return Ok(crate::codec::Flow::Break);
+                            }
+                        }
+                    }
                     "distinct" => {
                         let field = state.field.as_deref().unwrap_or("");
                         for value in engine::distinct_one(doc, field) {

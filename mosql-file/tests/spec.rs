@@ -152,6 +152,14 @@ fn limit_and_skip_return_the_same_rows_with_early_stop() {
     // v = 2*id, so v < 10 is ids 0..=4 -- five matches for a limit of three.
     assert_eq!(ids, vec![0, 1, 2]);
 
+    // count --limit N reports min(matches, N), and must stop scanning once N
+    // matches are in hand. The arm used to be empty, so a limited count read to
+    // EOF while a limited find stopped early.
+    let limited = run("count", r#"{"v":{"$lt":10}}"#, Some(3), None);
+    assert_eq!(limited.as_i64(), Some(3), "count --limit 3 over five matches");
+    let unlim = run("count", r#"{"v":{"$lt":10}}"#, None, None);
+    assert_eq!(unlim.as_i64(), Some(5), "count without a limit sees all five");
+
     // A filter that skips the first row: `v` is `2 * id`, so `{"$gt":0}`
     // excludes `id:0` and the first two *matches* are ids 1 and 2. Skipping two
     // matches therefore starts at id 3 -- skip counts matches, not file rows.
