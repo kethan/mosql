@@ -636,6 +636,14 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
                         }
                     }
                     _ => {
+                        matched.push(doc.clone());
+                        // Full? Stop. This has to be checked *after* pushing:
+                        // testing before the push means the scan only stops on
+                        // one match more than it needs, so a query with exactly
+                        // the required number of matches -- `find-one` on a
+                        // unique id, most obviously -- reads to EOF. That is
+                        // precisely the 2M-row read that made find-one {id:500}
+                        // take 454 ms for a row in the first five hundred.
                         if let Some(cap) = matched_cap {
                             if matched.len() >= cap {
                                 // The window is full: nothing later in the file
@@ -643,7 +651,6 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
                                 return Ok(crate::codec::Flow::Break);
                             }
                         }
-                        matched.push(doc.clone());
                         if let (Some(keep), Some(keys)) = (heap_keep, sort_keys.as_ref()) {
                             if matched.len() >= keep.saturating_mul(2).max(1024) {
                                 engine::top_k(&mut matched, keys, keep);
