@@ -221,16 +221,22 @@ jobs:
       - name: Install Go and Zig (benchmark contenders)
         if: runner.os == 'Linux'
         shell: bash
+        # Zig comes from the `ziglang` wheel, not a release tarball: ziglang.org
+        # publishes the binaries and GitHub releases carry no assets, so a
+        # pip install is the one path that is pinned, checksummed by pip, and
+        # testable outside a runner. Verified building count.zig locally.
         run: |
-          set -e
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq golang-go >/dev/null
-          go version
-          curl -fsSL https://github.com/ziglang/zig/releases/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
-            -o "$RUNNER_TEMP/zig.tar.xz"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-x86_64-linux-0.14.1" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/zig-x86_64-linux-0.14.1/zig" version
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install -q "ziglang==0.14.1"
+          zigdir=$("$RUNNER_TEMP/zigenv/bin/python" -c \
+            "import ziglang, os; print(os.path.dirname(ziglang.__file__))")
+          ln -s "$zigdir/zig" "$RUNNER_TEMP/zigenv/bin/zig"
+          echo "$RUNNER_TEMP/zigenv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zigenv/bin/zig" version
+          ( sudo apt-get update -qq && sudo apt-get install -y -qq golang-go ) \
+            && go version \
+            || echo "::notice title=bench::go unavailable, that contender will be skipped"
 
       - name: Smoke test (append, $lookup, --write)
         shell: bash
