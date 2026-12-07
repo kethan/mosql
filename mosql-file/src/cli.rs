@@ -583,13 +583,20 @@ mod tests {
         std::fs::write(&src, "{\"a\":1}\n").unwrap();
         let s = src.to_string_lossy().into_owned();
 
-        // No extension: refused rather than guessing.
-        assert_eq!(run_ok(&[&s, "find", "{}", "--write", "/tmp/noext"]), 2);
+        // Both cases are rejected before anything is opened, so the paths do
+        // not need to exist -- but they are built under `temp_dir` rather than
+        // hardcoded, so the test asserts the same thing on Windows.
+        let noext = dir.join("noext");
+        let csv = dir.join("x.csv");
+        assert_eq!(run_ok(&[&s, "find", "{}", "--write", &noext.to_string_lossy()]), 2);
         // `--write x.csv` with `--out ndjson` is a contradiction.
         assert_eq!(
-            run_ok(&[&s, "find", "{}", "--out", "ndjson", "--write", "/tmp/x.csv"]),
+            run_ok(&[&s, "find", "{}", "--out", "ndjson", "--write", &csv.to_string_lossy()]),
             2
         );
+        // Neither refusal may leave a file behind.
+        assert!(!noext.exists());
+        assert!(!csv.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -16,6 +16,11 @@ on:
         description: "Tag to build (must already exist, or be created by this run)"
         required: true
         default: "mosql-file-v0.1.0"
+      prerelease:
+        description: "Mark as prerelease (smoke-test build; not offered as latest)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -197,7 +202,9 @@ jobs:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: mosql-file ${{ github.event.inputs.tag || github.ref_name }}
           draft: false
-          prerelease: false
+          # A dispatched prerelease is how a build gets smoke-tested before it
+          # is offered as `latest`; tag pushes still publish a full release.
+          prerelease: ${{ inputs.prerelease || false }}
           generate_release_notes: true
           body: |
             Standalone `mosql-file` binaries — no Rust toolchain, no libc
