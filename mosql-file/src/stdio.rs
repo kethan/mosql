@@ -77,6 +77,7 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
         .ok_or_else(|| String::from("request requires \"op\""))?;
     // Directory-level commands address the database, not a document in it, so
     // `collection` is optional for them (it names the collection to drop).
+    // `schema` resolves like a read op, so it needs db+collection or `file`.
     let dir_level = op == "collections" || op == "drop";
     let target = match obj.get("file").and_then(|f| f.as_str()) {
         Some(path) => Target::File { path: String::from(path) },
@@ -248,6 +249,31 @@ mod tests {
         let v = parse(&handle_line(&count)).unwrap();
         assert_eq!(v.as_obj().unwrap()["data"].as_i64(), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_describes_a_file_over_stdio() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-stdio-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.ndjson");
+        std::fs::write(
+            &file,
+            "{\"name\":\"a\",\"age\":1}\n{\"name\":\"b\",\"age\":2,\"extra\":\"x\"}\n",
+        )
+        .unwrap();
+
+        let line = alloc::format!(r#"{{"id":"s","file":"{}","op":"schema"}}"#, json_path(&file));
+        let v = parse(&handle_line(&line)).unwrap();
+        let obj = v.as_obj().unwrap();
+        assert_eq!(obj["ok"], Val::Bool(true));
+        let data = obj["data"].as_obj().unwrap();
+        assert_eq!(data["rows"], Val::Num(2.0));
+        // `age` is present in both rows, `extra` in one: present counts differ.
+        let fields = data["fields"].as_arr().unwrap();
+        let age = fields.iter().find(|f| f.as_obj().unwrap()["field"].as_str() == Some("age")).unwrap();
+        assert_eq!(age.as_obj().unwrap()["min"], Val::Num(1.0));
+        assert_eq!(age.as_obj().unwrap()["max"], Val::Num(2.0));
     }
 
     #[test]

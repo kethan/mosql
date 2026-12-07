@@ -51,6 +51,8 @@ pub struct Options {
     /// `--write <path>`: send results to a file instead of stdout. The format
     /// comes from the path's extension when `--out` is not given.
     pub write_to: Option<String>,
+    /// `--sample <n>`: rows `schema` reads before it stops.
+    pub sample: Option<i64>,
 }
 
 impl Default for Options {
@@ -74,6 +76,7 @@ impl Default for Options {
             no_id: false,
             dry_run: false,
             write_to: None,
+            sample: None,
         }
     }
 }
@@ -442,15 +445,24 @@ fn apply_window(state: &Request, mut docs: Vec<Val>) -> Result<Vec<Val>, String>
 pub struct Outcome {
     pub data: Val,
     pub order: Option<Vec<String>>,
+    /// Set by `schema`: printed as an aligned table rather than JSON.
+    pub schema: Option<crate::schema::Schema>,
 }
 
 impl Outcome {
     fn plain(data: Val) -> Outcome {
-        Outcome { data, order: None }
+        Outcome { data, order: None, schema: None }
+    }
+
+    /// `schema` carries the summary itself so the printer can render a table;
+    /// `data` stays a plain object for `--out json` / `--stdio` consumers.
+    fn schema(summary: crate::schema::Schema) -> Outcome {
+        let data = summary.to_val();
+        Outcome { data, order: None, schema: Some(summary) }
     }
 
     fn ordered(data: Val, order: Option<Vec<String>>) -> Outcome {
-        Outcome { data, order }
+        Outcome { data, order, schema: None }
     }
 }
 
@@ -486,6 +498,7 @@ pub fn execute_full(state: &Request) -> Result<Outcome, String> {
             Ok(Outcome::plain(data))
         }
         "find" | "find-one" | "count" | "distinct" => read_op(state),
+        "schema" => schema_op(state),
         "aggregate" => aggregate_op(state),
         "insert" | "insert-one" | "insert-many" => insert_op(state),
         "update" | "update-one" => update_op(state, op == "update-one"),
@@ -523,6 +536,30 @@ fn select_order(spec: Option<&Val>) -> Option<Vec<String>> {
         _ => return None,
     }
     Some(order)
+}
+
+/// `schema`: describe the file in one streaming pass.
+///
+/// Returns `Val::Obj` (so `--out ndjson`/`--stdio` callers get something
+/// structured) but the *display* path prints `to_text` for humans, and `--out
+/// json` prints the object. The command never loads the table: on a 17 MB file
+/// this is a single pass with memory proportional to field count.
+fn schema_op(state: &Request) -> Result<Outcome, String> {
+    let (path, format, exists) = resolve(state)?;
+    if !exists {
+        return Err(alloc::format!("no such file: '{}'", path.unwrap_or_default()));
+    }
+    let path = path.ok_or_else(|| String::from("schema requires a file on disk (not stdin)"))?;
+    let sample = match state.opts.sample {
+        Some(n) if n > 0 => n as usize,
+        Some(_) => return Err(String::from("--sample expects a positive number of rows")),
+        None => crate::schema::DEFAULT_SAMPLE,
+    };
+    let mut opts = state.opts.read_opts();
+    // `schema` describes whatever is there, not what a query would keep.
+    opts.raw_input_only = false;
+    let summary = crate::schema::of_file(&path, format, &opts, sample)?;
+    Ok(Outcome::schema(summary))
 }
 
 fn read_op(state: &Request) -> Result<Outcome, String> {

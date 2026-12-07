@@ -356,6 +356,36 @@ fn binary_cli_contract_when_built() {
         .unwrap();
     assert!(allowed.status.success());
 
+    // `schema` end to end: a table by default, JSON when asked, and the
+    // numbers in it are checked rather than just "it ran".
+    std::fs::write(
+        dir.join("logs.ndjson"),
+        "{\"level\":\"info\",\"ms\":3}\n{\"level\":\"warn\",\"ms\":11}\n{\"level\":\"info\",\"ms\":7}\n",
+    )
+    .unwrap();
+    let table = Command::new(&bin)
+        .args([dir.join("logs.ndjson").to_str().unwrap(), "schema"])
+        .output()
+        .unwrap();
+    assert!(table.status.success());
+    let out = String::from_utf8_lossy(&table.stdout);
+    assert!(out.contains("3 rows"), "row count missing: {out}");
+    assert!(out.contains("level"), "field missing: {out}");
+    assert!(out.contains("always"), "presence column missing: {out}");
+    // 3 .. 11 is the range of `ms`; a wrong range here means wrong min/max.
+    assert!(out.contains("3 … 11"), "numeric range wrong: {out}");
+    assert!(out.contains("\"info\" | \"warn\""), "distinct values wrong: {out}");
+
+    let as_json = Command::new(&bin)
+        .args([dir.join("logs.ndjson").to_str().unwrap(), "schema", "--out", "json"])
+        .output()
+        .unwrap();
+    assert!(as_json.status.success());
+    let v = parse(&String::from_utf8_lossy(&as_json.stdout));
+    let obj = v.as_obj().expect("--out json must emit an object");
+    assert_eq!(obj["rows"], Val::Num(3.0));
+    assert_eq!(obj["sampled"], Val::Bool(false));
+
     // Only the release artifact is bound by the budget. `cargo test` on a fresh
     // checkout produces `target/debug`, which is ~1.5 MB, so measuring whatever
     // binary happens to exist made this assertion fail for the wrong reason.
