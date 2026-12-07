@@ -157,6 +157,7 @@ mosql-file --stdio
 | `--raw` | keep CSV/TSV/TXT cells as strings (no type coercion) |
 | `--auto-id` / `--no-id` | force / forbid `_id` generation |
 | `--format <ext>` | format used when creating a collection |
+| `--write <path>` | write results to `<path>` instead of stdout (format from its extension) |
 | `--dry-run` | compute the mutation, print the result, touch nothing |
 | `--pretty` | pretty-print JSON output |
 | `--stdio` | persistent JSON-RPC mode (see below) |
@@ -201,7 +202,26 @@ name or its first value. (Encoding on write does not add one.)
 
 Writes are atomic: data goes to `<path>.tmp.<pid>`, is flushed, then renamed over
 the target (with a remove-and-retry fallback for Windows). `--dry-run` skips the
-write entirely.
+write entirely. `insert` into an existing `ndjson`/`csv`/`tsv` skips this path
+and appends instead — see [Guarantees & limits](#guarantees--limits).
+
+### Converting between formats
+
+`--write <path>` sends the result of any read command to a file, choosing the
+format from that file's extension. It is the one-step form of `--out` + a shell
+redirect, and it is atomic:
+
+```bash
+# NDJSON in, CSV out, no shell redirect
+mosql-file dump.ndjson find '{"paid":true}' --write paid.csv
+
+# CSV in, NDJSON out
+mosql-file sales.csv find '{"region":"APAC"}' --write apac.ndjson
+```
+
+The extension must be one of the five formats; an extensionless path is refused
+rather than guessed. Combining `--write out.csv` with a conflicting `--out ndjson`
+is an error rather than a silent mismatch.
 
 ---
 
@@ -229,7 +249,7 @@ the update document (e.g. `{$set:{...},"$inc":{...}}` starts from zero).
 
 ### Aggregation stages
 
-`$match $project $group $sort $skip $limit $unwind $count`
+`$match $project $group $sort $skip $limit $unwind $count $lookup`
 
 * `$project`: include (`1`/`true`), exclude (`0`/`false`), rename (`"$other"`) and
   computed expressions — `$concat $toLower $toUpper $add $subtract $multiply
@@ -238,6 +258,18 @@ the update document (e.g. `{$set:{...},"$inc":{...}}` starts from zero).
   accumulators `$sum $avg $min $max $count $first $last $push $addToSet`.
 * `$sort`: `1 | -1 | "asc" | "desc"`, multi-key.
 * `$unwind`: `"$tags"` or `{path, preserveNullAndEmptyArrays, includeArrayIndex}`.
+* `$lookup`: `{from, localField, foreignField, as}` — the equality form, joining
+  another collection in the same `--db` directory. The foreign side is indexed
+  once, so the join is O(n+m) rather than a scan per document:
+
+  ```bash
+  mosql-file --db ./shop orders aggregate \
+    '[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"buyer"}}]'
+  ```
+
+  The `let`/`pipeline` sub-lookup form is not implemented and is rejected by
+  name rather than silently returning an empty array. `$lookup` needs a `--db`
+  directory (a single-file target has no collection to read).
 
 ---
 
@@ -510,6 +542,16 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
 * `delete` / `delete-one` with an empty `{}` query exit non-zero unless
   `--allow-delete-all` is given (verified in `cli::tests` and `store::tests`).
 * Mutations are atomic per file; concurrent writers are not coordinated.
+* `insert` appends rather than rewrites for `ndjson`, `csv` and `tsv`, so adding
+  one row to a large file costs one `write` instead of a full read + rewrite.
+  `.json` (an array) and `.txt` (positional) still rewrite, and `--dry-run`
+  never touches the file.
+* **`_id` is not unique.** The append path cannot check for an existing `_id`
+  without reading the whole file, which is the cost it exists to avoid.
+  Appending a document whose `_id` already exists succeeds and produces a
+  duplicate, where MongoDB would return `E11000`. Use `update ... --upsert`
+  when you need match-or-create semantics. This is the deliberate trade:
+  *file tool, not database*.
 * `$regex` is the wildcard subset above — no backreferences, alternation or
   character-class shorthands (`\d`, `\w`).
 * Documents are held in `BTreeMap` (O(log n) lookups), so in-memory objects are

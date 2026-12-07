@@ -659,6 +659,54 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Append `data` to `path`, creating it when absent.
+pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| alloc::format!("cannot open for append: {}", e))?;
+        f.write_all(data).map_err(|e| alloc::format!("cannot append: {}", e))
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::append_file(path, data)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::append_file(path, data)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = (path, data);
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// Size in bytes, or 0 when the file is absent or unreadable.
+pub fn file_size(path: &str) -> u64 {
+    #[cfg(test)]
+    {
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::file_size(path)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::file_size(path)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = path;
+        0
+    }
+}
+
 /// Atomically replace `to` with `from`.
 pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
     #[cfg(unix)]
@@ -1218,6 +1266,51 @@ mod unix {
         res
     }
 
+    /// Append `data` to `path`, creating it when absent.
+    ///
+    /// `O_APPEND` makes the kernel place the write at end-of-file atomically,
+    /// so two processes appending concurrently interleave whole buffers rather
+    /// than overwriting each other's offset.
+    pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+        let c = cstr(path)?;
+        // O_WRONLY and O_APPEND agree across Linux and the BSDs; O_CREAT does
+        // not (0o100 vs 0x200), so only that bit is platform-split.
+        const O_WRONLY: i32 = 1;
+        const O_APPEND: i32 = 0o2000;
+        #[cfg(target_os = "linux")]
+        const O_CREAT: i32 = 0o100;
+        #[cfg(not(target_os = "linux"))]
+        const O_CREAT: i32 = 0x200;
+        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_APPEND, 0o666) };
+        if fd < 0 {
+            return Err(format_no_std("cannot open for append"));
+        }
+        let res = write_fd(fd, data);
+        unsafe {
+            c_close(fd);
+        }
+        res
+    }
+
+    /// Size in bytes, or 0 when the file is absent or unreadable.
+    pub fn file_size(path: &str) -> u64 {
+        let Ok(c) = cstr(path) else { return 0 };
+        let fd = unsafe { c_open(c.as_ptr(), 0, 0) };
+        if fd < 0 {
+            return 0;
+        }
+        // SEEK_END with offset 0 yields the size on both Linux and Darwin.
+        let n = unsafe { lseek(fd, 0, 2) };
+        unsafe {
+            c_close(fd);
+        }
+        if n < 0 {
+            0
+        } else {
+            n as u64
+        }
+    }
+
     /// Release a descriptor opened by `open_lines`.
     pub fn close_fd(fd: i32) {
         unsafe {
@@ -1540,6 +1633,52 @@ mod windows {
             Ok(())
         } else {
             Err(format!("cannot write {}", path))
+        }
+    }
+
+    /// Append `data` to `path`, creating it when absent.
+    ///
+    /// `FILE_APPEND_DATA` is the Win32 equivalent of `O_APPEND`: the kernel
+    /// writes at end-of-file without the caller tracking the offset.
+    pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+        const FILE_APPEND_DATA: u32 = 0x0004;
+        const OPEN_ALWAYS: u32 = 4;
+        let h = open_file(path, FILE_APPEND_DATA, OPEN_ALWAYS)?;
+        let mut pos = 0usize;
+        let mut ok = true;
+        while pos < data.len() {
+            let mut wrote: u32 = 0;
+            let rc = unsafe { WriteFile(h, data[pos..].as_ptr(), (data.len() - pos) as u32, &mut wrote, core::ptr::null()) };
+            if rc == 0 || wrote == 0 {
+                ok = false;
+                break;
+            }
+            pos += wrote as usize;
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("cannot append {}", path))
+        }
+    }
+
+    /// Size in bytes, or 0 when the file is absent or unreadable.
+    pub fn file_size(path: &str) -> u64 {
+        let Ok(h) = open_file(path, GENERIC_READ, OPEN_EXISTING) else {
+            return 0;
+        };
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+            CloseHandle(h);
+        }
+        if size < 0 {
+            0
+        } else {
+            size as u64
         }
     }
 
