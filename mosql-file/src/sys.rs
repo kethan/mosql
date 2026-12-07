@@ -1268,28 +1268,41 @@ mod unix {
 
     /// Append `data` to `path`, creating it when absent.
     ///
-    /// `O_APPEND` makes the kernel place the write at end-of-file atomically,
-    /// so two processes appending concurrently interleave whole buffers rather
-    /// than overwriting each other's offset.
+    /// Writes fail loudly rather than silently truncating; the file is created
+    /// when absent. See the comment inside for why the seek is explicit.
     pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        // Only O_WRONLY agrees across platforms. These differ *and* diverge in
-        // meaning, not just value: Linux O_APPEND is 0o2000 (0x400), which is
-        // Darwin's O_TRUNC -- using the Linux constant on macOS truncated the
-        // file instead of appending to it (caught by macOS CI, invisible on
-        // Linux). O_CREAT likewise: 0o100 vs 0x200.
-        const O_WRONLY: i32 = 1;
+        // `open` plus an explicit lseek to EOF, rather than O_APPEND.
+        //
+        // O_APPEND is the one flag whose value cannot be written down safely
+        // here: it is 0o2000 (0x400) on Linux -- where 0x400 means nothing --
+        // and 0x8 on Darwin, where a fixed-arity `open` reading the wrong
+        // argument position has already produced garbage once (see the
+        // `creat` note above). Guessing it cost two macOS CI runs. Seeking is
+        // flag-free: open creates-or-keeps the file (O_CREAT is the only bit
+        // used, and it is the same on both), then a single write lands at the
+        // end.
+        //
+        // The trade is atomicity under concurrency: O_APPEND would let two
+        // processes interleave whole buffers safely, while this can lose a
+        // record if two writers race. The README already states that writers
+        // are not coordinated, and `save_atomic` had the same property.
         #[cfg(target_os = "linux")]
         const O_CREAT: i32 = 0o100;
-        #[cfg(target_os = "linux")]
-        const O_APPEND: i32 = 0o2000;
         #[cfg(not(target_os = "linux"))]
         const O_CREAT: i32 = 0x200;
-        #[cfg(not(target_os = "linux"))]
-        const O_APPEND: i32 = 0x8;
-        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_APPEND, 0o666) };
+        const O_WRONLY: i32 = 1;
+        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT, 0o666) };
         if fd < 0 {
             return Err(format_no_std("cannot open for append"));
+        }
+        // SEEK_END, offset 0: position the descriptor at end-of-file.
+        let at = unsafe { lseek(fd, 0, 2) };
+        if at < 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return Err(format_no_std("cannot seek to end of file"));
         }
         let res = write_fd(fd, data);
         unsafe {
