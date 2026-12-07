@@ -6,11 +6,16 @@
 // mosql-file on the same file and the same question. A compiler for a language
 // that is not installed is skipped with a note -- the script runs anywhere.
 //
-// What each native program is: the obvious way to write "count rows where
-// city == Pune" in that language, using its standard library. Not a tuned
-// parser. That is the honest comparison: the CLI is a tuned parser, so a
-// hand-tuned C scanner beating it is a fair result, and a first-draft Go or
-// Zig program losing to it is a fair result too.
+// Each language appears twice, because the language is not what decides this:
+//
+//   count_<lang>        the obvious version: bufio.Scanner + encoding/json in
+//                       Go, std.json.Value in Zig. Builds a document per line.
+//   count_tuned.<lang>  the same job without building a document: walk the
+//                       bytes / tokens and compare the one field in place.
+//
+// Both are ~40 lines of standard library in their own language. The gap
+// between the two rows is the cost of the parser, not of Go or Zig -- and it
+// is the gap mosql-file lives in.
 
 import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
@@ -83,14 +88,18 @@ const exe = (s) => (process.platform === 'win32' ? s + '.exe' : s);
 const bins = {};
 
 if (have('go')) {
-  bins.go = build('go', exe('count_go'), [
-    ['go', ['build', '-o', exe('count_go'), join(SRC, 'count.go')]],
+  bins.go = build('go', exe('count_go'), [['go', ['build', '-o', exe('count_go'), join(SRC, 'count.go')]]]);
+  bins['go tuned'] = build('go tuned', exe('count_tuned_go'), [
+    ['go', ['build', '-o', exe('count_tuned_go'), join(SRC, 'count_tuned.go')]],
   ]);
 } else console.log('  go   not built: no `go` on PATH');
 
 if (have('zig')) {
   bins.zig = build('zig', exe('count_zig'), [
     ['zig', ['build-exe', '-O', 'ReleaseFast', '-femit-bin=' + exe('count_zig'), join(SRC, 'count.zig')]],
+  ]);
+  bins['zig tuned'] = build('zig tuned', exe('count_tuned_zig'), [
+    ['zig', ['build-exe', '-O', 'ReleaseFast', '-femit-bin=' + exe('count_tuned_zig'), join(SRC, 'count_tuned.zig')]],
   ]);
 } else console.log('  zig  not built: no `zig` on PATH');
 
@@ -143,17 +152,7 @@ for (const [lang, ms] of rows) {
 
 rmSync(work, { recursive: true, force: true });
 
-const get = (n) => rows.find((r) => r[0] === n)?.[1];
-const cliMs = get('mosql-file');
-const verdict = (n) => {
-  const ms = get(n);
-  if (ms === undefined) return `${n} n/a`;
-  const [ratio, dir] = ms < cliMs ? [cliMs / ms, 'faster than'] : [ms / cliMs, 'slower than'];
-  return `${n} ${ms.toFixed(0)}ms (${ratio.toFixed(1)}x ${dir} cli)`;
-};
-
 console.log(
   `\n::notice title=vs-compiled::${ROWS} rows ${mb}MB cold count | ` +
-    `${verdict('c')} | ${verdict('go')} | ${verdict('zig')} | ` +
-    `${rows.map(([n, ms]) => `${n}=${ms.toFixed(0)}ms`).join(' ')}`
+    rows.map(([n, ms]) => `${n} ${ms.toFixed(0)}ms`).join(' | ')
 );
