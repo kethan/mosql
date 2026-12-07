@@ -220,9 +220,12 @@ macOS (arm64, x86-64) and Windows are on the
 **Is it actually faster than doing it in my language?** On a cold query over a
 file your program has not parsed: yes, by 2–9× against Node and Python (200 k
 rows / 8.3 MB — `mosql-file` 27 ms vs Node 47–60 ms vs Python 228 ms). Against
-*compiled* code the answer changes: tuned Go (8 ms) and C (12 ms) beat it, tuned
-Zig is level (38 vs 39 ms), and the obvious `encoding/json` / `std.json.Value`
-version in either language is 4–5× slower than the CLI. On data already in
+*compiled* code the answer changes: a tuned scanner in Go, Rust or C (12–15 ms)
+beats it by ~3×, tuned Zig is level, and the obvious `encoding/json` /
+`std.json.Value` version in Go or Zig is 4–5× slower than the CLI. Rust and C
+are a tie at equal scope (13 vs 15 ms); the CLI is slower only because it is
+built for size (`opt-level="z"`), and the same source at `opt-level=3` recovers
+a third of the gap (45 → 30 ms). On data already in
 memory, or files under ~1,000 rows, it loses — a spawn and a re-read cannot beat
 `rows.filter(...)`. Every figure is measured by
 [`bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs) and

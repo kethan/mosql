@@ -516,29 +516,40 @@ twice, naive and tuned.
 
 | Contender | Time | What it does |
 | --- | --- | --- |
-| go tuned | **8 ms** | scans bytes for `"city"`, compares in place |
-| C | **12 ms** | hand-written scanner, never allocates (130 lines) |
-| zig tuned | **38 ms** | `std.json.Scanner` tokens, no tree per line |
-| **mosql-file** | **39 ms** | same trick, plus CSV/`$group`/`$lookup`/errors |
-| go | 175 ms | `encoding/json` into a struct per line |
-| zig | 177 ms | `std.json.Value` tree per line |
+| go tuned | **12 ms** | scans bytes for `"city"`, compares in place |
+| rust | **13 ms** | same scanner as C, same scope, `rustc -O` |
+| C | **15 ms** | hand-written scanner, never allocates (130 lines) |
+| mosql-file `-O3` | 30 ms | **the same engine, built for speed instead of size** |
+| zig tuned | 40 ms | `std.json.Scanner` tokens, no tree per line |
+| **mosql-file** | **45 ms** | the shipped build: `opt-level="z"`, 258 KB |
+| go | 195 ms | `encoding/json` into a struct per line |
+| zig | 224 ms | `std.json.Value` tree per line |
 
-Read the gaps, not the ranking. The spread **inside** one language (go 8 ms vs
-175 ms; zig 38 ms vs 177 ms) is 5–20×, far larger than the spread between
+Rust is not slower than C. At the same scope, `rust` and `c` are 13 and 15 ms —
+a difference smaller than this runner's run-to-run noise (C measured 10 and
+12 ms on earlier runs of the same commit). What looked like C beating Rust was
+C beating *a different program*: `mosql-file` is a general engine compiled with
+`opt-level="z"` to stay inside a 300 KB budget, so its time is the price of
+that decision, not of the language. Building the identical source at
+`opt-level=3` moves it from 45 ms to 30 ms — the size budget costs about a
+third of the speed, which is a trade worth knowing and easy to measure.
+
+Read the gaps, not the ranking. The spread **inside** one language (go 12 ms vs
+195 ms; zig 40 ms vs 224 ms) is 5–16×, far larger than the spread between
 languages. Both versions of each are ~40 lines of stdlib. What decides the
 number is whether you build a document per row: the CLI and the tuned versions
 scan and compare in place, the naive versions allocate a tree and throw it away.
 
 So the honest summary is **the CLI is not faster than a well-written compiled
 program — it is faster than the obvious one, and it is already written**. It
-lands within noise of tuned Zig and ~3–5× off tuned Go and C, while the naive
-Go/Zig idiom it replaces is 4–5× slower than it. That is the trade: you write no
+lands within noise of tuned Zig and 2.5–3× off tuned Go, Rust and C, while the
+naive Go/Zig idiom it replaces is 4–5× slower than it. That is the trade: you write no
 scanner, and you get CSV, `$group`, `$lookup`, `--sort` and error handling for
 free.
 
 One caution on the tuned rows, since they are the ones that make the CLI look
 average: each was written by someone who already knew where the cost was, after
-measuring the naive one. `count_tuned.go` also compares `"city":` by byte offset,
+measuring the naive one — and `rust`/`c` reuse the same byte-offset shortcut. `count_tuned.go` also compares `"city":` by byte offset,
 which holds for this corpus but not for `{"city" : "Pune"}` with a space,
 or a nested object that happens to contain the same key. The CLI has to be right
 about all of that; these 40-line programs do not. Comparing them is fair on
