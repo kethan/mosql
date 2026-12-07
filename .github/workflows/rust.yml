@@ -290,6 +290,26 @@ jobs:
           [ ! -e "$d/noext" ] || fail "refused --write created a file"
           say "refusals: extensionless and --out conflict both exit 2"
 
+          # -- 8. append vs rewrite, measured ----------------------------
+          # Same insert into the same file size, once on an appendable format
+          # (ndjson) and once on one that must rewrite (.json is an array).
+          # Both are correct; the gap is the point of the append path.
+          python3 - "$d" <<'PYB'
+          import json, sys
+          d = sys.argv[1]
+          with open(d + "/big.ndjson", "w") as f:
+              for i in range(200000):
+                  f.write('{"i":%d,"s":"x"}\n' % i)
+          with open(d + "/big.json", "w") as f:
+              f.write("[" + ",".join('{"i":%d,"s":"x"}' % i for i in range(200000)) + "]")
+          PYB
+          t0=$(date +%s%N); "$bin" "$d/big.ndjson" insert '{"i":-1}' >/dev/null; t1=$(date +%s%N)
+          nd=$(( (t1 - t0) / 1000000 ))
+          t0=$(date +%s%N); "$bin" "$d/big.json" insert '{"i":-1}' >/dev/null; t1=$(date +%s%N)
+          js=$(( (t1 - t0) / 1000000 ))
+          ndsz=$(wc -c < "$d/big.ndjson"); jssz=$(wc -c < "$d/big.json")
+          say "append is $((jssz / 1048576)) MB vs rewrite $((ndsz / 1048576)) MB: append ${nd} ms, rewrite ${js} ms (${jssz} vs ${ndsz} bytes touched)"
+
           rm -rf "$d"
           echo "all smoke checks passed"
 
