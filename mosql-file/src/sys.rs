@@ -1273,14 +1273,20 @@ mod unix {
     /// than overwriting each other's offset.
     pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        // O_WRONLY and O_APPEND agree across Linux and the BSDs; O_CREAT does
-        // not (0o100 vs 0x200), so only that bit is platform-split.
+        // Only O_WRONLY agrees across platforms. These differ *and* diverge in
+        // meaning, not just value: Linux O_APPEND is 0o2000 (0x400), which is
+        // Darwin's O_TRUNC -- using the Linux constant on macOS truncated the
+        // file instead of appending to it (caught by macOS CI, invisible on
+        // Linux). O_CREAT likewise: 0o100 vs 0x200.
         const O_WRONLY: i32 = 1;
-        const O_APPEND: i32 = 0o2000;
         #[cfg(target_os = "linux")]
         const O_CREAT: i32 = 0o100;
+        #[cfg(target_os = "linux")]
+        const O_APPEND: i32 = 0o2000;
         #[cfg(not(target_os = "linux"))]
         const O_CREAT: i32 = 0x200;
+        #[cfg(not(target_os = "linux"))]
+        const O_APPEND: i32 = 0x8;
         let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT | O_APPEND, 0o666) };
         if fd < 0 {
             return Err(format_no_std("cannot open for append"));
