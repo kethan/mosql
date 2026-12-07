@@ -221,7 +221,13 @@ jobs:
           bin=target/release/mosql-file
           [ -f "$bin" ] || bin="$bin.exe"
           d=$(mktemp -d)
-          say() { echo "::notice title=smoke::$1"; }
+          # GitHub silently drops notices past 10 per step, so results are
+          # collected here and published once at the end instead of one
+          # ::notice each. (Twelve notices meant the last two vanished --
+          # including the REST check, which looked like it had not run.)
+          RESULTS=/tmp/smoke-results.txt
+          : > "$RESULTS"
+          say() { echo "- $1" >> "$RESULTS"; }
           fail() { echo "::error title=smoke FAILED::$1"; exit 1; }
 
           # -- 1. append, not rewrite ------------------------------------
@@ -364,6 +370,16 @@ jobs:
 
           [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
           rm -rf "$d"
+
+          # Publish everything at once: one notice survives the cap, and the
+          # step summary keeps the full list.
+          summary=$(tr '\n' ';' < "$RESULTS" | sed 's/;/ ; /g')
+          echo "::notice title=smoke::${{ runner.os }}: all smoke checks passed -- $summary"
+          {
+            echo "### mosql-file smoke (${{ runner.os }})"
+            echo
+            cat "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "all smoke checks passed"
 
       - name: Binary size (< 300 KB)
