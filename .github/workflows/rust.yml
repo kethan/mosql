@@ -221,7 +221,13 @@ jobs:
           bin=target/release/mosql-file
           [ -f "$bin" ] || bin="$bin.exe"
           d=$(mktemp -d)
-          say() { echo "::notice title=smoke::$1"; }
+          # GitHub silently drops notices past 10 per step, so results are
+          # collected here and published once at the end instead of one
+          # ::notice each. (Twelve notices meant the last two vanished --
+          # including the REST check, which looked like it had not run.)
+          RESULTS=/tmp/smoke-results.txt
+          : > "$RESULTS"
+          say() { echo "- $1" >> "$RESULTS"; }
           fail() { echo "::error title=smoke FAILED::$1"; exit 1; }
 
           # -- 1. append, not rewrite ------------------------------------
@@ -316,13 +322,64 @@ jobs:
           # there against the binary just built. An example that does not run
           # is worse than no example.
           bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
-          MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/examples/mosql-file.mjs" >/tmp/example.out 2>&1 \
-            || { echo "::error title=smoke FAILED::examples/mosql-file.mjs"; tail -20 /tmp/example.out; exit 1; }
-          grep -q 'Alice' /tmp/example.out || { echo "::error title=smoke FAILED::example printed no Alice"; exit 1; }
-          grep -q 'pro' /tmp/example.out || { echo "::error title=smoke FAILED::example printed no tier"; exit 1; }
-          say "examples/mosql-file.mjs: ran clean ($(grep -c '──' /tmp/example.out) sections)"
+          # One log per example: a shared file silently made the assertions of
+          # one script inspect the output of the next.
+          run_example() {
+            local script="$1" log="/tmp/ex-$(basename "$1").log"
+            MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/$script" >"$log" 2>&1 \
+              || { echo "::error title=smoke FAILED::$script"; tail -25 "$log"; return 1; }
+            echo "$log"
+          }
+          L=$(run_example examples/mosql-file.mjs) || exit 1
+          grep -q 'Alice' "$L" || { echo "::error title=smoke FAILED::no Alice"; exit 1; }
+          grep -q 'pro' "$L" || { echo "::error title=smoke FAILED::no tier"; exit 1; }
+          say "examples/mosql-file.mjs: ran clean"
 
+          L=$(run_example examples/mosql-file/ingest-pipeline.mjs) || exit 1
+          # The pipeline's own numbers must be right, not merely "it ran":
+          # acme is gold with 320 of paid revenue (120+200).
+          grep -q '"revenue":320' "$L" || { echo "::error title=smoke FAILED::ingest revenue"; cat "$L"; exit 1; }
+          grep -q '_id":"gold"' "$L" || { echo "::error title=smoke FAILED::ingest lookup"; exit 1; }
+          say "examples/mosql-file/ingest-pipeline.mjs: ran clean (revenue 320 verified)"
+
+          # The REST example opens a port and blocks; start it, hit it, stop it.
+          MOSQL_FILE="$bin_abs" PORT=8791 node "$GITHUB_WORKSPACE/examples/mosql-file/rest-api.mjs" >/tmp/rest.log 2>&1 &
+          rest=$!
+          for _ in $(seq 1 40); do
+            curl -sf localhost:8791/todos >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -sf -X POST localhost:8791/todos -d '{"title":"ship","done":false}' >/tmp/post.json \
+            || { echo "::error title=smoke FAILED::REST POST"; kill $rest; exit 1; }
+          id=$(sed -E 's/.*"_id":"([^"]+)".*/\1/' /tmp/post.json)
+          curl -sf -X PATCH "localhost:8791/todos/$id" -d '{"done":true}' >/tmp/patch.json \
+            || { echo "::error title=smoke FAILED::REST PATCH"; kill $rest; exit 1; }
+          grep -q '"done":true' /tmp/patch.json || { echo "::error title=smoke FAILED::REST patch not applied"; kill $rest; exit 1; }
+          n=$(curl -sf localhost:8791/todos | grep -o '"title"' | wc -l | tr -d ' ')
+          [ "$n" = "1" ] || { echo "::error title=smoke FAILED::REST list returned $n"; kill $rest; exit 1; }
+          # Read the body back, not just the status: a 200 with the wrong JSON
+          # would pass a status-only check.
+          grep -q '"title":"ship"' /tmp/patch.json \
+            || { echo "::error title=smoke FAILED::REST patch body lost the title"; cat /tmp/patch.json; kill $rest; exit 1; }
+          kill $rest 2>/dev/null || true
+          wait $rest 2>/dev/null || true
+          # The annotation is the only evidence this ran, so make its absence
+          # impossible to mistake for success.
+          echo "REST_OK" > /tmp/rest.ok
+          say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
+
+          [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
           rm -rf "$d"
+
+          # Publish everything at once: one notice survives the cap, and the
+          # step summary keeps the full list.
+          summary=$(tr '\n' ';' < "$RESULTS" | sed 's/;/ ; /g')
+          echo "::notice title=smoke::${{ runner.os }}: all smoke checks passed -- $summary"
+          {
+            echo "### mosql-file smoke (${{ runner.os }})"
+            echo
+            cat "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "all smoke checks passed"
 
       - name: Binary size (< 300 KB)
