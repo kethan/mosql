@@ -215,6 +215,23 @@ jobs:
       # annotations because job logs are not reachable from every environment
       # (the sandbox that wrote this could not download the binary, but could
       # read annotations).
+      # Compilers for the "is the CLI faster than compiled code" benchmark.
+      # Pinned: Zig 0.17 moved the filesystem behind std.Io, and count.zig is
+      # written against 0.14. Bumping this means updating that file.
+      - name: Install Go and Zig (benchmark contenders)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq golang-go >/dev/null
+          go version
+          curl -fsSL https://github.com/ziglang/zig/releases/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
+            -o "$RUNNER_TEMP/zig.tar.xz"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.14.1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-x86_64-linux-0.14.1/zig" version
+
       - name: Smoke test (append, $lookup, --write)
         shell: bash
         run: |
@@ -375,6 +392,12 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             MOSQL_FILE="$bin_abs" node bench/vs-native.mjs 200000 \
               || { echo "::error title=smoke FAILED::vs-native"; exit 1; }
+
+            # Same comparison, compiled contenders. Skip-past-absent: each
+            # language is built only if its compiler is on PATH, and the
+            # script says so in its own output when one is not.
+            MOSQL_FILE="$bin_abs" node bench/vs-compiled.mjs 200000 \
+              || { echo "::error title=smoke FAILED::vs-compiled"; exit 1; }
           fi
 
           [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
