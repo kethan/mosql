@@ -1378,35 +1378,6 @@ mod unix {
         }
     }
 
-    /// The final byte, or `None` when empty/unreadable.
-    pub fn tail_byte(path: &str) -> Option<u8> {
-        let h = open_file(path, GENERIC_READ, OPEN_EXISTING).ok()?;
-        let mut size: i64 = 0;
-        unsafe {
-            GetFileSizeEx(h, &mut size);
-        }
-        if size <= 0 {
-            unsafe {
-                CloseHandle(h);
-            }
-            return None;
-        }
-        unsafe {
-            SetFilePointerEx(h, size - 1, core::ptr::null_mut(), FILE_BEGIN);
-        }
-        let mut b = [0u8; 1];
-        let mut got: u32 = 0;
-        let rc = unsafe { ReadFile(h, b.as_mut_ptr(), 1, &mut got, core::ptr::null()) };
-        unsafe {
-            CloseHandle(h);
-        }
-        if rc != 0 && got == 1 {
-            Some(b[0])
-        } else {
-            None
-        }
-    }
-
     /// Size in bytes, or 0 when the file is absent or unreadable.
     pub fn file_size(path: &str) -> u64 {
         let Ok(c) = cstr(path) else { return 0 };
@@ -1779,6 +1750,35 @@ mod windows {
             Ok(())
         } else {
             Err(format!("cannot append {}", path))
+        }
+    }
+
+    /// The final byte, or `None` when empty/unreadable.
+    pub fn tail_byte(path: &str) -> Option<u8> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING).ok()?;
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+        }
+        if size <= 0 {
+            unsafe {
+                CloseHandle(h);
+            }
+            return None;
+        }
+        unsafe {
+            SetFilePointerEx(h, size - 1, core::ptr::null_mut(), FILE_BEGIN);
+        }
+        let mut b = [0u8; 1];
+        let mut got: u32 = 0;
+        let rc = unsafe { ReadFile(h, b.as_mut_ptr(), 1, &mut got, core::ptr::null()) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if rc != 0 && got == 1 {
+            Some(b[0])
+        } else {
+            None
         }
     }
 
