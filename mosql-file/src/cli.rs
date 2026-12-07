@@ -13,7 +13,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::codec::Format;
+use crate::codec::{self, Format};
 use crate::json::{self, Val};
 use crate::stdio;
 use crate::store::{self, Options, Request, Target};
@@ -52,6 +52,7 @@ FLAGS
   --returning [*|f1,f2]     return affected documents (bare = all fields)
   --in <csv|tsv|txt|json|ndjson>   input format override
   --out <json|ndjson|csv|tsv>      output format for results
+  --write <path>            write results to <path> (format from its extension)
   -d <char>                 TXT split delimiter
   --no-header               CSV/TSV rows have no header (fields $1,$2,…)
                             TXT is always headerless: fields are $1,$2,…
@@ -233,6 +234,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--auto-id" => parsed.opts.auto_id = true,
             "--no-id" => parsed.opts.no_id = true,
             "--dry-run" => parsed.opts.dry_run = true,
+            "--write" => {
+                let v = parsed.take_value("--write", args, &mut i)?;
+                parsed.opts.write_to = Some(v);
+            }
             "--pretty" => parsed.pretty = true,
             other if other.starts_with("--") && other.len() > 2 => {
                 return Err(alloc::format!("unknown flag '{}' (try --help)", other));
@@ -425,6 +430,78 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
+    let Some(dest) = opts.write_to.as_deref() else {
+        return emit_stdout(data, opts, pretty, order);
+    };
+    // `--write` takes its format from the destination's extension: asking for
+    // `out.csv` while `--out ndjson` was set would write NDJSON into a `.csv`
+    // silently, which is the kind of quiet mismatch this tool refuses to ship.
+    let ext = sys::extension(dest);
+    let format = match codec::Format::from_extension(&ext) {
+        Some(f) => f,
+        None => {
+            return fail(
+                &alloc::format!("--write needs a known extension, got '.{}'", ext),
+                2,
+            )
+        }
+    };
+    if let Some(explicit) = opts.out_format {
+        if explicit != format {
+            return fail(
+                &alloc::format!(
+                    "--write '{}' is {} but --out says {}: drop one of them",
+                    dest,
+                    format.name(),
+                    explicit.name()
+                ),
+                2,
+            );
+        }
+    }
+    // Re-render with the destination's own format. `render_output_ordered`
+    // emits the same bytes `mosql-file ... --out <fmt>` would print, including
+    // the CSV/TSV header, so the written file is byte-identical to the piped
+    // form of the same command.
+    let emit_opts = Options { out_format: Some(format), ..opts.clone() };
+    let text = match store::render_output_ordered(data, &emit_opts, order) {
+        Ok(t) => t,
+        Err(e) => return fail(&e, 1),
+    };
+    match write_dest(dest, text.as_bytes()) {
+        Ok(()) => 0,
+        Err(e) => fail(&e, 1),
+    }
+}
+
+/// Land `bytes` at `dest` atomically, creating parent directories as needed.
+fn write_dest(dest: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest_parent(dest) {
+        sys::create_dir_all(&parent)?;
+    }
+    let mut tmp = String::from(dest);
+    tmp.push_str(".tmp.");
+    sys::push_u64(&mut tmp, sys::pid() as u64);
+    sys::write_file(&tmp, bytes)?;
+    if sys::rename_file(&tmp, dest).is_err() {
+        let _ = sys::remove_file(dest);
+        if let Err(e) = sys::rename_file(&tmp, dest) {
+            let _ = sys::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn dest_parent(path: &str) -> Option<String> {
+    let at = path.rfind(['/', '\\'])?;
+    if at == 0 {
+        return None;
+    }
+    Some(String::from(&path[..at]))
+}
+
+fn emit_stdout(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
     let text = if pretty {
         let order = order.map(|o| o.to_vec()).unwrap_or_else(|| store::payload_order(data));
         let mut s = json::serialize_pretty_in_order(data, &order, 0);
@@ -472,6 +549,48 @@ mod tests {
         assert_eq!(run_ok(&["data.ndjson", "find", "--nope"]), 2);
         assert_eq!(run_ok(&["data.ndjson", "frobnicate"]), 2);
         assert_eq!(run_ok(&["data.ndjson"]), 2);
+    }
+
+    #[test]
+    fn write_flag_lands_results_in_the_destination() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let out = dir.join("out.csv");
+
+        let code = run_ok(&[
+            &src.to_string_lossy(),
+            "find",
+            r#"{"a":{"$gte":1}}"#,
+            "--write",
+            &out.to_string_lossy(),
+        ]);
+        assert_eq!(code, 0);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.starts_with("a\n"), "got {:?}", text);
+        assert_eq!(text.trim_end().lines().count(), 3, "header + 2 rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rejects_extensionless_and_conflicting_out() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n").unwrap();
+        let s = src.to_string_lossy().into_owned();
+
+        // No extension: refused rather than guessing.
+        assert_eq!(run_ok(&[&s, "find", "{}", "--write", "/tmp/noext"]), 2);
+        // `--write x.csv` with `--out ndjson` is a contradiction.
+        assert_eq!(
+            run_ok(&[&s, "find", "{}", "--out", "ndjson", "--write", "/tmp/x.csv"]),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

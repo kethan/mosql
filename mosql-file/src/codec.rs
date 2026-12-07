@@ -1057,6 +1057,34 @@ fn is_positional_key(k: &str) -> bool {
     k.len() > 1 && k.starts_with('$') && k[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// True when appending rows to this format is a pure suffix write.
+///
+/// NDJSON is one document per line, and CSV/TSV/JSON-lines are a header plus
+/// records, so a new row is `encode(row)` appended at end-of-file. JSON arrays
+/// are excluded: their closing `]` is real bytes that an append would strand
+/// after the new record.
+pub fn can_append(format: Format) -> bool {
+    matches!(format, Format::Ndjson | Format::Csv | Format::Tsv)
+}
+
+/// Encode `docs` as **rows only**, for appending to an existing file.
+///
+/// `header` is the on-disk column order for CSV/TSV (from [`header_of`]) and is
+/// ignored for NDJSON. The header line is deliberately suppressed: the file
+/// already carries one, and [`encode_delimited`] would otherwise repeat it at
+/// the append point and corrupt every subsequent read. A brand-new file must
+/// therefore be written with [`encode`] instead, which emits header + rows.
+pub fn encode_append(docs: &[Val], format: Format, header: Option<&[String]>, opts: &WriteOpts) -> Vec<u8> {
+    let rows_only = WriteOpts { delimiter: opts.delimiter, header: false };
+    match format {
+        Format::Ndjson => encode_ndjson(docs).into_bytes(),
+        Format::Csv => encode_delimited(docs, header, ',', &rows_only).into_bytes(),
+        Format::Tsv => encode_delimited(docs, header, '\t', &rows_only).into_bytes(),
+        // `can_append` gates this; TXT is positional and JSON is an array.
+        Format::Json | Format::Txt => Vec::new(),
+    }
+}
+
 /// Persist `table` atomically: write `<path>.tmp.<pid>`, flush, then rename.
 pub fn save_atomic(path: &str, table: &Table, opts: &WriteOpts) -> Result<(), String> {
     if table.format == Format::Txt && txt_has_named_fields(&table.docs) {

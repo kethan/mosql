@@ -48,6 +48,9 @@ pub struct Options {
     pub auto_id: bool,
     pub no_id: bool,
     pub dry_run: bool,
+    /// `--write <path>`: send results to a file instead of stdout. The format
+    /// comes from the path's extension when `--out` is not given.
+    pub write_to: Option<String>,
 }
 
 impl Default for Options {
@@ -70,6 +73,7 @@ impl Default for Options {
             auto_id: false,
             no_id: false,
             dry_run: false,
+            write_to: None,
         }
     }
 }
@@ -764,6 +768,19 @@ fn dedupe(docs: &mut Vec<Val>) {
     *docs = kept;
 }
 
+/// Load every document of `collection` for a `$lookup` join.
+///
+/// Free function rather than a closure so the borrowed `dir`/`read_opts` stay
+/// tied to `aggregate_op`'s frame: a closure capturing `Option<String>` by
+/// reference would be moved into `aggregate_with` and can be needed again when
+/// the pipeline is re-run.
+fn lookup_docs(dir: Option<&str>, read_opts: &ReadOpts, collection: &str) -> Result<Vec<Val>, String> {
+    let dir = dir.ok_or_else(|| String::from("$lookup needs --db <dir> to find the `from` collection"))?;
+    let found = resolve_existing(dir, collection)?
+        .ok_or_else(|| alloc::format!("$lookup: collection '{}' not found in '{}'", collection, dir))?;
+    Ok(codec::load_file(&found, read_opts)?.docs)
+}
+
 fn aggregate_op(state: &Request) -> Result<Outcome, String> {
     let pipeline = state
         .pipeline
@@ -772,8 +789,20 @@ fn aggregate_op(state: &Request) -> Result<Outcome, String> {
     let order = select_order(state.opts.select.as_ref());
     let (path, format, exists) = resolve(state)?;
 
+    // `$lookup.from` is a collection name, resolvable only against a `--db`
+    // directory. A file target still runs every other stage; `$lookup` then
+    // reports the missing directory instead of an empty join.
+    let dir = match &state.target {
+        Target::Db { dir, .. } => Some(dir.clone()),
+        _ => None,
+    };
+    let read_opts = state.opts.read_opts();
+
     if !exists {
-        let out = engine::aggregate(Vec::new(), pipeline)?;
+        // Each call site gets its own closure: a closure is moved into
+        // `aggregate_with`, so one value cannot serve two invocations.
+        let join = |collection: &str| lookup_docs(dir.as_deref(), &read_opts, collection);
+        let out = engine::aggregate_with(Vec::new(), pipeline, Some(join))?;
         return Ok(Outcome::ordered(Val::Arr(out), order));
     }
 
@@ -794,7 +823,8 @@ fn aggregate_op(state: &Request) -> Result<Outcome, String> {
 
     let loaded = load(state)?;
     let header = loaded.table.header.clone();
-    let out = engine::aggregate(loaded.table.docs, pipeline)?;
+    let join = |collection: &str| lookup_docs(dir.as_deref(), &read_opts, collection);
+    let out = engine::aggregate_with(loaded.table.docs, pipeline, Some(join))?;
     let out = apply_select(state, out, header.as_deref())?;
     Ok(Outcome::ordered(Val::Arr(out), order))
 }
@@ -829,11 +859,65 @@ fn push_docs(out: &mut Vec<Val>, v: &Val) -> Result<(), String> {
     Ok(())
 }
 
+/// Try the append fast path for a pure insert.
+///
+/// Returns `Ok(true)` when the documents were appended and the caller must not
+/// run the read-modify-write path. Returns `Ok(false)` to fall back: JSON
+/// arrays cannot be appended to, `--dry-run` must not touch the file, and the
+/// stdin target has no path. A brand-new file gets its header (CSV/TSV) or
+/// nothing (NDJSON) before the records.
+///
+/// `_id` uniqueness is **not** checked here — scanning for duplicates would
+/// read the whole file, which is the cost this path exists to avoid. See the
+/// README's "one writer, no unique index" note.
+fn try_append(state: &Request, docs: &[Val]) -> Result<bool, String> {
+    if state.opts.dry_run {
+        return Ok(false);
+    }
+    let (path, format, exists) = resolve(state)?;
+    let Some(path) = path else { return Ok(false) };
+    if !codec::can_append(format) {
+        return Ok(false);
+    }
+    if let Target::Db { dir, .. } = &state.target {
+        sys::create_dir_all(dir)?;
+    }
+    let write_opts = state.opts.write_opts();
+    let existing_header = if exists {
+        codec::header_of(&path, format, &state.opts.read_opts())?
+    } else {
+        None
+    };
+    // An existing non-empty file gets rows only; a new (or zero-byte) one needs
+    // a complete encode so CSV/TSV carry exactly one header line.
+    let payload = if exists && sys::file_size(&path) > 0 {
+        codec::encode_append(docs, format, existing_header.as_deref(), &write_opts)
+    } else {
+        let table = Table { docs: docs.to_vec(), header: existing_header, format };
+        codec::encode(&table, &write_opts)
+    };
+    sys::append_file(&path, &payload)?;
+    Ok(true)
+}
+
 fn insert_op(state: &Request) -> Result<Outcome, String> {
-    let mut loaded = load(state)?;
     let mut docs = collect_insert_docs(state)?;
+    // The append path needs the same generated `_id`s the rewrite path would
+    // produce, so `ensure_id` runs against a header-only view of the target.
+    // CSV/TSV only get an `_id` when the file already declares one, so the
+    // probe carries the real header rather than `None` — otherwise appending
+    // to a `.csv` would drop the `_id` the rewrite path would have generated.
+    let (path, format, exists) = resolve(state)?;
+    let probe_header = match (&path, exists) {
+        (Some(p), true) => codec::header_of(p, format, &state.opts.read_opts()).ok().flatten(),
+        _ => None,
+    };
+    let probe = Loaded {
+        path: None,
+        table: Table { docs: Vec::new(), header: probe_header, format },
+    };
     for doc in docs.iter_mut() {
-        ensure_id(state, &loaded, doc);
+        ensure_id(state, &probe, doc);
     }
     let ids: Vec<Val> = docs
         .iter()
@@ -850,11 +934,6 @@ fn insert_op(state: &Request) -> Result<Outcome, String> {
         }
         None => docs.clone(),
     };
-    let existing = core::mem::take(&mut loaded.table.docs);
-    let mut all = existing;
-    all.extend(docs);
-    let header = loaded.table.header.clone();
-    persist(state, &loaded, all, header)?;
     let mut result = Obj::new();
     result.insert(String::from("insertedCount"), Val::int(ids.len() as i64));
     result.insert(String::from("insertedIds"), Val::Arr(ids));
@@ -863,7 +942,21 @@ fn insert_op(state: &Request) -> Result<Outcome, String> {
     }
     if state.opts.dry_run {
         result.insert(String::from("dryRun"), Val::Bool(true));
+        return Ok(Outcome::plain(Val::Obj(result)));
     }
+    if try_append(state, &docs)? {
+        return Ok(Outcome::plain(Val::Obj(result)));
+    }
+
+    let mut loaded = load(state)?;
+    for doc in docs.iter_mut() {
+        ensure_id(state, &loaded, doc);
+    }
+    let existing = core::mem::take(&mut loaded.table.docs);
+    let mut all = existing;
+    all.extend(docs);
+    let header = loaded.table.header.clone();
+    persist(state, &loaded, all, header)?;
     Ok(Outcome::plain(Val::Obj(result)))
 }
 
@@ -1282,6 +1375,160 @@ mod tests {
         assert_eq!(east["_id"].as_str(), Some("east"));
         assert_eq!(east["n"].as_f64(), Some(334.0));
         assert_eq!(east["sum"].as_f64(), Some(166_833.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // append fast path
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn insert_appends_ndjson_without_rewriting_existing_bytes() {
+        let dir = tmpdir("append-ndjson");
+        let path = std::path::Path::new(&dir).join("u.ndjson");
+        std::fs::write(&path, "{\"_id\":\"a1\",\"name\":\"Ann\"}\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"name":"Bob"}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let after = std::fs::read(&path).unwrap();
+        // The original bytes are untouched; the new record is a pure suffix.
+        assert_eq!(&after[..before.len()], &before[..]);
+        let rows: Vec<&[u8]> = after.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
+        assert_eq!(rows.len(), 2);
+        let last: Val = json::parse(core::str::from_utf8(rows[1]).unwrap()).unwrap();
+        assert_eq!(last.as_obj().unwrap()["name"].as_str(), Some("Bob"));
+        assert!(last.as_obj().unwrap().contains_key("_id"), "auto _id must be generated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_appends_csv_row_against_existing_header() {
+        let dir = tmpdir("append-csv");
+        let path = std::path::Path::new(&dir).join("t.csv");
+        std::fs::write(&path, "name,age\nAnn,30\n").unwrap();
+
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"name":"Bob","age":41}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "name,age\nAnn,30\nBob,41\n", "header must not be repeated");
+        // The stronger invariant: exactly one header line, and the file still
+        // decodes to two rows. A duplicated header would make the second one a
+        // data row and silently change every subsequent read.
+        assert_eq!(text.matches("name,age").count(), 1);
+        let decoded = codec::decode(text.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
+        assert_eq!(decoded.docs.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_into_missing_csv_writes_header_first() {
+        let dir = tmpdir("append-csv-new");
+        let path = std::path::Path::new(&dir).join("new.csv");
+
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"name":"Ann","age":30}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("name,age\n") || text.starts_with("_id,"), "got {:?}", text);
+        assert!(text.trim_end().lines().count() >= 2, "header plus one row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_into_json_array_still_rewrites() {
+        // `.json` is an array, so it cannot be appended to; the rewrite path
+        // must still produce a valid array.
+        let dir = tmpdir("append-json");
+        let path = std::path::Path::new(&dir).join("a.json");
+        std::fs::write(&path, "[{\"_id\":\"a1\",\"n\":1}]").unwrap();
+
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"n":2}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: Val = json::parse(&text).unwrap();
+        assert_eq!(parsed.as_arr().unwrap().len(), 2, "got {:?}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_does_not_enforce_id_uniqueness() {
+        // Documented behaviour: the append path cannot scan for duplicates.
+        let dir = tmpdir("append-dup");
+        let path = std::path::Path::new(&dir).join("d.ndjson");
+        std::fs::write(&path, "{\"_id\":\"a1\"}\n").unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"_id":"a1"}"#).unwrap());
+        execute(&ins).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"a1\"").count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // $lookup
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn lookup_joins_two_collections_from_a_db_directory() {
+        let dir = tmpdir("lookup");
+        std::fs::write(std::path::Path::new(&dir).join("users.ndjson"), "{\"_id\":\"u1\",\"name\":\"Ann\"}\n{\"_id\":\"u2\",\"name\":\"Bob\"}\n").unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("orders.ndjson"), "{\"user\":\"u1\",\"amt\":10}\n{\"user\":\"u1\",\"amt\":20}\n{\"user\":\"u2\",\"amt\":5}\n").unwrap();
+
+        let mut agg = db_req(&dir, "orders", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$sort":{"amt":1}}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        let rows = out.as_arr().unwrap();
+        assert_eq!(rows.len(), 3);
+        let first = rows[0].as_obj().unwrap();
+        let who = first["who"].as_arr().unwrap();
+        assert_eq!(who.len(), 1);
+        assert_eq!(who[0].as_obj().unwrap()["name"].as_str(), Some("Bob"));
+
+        // Two orders for u1 each carry the same single joined user.
+        let third = rows[2].as_obj().unwrap();
+        assert_eq!(third["who"].as_arr().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_without_db_reports_why() {
+        let dir = tmpdir("lookup-nodb");
+        let path = std::path::Path::new(&dir).join("o.ndjson");
+        std::fs::write(&path, "{\"user\":\"u1\"}\n").unwrap();
+        let mut agg = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}}]"#,
+        ).unwrap());
+        let err = execute(&agg).unwrap_err();
+        assert!(err.contains("--db"), "got {:?}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_missing_collection_names_it() {
+        let dir = tmpdir("lookup-missing");
+        std::fs::write(std::path::Path::new(&dir).join("o.ndjson"), "{\"user\":\"u1\"}\n").unwrap();
+        let mut agg = db_req(&dir, "o", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"nope","localField":"user","foreignField":"_id","as":"who"}}]"#,
+        ).unwrap());
+        let err = execute(&agg).unwrap_err();
+        assert!(err.contains("nope"), "got {:?}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
