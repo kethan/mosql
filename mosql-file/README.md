@@ -562,7 +562,7 @@ twice, naive and tuned.
 | C | **15 ms** | hand-written scanner, never allocates (130 lines) |
 | mosql-file `-O3` | 30 ms | **the same engine, built for speed instead of size** |
 | zig tuned | 40 ms | `std.json.Scanner` tokens, no tree per line |
-| **mosql-file** | **45 ms** | the shipped build: `opt-level="z"`, 258 KB |
+| **mosql-file** | **45 ms** | the shipped build: `opt-level="z"`, 298 KB |
 | go | 195 ms | `encoding/json` into a struct per line |
 | zig | 224 ms | `std.json.Value` tree per line |
 
