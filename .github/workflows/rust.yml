@@ -215,6 +215,29 @@ jobs:
       # annotations because job logs are not reachable from every environment
       # (the sandbox that wrote this could not download the binary, but could
       # read annotations).
+      # Compilers for the "is the CLI faster than compiled code" benchmark.
+      # Pinned: Zig 0.17 moved the filesystem behind std.Io, and count.zig is
+      # written against 0.14. Bumping this means updating that file.
+      - name: Install Go and Zig (benchmark contenders)
+        if: runner.os == 'Linux'
+        shell: bash
+        # Zig comes from the `ziglang` wheel, not a release tarball: ziglang.org
+        # publishes the binaries and GitHub releases carry no assets, so a
+        # pip install is the one path that is pinned, checksummed by pip, and
+        # testable outside a runner. Verified building count.zig locally.
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install -q "ziglang==0.14.1"
+          zigdir=$("$RUNNER_TEMP/zigenv/bin/python" -c \
+            "import ziglang, os; print(os.path.dirname(ziglang.__file__))")
+          ln -s "$zigdir/zig" "$RUNNER_TEMP/zigenv/bin/zig"
+          echo "$RUNNER_TEMP/zigenv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zigenv/bin/zig" version
+          ( sudo apt-get update -qq && sudo apt-get install -y -qq golang-go ) \
+            && go version \
+            || echo "::notice title=bench::go unavailable, that contender will be skipped"
+
       - name: Smoke test (append, $lookup, --write)
         shell: bash
         run: |
@@ -375,6 +398,12 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             MOSQL_FILE="$bin_abs" node bench/vs-native.mjs 200000 \
               || { echo "::error title=smoke FAILED::vs-native"; exit 1; }
+
+            # Same comparison, compiled contenders. Skip-past-absent: each
+            # language is built only if its compiler is on PATH, and the
+            # script says so in its own output when one is not.
+            MOSQL_FILE="$bin_abs" node bench/vs-compiled.mjs 200000 \
+              || { echo "::error title=smoke FAILED::vs-compiled"; exit 1; }
           fi
 
           [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
