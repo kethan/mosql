@@ -15,6 +15,7 @@
 //! * [`codec`]   — NDJSON/JSON/CSV/TSV/TXT codecs, coercion, atomic writer
 //! * [`columns`] — query-field → column projection for streamed CSV/TSV scans
 //! * [`engine`]  — query filters, `$expr`, updates, aggregation stages
+//! * [`schema`]  — `schema`: one streaming pass describing an unknown file
 //! * [`store`]   — database-directory / single-file resolution + executor
 //! * [`stdio`]   — persistent `--stdio` JSON-RPC loop
 
@@ -35,6 +36,7 @@ pub mod engine;
 pub mod json;
 pub mod pattern;
 pub mod prefilter;
+pub mod schema;
 pub mod stdio;
 pub mod store;
 pub mod sys;

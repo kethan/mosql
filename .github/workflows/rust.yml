@@ -399,6 +399,25 @@ jobs:
           echo "REST_OK" > /tmp/rest.ok
           say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
 
+          # ---- schema: describe a file without loading it ---------------
+          # Two claims get checked: the numbers in the table are right, and the
+          # scan really stops at the sample cap (the 200k-row corpus must say
+          # "(sampled)" -- if it read everything, it would not).
+          printf '{"level":"info","ms":3}\n{"level":"warn","ms":11}\n{"level":"info","ms":7}\n' > "$d/logs.ndjson"
+          schema_out=$("$bin_abs" "$d/logs.ndjson" schema)
+          echo "$schema_out"
+          echo "$schema_out" | grep -q '3 rows' || { echo "::error title=smoke FAILED::schema rows"; exit 1; }
+          echo "$schema_out" | grep -q '3 … 11' || { echo "::error title=smoke FAILED::schema range"; exit 1; }
+          echo "$schema_out" | grep -q '"info" | "warn"' || { echo "::error title=smoke FAILED::schema distinct"; exit 1; }
+          # Machine form must be the same data, as JSON.
+          schema_json=$("$bin_abs" "$d/logs.ndjson" schema --out json)
+          echo "$schema_json" | grep -q '"rows":3' || { echo "::error title=smoke FAILED::schema json"; exit 1; }
+          say "schema: 3-row file -> table + json ($(echo "$schema_json" | head -c 60)…)"
+          big_schema=$("$bin_abs" "$d/big.ndjson" schema)
+          echo "$big_schema" | head -1 | grep -q '20000 rows (sampled)' \
+            || { echo "::error title=smoke FAILED::schema did not stop at --sample"; exit 1; }
+          say "schema: 200k-row corpus stopped at the 20000-row cap"
+
           # ---- CLI vs native: is a spawn worth it? ----------------------
           # One script, run exactly as a user would run it; CI only relays
           # its annotation. Linux-only: the number that matters is the ratio

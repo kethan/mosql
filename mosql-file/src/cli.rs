@@ -40,6 +40,8 @@ COMMANDS
   delete <query>               delete matching documents
   delete-one <query>           delete the first match
   aggregate <pipeline>         run an aggregation pipeline
+  schema                       describe the file: fields, types, ranges, nulls
+                               (one streaming pass; --sample <n> sets its depth)
 
 FLAGS
   --db <dir>                database directory (collections are <name>.<ext>)
@@ -61,6 +63,7 @@ FLAGS
   --no-id                   never inject an _id
   --format <ext>            format for newly created collections
   --dry-run                 compute the mutation without writing to disk
+  --sample <n>              rows schema reads before it stops (default 20000)
   --pretty                  pretty-print JSON output
   --stdio                   persistent newline-delimited JSON-RPC on stdin
 
@@ -102,9 +105,9 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
 }
 
 /// Commands accepted in the command slot.
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
-    "delete", "delete-one", "aggregate", "collections",
+    "delete", "delete-one", "aggregate", "collections", "schema",
 ];
 
 /// A positional that is not a command is the file target (first one) or an
@@ -234,6 +237,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--auto-id" => parsed.opts.auto_id = true,
             "--no-id" => parsed.opts.no_id = true,
             "--dry-run" => parsed.opts.dry_run = true,
+            "--sample" => {
+                let v = parsed.take_value("--sample", args, &mut i)?;
+                parsed.opts.sample = Some(parse_i64("--sample", &v)?);
+            }
             "--write" => {
                 let v = parsed.take_value("--write", args, &mut i)?;
                 parsed.opts.write_to = Some(v);
@@ -360,6 +367,14 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             let p = pos.next().ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
             req.pipeline = Some(json::load_arg(&p)?);
         }
+        "schema" => {
+            // Takes no positional argument: it describes the target file.
+            if let Target::Db { dir, collection } = &target {
+                if collection.is_empty() {
+                    return Err(alloc::format!("'schema' needs a collection in '{}'", dir));
+                }
+            }
+        }
         "collections" => {
             if let Target::File { path } = &target {
                 return Err(alloc::format!("'collections' requires --db <directory> (got '{}')", path));
@@ -415,6 +430,20 @@ pub fn run(args: Vec<String>) -> i32 {
     };
 
     match store::execute_full(&req) {
+        Ok(outcome) if outcome.schema.is_some() => {
+            // A table by default, JSON when a machine asked (`--out json`).
+            // Choosing JSON for a human here would be technically correct and
+            // practically useless.
+            let wants_json = matches!(req.opts.out_format, Some(codec::Format::Json))
+                || matches!(req.opts.out_format, Some(codec::Format::Ndjson))
+                || req.opts.write_to.is_some();
+            if wants_json {
+                return emit(&outcome.data, &req.opts, parsed.pretty, None);
+            }
+            let summary = outcome.schema.as_ref().unwrap();
+            sys::stdout_write(summary.to_text().as_bytes());
+            0
+        }
         Ok(outcome) => {
             if req.opts.dry_run {
                 let mut payload = outcome.data.clone();
@@ -597,6 +626,25 @@ mod tests {
         // Neither refusal may leave a file behind.
         assert!(!noext.exists());
         assert!(!csv.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_describes_a_file_and_refuses_stdin() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let s = src.to_string_lossy().into_owned();
+
+        // Table by default: exit 0, and the pass happened (stdout is not
+        // capturable in-process, so the assertions live in tests/spec.rs).
+        assert_eq!(run_ok(&[&s, "schema"]), 0);
+        // `--sample 0` is a mistake, not an instruction to read nothing.
+        assert_eq!(run_ok(&[&s, "schema", "--sample", "0"]), 1);
+        // stdin has no file to describe.
+        assert_eq!(run_ok(&["-", "schema"]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
