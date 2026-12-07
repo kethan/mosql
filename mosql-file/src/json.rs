@@ -1152,17 +1152,19 @@ fn push_i64_text(out: &mut String, mut n: i64) {
 
 /// Small scratch buffer that emulates `format!("{:.*}", digits, x)` without
 /// pulling in the `format_args!` machinery (saves ~15 KB in the binary).
-struct FmtBuf {
+/// `pub(crate)`: `schema` formats its table through this too, so the binary
+/// pays for float rendering exactly once.
+pub(crate) struct FmtBuf {
     buf: [u8; 48],
     len: usize,
 }
 
 impl FmtBuf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         FmtBuf { buf: [0; 48], len: 0 }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("0")
     }
 
@@ -1191,7 +1193,7 @@ impl FmtBuf {
 
     /// Fixed-point rendering with up to `frac_digits` decimals (trailing zeros
     /// trimmed) — equivalent to `format!("{:.p$}", x)` with trimming.
-    fn fixed(&mut self, x: f64, frac_digits: usize) {
+    pub(crate) fn fixed(&mut self, x: f64, frac_digits: usize) {
         if x < 0.0 {
             self.push(b'-');
         }
@@ -1233,7 +1235,7 @@ impl FmtBuf {
     }
 
     /// Scientific rendering like `1.234e18` (used for |x| outside the fixed range).
-    fn scientific(&mut self, x: f64) {
+    pub(crate) fn scientific(&mut self, x: f64) {
         if x == 0.0 {
             self.push(b'0');
             return;
