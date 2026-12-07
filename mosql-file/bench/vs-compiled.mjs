@@ -16,6 +16,11 @@
 // Both are ~40 lines of standard library in their own language. The gap
 // between the two rows is the cost of the parser, not of Go or Zig -- and it
 // is the gap mosql-file lives in.
+//
+// Rust gets one extra row. mosql-file IS the Rust entry, but it is compiled
+// with opt-level="z" because it is in a 300 KB size budget, so its time is not
+// "Rust's speed". Set MOSQL_FILE_SPEED to the same source built with
+// opt-level=3 to see both, and count.rs gives Rust the same scope as count.c.
 
 import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
@@ -25,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROWS = Number(process.argv[2] || 200_000);
 const BIN = process.env.MOSQL_FILE || 'mosql-file';
+const BIN_SPEED = process.env.MOSQL_FILE_SPEED || '';
 const SRC = join(dirname(fileURLToPath(import.meta.url)), 'native');
 const CITIES = ['Pune', 'Mumbai', 'Chennai', 'Delhi', 'Bengaluru'];
 const WANT = 'Pune';
@@ -107,6 +113,12 @@ if (have('cc')) {
   bins.c = build('c', exe('count_c'), [['cc', ['-O2', '-o', exe('count_c'), join(SRC, 'count.c')]]]);
 } else console.log('  c    not built: no `cc` on PATH');
 
+if (have('rustc')) {
+  bins.rust = build('rust', exe('count_rust'), [
+    ['rustc', ['-O', '-C', 'codegen-units=1', '-o', exe('count_rust'), join(SRC, 'count.rs')]],
+  ]);
+} else console.log('  rust not built: no `rustc` on PATH');
+
 // ------------------------------------------------------------------ check ---
 // Same rule as the other benchmark: correctness before timing, or the numbers
 // are meaningless.
@@ -128,6 +140,14 @@ for (const [lang, bin] of Object.entries(bins)) {
     process.exit(1);
   }
 }
+if (BIN_SPEED && existsSync(BIN_SPEED)) {
+  const got = Number(execFileSync(BIN_SPEED, [file, 'count', JSON.stringify({ city: WANT })], { encoding: 'utf8' }));
+  if (got !== expect) {
+    rmSync(work, { recursive: true, force: true });
+    console.log(`\n::error title=vs-compiled FAILED::mosql-file -O3 returned ${got}`);
+    process.exit(1);
+  }
+}
 if (cli() !== expect) {
   rmSync(work, { recursive: true, force: true });
   console.log(`\n::error title=vs-compiled FAILED::mosql-file disagreed`);
@@ -142,12 +162,15 @@ for (const [lang, bin] of Object.entries(bins)) {
   rows.push([lang, time(() => execFileSync(bin, [file, WANT], { stdio: 'ignore' }))]);
 }
 rows.push(['mosql-file', time(() => execFileSync(BIN, [file, 'count', JSON.stringify({ city: WANT })], { stdio: 'ignore' }))]);
+if (BIN_SPEED && existsSync(BIN_SPEED)) {
+  rows.push(['mosql-file -O3', time(() => execFileSync(BIN_SPEED, [file, 'count', JSON.stringify({ city: WANT })], { stdio: 'ignore' }))]);
+}
 rows.sort((a, b) => a[1] - b[1]);
 
 const fastest = rows[0];
 for (const [lang, ms] of rows) {
   const rel = ms === fastest[1] ? 'fastest' : `${(ms / fastest[1]).toFixed(1)}x slower`;
-  console.log(`  ${lang.padEnd(11)} ${ms.toFixed(0).padStart(6)} ms   ${rel}`);
+  console.log(`  ${lang.padEnd(14)} ${ms.toFixed(0).padStart(6)} ms   ${rel}`);
 }
 
 rmSync(work, { recursive: true, force: true });

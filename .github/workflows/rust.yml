@@ -150,6 +150,14 @@ jobs:
           set -o pipefail
           cargo build --release 2>&1 | tee /tmp/build.log
           rc=$?
+          # The same source built for speed instead of size. The release
+          # profile is opt-level="z" (this binary is in a 300 KB budget), so
+          # quoting its timings as "Rust's speed" would be a category error:
+          # it is the speed of a size-optimised build. Both are kept.
+          if [ "$rc" -eq 0 ]; then
+            RUSTFLAGS="-C opt-level=3 -C codegen-units=1 -C lto=fat" \
+              cargo build --release --target-dir target-speed 2>&1 | tail -3
+          fi
           if [ "$rc" -ne 0 ]; then
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
             tail -20 /tmp/bplain.log
@@ -402,7 +410,11 @@ jobs:
             # Same comparison, compiled contenders. Skip-past-absent: each
             # language is built only if its compiler is on PATH, and the
             # script says so in its own output when one is not.
-            MOSQL_FILE="$bin_abs" node bench/vs-compiled.mjs 200000 \
+            # opt-level=z binary (what ships) and the opt-level=3 one, so the
+            # gap between "compiled for size" and "compiled for speed" is a
+            # measured row rather than an opinion.
+            MOSQL_FILE="$bin_abs" MOSQL_FILE_SPEED="$PWD/target-speed/release/mosql-file" \
+              node bench/vs-compiled.mjs 200000 \
               || { echo "::error title=smoke FAILED::vs-compiled"; exit 1; }
           fi
 
