@@ -1272,27 +1272,24 @@ mod unix {
     /// when absent. See the comment inside for why the seek is explicit.
     pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
         let c = cstr(path)?;
-        // `open` plus an explicit lseek to EOF, rather than O_APPEND.
+        // `mode` is only consumed when O_CREAT is set, and on arm64 Darwin a
+        // fixed-arity declaration of the *variadic* `open` makes libc read that
+        // argument from the wrong place (see the `creat` note above: it created
+        // files unreadable on macOS). So never pass O_CREAT here:
         //
-        // O_APPEND is the one flag whose value cannot be written down safely
-        // here: it is 0o2000 (0x400) on Linux -- where 0x400 means nothing --
-        // and 0x8 on Darwin, where a fixed-arity `open` reading the wrong
-        // argument position has already produced garbage once (see the
-        // `creat` note above). Guessing it cost two macOS CI runs. Seeking is
-        // flag-free: open creates-or-keeps the file (O_CREAT is the only bit
-        // used, and it is the same on both), then a single write lands at the
-        // end.
+        //   * zero-byte or absent  -> `creat`, which is not variadic and whose
+        //     truncation is a no-op on an empty file;
+        //   * existing with data   -> `open(O_WRONLY)` with no mode argument,
+        //     which needs none, then an explicit seek to EOF.
         //
-        // The trade is atomicity under concurrency: O_APPEND would let two
-        // processes interleave whole buffers safely, while this can lose a
-        // record if two writers race. The README already states that writers
-        // are not coordinated, and `save_atomic` had the same property.
-        #[cfg(target_os = "linux")]
-        const O_CREAT: i32 = 0o100;
-        #[cfg(not(target_os = "linux"))]
-        const O_CREAT: i32 = 0x200;
-        const O_WRONLY: i32 = 1;
-        let fd = unsafe { c_open(c.as_ptr(), O_WRONLY | O_CREAT, 0o666) };
+        // O_APPEND is deliberately not used: its value differs by platform and
+        // 0x400 is O_TRUNC on Darwin, so a single constant cannot be right
+        // everywhere.
+        let fd = if file_size(path) == 0 {
+            unsafe { c_creat(c.as_ptr(), 0o666) }
+        } else {
+            unsafe { c_open(c.as_ptr(), 1, 0) }
+        };
         if fd < 0 {
             return Err(format_no_std("cannot open for append"));
         }
