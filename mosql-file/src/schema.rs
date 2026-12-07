@@ -18,11 +18,11 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::codec::{self, Format, ReadOpts};
-use crate::json::{Obj, Val};
+use crate::json::{FmtBuf, Obj, Val};
 
 /// Rows sampled for the "does the type change" question. A file can be
 /// enormous; the point of `schema` is to be fast on a file you have never
@@ -143,25 +143,21 @@ fn short(v: &Val) -> String {
     }
 }
 
-/// Integers print without a trailing `.0`; everything else keeps one decimal
-/// place, which is enough to tell 0.4 from 9812.7 without inventing precision.
-///
-/// `no_std` has no `f64::trunc` (it lives in `std`), so "is this a whole
-/// number" is asked by round-tripping through the integer cast. The range
-/// guard matters: an out-of-range cast saturates in Rust, which would make
-/// 1e300 print as `i64::MAX`.
+/// Integers print without a trailing `.0`; everything else keeps up to two
+/// decimals, which is enough to tell 0.4 from 9812.7 without inventing
+/// precision. `FmtBuf` rather than `format!("{:.2}")`: json.rs already pays
+/// for hand-rolled float rendering, and format!'s float path is ~15 KB this
+/// binary refuses to carry. The 1e15 guard sends extremes to scientific
+/// notation, where a fixed-point rendering would be useless anyway.
 fn format_num(n: f64) -> String {
     if n.abs() >= 1e15 {
-        // Out of the range where a fixed-point rendering is useful or exact.
-        return format!("{:.2e}", n);
+        let mut b = FmtBuf::new();
+        b.scientific(n);
+        return String::from(b.as_str());
     }
-    if (n as i64) as f64 == n {
-        return format!("{}", n as i64);
-    }
-    format!("{:.2}", n)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    let mut b = FmtBuf::new();
+    b.fixed(n, 2);
+    String::from(b.as_str())
 }
 
 /// Summary of one file. `rows` is how many rows were sampled, not how many
@@ -293,20 +289,35 @@ impl Schema {
             } else if pct < 0.05 && f.seen > 0 {
                 String::from("<0.1%")
             } else {
-                format!("{:.0}%", pct)
+                let mut b = FmtBuf::new();
+                b.fixed(pct, 0);
+                let mut text = String::from(b.as_str());
+                text.push('%');
+                text
             };
-            // Name column is at most 19 wide, so `{:<20}` here always leaves
-            // at least one space before whatever follows.
-            out.push_str(&format!(
-                "  {:<width$}  {:<20}  {:<7}  {}\n",
-                name,
-                f.type_label(),
-                presence,
-                describe(f),
-                width = width
-            ));
+            // Hand-padded columns: `{:<width$}` is the only width formatting
+            // in the crate, and core's str-padding code exists for nothing
+            // else. Two spaces separate the columns, so a name wider than
+            // `width` only shifts its own row.
+            out.push_str("  ");
+            push_padded(&mut out, name, width);
+            out.push_str("  ");
+            push_padded(&mut out, &f.type_label(), 20);
+            out.push_str("  ");
+            push_padded(&mut out, &presence, 7);
+            out.push_str("  ");
+            out.push_str(&describe(f));
+            out.push('\n');
         }
         out
+    }
+}
+
+/// Pad `s` to `width` characters with spaces (what `{:<width$}` would do).
+fn push_padded(out: &mut String, s: &str, width: usize) {
+    out.push_str(s);
+    for _ in s.chars().count()..width {
+        out.push(' ');
     }
 }
 
@@ -316,7 +327,10 @@ fn describe(f: &Field) -> String {
         return String::from("all null");
     }
     if let (Some(lo), Some(hi)) = (f.min, f.max) {
-        return format!("{} … {}", format_num(lo), format_num(hi));
+        let mut range = format_num(lo);
+        range.push_str(" … ");
+        range.push_str(&format_num(hi));
+        return range;
     }
     if f.distinct_overflow {
         return format!(">{} distinct", MAX_DISTINCT);
