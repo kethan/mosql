@@ -316,20 +316,25 @@ jobs:
           # there against the binary just built. An example that does not run
           # is worse than no example.
           bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+          # One log per example: a shared file silently made the assertions of
+          # one script inspect the output of the next.
           run_example() {
-            local script="$1"; shift
-            MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/$script" >/tmp/ex.out 2>&1 \
-              || { echo "::error title=smoke FAILED::$script"; tail -25 /tmp/ex.out; return 1; }
-            say "$script: ran clean"
+            local script="$1" log="/tmp/ex-$(basename "$1").log"
+            MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/$script" >"$log" 2>&1 \
+              || { echo "::error title=smoke FAILED::$script"; tail -25 "$log"; return 1; }
+            echo "$log"
           }
-          run_example examples/mosql-file.mjs
-          grep -q 'Alice' /tmp/ex.out || { echo "::error title=smoke FAILED::no Alice"; exit 1; }
-          grep -q 'pro' /tmp/ex.out || { echo "::error title=smoke FAILED::no tier"; exit 1; }
-          run_example examples/mosql-file/ingest-pipeline.mjs
+          L=$(run_example examples/mosql-file.mjs) || exit 1
+          grep -q 'Alice' "$L" || { echo "::error title=smoke FAILED::no Alice"; exit 1; }
+          grep -q 'pro' "$L" || { echo "::error title=smoke FAILED::no tier"; exit 1; }
+          say "examples/mosql-file.mjs: ran clean"
+
+          L=$(run_example examples/mosql-file/ingest-pipeline.mjs) || exit 1
           # The pipeline's own numbers must be right, not merely "it ran":
-          # 5 orders in, acme=gold revenue 320 (120+200).
-          grep -q '"revenue":320' /tmp/ex.out || { echo "::error title=smoke FAILED::ingest revenue"; cat /tmp/ex.out; exit 1; }
-          grep -q '_id":"gold"' /tmp/ex.out || { echo "::error title=smoke FAILED::ingest lookup"; exit 1; }
+          # acme is gold with 320 of paid revenue (120+200).
+          grep -q '"revenue":320' "$L" || { echo "::error title=smoke FAILED::ingest revenue"; cat "$L"; exit 1; }
+          grep -q '_id":"gold"' "$L" || { echo "::error title=smoke FAILED::ingest lookup"; exit 1; }
+          say "examples/mosql-file/ingest-pipeline.mjs: ran clean (revenue 320 verified)"
 
           # The REST example opens a port and blocks; start it, hit it, stop it.
           MOSQL_FILE="$bin_abs" PORT=8791 node "$GITHUB_WORKSPACE/examples/mosql-file/rest-api.mjs" >/tmp/rest.log 2>&1 &
@@ -346,10 +351,18 @@ jobs:
           grep -q '"done":true' /tmp/patch.json || { echo "::error title=smoke FAILED::REST patch not applied"; kill $rest; exit 1; }
           n=$(curl -sf localhost:8791/todos | grep -o '"title"' | wc -l | tr -d ' ')
           [ "$n" = "1" ] || { echo "::error title=smoke FAILED::REST list returned $n"; kill $rest; exit 1; }
+          # Read the body back, not just the status: a 200 with the wrong JSON
+          # would pass a status-only check.
+          grep -q '"title":"ship"' /tmp/patch.json \
+            || { echo "::error title=smoke FAILED::REST patch body lost the title"; cat /tmp/patch.json; kill $rest; exit 1; }
           kill $rest 2>/dev/null || true
           wait $rest 2>/dev/null || true
-          say "examples/mosql-file/rest-api.mjs: POST -> PATCH -> GET round-trip ok"
+          # The annotation is the only evidence this ran, so make its absence
+          # impossible to mistake for success.
+          echo "REST_OK" > /tmp/rest.ok
+          say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
 
+          [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
           rm -rf "$d"
           echo "all smoke checks passed"
 
