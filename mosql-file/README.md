@@ -507,6 +507,43 @@ less than a process spawn. Use the CLI to fetch or pre-aggregate, then answer
 repeated questions from memory — `--stdio` keeps one process alive and removes
 the spawn (20 ms vs 26 ms), but it cannot remove the file read.
 
+### And against compiled languages?
+
+Same question, same 8.3 MB / 200 k-row file, each language compiled and run with
+its own optimiser flags (`go build`, `zig build-exe -O ReleaseFast`, `cc -O2`) —
+`bench/vs-compiled.mjs`. Sources in `bench/native/`; each language is written
+twice, naive and tuned.
+
+| Contender | Time | What it does |
+| --- | --- | --- |
+| go tuned | **8 ms** | scans bytes for `"city"`, compares in place |
+| C | **12 ms** | hand-written scanner, never allocates (130 lines) |
+| zig tuned | **38 ms** | `std.json.Scanner` tokens, no tree per line |
+| **mosql-file** | **39 ms** | same trick, plus CSV/`$group`/`$lookup`/errors |
+| go | 175 ms | `encoding/json` into a struct per line |
+| zig | 177 ms | `std.json.Value` tree per line |
+
+Read the gaps, not the ranking. The spread **inside** one language (go 8 ms vs
+175 ms; zig 38 ms vs 177 ms) is 5–20×, far larger than the spread between
+languages. Both versions of each are ~40 lines of stdlib. What decides the
+number is whether you build a document per row: the CLI and the tuned versions
+scan and compare in place, the naive versions allocate a tree and throw it away.
+
+So the honest summary is **the CLI is not faster than a well-written compiled
+program — it is faster than the obvious one, and it is already written**. It
+lands within noise of tuned Zig and ~3–5× off tuned Go and C, while the naive
+Go/Zig idiom it replaces is 4–5× slower than it. That is the trade: you write no
+scanner, and you get CSV, `$group`, `$lookup`, `--sort` and error handling for
+free.
+
+One caution on the tuned rows, since they are the ones that make the CLI look
+average: each was written by someone who already knew where the cost was, after
+measuring the naive one. `count_tuned.go` also compares `"city":` by byte offset,
+which holds for this corpus but not for `{"city" : "Pune"}` with a space,
+or a nested object that happens to contain the same key. The CLI has to be right
+about all of that; these 40-line programs do not. Comparing them is fair on
+speed and generous to the native side on scope.
+
 ## Performance
 
 Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
@@ -653,7 +690,9 @@ mosql-file/
 ├── bench/
 │   ├── gen.py          deterministic 200k/1M-row corpus generator
 │   ├── run.sh          times the common access patterns
-│   └── vs-native.mjs   CLI vs the same query in Node/Python
+│   ├── native/         the same query in Go, Zig and C (naive + tuned)
+│   ├── vs-native.mjs   CLI vs the same query in Node/Python
+│   └── vs-compiled.mjs CLI vs the same query compiled
 └── scripts/
     ├── check-size.sh   verifies zero deps + < 300 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe

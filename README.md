@@ -218,12 +218,16 @@ macOS (arm64, x86-64) and Windows are on the
 [`mosql-file/`](mosql-file) with its own README.
 
 **Is it actually faster than doing it in my language?** On a cold query over a
-file your program has not parsed: yes, by 2–9× (Linux CI, 200 k rows / 8.3 MB —
-`mosql-file` 26 ms vs Node 54–62 ms vs Python 226 ms). On data already in memory,
-or files under ~1,000 rows, no — a spawn and a re-read lose to `rows.filter(...)`.
-Both directions are measured by
-[`mosql-file/bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs); the table and
-the caveats are in the [mosql-file README](mosql-file/README.md#is-the-cli-faster-than-doing-it-in-your-language).
+file your program has not parsed: yes, by 2–9× against Node and Python (200 k
+rows / 8.3 MB — `mosql-file` 27 ms vs Node 47–60 ms vs Python 228 ms). Against
+*compiled* code the answer changes: tuned Go (8 ms) and C (12 ms) beat it, tuned
+Zig is level (38 vs 39 ms), and the obvious `encoding/json` / `std.json.Value`
+version in either language is 4–5× slower than the CLI. On data already in
+memory, or files under ~1,000 rows, it loses — a spawn and a re-read cannot beat
+`rows.filter(...)`. Every figure is measured by
+[`bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs) and
+[`bench/vs-compiled.mjs`](mosql-file/bench/vs-compiled.mjs) in CI; the tables are
+in the [mosql-file README](mosql-file/README.md#is-the-cli-faster-than-doing-it-in-your-language).
 
 > Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
 > CLI over files on disk? That's `mosql-file`.
