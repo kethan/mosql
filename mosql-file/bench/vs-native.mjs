@@ -7,6 +7,7 @@
 //   native-stream  fresh node, read the file, JSON.parse line by line
 //   native-bulk    fresh node, read the file, split, JSON.parse, filter
 //   cli-spawn      mosql-file <file> count ...   (one process per query)
+//   python-stream  fresh python3, read the file, json.loads line by line
 //   cli-stdio      one long-lived `mosql-file --stdio`, one query per line
 //   native-memory  data already parsed into a JS array (no file at all)
 //
@@ -90,6 +91,25 @@ const nativeBulk = () => {
 const cliSpawn = (f = file) =>
   Number(execFileSync(BIN, [f, 'count', JSON.stringify(QUERY)], { encoding: 'utf8' }));
 
+// the same query in Python, as a script someone would actually write
+const PY = `
+import json, sys
+n = 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.strip() and json.loads(line)["city"] == sys.argv[2]:
+        n += 1
+print(n)`;
+const hasPython = (() => {
+  try {
+    execFileSync('python3', ['-c', 'import json'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const pythonStream = () =>
+  Number(execFileSync('python3', ['-c', PY, file, QUERY.city], { encoding: 'utf8' }));
+
 const startStdio = () =>
   new Promise((resolve, reject) => {
     const child = spawn(BIN, ['--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -131,6 +151,7 @@ const answers = {
   'cli-spawn': cliSpawn(),
   'cli-stdio': await stdio.run({ file, op: 'count', query: QUERY }),
   'native-memory': nativeMemory(),
+  ...(hasPython ? { 'python-stream': pythonStream() } : {}),
 };
 for (const [who, got] of Object.entries(answers)) {
   if (got !== expect) {
@@ -139,7 +160,7 @@ for (const [who, got] of Object.entries(answers)) {
     process.exit(1);
   }
 }
-console.log(`all contenders agree: ${expect} matching rows\n`);
+console.log(`all contenders agree: ${expect} matching rows${hasPython ? '' : ' (no python3: skipped)'}\n`);
 
 // A. one cold query: pay process startup + full file read, once
 console.log('A. one cold query (fresh process, fresh read)');
@@ -147,6 +168,7 @@ record('A', 'native-stream', await time(nativeStream));
 record('A', 'native-bulk', await time(nativeBulk));
 record('A', 'cli-spawn', await time(cliSpawn));
 record('A', 'cli-stdio', await time(() => stdio.run({ file, op: 'count', query: QUERY })));
+if (hasPython) record('A', 'python-stream', await time(pythonStream));
 record('A', 'native-memory', await time(nativeMemory), '(no file read; not comparable)');
 
 // B. the same query 20x: does re-reading the file each time still beat it?
@@ -159,6 +181,7 @@ const loop = async (fn) => {
 };
 record('B', 'native-stream', await loop(nativeStream), 're-parses every time');
 record('B', 'cli-stdio', await loop(() => stdio.run({ file, op: 'count', query: QUERY })), 're-reads every time');
+if (hasPython) record('B', 'python-stream', await loop(pythonStream), 're-parses every time');
 record('B', 'native-memory', await loop(nativeMemory), 'no re-read; the ceiling');
 
 // C. 1,000 rows: both sides pay a cold start, the file is trivial
@@ -183,7 +206,8 @@ rmSync(dir, { recursive: true, force: true });
 const r = (g, n) => fmt(results.get(`${g}/${n}`));
 console.log(
   `\n::notice title=vs-native::${ROWS} rows ${mb}MB | ` +
-    `cold count: cli-spawn ${r('A', 'cli-spawn')}ms native-stream ${r('A', 'native-stream')}ms native-bulk ${r('A', 'native-bulk')}ms | ` +
+    `cold count: cli-spawn ${r('A', 'cli-spawn')}ms native-stream ${r('A', 'native-stream')}ms native-bulk ${r('A', 'native-bulk')}ms` +
+    (hasPython ? ` python ${r('A', 'python-stream')}ms` : '') + ` | ` +
     `20x same query: cli-stdio ${r('B', 'cli-stdio')}ms native-stream ${r('B', 'native-stream')}ms native-memory ${r('B', 'native-memory')}ms | ` +
     `1k rows cold: cli-spawn ${r('C', 'cli-spawn')}ms native-bulk ${r('C', 'native-bulk')}ms`
 );
