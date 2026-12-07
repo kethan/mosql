@@ -130,6 +130,7 @@ mosql-file --stdio
 | `find-one` | `find-one [query] [select]` | `null` when nothing matches |
 | `count` | `count [query]` | respects `--skip/--limit`, `--distinct` dedupes docs |
 | `distinct` | `distinct <field> [query]` | arrays are flattened |
+| `schema` | `schema` | describe the file: types, presence, ranges, distinct values |
 | `insert` | `insert <doc_or_array>` | `_id` auto-generated when missing |
 | `update` | `update <query> <update>` | all matches |
 | `update-one` | `update-one <query> <update>` | first match |
@@ -159,6 +160,7 @@ mosql-file --stdio
 | `--format <ext>` | format used when creating a collection |
 | `--write <path>` | write results to `<path>` instead of stdout (format from its extension) |
 | `--dry-run` | compute the mutation, print the result, touch nothing |
+| `--sample <n>` | rows `schema` reads before it stops (default 20000) |
 | `--pretty` | pretty-print JSON output |
 | `--stdio` | persistent JSON-RPC mode (see below) |
 
@@ -376,6 +378,45 @@ printf '%s\n' \
  '{"id":2,"db":"./shop","collection":"sales","op":"aggregate","pipeline":[{"$group":{"_id":"$region","total":{"$sum":"$amount"}}}]}' \
  | mosql-file --stdio
 ```
+
+---
+
+## Describing a file you did not create
+
+The first question about any file you did not write is "what is in it?", and
+`find --limit 1` only answers it for the first row. `schema` reads the file
+once and reports, per top-level field: its type (with a `mixed(...)` breakdown
+when the file disagrees with itself), how often the field appears, the numeric
+range, the distinct string values, and a sample value.
+
+```text
+$ mosql-file stock.ndjson schema
+4 rows
+  name   string                always   "ACME" | "Anvil" | "Belt" | "Rocket"
+  price  number                always   1.25 … 24
+  stock  number                always   0 … 12
+  tags   array                 75%      [1 items]
+```
+
+Fields are ordered by presence, so the ones that are always there come first.
+`always` means at least 99.95% of rows; anything less shows its percentage.
+Strings list every distinct value up to 25 (beyond that: `>25 distinct`),
+numbers show `min … max`, everything else shows a sample value.
+
+It is one streaming pass with memory proportional to field count — the rows
+themselves are never held. By default it reads at most 20000 rows (`--sample
+<n>` changes that), and the header says `(sampled)` when the file was longer.
+
+For pipes, `--out json` (or `--stdio`) returns the same numbers as an object:
+
+```text
+$ mosql-file stock.ndjson schema --out json
+{"rows":4,"sampled":false,"fields":[{"field":"name","type":"string","percent":100,
+ "distinct":["ACME","Anvil","Belt","Rocket"],"sample":"\"Anvil\""}, ...]}
+```
+
+`schema` needs a file on disk; reading from stdin (`-`) is refused, because
+there is nothing to come back to.
 
 ---
 

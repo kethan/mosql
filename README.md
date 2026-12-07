@@ -206,10 +206,10 @@ verified in `aggregate()`). `$lookup` is the equality form
 `$last`, `$push`, `$addToSet`.
 Absent: `$sample`, `$bucket`, `$sortByCount`.
 
-**Commands:** `find`, `find-one`, `count`, `distinct`, `insert`, `insert-one`,
-`insert-many`, `update`, `update-one`, `delete`, `delete-one`, `aggregate`,
-`collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields for headerless
-`.txt` and CSV/TSV files.
+**Commands:** `find`, `find-one`, `count`, `distinct`, `schema`, `insert`,
+`insert-one`, `insert-many`, `update`, `update-one`, `delete`, `delete-one`,
+`aggregate`, `collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields
+for headerless `.txt` and CSV/TSV files.
 
 **Size:** the whole thing is `258 KB` (264,400 bytes on linux-x86_64) —
 `#![no_std]` + `alloc`, **zero crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),

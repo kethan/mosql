@@ -29,27 +29,26 @@ use crate::json::{Obj, Val};
 /// seen, and a type that only appears in row 900 001 is not worth a full scan.
 pub const DEFAULT_SAMPLE: usize = 20_000;
 
-/// How many distinct values to remember per string field before giving up and
-/// reporting `many`. Keeps the field map bounded on a high-cardinality column
-/// like a timestamp or a UUID.
+/// How many distinct values to remember per string field before giving up
+/// and reporting `>25 distinct`. Keeps memory bounded on a high-cardinality
+/// column like a timestamp or a UUID.
 const MAX_DISTINCT: usize = 25;
 
 /// One field's accumulating summary.
 #[derive(Clone, Debug)]
 struct Field {
-    /// Rows where the field is present.
+    /// Rows where the field appears (a null value still counts: the key is
+    /// there, which is what presence means for a file you did not write).
     seen: u64,
-    /// Rows where the field is present and not null.
+    /// Rows where the field appears and is not null.
     present: u64,
     /// Count per JSON type name, so `mixed` can name what it is mixed of.
     types: BTreeMap<&'static str, u64>,
-    /// Distinct string values seen so far, capped at `MAX_DISTINCT`. Once the
-    /// cap is hit the list is dropped and `distinct_overflow` takes over.
+    /// Distinct string values, capped at `MAX_DISTINCT`. Once the cap is hit
+    /// the list is dropped and `distinct_overflow` takes over, so a non-empty
+    /// list is always *complete* -- never a prefix.
     distinct: Vec<String>,
     distinct_overflow: bool,
-    /// Total string observations, so "are there values we have not listed"
-    /// is a comparison rather than a guess.
-    strings_seen: u64,
     /// Numeric range.
     min: Option<f64>,
     max: Option<f64>,
@@ -65,7 +64,6 @@ impl Field {
             types: BTreeMap::new(),
             distinct: Vec::new(),
             distinct_overflow: false,
-            strings_seen: 0,
             min: None,
             max: None,
             sample: None,
@@ -95,7 +93,6 @@ impl Field {
                 });
             }
             Val::Str(s) => {
-                self.strings_seen += 1;
                 if !self.distinct_overflow {
                     if !self.distinct.iter().any(|d| d == s) {
                         self.distinct.push(s.clone());
@@ -179,7 +176,6 @@ pub struct Schema {
 pub fn of_file(path: &str, format: Format, opts: &ReadOpts, sample: usize) -> Result<Schema, String> {
     let mut fields: Vec<(String, Field)> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut rows: u64 = 0;
 
     let (_, visited, exhausted) = codec::scan_file(
         path,
@@ -187,7 +183,6 @@ pub fn of_file(path: &str, format: Format, opts: &ReadOpts, sample: usize) -> Re
         opts,
         Some(sample),
         &mut |doc| {
-            rows += 1;
             if let Val::Obj(obj) = doc {
                 for (k, v) in obj.iter() {
                     let slot = match index.get(k) {
@@ -206,8 +201,10 @@ pub fn of_file(path: &str, format: Format, opts: &ReadOpts, sample: usize) -> Re
         },
     )?;
 
+    // `visited` is what the scanner saw; `exhausted` says it reached EOF
+    // rather than stopping at the sample cap.
     Ok(Schema {
-        rows,
+        rows: visited as u64,
         sampled: !exhausted,
         fields,
     })
@@ -338,13 +335,10 @@ fn describe(f: &Field) -> String {
             })
             .collect::<Vec<String>>()
             .join(" | ");
-        // "…" means "there are values not listed here" -- duplicates of the
-        // listed ones are not a reason to add it.
-        return if f.strings_seen > f.distinct.len() as u64 {
-            format!("{} …", joined)
-        } else {
-            joined
-        };
+        // A non-empty list holds every distinct value (see `distinct`), so
+        // there is nothing to elide: the ellipsis belongs to the overflow
+        // branch above.
+        return joined;
     }
     match &f.sample {
         Some(s) => s.clone(),

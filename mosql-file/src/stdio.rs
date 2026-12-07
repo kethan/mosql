@@ -15,7 +15,7 @@
 //! Extra top-level request keys (`query`, `select`, `sort`, `skip`, `limit`,
 //! `distinct`, `upsert`, `allowDeleteAll`, `returning`, `pipeline`, `update`,
 //! `doc`, `docs`, `field`, `noId`, `autoId`, `raw`, `noHeader`, `delimiter`,
-//! `dryRun`) map onto the same options the CLI flags set.
+//! `dryRun`, `sample`) map onto the same options the CLI flags set.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -121,6 +121,7 @@ pub fn build_request(v: &Val) -> Result<Request, String> {
     if let Some(delim) = obj.get("delimiter").and_then(|d| d.as_str()) {
         opts.delimiter = delim.chars().next();
     }
+    opts.sample = obj.get("sample").and_then(|s| s.as_i64());
     opts.in_format = obj.get("in").and_then(|f| f.as_str()).and_then(Format::from_name);
     opts.out_format = obj.get("out").and_then(|f| f.as_str()).and_then(Format::from_name);
     let format_name = match obj.get("format").and_then(|f| f.as_str()) {

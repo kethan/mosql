@@ -41,7 +41,7 @@ COMMANDS
   delete-one <query>           delete the first match
   aggregate <pipeline>         run an aggregation pipeline
   schema                       describe the file: fields, types, ranges, nulls
-                               (one streaming pass; --sample <n> to change depth)
+                               (one streaming pass; --sample <n> sets its depth)
 
 FLAGS
   --db <dir>                database directory (collections are <name>.<ext>)
@@ -63,7 +63,7 @@ FLAGS
   --no-id                   never inject an _id
   --format <ext>            format for newly created collections
   --dry-run                 compute the mutation without writing to disk
-  --sample <n>              rows `schema` reads (default 20000)
+  --sample <n>              rows schema reads before it stops (default 20000)
   --pretty                  pretty-print JSON output
   --stdio                   persistent newline-delimited JSON-RPC on stdin
 
@@ -626,6 +626,25 @@ mod tests {
         // Neither refusal may leave a file behind.
         assert!(!noext.exists());
         assert!(!csv.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_describes_a_file_and_refuses_stdin() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let s = src.to_string_lossy().into_owned();
+
+        // Table by default: exit 0, and the pass happened (stdout is not
+        // capturable in-process, so the assertions live in tests/spec.rs).
+        assert_eq!(run_ok(&[&s, "schema"]), 0);
+        // `--sample 0` is a mistake, not an instruction to read nothing.
+        assert_eq!(run_ok(&[&s, "schema", "--sample", "0"]), 1);
+        // stdin has no file to describe.
+        assert_eq!(run_ok(&["-", "schema"]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

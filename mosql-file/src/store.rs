@@ -540,10 +540,11 @@ fn select_order(spec: Option<&Val>) -> Option<Vec<String>> {
 
 /// `schema`: describe the file in one streaming pass.
 ///
-/// Returns `Val::Obj` (so `--out ndjson`/`--stdio` callers get something
-/// structured) but the *display* path prints `to_text` for humans, and `--out
-/// json` prints the object. The command never loads the table: on a 17 MB file
-/// this is a single pass with memory proportional to field count.
+/// The `Outcome` carries both forms: `data` is the `Val::Obj` that `--out
+/// json`, `--out ndjson` and `--stdio` consume, and `schema` is the same
+/// summary for the human-readable table the CLI prints by default. Rows are
+/// never held: memory is proportional to field count, and `sample` caps how
+/// many of them are read.
 fn schema_op(state: &Request) -> Result<Outcome, String> {
     let (path, format, exists) = resolve(state)?;
     if !exists {
@@ -555,9 +556,9 @@ fn schema_op(state: &Request) -> Result<Outcome, String> {
         Some(_) => return Err(String::from("--sample expects a positive number of rows")),
         None => crate::schema::DEFAULT_SAMPLE,
     };
-    let mut opts = state.opts.read_opts();
-    // `schema` describes whatever is there, not what a query would keep.
-    opts.raw_input_only = false;
+    // `read_opts()` carries the format flags (`--raw`, `-d`, `--no-header`);
+    // the row cap travels separately as `sample`.
+    let opts = state.opts.read_opts();
     let summary = crate::schema::of_file(&path, format, &opts, sample)?;
     Ok(Outcome::schema(summary))
 }
