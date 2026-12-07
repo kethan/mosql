@@ -217,6 +217,14 @@ macOS (arm64, x86-64) and Windows are on the
 [releases page](https://github.com/kethan/mosql/releases); source lives in
 [`mosql-file/`](mosql-file) with its own README.
 
+**Is it actually faster than doing it in my language?** On a cold query over a
+file your program has not parsed: yes, by 2–9× (Linux CI, 200 k rows / 8.3 MB —
+`mosql-file` 26 ms vs Node 54–62 ms vs Python 226 ms). On data already in memory,
+or files under ~1,000 rows, no — a spawn and a re-read lose to `rows.filter(...)`.
+Both directions are measured by
+[`mosql-file/bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs); the table and
+the caveats are in the [mosql-file README](mosql-file/README.md#is-the-cli-faster-than-doing-it-in-your-language).
+
 > Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
 > CLI over files on disk? That's `mosql-file`.
 

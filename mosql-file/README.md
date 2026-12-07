@@ -474,6 +474,39 @@ $ echo $?
 An extensionless destination is refused instead of guessed, and a refused
 `--write` leaves no file behind.
 
+## Is the CLI faster than doing it in your language?
+
+Fair question, and it depends on the workload. Benchmark:
+[`bench/vs-native.mjs`](bench/vs-native.mjs), one self-contained script, same
+question and same file for every contender, all answers cross-checked before
+anything is timed.
+
+```bash
+MOSQL_FILE=/path/to/mosql-file node bench/vs-native.mjs 200000
+```
+
+GitHub `ubuntu-latest`, 200,000 rows / 8.3 MB, median of 5 runs:
+
+| Workload | mosql-file | native Node | native Python |
+| --- | --- | --- | --- |
+| one cold `count {city:"Pune"}` | **26 ms** | 62 ms (stream) / 54 ms (bulk) | 226 ms |
+| same query 20×, per query | **20 ms** (`--stdio`) | 51 ms (re-reads) | — |
+| data already in a JS array | — | **2 ms** | — |
+| 1,000 rows, one cold query | 3 ms | **0.3 ms** | — |
+
+The first row is the case the CLI is for: a cold query over a file your process
+never parsed. A compiled reader with a byte-level prefilter does in one pass what
+`JSON.parse` does in two, so it wins by **2–9×** on the same bytes, and it wins
+biggest against Python.
+
+The last two rows are where the CLI loses, and they are the common cases in a
+long-running app. If the records are already objects in memory, a CLI has to
+serialize a request, start a process and re-read the file to answer a question
+`rows.filter(...)` answers in 2 ms. Under ~1,000 rows even a JSON parse costs
+less than a process spawn. Use the CLI to fetch or pre-aggregate, then answer
+repeated questions from memory — `--stdio` keeps one process alive and removes
+the spawn (20 ms vs 26 ms), but it cannot remove the file read.
+
 ## Performance
 
 Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
@@ -619,7 +652,8 @@ mosql-file/
 │   └── sys.rs          libc (unix) / kernel32 (windows) FFI, allocator, panic
 ├── bench/
 │   ├── gen.py          deterministic 200k/1M-row corpus generator
-│   └── run.sh          times the common access patterns
+│   ├── run.sh          times the common access patterns
+│   └── vs-native.mjs   CLI vs the same query in Node/Python
 └── scripts/
     ├── check-size.sh   verifies zero deps + < 300 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe

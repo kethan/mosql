@@ -368,6 +368,15 @@ jobs:
           echo "REST_OK" > /tmp/rest.ok
           say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
 
+          # ---- CLI vs native: is a spawn worth it? ----------------------
+          # One script, run exactly as a user would run it; CI only relays
+          # its annotation. Linux-only: the number that matters is the ratio
+          # between contenders on one machine, not the absolute time.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            MOSQL_FILE="$bin_abs" node bench/vs-native.mjs 200000 \
+              || { echo "::error title=smoke FAILED::vs-native"; exit 1; }
+          fi
+
           [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
           rm -rf "$d"
 
