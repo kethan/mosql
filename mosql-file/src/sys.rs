@@ -686,6 +686,41 @@ pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// The final byte of `path`, or `None` when the file is empty or unreadable.
+///
+/// An append must know whether the file ends with a newline: NDJSON and
+/// delimited records are newline-terminated, so appending a record to a file
+/// that lacks the final newline would weld two records onto one line
+/// (`{"a":1}{"a":2}`), which reads back as a single corrupt row.
+pub fn tail_byte(path: &str) -> Option<u8> {
+    #[cfg(test)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len == 0 {
+            return None;
+        }
+        f.seek(SeekFrom::End(-1)).ok()?;
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).ok()?;
+        Some(b[0])
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::tail_byte(path)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::tail_byte(path)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Size in bytes, or 0 when the file is absent or unreadable.
 pub fn file_size(path: &str) -> u64 {
     #[cfg(test)]
@@ -1308,6 +1343,70 @@ mod unix {
         res
     }
 
+    /// The final byte, or `None` when empty/unreadable.
+    pub fn tail_byte(path: &str) -> Option<u8> {
+        let c = cstr(path).ok()?;
+        // No O_CREAT: the file must already exist, and passing a mode with a
+        // fixed-arity `open` is the arm64 Darwin hazard documented above.
+        let fd = unsafe { c_open(c.as_ptr(), 0, 0) };
+        if fd < 0 {
+            return None;
+        }
+        let end = unsafe { lseek(fd, 0, 2) };
+        if end <= 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return None;
+        }
+        let at = unsafe { lseek(fd, end - 1, 0) };
+        if at < 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return None;
+        }
+        let mut b = [0u8; 1];
+        let n = unsafe { c_read(fd, b.as_mut_ptr(), 1) };
+        unsafe {
+            c_close(fd);
+        }
+        if n == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    /// The final byte, or `None` when empty/unreadable.
+    pub fn tail_byte(path: &str) -> Option<u8> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING).ok()?;
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+        }
+        if size <= 0 {
+            unsafe {
+                CloseHandle(h);
+            }
+            return None;
+        }
+        unsafe {
+            SetFilePointerEx(h, size - 1, core::ptr::null_mut(), FILE_BEGIN);
+        }
+        let mut b = [0u8; 1];
+        let mut got: u32 = 0;
+        let rc = unsafe { ReadFile(h, b.as_mut_ptr(), 1, &mut got, core::ptr::null()) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if rc != 0 && got == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
     /// Size in bytes, or 0 when the file is absent or unreadable.
     pub fn file_size(path: &str) -> u64 {
         let Ok(c) = cstr(path) else { return 0 };
@@ -1483,6 +1582,7 @@ mod windows {
         fn CreateDirectoryW(name: *const u16, security: *const core::ffi::c_void) -> i32;
         fn GetFileAttributesW(name: *const u16) -> u32;
         fn GetFileSizeEx(handle: isize, size: *mut i64) -> i32;
+        fn SetFilePointerEx(handle: isize, distance: i64, new_pos: *mut i64, method: u32) -> i32;
         fn GetStdHandle(which: u32) -> isize;
         fn GetProcessId() -> u32;
         fn GetSystemTimeAsFileTime(out: *mut u64);
@@ -1539,6 +1639,7 @@ mod windows {
     const CP_UTF8: u32 = 65001;
     const UTF8_CP_FLAGS: u32 = 0;
     const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_BEGIN: u32 = 0;
 
     fn wide(s: &str) -> Vec<u16> {
         let mut out: Vec<u16> = Vec::with_capacity(s.len() + 1);

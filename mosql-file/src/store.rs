@@ -890,12 +890,19 @@ fn try_append(state: &Request, docs: &[Val]) -> Result<bool, String> {
     };
     // An existing non-empty file gets rows only; a new (or zero-byte) one needs
     // a complete encode so CSV/TSV carry exactly one header line.
-    let payload = if exists && sys::file_size(&path) > 0 {
+    let mut payload = if exists && sys::file_size(&path) > 0 {
         codec::encode_append(docs, format, existing_header.as_deref(), &write_opts)
     } else {
         let table = Table { docs: docs.to_vec(), header: existing_header, format };
         codec::encode(&table, &write_opts)
     };
+    // A file whose last record is not newline-terminated (hand-edited, or
+    // written by a tool that omits it) would have the new record welded onto
+    // the old one: `{"a":1}` + `{"a":2}` is one corrupt line, not two rows.
+    // Only for the append case -- the full encode starts at offset 0.
+    if exists && sys::file_size(&path) > 0 && sys::tail_byte(&path) != Some(b'\n') {
+        payload.insert(0, b'\n');
+    }
     sys::append_file(&path, &payload)?;
     Ok(true)
 }
@@ -1402,6 +1409,26 @@ mod tests {
         let last: Val = json::parse(core::str::from_utf8(rows[1]).unwrap()).unwrap();
         assert_eq!(last.as_obj().unwrap()["name"].as_str(), Some("Bob"));
         assert!(last.as_obj().unwrap().contains_key("_id"), "auto _id must be generated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_terminates_a_file_that_lost_its_final_newline() {
+        // Hand-edited files often lack the trailing newline. Appending blindly
+        // would weld two records into one line, which decodes as a single
+        // corrupt row -- silently, since the JSON parses as one object.
+        let dir = tmpdir("append-no-nl");
+        let path = std::path::Path::new(&dir).join("n.ndjson");
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"a":2}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.trim_end().lines().count(), 2, "got {:?}", text);
+        let decoded = codec::decode(text.as_bytes(), Format::Ndjson, &ReadOpts::default()).unwrap();
+        assert_eq!(decoded.docs.len(), 2, "each record must survive as its own row");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

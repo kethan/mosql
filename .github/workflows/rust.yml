@@ -210,6 +210,89 @@ jobs:
           path: mosql-file/target/release/mosql-file
           if-no-files-found: error
 
+      # Exercise the features that no unit test can prove: they need a real
+      # process, a real file and real stdout. Results are emitted as
+      # annotations because job logs are not reachable from every environment
+      # (the sandbox that wrote this could not download the binary, but could
+      # read annotations).
+      - name: Smoke test (append, $lookup, --write)
+        shell: bash
+        run: |
+          bin=target/release/mosql-file
+          [ -f "$bin" ] || bin="$bin.exe"
+          d=$(mktemp -d)
+          say() { echo "::notice title=smoke::$1"; }
+          fail() { echo "::error title=smoke FAILED::$1"; exit 1; }
+
+          # -- 1. append, not rewrite ------------------------------------
+          printf '{"_id":"a1","n":1}\n' > "$d/u.ndjson"
+          before=$(wc -c < "$d/u.ndjson")
+          "$bin" "$d/u.ndjson" insert '{"n":2}' >/dev/null || fail "insert exited non-zero"
+          after=$(wc -c < "$d/u.ndjson")
+          [ "$after" -gt "$before" ] || fail "file did not grow"
+          head -c "$before" "$d/u.ndjson" | grep -q '"a1"' || fail "existing bytes changed"
+          rows=$("$bin" "$d/u.ndjson" count '{}')
+          [ "$rows" = "2" ] || fail "count after append: $rows (want 2)"
+          say "append: 1 record added, $before -> $after bytes, count=2"
+
+          # -- 2. no trailing newline must not weld rows -----------------
+          printf '{"a":1}' > "$d/nl.ndjson"
+          "$bin" "$d/nl.ndjson" insert '{"a":2}' >/dev/null || fail "insert(no-newline) failed"
+          rows=$("$bin" "$d/nl.ndjson" count '{}')
+          [ "$rows" = "2" ] || fail "no-trailing-newline count: $rows (want 2)"
+          say "append: missing final newline repaired, count=2"
+
+          # -- 3. csv header is not duplicated ---------------------------
+          "$bin" "$d/c.csv" insert '{"name":"Ann","age":30}' >/dev/null || fail "csv insert failed"
+          "$bin" "$d/c.csv" insert '{"name":"Bob","age":41}' >/dev/null || fail "csv insert 2 failed"
+          lines=$("$bin" "$d/c.csv" count '{}')
+          [ "$lines" = "2" ] || fail "csv count: $lines (want 2)"
+          hdrs=$(grep -c '^name,age' "$d/c.csv" || true)
+          [ "$hdrs" = "1" ] || fail "csv header appears $hdrs times (want 1)"
+          say "append: csv header written once, count=2"
+
+          # -- 4. $lookup ------------------------------------------------
+          "$bin" --db "$d/db" users insert '{"_id":"u1","name":"Ann"}' >/dev/null
+          "$bin" --db "$d/db" users insert '{"_id":"u2","name":"Bob"}' >/dev/null
+          "$bin" --db "$d/db" orders insert '{"user":"u1","amt":10}' >/dev/null
+          "$bin" --db "$d/db" orders insert '{"user":"u2","amt":5}' >/dev/null
+          out=$("$bin" --db "$d/db" orders aggregate \
+            '[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$sort":{"amt":1}}]')
+          echo "$out" | grep -q '"Ann"' || fail "lookup produced no joined user: $out"
+          echo "$out" | grep -q '"Bob"' || fail "lookup produced no joined user: $out"
+          n=$(echo "$out" | grep -o '"who":\[' | wc -l | tr -d ' ')
+          [ "$n" = "2" ] || fail "lookup: $n joined docs (want 2)"
+          say "\$lookup: 2 orders joined to 2 users"
+
+          # -- 5. $lookup without --db explains itself -------------------
+          set +e
+          msg=$("$bin" "$d/u.ndjson" aggregate '[{"$lookup":{"from":"x","localField":"a","foreignField":"b","as":"c"}}]' 2>&1)
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || fail "lookup without --db exited 0"
+          echo "$msg" | grep -q -- '--db' || fail "lookup error did not mention --db: $msg"
+          say "\$lookup: file target errors and names --db"
+
+          # -- 6. --write ------------------------------------------------
+          "$bin" "$d/u.ndjson" find '{}' --write "$d/out.csv" >/dev/null || fail "--write failed"
+          [ -s "$d/out.csv" ] || fail "--write produced no file"
+          head -1 "$d/out.csv" | grep -q 'n' || fail "--write csv has no header"
+          [ "$(wc -l < "$d/out.csv")" -eq 3 ] || fail "--write csv line count"
+          say "--write: 2 rows written to csv atomically"
+
+          # -- 7. refusals ----------------------------------------------
+          set +e
+          "$bin" "$d/u.ndjson" find '{}' --write "$d/noext" >/dev/null 2>&1; r1=$?
+          "$bin" "$d/u.ndjson" find '{}' --out ndjson --write "$d/x.csv" >/dev/null 2>&1; r2=$?
+          set -e
+          [ "$r1" -eq 2 ] || fail "extensionless --write exit $r1 (want 2)"
+          [ "$r2" -eq 2 ] || fail "conflicting --out exit $r2 (want 2)"
+          [ ! -e "$d/noext" ] || fail "refused --write created a file"
+          say "refusals: extensionless and --out conflict both exit 2"
+
+          rm -rf "$d"
+          echo "all smoke checks passed"
+
       - name: Binary size (< 300 KB)
         shell: bash
         run: |
