@@ -368,6 +368,45 @@ jobs:
           echo "REST_OK" > /tmp/rest.ok
           say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
 
+          # ---- CLI vs native: is a spawn worth it? ----------------------
+          # Same file, same question, five ways. Runs only on Linux: the
+          # numbers are only comparable to each other, and the other runners
+          # are noisy. Prints a table; the annotation carries the summary.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python3 bench/gen.py /tmp/vn 200000 >/dev/null 2>&1 || true
+            VN=/tmp/vn/users.ndjson
+            [ -f "$VN" ] || { echo "::error title=smoke FAILED::corpus missing"; exit 1; }
+            vn_ms() { local a b; a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N); echo $(( (b-a)/1000000 )); }
+            best() { local i r best=999999; for i in 1 2 3; do r=$(vn_ms "$@"); [ "$r" -lt "$best" ] && best=$r; done; echo "$best"; }
+
+            q='{"city":"Pune"}'
+            printf '  %-22s %s ms\n' "cli-spawn count"     "$(best "$bin_abs" "$VN" count "$q")"
+            # users.ndjson has name/age/city/role -- there is no `id` column.
+            printf '  %-22s %s ms\n' "cli-spawn find-one"  "$(best "$bin_abs" "$VN" find-one '{"name":"user500"}')"
+            printf '  %-22s %s ms\n' "cli-spawn group"     "$(best "$bin_abs" "$VN" aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]')"
+            printf '  %-22s %s ms\n' "cli-spawn count(all)" "$(best "$bin_abs" "$VN" count '{}')"
+
+            # node: streaming parse + filter, same question
+            nodebest() {
+              local best=999999 i s e
+              for i in 1 2 3; do
+                s=$(date +%s%N)
+                node -e '
+                  const {createReadStream}=require("fs"),{createInterface}=require("readline");
+                  let n=0;const rl=createInterface({input:createReadStream(process.argv[1])});
+                  rl.on("line",l=>{if(JSON.parse(l).city==="Pune")n++;});
+                  rl.on("close",()=>console.log(n));' "$VN" >/dev/null
+                e=$(date +%s%N); local ms=$(( (e-s)/1000000 )); [ "$ms" -lt "$best" ] && best=$ms
+              done
+              echo "$best"
+            }
+            printf '  %-22s %s ms\n' "node-stream count"    "$(nodebest)"
+
+            spawn_ms=$(best "$bin_abs" "$VN" count "$q")
+            node_ms=$(nodebest)
+            say "vs native ($(wc -c < "$VN") bytes): cli-spawn ${spawn_ms} ms vs node-stream ${node_ms} ms for the same count"
+          fi
+
           [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
           rm -rf "$d"
 
