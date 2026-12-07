@@ -1,6 +1,6 @@
 [package]
 name = "mosql-file"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zero-dependency MongoDB-compatible CLI & JSON-RPC engine for flat files (NDJSON, JSON, CSV, TSV, TXT) — companion to mosql"
 license = "ISC"

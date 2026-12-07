@@ -890,12 +890,19 @@ fn try_append(state: &Request, docs: &[Val]) -> Result<bool, String> {
     };
     // An existing non-empty file gets rows only; a new (or zero-byte) one needs
     // a complete encode so CSV/TSV carry exactly one header line.
-    let payload = if exists && sys::file_size(&path) > 0 {
+    let mut payload = if exists && sys::file_size(&path) > 0 {
         codec::encode_append(docs, format, existing_header.as_deref(), &write_opts)
     } else {
         let table = Table { docs: docs.to_vec(), header: existing_header, format };
         codec::encode(&table, &write_opts)
     };
+    // A file whose last record is not newline-terminated (hand-edited, or
+    // written by a tool that omits it) would have the new record welded onto
+    // the old one: `{"a":1}` + `{"a":2}` is one corrupt line, not two rows.
+    // Only for the append case -- the full encode starts at offset 0.
+    if exists && sys::file_size(&path) > 0 && sys::tail_byte(&path) != Some(b'\n') {
+        payload.insert(0, b'\n');
+    }
     sys::append_file(&path, &payload)?;
     Ok(true)
 }
@@ -1406,6 +1413,26 @@ mod tests {
     }
 
     #[test]
+    fn insert_terminates_a_file_that_lost_its_final_newline() {
+        // Hand-edited files often lack the trailing newline. Appending blindly
+        // would weld two records into one line, which decodes as a single
+        // corrupt row -- silently, since the JSON parses as one object.
+        let dir = tmpdir("append-no-nl");
+        let path = std::path::Path::new(&dir).join("n.ndjson");
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let mut ins = Request::new(Target::File { path: p.clone() }, "insert");
+        ins.doc = Some(json::parse(r#"{"a":2}"#).unwrap());
+        execute(&ins).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.trim_end().lines().count(), 2, "got {:?}", text);
+        let decoded = codec::decode(text.as_bytes(), Format::Ndjson, &ReadOpts::default()).unwrap();
+        assert_eq!(decoded.docs.len(), 2, "each record must survive as its own row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn insert_appends_csv_row_against_existing_header() {
         let dir = tmpdir("append-csv");
         let path = std::path::Path::new(&dir).join("t.csv");
@@ -1516,6 +1543,35 @@ mod tests {
         ).unwrap());
         let err = execute(&agg).unwrap_err();
         assert!(err.contains("--db"), "got {:?}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_result_is_an_array_reachable_by_numeric_path() {
+        // `as` yields an array (as in MongoDB) and `get_path` only allows
+        // numeric segments into arrays, so `$buyer.name` is null while
+        // `$buyer.0.name` is the joined field. The README documents this, so
+        // it is pinned here.
+        let dir = tmpdir("lookup-idx");
+        std::fs::write(std::path::Path::new(&dir).join("users.ndjson"), "{\"_id\":\"u1\",\"name\":\"Ann\"}\n").unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("orders.ndjson"), "{\"user\":\"u1\",\"amt\":10}\n").unwrap();
+
+        let mut agg = db_req(&dir, "orders", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$project":{"byIndex":"$who.0.name","byName":"$who.name"}}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        let row = out.as_arr().unwrap()[0].as_obj().unwrap();
+        assert_eq!(row["byIndex"].as_str(), Some("Ann"));
+        assert!(row["byName"].is_null(), "non-numeric path into an array must be null");
+
+        // And a $match on the numeric path selects the row.
+        let mut agg = db_req(&dir, "orders", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$match":{"who.0.name":"Ann"}},{"$count":"n"}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        assert_eq!(out.as_arr().unwrap()[0].as_obj().unwrap()["n"].as_i64(), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -379,6 +379,101 @@ printf '%s\n' \
 
 ---
 
+## Recipes: the three features added in 0.3.0
+
+The append, `$lookup` and `--write` examples are exercised by CI against the
+real binary on Linux, macOS and Windows — see the "Smoke test" step in
+`.github/workflows/rust.yml`. The edge cases (the `--out` conflict message
+below) are covered by unit tests rather than the smoke run.
+
+### Appending instead of rewriting
+
+`insert` adds records at end-of-file for `ndjson`, `csv` and `tsv`, instead of
+reading and re-encoding the whole file. One insert into a 6 MB file measured
+**3–5 ms**, against **150–294 ms** to rewrite it.
+
+```bash
+# a file that does not exist yet gets created, header and all
+$ mosql-file users.ndjson insert '{"name":"Ann","age":30}'
+{"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
+
+$ mosql-file users.ndjson insert '[{"name":"Bob","age":41},{"name":"Cid","age":33}]'
+{"insertedCount":2,"insertedIds":["...","..."]}
+
+# present in both
+$ mosql-file users.ndjson count '{}'
+3
+```
+
+CSV appends reuse the on-disk header and never repeat it:
+
+```bash
+$ mosql-file sales.csv insert '{"city":"Pune","amount":899}'
+$ head -2 sales.csv
+city,amount
+Pune,899
+```
+
+A file whose last line is missing its newline is repaired rather than corrupted:
+appending to `{"a":1}` would otherwise weld two records into one line, which
+parses as a single object and silently loses a row. `.json` (an array) and
+`.txt` (positional) still rewrite, because a record cannot be appended to them.
+
+**`_id` is not unique.** Checking for a duplicate needs a full scan — the exact
+cost the append path removes. Use `update … --upsert` when you need
+match-or-create:
+
+```bash
+$ mosql-file users.ndjson update '{"_id":"a1"}' '{"$set":{"name":"Zed"}}' --upsert
+```
+
+### Joining collections with `$lookup`
+
+The equality form joins another collection in the same `--db` directory. The
+foreign side is indexed once, so the join is O(n+m) rather than a scan per
+document.
+
+```bash
+$ mosql-file --db ./shop customers insert '{"_id":"c1","name":"Alice","tier":"pro"}'
+$ mosql-file --db ./shop orders    insert '{"customer":"c1","total":120}'
+$ mosql-file --db ./shop orders    insert '{"customer":"c1","total":30}'
+
+$ mosql-file --db ./shop orders aggregate '[
+    {"$lookup":{"from":"customers","localField":"customer","foreignField":"_id","as":"buyer"}},
+    {"$group":{"_id":"$buyer.0.name","orders":{"$sum":1},"revenue":{"$sum":"$total"}}}
+  ]'
+[{"_id":"Alice","orders":2,"revenue":150}]
+```
+
+Note `$buyer.0.name`: `as` always produces an **array** (as in MongoDB), and
+dot paths index arrays numerically — a non-numeric segment on an array resolves
+to `null`, not to "first element". `from` is a collection name, so this needs
+`--db`; a single-file target reports that rather than returning an empty join. The `let`/`pipeline` sub-lookup form
+is rejected by name — it is not implemented, and an empty array would be a lie.
+
+### Converting formats with `--write`
+
+The extension of the destination picks the format, and the write is atomic
+(temp file + rename), so an interrupted conversion cannot leave a partial file.
+
+```bash
+$ mosql-file sales.csv find '{"amount":{"$gt":500}}' --write big.ndjson
+$ mosql-file dump.ndjson find '{"paid":true}' --write paid.csv
+```
+
+It is the one-step form of `--out` plus a shell redirect. Asking for both is an
+error rather than a silent mismatch:
+
+```bash
+$ mosql-file sales.csv find '{}' --out ndjson --write out.csv
+mosql-file: --write 'out.csv' is csv but --out says ndjson: drop one of them
+$ echo $?
+2
+```
+
+An extensionless destination is refused instead of guessed, and a refused
+`--write` leaves no file behind.
+
 ## Performance
 
 Measured on a 1,000,000-row NDJSON file (66 MB), x86_64, warm page cache,
