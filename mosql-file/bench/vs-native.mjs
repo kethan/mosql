@@ -47,9 +47,16 @@ const mb = (statSync(file).size / 1048576).toFixed(1);
 // --------------------------------------------------------------- helpers ----
 const now = () => Number(process.hrtime.bigint()) / 1e6;
 const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+// Time fn, ignoring what it returns -- the return value is an answer, not a
+// duration. (Median the answers by accident and every contender "takes"
+// 40000 ms, which is exactly how many rows matched.)
 const time = async (fn, n = 5) => {
   const xs = [];
-  for (let i = 0; i < n; i++) xs.push(await fn());
+  for (let i = 0; i < n; i++) {
+    const t0 = now();
+    await fn();
+    xs.push(now() - t0);
+  }
   return median(xs);
 };
 
