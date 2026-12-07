@@ -148,14 +148,23 @@ fn short(v: &Val) -> String {
 
 /// Integers print without a trailing `.0`; everything else keeps one decimal
 /// place, which is enough to tell 0.4 from 9812.7 without inventing precision.
+///
+/// `no_std` has no `f64::trunc` (it lives in `std`), so "is this a whole
+/// number" is asked by round-tripping through the integer cast. The range
+/// guard matters: an out-of-range cast saturates in Rust, which would make
+/// 1e300 print as `i64::MAX`.
 fn format_num(n: f64) -> String {
-    if n == n.trunc() && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        let s = format!("{:.2}", n);
-        let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-        s
+    if n.abs() >= 1e15 {
+        // Out of the range where a fixed-point rendering is useful or exact.
+        return format!("{:.2e}", n);
     }
+    if (n as i64) as f64 == n {
+        return format!("{}", n as i64);
+    }
+    format!("{:.2}", n)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 /// Summary of one file. `rows` is how many rows were sampled, not how many
