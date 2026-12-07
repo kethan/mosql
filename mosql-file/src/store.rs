@@ -1547,6 +1547,35 @@ mod tests {
     }
 
     #[test]
+    fn lookup_result_is_an_array_reachable_by_numeric_path() {
+        // `as` yields an array (as in MongoDB) and `get_path` only allows
+        // numeric segments into arrays, so `$buyer.name` is null while
+        // `$buyer.0.name` is the joined field. The README documents this, so
+        // it is pinned here.
+        let dir = tmpdir("lookup-idx");
+        std::fs::write(std::path::Path::new(&dir).join("users.ndjson"), "{\"_id\":\"u1\",\"name\":\"Ann\"}\n").unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("orders.ndjson"), "{\"user\":\"u1\",\"amt\":10}\n").unwrap();
+
+        let mut agg = db_req(&dir, "orders", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$project":{"byIndex":"$who.0.name","byName":"$who.name"}}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        let row = out.as_arr().unwrap()[0].as_obj().unwrap();
+        assert_eq!(row["byIndex"].as_str(), Some("Ann"));
+        assert!(row["byName"].is_null(), "non-numeric path into an array must be null");
+
+        // And a $match on the numeric path selects the row.
+        let mut agg = db_req(&dir, "orders", "aggregate");
+        agg.pipeline = Some(json::parse(
+            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$match":{"who.0.name":"Ann"}},{"$count":"n"}]"#,
+        ).unwrap());
+        let out = execute(&agg).unwrap();
+        assert_eq!(out.as_arr().unwrap()[0].as_obj().unwrap()["n"].as_i64(), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lookup_missing_collection_names_it() {
         let dir = tmpdir("lookup-missing");
         std::fs::write(std::path::Path::new(&dir).join("o.ndjson"), "{\"user\":\"u1\"}\n").unwrap();

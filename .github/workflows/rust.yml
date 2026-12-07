@@ -311,6 +311,17 @@ jobs:
           gain=$(( js > 0 ? js * 10 / (nd > 0 ? nd : 1) : 0 ))
           say "one insert: append ${nd} ms (1 byte written) vs rewrite ${js} ms (${jssz} bytes rewritten) -- ${gain}x on a 6 MB file"
 
+          # -- 9. the shipped example script runs end to end -------------
+          # examples/mosql-file.mjs lives in the repo root, so run it from
+          # there against the binary just built. An example that does not run
+          # is worse than no example.
+          bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+          MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/examples/mosql-file.mjs" >/tmp/example.out 2>&1 \
+            || { echo "::error title=smoke FAILED::examples/mosql-file.mjs"; tail -20 /tmp/example.out; exit 1; }
+          grep -q 'Alice' /tmp/example.out || { echo "::error title=smoke FAILED::example printed no Alice"; exit 1; }
+          grep -q 'pro' /tmp/example.out || { echo "::error title=smoke FAILED::example printed no tier"; exit 1; }
+          say "examples/mosql-file.mjs: ran clean ($(grep -c '──' /tmp/example.out) sections)"
+
           rm -rf "$d"
           echo "all smoke checks passed"
 
