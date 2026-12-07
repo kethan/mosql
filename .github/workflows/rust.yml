@@ -308,7 +308,8 @@ jobs:
           t0=$(date +%s%N); "$bin" "$d/big.json" insert '{"i":-1}' >/dev/null; t1=$(date +%s%N)
           js=$(( (t1 - t0) / 1000000 ))
           ndsz=$(wc -c < "$d/big.ndjson"); jssz=$(wc -c < "$d/big.json")
-          say "append is $((jssz / 1048576)) MB vs rewrite $((ndsz / 1048576)) MB: append ${nd} ms, rewrite ${js} ms (${jssz} vs ${ndsz} bytes touched)"
+          gain=$(( js > 0 ? js * 10 / (nd > 0 ? nd : 1) : 0 ))
+          say "one insert: append ${nd} ms (1 byte written) vs rewrite ${js} ms (${jssz} bytes rewritten) -- ${gain}x on a 6 MB file"
 
           rm -rf "$d"
           echo "all smoke checks passed"
