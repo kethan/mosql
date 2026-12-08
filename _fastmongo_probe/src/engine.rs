@@ -8,11 +8,13 @@
 use crate::columns::{self, CmpOp, Col, Collection, Mask, VECTOR_SIZE};
 use crate::json::Json;
 
+#[derive(Clone, Debug)]
 pub struct Query {
     pub field: String,
     pub preds: Vec<Pred>,
 }
 
+#[derive(Clone, Debug)]
 pub enum Pred {
     Eq(JVal),
     Gt(JVal),
@@ -39,12 +41,6 @@ impl JVal {
             Json::Str(s) => Some(JVal::S(s.clone())),
             Json::Bool(b) => Some(JVal::B(*b)),
             _ => None,
-        }
-    }
-    fn cmp_op(&self) -> CmpOp {
-        match self {
-            JVal::Gt(_) => CmpOp::Gt,
-            _ => CmpOp::Eq,
         }
     }
 }
@@ -154,7 +150,7 @@ fn gt_mask(live: &Mask, node: &Node, c: &Col, base: usize, n: usize) -> Result<M
             acc
         }
         Node::Field(q) => match c {
-            Col::Dict { ids, dict, null, .. } => {
+            Col::Dict { ids, null, .. } => {
                 let mut acc = *live;
                 let mut has_exists = false;
                 for p in &q.preds {
@@ -166,7 +162,6 @@ fn gt_mask(live: &Mask, node: &Node, c: &Col, base: usize, n: usize) -> Result<M
                         Pred::In(vs) => {
                             let ids_wanted: Vec<u32> =
                                 vs.iter().filter_map(|v| dict_id(c, v)).collect();
-                            let _ = dict;
                             columns::scan_dict_in(ids, null, base, n, &ids_wanted)
                         }
                         Pred::Exists(want) => {

@@ -53,8 +53,8 @@ jobs:
             echo "| --- | ---: | ---: |"
           } > /tmp/table.md
           for shape in null cli json columns wal full; do
-            cp target/release/size ../size-out/size-$shape
-            b=$(wc -c < target/release/size)
+            cp target/release/size_$shape ../size-out/size-$shape
+            b=$(wc -c < target/release/size_$shape)
             printf '| size-%s | %s | %s |\n' "$shape" "$b" "$((b/1024))" >> /tmp/table.md
           done
           cp target/release/bench ../size-out/bench

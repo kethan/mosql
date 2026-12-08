@@ -129,7 +129,9 @@ fn apply_payload(
         i += klen;
         let (doc, used) = read_json_le(&payload[i..])?;
         i += used;
-        let coll = colls.entry(name).or_insert_with_key(|n| Collection::new(n));
+        let coll = colls
+            .entry(name.clone())
+            .or_insert_with(|| Collection::new(&name));
         match op {
             1 => {
                 coll.insert(&doc).map_err(|e| format!("wal insert: {}", e))?;

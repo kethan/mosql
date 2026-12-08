@@ -547,7 +547,7 @@ impl Collection {
     }
 
     /// Iterate columns in stable schema order (snapshot encoding relies on it).
-    pub fn values(&self) -> impl Iterator<Item = &Col> {
+    pub fn values(&self) -> impl Iterator<Item = &Col> + '_ {
         self.order.iter().filter_map(move |n| self.cols.get(n.as_str()))
     }
 
@@ -993,7 +993,7 @@ pub fn rebuild_pk(c: &mut Collection) {
             let v = match &col {
                 Col::Int { v, null } if !get_bit(null, row) => Json::Int(v[row]),
                 Col::Float { v, null } if !get_bit(null, row) => Json::Float(v[row]),
-                Col::Dict { ids, dict, null } if !get_bit(null, row) => {
+                Col::Dict { ids, dict, null, .. } if !get_bit(null, row) => {
                     Json::Str(dict.get(ids[row] as usize).cloned().unwrap_or_default())
                 }
                 _ => continue,
