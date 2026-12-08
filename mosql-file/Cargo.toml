@@ -36,7 +36,7 @@ path = "src/main.rs"
 test = false
 bench = false
 
-# Aggressive size optimization: release binary stays under 300 KB.
+# Aggressive size optimization: release binary stays under 350 KB.
 [profile.release]
 opt-level = "z"
 lto = "fat"

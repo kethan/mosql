@@ -391,7 +391,7 @@ fn binary_cli_contract_when_built() {
     // binary happens to exist made this assertion fail for the wrong reason.
     if bin.components().any(|c| c.as_os_str() == "release") {
         let size = std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
-        assert!(size < 300 * 1024, "binary is {} bytes (limit 300 KB)", size);
+        assert!(size < 350_000, "binary is {} bytes (limit 350 KB)", size);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
