@@ -373,9 +373,9 @@ impl<'a> Find<'a> {
                 let mut bits = m.0.get(w).copied().unwrap_or(0);
                 while bits != 0 {
                     let b = bits.trailing_zeros() as usize;
-                    let r = self.base + w * 64 + b;
-                    if r < self.base + n {
-                        self.chunk.push(r);
+                    let row_in_chunk = w * 64 + b;
+                    if row_in_chunk < n {
+                        self.chunk.push(self.base + row_in_chunk);
                     }
                     bits &= bits - 1;
                 }
