@@ -13,6 +13,7 @@
 #
 # Usage: bench.sh [path-to-mosql-file-binary]
 set -euo pipefail
+trap 'echo "::error title=bench failed::line $LINENO: $BASH_COMMAND"' ERR
 
 BIN="${1:-mosql-file/target/release/mosql-file}"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
@@ -143,7 +144,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sudo tee /etc/nginx/conf.d/mosql-bench.conf >/dev/null <<EOF
+# Ubuntu's nginx.conf includes sites-enabled/*, not conf.d/* — the vhost has
+# to live where the stock config actually looks. `nginx -t` before reload so a
+# config mistake fails loudly instead of leaving8181 dead.
+sudo tee /etc/nginx/sites-available/mosql-bench >/dev/null <<EOF
 server {
     listen 127.0.0.1:$N_HTTP;
     root $DIR;
@@ -153,6 +157,8 @@ server {
     keepalive_timeout 65;
 }
 EOF
+sudo ln -sf /etc/nginx/sites-available/mosql-bench /etc/nginx/sites-enabled/mosql-bench
+sudo nginx -t
 sudo nginx -s reload 2>/dev/null || sudo nginx
 
 caddy run --config "$WORK/Caddyfile" >/dev/null 2>&1 &
@@ -177,7 +183,7 @@ wait_up() {
     fi
     sleep 1
   done
-  echo "server never came up: $url" >&2
+  echo "::error title=bench::server never came up: $url" >&2
   return 1
 }
 wait_up "http://127.0.0.1:$N_HTTP/index.html"
