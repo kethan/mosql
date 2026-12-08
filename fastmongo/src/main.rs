@@ -212,7 +212,7 @@ fn exec_file(db: &mut Db, spec: &str) -> Result<(), DbError> {
     };
     let text = std::fs::read_to_string(file)?;
     let root = json::parse(text.as_bytes())?;
-    let query = if name.is_empty() { root } else { pick(&root, name) };
+    let query = if name.is_empty() { Some(root) } else { pick(&root, name) };
     let doc = query.ok_or_else(|| DbError::InvalidFilter(format!("no query named {}", name)))?;
     // A query file is `{"name": {"coll": "c", "aggregate": [...] } }`.
     let coll = doc.get("coll").and_then(|v| v.as_str()).unwrap_or("docs");
