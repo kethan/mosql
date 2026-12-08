@@ -42,7 +42,7 @@ impl Db {
             .create(read_write)
             .open(path)
             .map_err(|e| format!("open {}: {}", path.display(), e))?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let mut len = f.metadata().map_err(|e| e.to_string())?.len();
         if len == 0 {
             if !read_write {
                 return Err("cannot create a database in read-only mode".into());
@@ -51,6 +51,9 @@ impl Db {
             f.write_all(&h).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
             sync_dir(path)?;
+            // A brand-new file is exactly one header long. The metadata read
+            // above predates that write, so refresh it.
+            len = 32;
         }
         let mut hdr = [0u8; 32];
         f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
