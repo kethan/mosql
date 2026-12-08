@@ -34,9 +34,10 @@ jobs:
           cargo test --release > /tmp/test.log 2>&1 || {
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/tplain.log
             tail -40 /tmp/tplain.log
+            # Each "---- <name> stdout ----" block holds the real panic.
             while IFS= read -r line; do
               echo "::error title=test::$line"
-            done < <(grep -E 'panicked at|^test .* FAILED|^---- ' -A8 /tmp/tplain.log | head -80)
+            done < <(sed -n '/---- .* stdout ----/,/^$/p' /tmp/tplain.log | head -100)
             exit 1
           }
           grep -E '^test result' /tmp/test.log
