@@ -31,7 +31,15 @@ jobs:
             done < <(grep -E '^error' -A6 /tmp/plain.log | head -60)
             exit 1
           fi
-          cargo test --release 2>&1 | tail -30 || exit 1
+          cargo test --release > /tmp/test.log 2>&1 || {
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/tplain.log
+            tail -40 /tmp/tplain.log
+            while IFS= read -r line; do
+              echo "::error title=test::$line"
+            done < <(grep -E 'panicked at|^test .* FAILED|^---- ' -A8 /tmp/tplain.log | head -80)
+            exit 1
+          }
+          grep -E '^test result' /tmp/test.log
 
       - name: Size ladder
         shell: bash
