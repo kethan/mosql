@@ -129,13 +129,19 @@ impl Db {
             for c in self.colls.values() {
                 check.insert(c.name.clone(), c.clone_shallow());
             }
-            wal::replay(&frame, &mut check)?;
+            let rep = wal::replay(&frame, &mut check);
+            if rep.frames != 1 || rep.torn_or_bad_tail != 0 {
+                return Err("commit: frame does not replay cleanly".into());
+            }
         }
         self.file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         self.file.write_all(&frame).map_err(|e| e.to_string())?;
         self.file.sync_data().map_err(|e| e.to_string())?;
         // Durable. Only now does it become visible.
-        wal::replay(&frame, &mut self.colls)?;
+        let rep = wal::replay(&frame, &mut self.colls);
+        if rep.frames != 1 {
+            return Err("commit: durable frame failed to apply".into());
+        }
         self.wal_frames += 1;
         self.wal_valid_bytes += frame.len();
         Ok(())
