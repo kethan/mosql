@@ -7,7 +7,7 @@
 use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
 use crate::json::Json;
 use crate::lock::{self, FileLock};
-use crate::tx::{OpKind, StagedOp, Transaction};
+use crate::tx::{StagedOp, Transaction};
 use crate::wal;
 use crate::DbError;
 use std::collections::HashMap;
@@ -464,7 +464,7 @@ pub(crate) fn rebuild_pk(coll: &mut Collection) {
             }
             let v = match &col {
                 Col::Int { v, null } if !get_bit(null, row) => Json::Int(v.get(row).copied().unwrap_or(0)),
-                Col::Dict { ids, dict, null } if !get_bit(null, row) => Json::Str(
+                Col::Dict { ids, dict, null, .. } if !get_bit(null, row) => Json::Str(
                     dict.get(ids.get(row).copied().unwrap_or(0) as usize)
                         .cloned()
                         .unwrap_or_default(),
