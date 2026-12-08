@@ -14,36 +14,75 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Toolchain
-        run: rustc -vV && cargo -V
-      - name: Test (fault injection)
-        run: cargo test --release 2>&1 | tail -40
-      - name: Size ladder (opt-level=z, lto, strip, panic=abort)
+
+      # Job logs are not always reachable from the API; annotations are. Every
+      # failure path below echoes the compiler error into a ::error annotation.
+      - name: Build + test
+        shell: bash
         run: |
-          cargo build --release 2>&1 | tail -5
+          set +e
+          cargo test --release --no-run > /tmp/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/plain.log
+            grep -E '^(error|warning)' -A6 /tmp/plain.log | head -120
+            while IFS= read -r line; do
+              echo "::error title=rustc::$line"
+            done < <(grep -E '^error' -A6 /tmp/plain.log | head -60)
+            exit 1
+          fi
+          cargo test --release 2>&1 | tail -30 || exit 1
+
+      - name: Size ladder
+        shell: bash
+        run: |
+          set +e
+          cargo build --release > /tmp/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/plain.log
+            while IFS= read -r line; do
+              echo "::error title=rustc::$line"
+            done < <(grep -E '^error' -A6 /tmp/plain.log | head -60)
+            exit 1
+          fi
           mkdir -p ../size-out
-          for shape in null cli json columns wal full; do
-            cp target/release/size ../size-out/size-$shape
-            printf '%-8s %8d bytes\n' "$shape" "$(wc -c < ../size-out/size-$shape)"
-          done
-          cp target/release/bench ../size-out/bench
           {
             echo "### size ladder (x86_64-linux, release)"
             echo "| shape | bytes | KB |"
             echo "| --- | ---: | ---: |"
-            for shape in null cli json columns wal full; do
-              bb=$(wc -c < "../size-out/size-$shape")
-              echo "| size-$shape | $bb | $((bb/1024)) |"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > /tmp/table.md
+          for shape in null cli json columns wal full; do
+            cp target/release/size ../size-out/size-$shape
+            b=$(wc -c < target/release/size)
+            printf '| size-%s | %s | %s |\n' "$shape" "$b" "$((b/1024))" >> /tmp/table.md
+          done
+          cp target/release/bench ../size-out/bench
+          cat /tmp/table.md
+          cat /tmp/table.md >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=size:::$(tr '\n' ';' < /tmp/table.md)"
+
       - name: Benchmark (5M docs)
+        shell: bash
         run: |
-          set -o pipefail
-          /usr/bin/time -v ./target/release/bench 5000000 2>&1 | grep -vE '^\s+(Page|Socket|Signal|Swap|File|Average|Exit|Voluntary|Involuntary|Major|Minor|Percent|System|User)' | tail -45
-      - name: Upload probe artifacts
+          set +e
+          ./target/release/bench 5000000 > /tmp/bench.log 2>&1
+          rc=$?
+          cat /tmp/bench.log | head -60
+          {
+            echo "### 5M benchmark"
+            echo '```'
+            grep -E '^(gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "::error title=bench failed::$(tail -3 /tmp/bench.log | tr '\n' ' ')"; exit 1; }
+
+      - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fm-probe
           path: |
             _fastmongo_probe/size-out/*
             /tmp/bench.log
+            /tmp/table.md
