@@ -5,7 +5,7 @@
 //! matches, and it is BEGIN..COMMIT-delimited; the first bad frame ends replay.
 //! A bad header/snapshot is fatal; a bad tail never is (SPEC §6.4).
 
-use crate::columns::{get_bit, set_bit, Collection};
+use crate::columns::{get_bit, Collection};
 use crate::json::Json;
 use crate::tx::{OpKind, StagedOp};
 use crate::DbError;
@@ -391,11 +391,6 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Vec<Collection>, DbError> {
         out.push(coll);
     }
     Ok(out)
-}
-
-/// Rebuild a column's null bitmap helper used by the codec tests.
-pub(crate) fn set_null(words: &mut Vec<u64>, row: usize) {
-    set_bit(words, row, true);
 }
 
 #[cfg(test)]
