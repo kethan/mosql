@@ -222,9 +222,14 @@ ff_count=$(curl -sf -X POST -H 'content-type: application/json' \
   --data @"$WORK/query.json" "http://127.0.0.1:$N_FF/count" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')
 if [ "$ours_count" != "$ff_count" ]; then
-  echo "count mismatch: mosql-file=$ours_count fastify=$ff_count" >&2
+  echo "::error title=bench::count mismatch: mosql-file=$ours_count fastify=$ff_count" >&2
   exit 1
 fi
+if [ "$ours_count" -le0 ] 2>/dev/null; then
+  echo "::error title=bench::count is $ours_count — data.ndjson is empty or broken ($(wc -c <"$DIR/data.ndjson") bytes)" >&2
+  exit 1
+fi
+echo "::notice title=bench sanity::data.ndjson=$(wc -c <"$DIR/data.ndjson") bytes; count=$ours_count (mosql-file == fastify); /health bytes == tiny.txt"
 echo "sanity ok: health bytes match, both engines count=$ours_count"
 
 # --- measurement -------------------------------------------------------------
@@ -246,8 +251,11 @@ run_bench() { # scenario server url [extra hey args...]
   p99=$(awk '/99% in/{printf "%.2f", $3 * 1000}' <<<"$out")
   p99="${p99:-n/a}"
   [ -n "$rps" ] || { echo "no rps parsed for $server / $scenario" >&2; exit 1; }
+  # Which statuses came back? A404 storm looks like great throughput.
+  codes=$(awk '/Status code distribution:/{f=1;next} f && $1 ~ /^[0-9]+$/ {printf "%s ", $1}' <<<"$out")
   printf '%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "$p99" >> "$RESULTS"
   echo "$scenario | $server | $rps req/s | p99 ${p99}ms"
+  echo "::notice title=bench $scenario/$server::$rps rps, p99 ${p99}ms, codes: ${codes:-none}"
 }
 
 STATIC=( -H 'accept: */*' )
@@ -288,12 +296,15 @@ do
 done
 
 echo "== POST /query: count(age>=30) over20k NDJSON rows, stateless scan =="
+# hey's method flag defaults to GET and -d does NOT switch it (checked in
+# hey.go) — every dynamic run must say -m POST out loud. The env prefixes
+# feed the warmup curl and hey's -c.
 METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/json' \
   run_bench "query" "mosql-file serve" "http://127.0.0.1:$N_OURS/query" \
-  -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
+  -m POST -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
 METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/json' \
   run_bench "query" "fastify (node)" "http://127.0.0.1:$N_FF/count" \
-  -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
+  -m POST -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
 
 # --- report ------------------------------------------------------------------
 cell() { # scenario server

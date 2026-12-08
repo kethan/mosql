@@ -1777,6 +1777,11 @@ mod unix {
     const SO_REUSEADDR: i32 = 2;
     #[cfg(not(target_os = "linux"))]
     const SO_REUSEADDR: i32 = 4;
+    const IPPROTO_TCP: i32 = 6;
+    #[cfg(target_os = "linux")]
+    const TCP_NODELAY: i32 = 1;
+    #[cfg(not(target_os = "linux"))]
+    const TCP_NODELAY: i32 = 0x101; // Darwin
     const POLLIN: i16 = 1;
     const SIGPIPE: i32 = 13;
     const SIG_IGN: usize = 1;
@@ -1809,6 +1814,24 @@ mod unix {
         };
         if rc != 0 {
             let e = os_error("setsockopt");
+            unsafe { c_close(fd) };
+            return Err(e);
+        }
+        // Small responses (headers, then a short body) must leave immediately:
+        // without TCP_NODELAY the second write waits for an ACK and pays the
+        // receiver's delayed-ACK timer (~40 ms) — the market benchmark
+        // measured exactly that (9 req/s on a36-byte payload).
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = os_error("setsockopt TCP_NODELAY");
             unsafe { c_close(fd) };
             return Err(e);
         }
@@ -2360,6 +2383,8 @@ mod windows {
     const SO_REUSEADDR: i32 = 4;
     const POLLRDNORM: i16 = 0x0100;
     const WSAEINTR: i32 = 10004;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_NODELAY: i32 = 1;
 
     fn wsa_error(op: &str) -> String {
         let code = unsafe { WSAGetLastError() };
@@ -2392,6 +2417,21 @@ mod windows {
         };
         if rc != 0 {
             let e = wsa_error("setsockopt");
+            unsafe { closesocket(sock) };
+            return Err(e);
+        }
+        // Same delayed-ACK stall as unix: turn Nagle off (see unix tcp_listen).
+        let rc = unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = wsa_error("setsockopt TCP_NODELAY");
             unsafe { closesocket(sock) };
             return Err(e);
         }
