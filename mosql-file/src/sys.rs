@@ -1844,37 +1844,6 @@ mod unix {
         }
     }
 
-    pub(super) fn read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, String> {
-        loop {
-            let n = unsafe { c_read(fd, buf.as_mut_ptr(), buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            if errno() == EINTR {
-                continue;
-            }
-            return Err(os_error("read"));
-        }
-    }
-
-    pub(super) fn write_fd(fd: i32, mut buf: &[u8]) -> Result<(), String> {
-        while !buf.is_empty() {
-            let n = unsafe { c_write(fd, buf.as_ptr(), buf.len()) };
-            if n > 0 {
-                buf = &buf[n as usize..];
-                continue;
-            }
-            if n == 0 {
-                return Err(String::from("write: connection closed"));
-            }
-            if errno() == EINTR {
-                continue;
-            }
-            return Err(os_error("write"));
-        }
-        Ok(())
-    }
-
     pub(super) fn wait_readable(fd: i32, timeout_ms: i32) -> Result<bool, String> {
         let mut pfd = PollFd {
             fd,
@@ -1893,12 +1862,6 @@ mod unix {
                 continue;
             }
             return Err(os_error("poll"));
-        }
-    }
-
-    pub(super) fn close_fd(fd: i32) {
-        unsafe {
-            c_close(fd);
         }
     }
 
@@ -2539,6 +2502,6 @@ mod windows {
         if n == 0 || n >= 4096 {
             return Err(format!("GetFullPathNameW failed for '{}'", path));
         }
-        Ok(String::from_utf16_lossy(&buf[..n as usize]).into_owned())
+        Ok(String::from_utf16_lossy(&buf[..n as usize]))
     }
 }
