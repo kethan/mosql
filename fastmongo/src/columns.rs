@@ -34,16 +34,16 @@ impl Mask {
     }
 
     /// Clear bits at/after `n` (`n <= VECTOR_SIZE`).
+    /// Clear bits at/after `n` (`n <= VECTOR_SIZE`). Word `n / 64` keeps its
+    /// first `n % 64` bits; everything above it is zeroed.
     pub fn clear_beyond(&mut self, n: usize) {
         if n >= VECTOR_SIZE {
             return;
         }
         let full = n / 64;
         let rem = n % 64;
-        let mut w = full;
-        while w < VECTOR_WORDS {
+        for w in full..VECTOR_WORDS {
             self.0[w] = 0;
-            w += 1;
         }
         if rem != 0 {
             if let Some(word) = self.0.get_mut(full) {
@@ -90,6 +90,30 @@ impl Mask {
     }
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|w| *w == 0)
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn clear_beyond_keeps_exactly_n_bits() {
+        for n in [0usize, 1, 63, 64, 65, 100, 447, 448, 452, 1023, 1024] {
+            let mut m = Mask::all();
+            m.clear_beyond(n);
+            assert_eq!(m.popcount() as usize, n, "n = {}", n);
+            for bit in 0..VECTOR_SIZE {
+                assert_eq!(m.bit(bit), bit < n, "n = {}, bit {}", n, bit);
+            }
+        }
+    }
+
+    #[test]
+    fn window_word_reads_unaligned() {
+        let bits = [0b1011_0000u64, 0b0000_0001];
+        // Window starting at bit 4 of word 0: low bits = 0b1011.
+        assert_eq!(window_word(&bits, 0, 4) & 0xF, 0b1011);
     }
 }
 
