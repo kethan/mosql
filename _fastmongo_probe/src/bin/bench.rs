@@ -50,6 +50,7 @@ fn generate(n: usize, path: &std::path::Path) -> u64 {
 }
 
 fn main() {
+    println!("machine: {} cpus, {} MB ram, {}", cpus(), mem_mb(), kernel());
     let n: usize = std::env::args()
         .nth(1)
         .and_then(|x| x.parse().ok())
@@ -255,4 +256,26 @@ fn main() {
         after_compact_rss as f64 / 1024.0,
         stats.bytes as f64 / 1e6
     );
+}
+
+fn cpus() -> usize {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .map(|s| s.lines().filter(|l| l.starts_with("processor")).count())
+        .unwrap_or(0)
+}
+fn mem_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map(|kb| kb / 1024)
+        .unwrap_or(0)
+}
+fn kernel() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
