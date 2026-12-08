@@ -1,11 +1,11 @@
 # fastmongo — implementation spec (rev. 2)
 
 > **Status (2026-12-08):** the skeleton described below is **built and green** —
-> 8 tests pass on ubuntu-latest and macos-latest, `clippy -D warnings` is clean,
-> and the stripped release binary is **454,672 bytes (444 KB)**, inside the
-> 450 KB target and well inside the 750 KB hard gate. What is *not* done:
+> all tests pass on ubuntu-latest and macos-latest, `clippy -D warnings` is
+> clean, and the stripped release binary is **454,672 bytes (444 KB)**, inside
+> the 450 KB target and well inside the 750 KB hard gate. What is *not* done:
 > §4.2 streaming ingest, §8.4's benchmark harness, and the 5M-doc gates (all
-> marked PROVISIONAL). See §13 for the verified/unverified split.
+> marked PROVISIONAL). **§12a is the per-item verified/pending table.**
 >
 > Every number below is either
 > **MEASURED** on a real stable-Rust build (probe crate, ubuntu-latest, 4 vCPU,
