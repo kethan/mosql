@@ -1,0 +1,123 @@
+name: fastmongo feasibility probe
+
+on:
+  push:
+    paths: ["_fastmongo_probe/**", ".github/workflows/fastmongo-probe.yml"]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: _fastmongo_probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Job logs are not always reachable from the API; annotations are. Every
+      # failure path below echoes the compiler error into a ::error annotation.
+      - name: Build + test
+        shell: bash
+        run: |
+          set +e
+          cargo test --release --no-run > /tmp/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/plain.log
+            grep -E '^(error|warning)' -A6 /tmp/plain.log | head -120
+            while IFS= read -r line; do
+              echo "::error title=rustc::$line"
+            done < <(grep -E '^error' -A6 /tmp/plain.log | head -60)
+            exit 1
+          fi
+          cargo test --release > /tmp/test.log 2>&1 || {
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/tplain.log
+            tail -40 /tmp/tplain.log
+            # Each "---- <name> stdout ----" block holds the real panic.
+            while IFS= read -r line; do
+              echo "::error title=test::$line"
+            done < <(awk '/---- .* stdout ----/{f=1} f{print} /^failures:$/{f=0}' /tmp/tplain.log | head -120)
+            exit 1
+          }
+          grep -E '^test result' /tmp/test.log
+
+      - name: Size ladder
+        shell: bash
+        run: |
+          set +e
+          cargo build --release > /tmp/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/plain.log
+            while IFS= read -r line; do
+              echo "::error title=rustc::$line"
+            done < <(grep -E '^error' -A6 /tmp/plain.log | head -60)
+            exit 1
+          fi
+          mkdir -p ../size-out
+          {
+            echo "### size ladder (x86_64-linux, release)"
+            echo "| shape | bytes | KB |"
+            echo "| --- | ---: | ---: |"
+          } > /tmp/table.md
+          for shape in null cli json columns wal full; do
+            cp target/release/size_$shape ../size-out/size-$shape
+            b=$(wc -c < target/release/size_$shape)
+            printf '| size-%s | %s | %s |\n' "$shape" "$b" "$((b/1024))" >> /tmp/table.md
+          done
+          cp target/release/bench ../size-out/bench
+          cat /tmp/table.md
+          cat /tmp/table.md >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=size:::$(tr '\n' ';' < /tmp/table.md)"
+
+      - name: Benchmark (5M docs)
+        shell: bash
+        run: |
+          set +e
+          ./target/release/bench 5000000 > /tmp/bench.log 2>&1
+          rc=$?
+          cat /tmp/bench.log | head -60
+          {
+            echo "### 5M benchmark"
+            echo '```'
+            grep -E '^(gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "::error title=bench failed::$(tail -3 /tmp/bench.log | tr '\n' ' ')"; exit 1; }
+
+      - name: Publish numbers
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body=/tmp/body.md
+          {
+            echo "<!-- fm-probe-results -->"
+            echo "### fastmongo probe results (${{ github.sha }})"
+            echo
+            cat /tmp/table.md 2>/dev/null || echo "(size ladder missing)"
+            echo
+            echo '```'
+            grep -aE '^(machine|gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log 2>/dev/null || echo "(bench missing)"
+            echo '```'
+            echo
+            echo '```'
+            tail -25 /tmp/test.log 2>/dev/null || true
+            echo '```'
+          } > "$body"
+          gh pr comment 25 --body-file "$body" || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm-probe
+          path: |
+            _fastmongo_probe/size-out/*
+            /tmp/bench.log
+            /tmp/table.md
