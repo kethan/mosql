@@ -101,9 +101,11 @@ fn second_process_is_locked_out() {
     let db = store::Db::open(&path, true).expect("first open");
 
     // Same process, second handle: flock is per-fd, so this must also fail.
-    let second = store::Db::open(&path, true);
-    assert!(second.is_err(), "second handle in the same process must be refused");
-    assert!(second.unwrap_err().contains("DatabaseLocked"));
+    let err = match store::Db::open(&path, true) {
+        Ok(_) => panic!("second handle in the same process must be refused"),
+        Err(e) => e,
+    };
+    assert!(err.contains("DatabaseLocked"), "got: {}", err);
 
     // A genuinely separate process.
     let exe = std::env::current_exe().unwrap();
@@ -121,7 +123,6 @@ fn second_process_is_locked_out() {
 
     // Dropping the Db releases the lock; the next open succeeds.
     drop(db);
-    drop(second);
     let again = store::Db::open(&path, true).expect("lock released on drop");
     drop(again);
     let _ = std::fs::remove_dir_all(&d);
@@ -157,7 +158,9 @@ fn masks_agree_with_naive_scan() {
         );
         c.insert(&doc(&s)).unwrap();
     }
-    let cases = [
+    // fn pointers, not closures: an array needs one type, and fn pointers
+    // can still be called as `want(i)`.
+    let cases: [(&str, fn(usize) -> bool); 6] = [
         (r#"{"city":"Pune"}"#, |i: usize| i % 3 == 0),
         (r#"{"n":{"$gte":2000}}"#, |i: usize| i >= 2000),
         (r#"{"n":{"$lt":10}}"#, |i: usize| i < 10),
