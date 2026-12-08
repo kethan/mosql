@@ -163,6 +163,16 @@ fn live_mask(c: &Collection, base: usize, n: usize) -> Mask {
 }
 
 fn eval(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) -> Mask {
+    let mut acc = eval_inner(c, f, live, base, n);
+    // The last chunk is short; column scans iterate 0..n but `$in`/`$exists`
+    // style masks are built from the full 1,024-bit window. Clip once here so
+    // every filter shape respects both the chunk length and the tombstones.
+    acc.and(live);
+    acc.clear_beyond(n);
+    acc
+}
+
+fn eval_inner(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) -> Mask {
     match f {
         Filter::And(subs) => {
             let mut acc = *live;
@@ -181,7 +191,6 @@ fn eval(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) -> Mask 
                 let m = eval(c, s, live, base, n);
                 acc.or(&m);
             }
-            acc.and(live);
             acc
         }
         Filter::Field(cond) => match c.col(&cond.field) {
