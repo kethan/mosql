@@ -1,0 +1,22 @@
+[package]
+name = "fm-probe"
+version = "0.0.0"
+edition = "2021"
+description = "Feasibility probe for fastmongo (throwaway measurement crate)"
+
+# Deliberately mirrors the fastmongo constraint: libc is the ONLY dependency.
+# The `flock` module declares the two libc symbols itself so the probe also
+# builds where crates.io is unreachable.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Populated by CI as =<numbers> so the timing budget is enforced, not just
+# printed. A source build without these just reports and passes.
+[features]
+default = []
