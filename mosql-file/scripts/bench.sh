@@ -253,10 +253,13 @@ run_bench() { # scenario server url [extra hey args...]
   p99=$(awk '/99%/{for(i=1;i<=NF;i++){ if($i ~ /%/) continue; t=$i; gsub(/[^0-9.]/,"",t); if(t!=""){printf "%.2f", t*1000; exit}}}' <<<"$out")
   [ -n "$rps" ] || { echo "no rps parsed for $server / $scenario" >&2; exit 1; }
   # Which statuses came back? A404 storm looks like great throughput.
-  # hey prints "  [200]:58835" (or with a space after the colon) — strip to digits.
-  codes=$(awk '/Status code distribution:/{f=1;next} /Latency distribution:/{f=0} f && /\[/ {
-    s=$0; gsub(/[^0-9:]/," ",s); m=split(s,a,":"); if(m>=2) printf "%s:%s ", a[1]+0, a[2]+0
-  }' <<<"$out")
+  # hey prints "  [200]<TAB>182404 responses" and errors as
+  # "  [32]<TAB>Get ...: context deadline exceeded".
+  codes=$(awk '/Status code distribution:/{f=1;next} /Error distribution:/{f=0} f && /\[/ {
+    if (match($0, /\[[0-9]+\]/)) { cd=substr($0,RSTART+1,RLENGTH-2); rest=substr($0,RSTART+RLENGTH);
+      if (match(rest, /[0-9]+/)) printf "%s:%s ", cd, substr(rest,RSTART,RLENGTH) } }' <<<"$out")
+  errs=$(awk '/Error distribution:/{f=1;next} f && match($0, /\[[0-9]+\]/) {
+    c[substr($0,RSTART+1,RLENGTH-2)]++ } END { for(k in c) printf "%s:%s ", k, c[k] }' <<<"$out")
   if [ -z "$p99" ] || [ -z "$codes" ]; then
     # Capture hey's raw output once so the final annotation can carry a sample.
     [ -f "$WORK/hey-sample.txt" ] || printf '%s' "$out" > "$WORK/hey-sample.txt"
@@ -264,8 +267,8 @@ run_bench() { # scenario server url [extra hey args...]
   # Save every run's full hey output — the final annotation carries the raw
   # status/error sections so formats and any404 storm stay verifiable from CI.
   printf '%s' "$out" > "$WORK/out-${scenario// /_}-${server// /_}.txt"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "${p99:-na}" "${codes:-none}" >> "$RESULTS"
-  echo "$scenario | $server | $rps req/s | p99 ${p99:-na}ms | codes ${codes:-none}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "${p99:-na}" "${codes:-none}" "${errs:-none}" >> "$RESULTS"
+  echo "$scenario | $server | $rps req/s | p99 ${p99:-na}ms | codes ${codes:-none} | errs ${errs:-none}"
 }
 
 STATIC=( -H 'accept: */*' )
@@ -322,7 +325,8 @@ done # pass
 
 # --- report ------------------------------------------------------------------
 cell() { # scenario server  (max rps across passes)
-  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {if($3+0>b){b=$3+0;p=$4;c=$5}} END{if(b)printf "%.0f rps (p99 %s ms, [%s])", b,p,c}' "$RESULTS"
+  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {if($3+0>b){b=$3+0;p=$4;c=$5;e=$6}}
+    END{if(b)printf "%.0f rps (p99 %s ms, [%s]%s)", b, p, c, (e!="" && e!="none" ? " ERR:" e : "")}' "$RESULTS"
 }
 {
   echo "### Market benchmark — mosql-file serve vs the field"
@@ -352,9 +356,10 @@ cell() { # scenario server  (max rps across passes)
 FULLTABLE=$(for s in tiny html js query; do
   printf '%s: ' "$s"
   awk -F'\t' -v s="$s" '
-    $1==s { k=$2; if(!(k in b) || $3+0>b[k]) { b[k]=$3+0; p[k]=$4; c[k]=$5 }
+    $1==s { k=$2; if(!(k in b) || $3+0>b[k]) { b[k]=$3+0; p[k]=$4; c[k]=$5; e[k]=$6 }
             if(!(k in seen)) { seen[k]=1; ord[++n]=k } }
-    END { for(i=1;i<=n;i++){ k=ord[i]; printf "%s=%s rps p99=%sms [%s]; ", k, b[k], p[k], c[k] } }' "$RESULTS"
+    END { for(i=1;i<=n;i++){ k=ord[i];
+          printf "%s=%s rps p99=%sms [%s]%s; ", k, b[k], p[k], c[k], (e[k]!="" && e[k]!="none" ? " ERR:" e[k] : "") } }' "$RESULTS"
   printf '\n'
 done | tr '\n' ' ')
 RAW=$(grep -h -A3 -E "Status code distribution|Error distribution" "$WORK"/out-*.txt 2>/dev/null | head -c 1800 | tr '\n' '~')

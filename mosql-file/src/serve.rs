@@ -30,7 +30,13 @@ use alloc::vec::Vec;
 const HEADER_CAP: usize = 8 * 1024;
 const BODY_CAP: usize = 1024 * 1024;
 const FIRST_HEADER_TIMEOUT_MS: i32 = 15_000;
-const IDLE_TIMEOUT_MS: i32 = 30_000;
+// Between keep-alive requests the server must get back to accept() quickly:
+// a sequential accept loop that waits even a few seconds on an idle
+// connection starves every connection queued behind it (benchmark round9:
+// hey's20s client timeout fired as error32 while the server sat in a30s
+// idle wait).300 ms still absorbs back-to-back requests on a hot connection;
+// an idle one closes and the next client is served immediately.
+const IDLE_TIMEOUT_MS: i32 = 300;
 const MAX_REQUESTS_PER_CONN: usize = 100;
 const READ_CHUNK: usize = 4096;
 
