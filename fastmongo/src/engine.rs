@@ -717,6 +717,20 @@ mod tests {
             .filter_map(|d| d.get("_id").and_then(Json::as_i64))
             .collect();
         let want: Vec<i64> = (0..2500).filter(|i| i % 3 == 0).map(|i| i as i64).collect();
-        assert_eq!(got, want);
+        if got != want {
+            let first_bad = got
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(got.len().min(want.len()));
+            panic!(
+                "counts {} vs {}; first mismatch at index {}: got {:?} want {:?}",
+                got.len(),
+                want.len(),
+                first_bad,
+                &got[first_bad.saturating_sub(3)..(first_bad + 4).min(got.len())],
+                &want[first_bad.saturating_sub(3)..(first_bad + 4).min(want.len())],
+            );
+        }
     }
 }
