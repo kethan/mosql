@@ -103,7 +103,7 @@ jobs:
             cat /tmp/table.md 2>/dev/null || echo "(size ladder missing)"
             echo
             echo '```'
-            grep -aE '^(gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log 2>/dev/null || echo "(bench missing)"
+            grep -aE '^(machine|gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log 2>/dev/null || echo "(bench missing)"
             echo '```'
             echo
             echo '```'
