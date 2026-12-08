@@ -37,7 +37,7 @@ jobs:
             # Each "---- <name> stdout ----" block holds the real panic.
             while IFS= read -r line; do
               echo "::error title=test::$line"
-            done < <(sed -n '/---- .* stdout ----/,/^$/p' /tmp/tplain.log | head -100)
+            done < <(awk '/---- .* stdout ----/{f=1} f{print} /^failures:$/{f=0}' /tmp/tplain.log | head -120)
             exit 1
           }
           grep -E '^test result' /tmp/test.log
