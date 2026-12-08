@@ -340,10 +340,11 @@ pub struct Find<'a> {
     base: usize,
     chunk: Vec<usize>,
     next: usize,
-    /// Which of `VECTOR_SIZE` chunks the filter can apply to, indexed by the
-    /// chunk's first row. A filter is position-independent, so this is valid;
-    /// it turns a 5M-row `find` into one mask build plus 5K bitmap lookups.
-    plan: std::collections::HashMap<usize, Mask>,
+    /// The filter's result for a full `[0, VECTOR_SIZE)` window. The filter
+    /// language is position-independent, so a full window computed once is
+    /// also the answer for every full chunk: the executor evaluates the
+    /// predicate once, then reuses one bitmap for the remaining ~5K chunks.
+    full: Option<Mask>,
 }
 
 impl<'a> Find<'a> {
@@ -351,14 +352,17 @@ impl<'a> Find<'a> {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
             let live = live_mask(self.coll, self.base, n);
-            let index = (self.base / VECTOR_SIZE) * VECTOR_SIZE;
-            let m = match self.plan.get(&index) {
-                Some(m) => *m,
-                None => {
-                    let m = eval(self.coll, self.filter, &live, self.base, n);
-                    self.plan.insert(index, m);
-                    m
+            let m = if n == VECTOR_SIZE {
+                match self.full {
+                    Some(m) => m,
+                    None => {
+                        let m = eval(self.coll, self.filter, &live, self.base, n);
+                        self.full = Some(m);
+                        m
+                    }
                 }
+            } else {
+                eval(self.coll, self.filter, &live, self.base, n)
             };
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
@@ -406,7 +410,7 @@ pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
         base: 0,
         chunk: Vec::new(),
         next: 0,
-        plan: std::collections::HashMap::new(),
+        full: None,
     }
 }
 
