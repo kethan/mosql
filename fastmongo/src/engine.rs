@@ -717,6 +717,26 @@ mod tests {
     }
 
     /// Find streams chunk by chunk; results must equal per-row truth.
+    /// The short final chunk is where naively-word-aligned scans break: `n`
+    /// is not a multiple of 64, so the last word is partial.
+    #[test]
+    fn short_final_chunk_is_exact() {
+        let c = build(2500);
+        let base = 2048;
+        let n = 2500 - base;
+        assert!(n % 64 != 0, "test must exercise a partial word");
+        let live = super::live_mask(&c, base, n);
+        assert_eq!(live.popcount() as usize, n, "live mask must cover exactly n rows");
+        let f = compile_filter(&json::parse(br#"{"city":"Pune"}"#).unwrap()).expect("compile");
+        let m = super::eval(&c, &f, &live, base, n);
+        assert_eq!(m.popcount() as usize, n.div_ceil(3), "predicate count in final chunk");
+        for r in 0..n {
+            let id = base + r;
+            let want = id % 3 == 0;
+            assert_eq!(m.bit(r), want, "row {} (chunk bit {})", id, r);
+        }
+    }
+
     #[test]
     fn full_window_reuse_is_position_independent() {
         let c = build(2500);
