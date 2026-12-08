@@ -8,6 +8,9 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         working-directory: _fastmongo_probe
@@ -85,6 +88,25 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$rc" -eq 0 ] || { echo "::error title=bench failed::$(tail -3 /tmp/bench.log | tr '\n' ' ')"; exit 1; }
+
+      - name: Publish numbers
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body=/tmp/body.md
+          {
+            echo "<!-- fm-probe-results -->"
+            echo "### fastmongo probe results (${{ github.sha }})"
+            echo
+            cat /tmp/table.md 2>/dev/null || echo "(size ladder missing)"
+            echo
+            echo '```'
+            grep -aE '^(gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log 2>/dev/null || echo "(bench missing)"
+            echo '```'
+          } > "$body"
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file "$body" || true
 
       - name: Upload artifacts
         if: always()
