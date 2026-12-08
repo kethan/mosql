@@ -340,6 +340,10 @@ pub struct Find<'a> {
     base: usize,
     chunk: Vec<usize>,
     next: usize,
+    /// Which of `VECTOR_SIZE` chunks the filter can apply to, indexed by the
+    /// chunk's first row. A filter is position-independent, so this is valid;
+    /// it turns a 5M-row `find` into one mask build plus 5K bitmap lookups.
+    plan: std::collections::HashMap<usize, Mask>,
 }
 
 impl<'a> Find<'a> {
@@ -347,7 +351,15 @@ impl<'a> Find<'a> {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
             let live = live_mask(self.coll, self.base, n);
-            let m = eval(self.coll, self.filter, &live, self.base, n);
+            let index = (self.base / VECTOR_SIZE) * VECTOR_SIZE;
+            let m = match self.plan.get(&index) {
+                Some(m) => *m,
+                None => {
+                    let m = eval(self.coll, self.filter, &live, self.base, n);
+                    self.plan.insert(index, m);
+                    m
+                }
+            };
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
                 let mut bits = m.0.get(w).copied().unwrap_or(0);
@@ -388,7 +400,14 @@ impl<'a> Iterator for Find<'a> {
 
 /// Stream the documents matching `filter` (SPEC §5.1).
 pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
-    Find { coll, filter, base: 0, chunk: Vec::new(), next: 0 }
+    Find {
+        coll,
+        filter,
+        base: 0,
+        chunk: Vec::new(),
+        next: 0,
+        plan: std::collections::HashMap::new(),
+    }
 }
 
 /// `find` + `collect`, for tests and the CLI. Never used on the hot path.

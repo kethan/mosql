@@ -35,15 +35,21 @@ impl<'a> Transaction<'a> {
     pub fn insert(&mut self, coll: &str, doc: Json) -> Result<(), DbError> {
         self.push(OpKind::Insert, coll, doc)
     }
-    pub fn update_one(&mut self, coll: &str, id: Json, sets: Vec<(String, Json)>) -> Result<(), DbError> {
-        let kv = sets
-            .into_iter()
-            .flat_map(|(k, v)| [Json::Str(k), v])
-            .collect::<Vec<_>>();
+    pub fn update_one(
+        &mut self,
+        coll: &str,
+        id: Json,
+        sets: &[(String, Json)],
+    ) -> Result<(), DbError> {
+        let mut flat = Vec::with_capacity(sets.len() * 2);
+        for (k, v) in sets {
+            flat.push(Json::Str(k.clone()));
+            flat.push(v.clone());
+        }
         self.push(
             OpKind::UpdateOne,
             coll,
-            Json::Obj(vec![("id".to_string(), id), ("sets".to_string(), Json::Arr(kv))]),
+            Json::Obj(vec![("id".to_string(), id), ("sets".to_string(), Json::Arr(flat))]),
         )
     }
     pub fn delete_one(&mut self, coll: &str, id: Json) -> Result<(), DbError> {
