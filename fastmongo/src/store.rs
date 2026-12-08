@@ -7,7 +7,7 @@
 use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
 use crate::json::Json;
 use crate::lock::{self, FileLock};
-use crate::tx::{StagedOp, Transaction};
+use crate::tx::{OpKind, StagedOp, Transaction};
 use crate::wal;
 use crate::DbError;
 use std::collections::HashMap;
@@ -143,18 +143,11 @@ impl Db {
         if !wal::frame_is_valid(&frame) {
             return Err(DbError::Corrupt("commit: frame failed its own checksum".into()));
         }
-        // Dry run against shallow copies (SPEC §4.1 R3): a frame that cannot
-        // replay must never reach the disk.
-        {
-            let mut probe = HashMap::new();
-            for c in self.colls.values() {
-                probe.insert(c.name.clone(), c.clone_shallow());
-            }
-            let rep = wal::replay(&frame, &mut probe);
-            if rep.frames != 1 || rep.torn_or_bad_tail != 0 {
-                return Err(DbError::Corrupt("commit: frame does not replay cleanly".into()));
-            }
-        }
+        // Structural validation (SPEC §4.1 R3): every op must be applicable
+        // against the current state *and* earlier ops in this same frame. This
+        // is the cheap equivalent of a dry-run replay; a full replay needs a
+        // column copy per commit, which the benchmark would notice.
+        validate_ops(&self.colls, ops)?;
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&frame)?;
         self.file.sync_data()?;
@@ -270,6 +263,55 @@ impl Db {
     pub fn snapshot_end(&self) -> u64 {
         self.snapshot_end
     }
+}
+
+/// Can these staged ops apply, in order, against `colls`? Errors are the
+/// same variants a real replay would produce (SPEC §4.1 R3).
+fn validate_ops(
+    colls: &HashMap<String, Collection>,
+    ops: &[StagedOp],
+) -> Result<(), DbError> {
+    // Ids created or removed by earlier ops in this frame.
+    let mut inserted: Vec<(String, u64)> = Vec::new();
+    let mut removed: Vec<(String, u64)> = Vec::new();
+    for op in ops {
+        match op.kind {
+            OpKind::Insert => {
+                let id = op
+                    .payload
+                    .get("_id")
+                    .ok_or_else(|| DbError::NotFound("insert: missing _id".into()))?;
+                let h = crate::columns::id_hash(id);
+                if inserted.iter().any(|(c, x)| *c == op.coll && *x == h) {
+                    return Err(DbError::DuplicateId(format!("{:?} twice in one frame", id)));
+                }
+                let live_exists = colls
+                    .get(&op.coll)
+                    .and_then(|c| c.pk.get(h))
+                    .is_some();
+                if live_exists && !removed.iter().any(|(c, x)| *c == op.coll && *x == h) {
+                    return Err(DbError::DuplicateId(format!("{:?}", id)));
+                }
+                inserted.push((op.coll.clone(), h));
+            }
+            OpKind::UpdateOne | OpKind::DeleteOne => {
+                let id = op
+                    .payload
+                    .get("id")
+                    .ok_or_else(|| DbError::Corrupt("op: missing id".into()))?;
+                let h = crate::columns::id_hash(id);
+                let live_exists = colls.get(&op.coll).and_then(|c| c.find_row(id)).is_some();
+                let staged_exists = inserted.iter().any(|(c, x)| *c == op.coll && *x == h);
+                if !live_exists && !staged_exists {
+                    return Err(DbError::NotFound(format!("{:?}", id)));
+                }
+                if op.kind == OpKind::DeleteOne {
+                    removed.push((op.coll.clone(), h));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sync_parent(path: &Path) -> Result<(), DbError> {

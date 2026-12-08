@@ -182,7 +182,18 @@ fn masks_agree_with_naive_scan() {
             .collect();
         got.sort_unstable();
         let expect: Vec<i64> = (0..2500).filter(|i| want(*i)).map(|i| i as i64).collect();
-        assert_eq!(got, expect, "filter {}", q);
+        if got != expect {
+            let missing: Vec<i64> = expect.iter().copied().filter(|x| !got.contains(x)).take(5).collect();
+            let extra: Vec<i64> = got.iter().copied().filter(|x| !expect.contains(x)).take(5).collect();
+            panic!(
+                "filter {}: got {} rows, want {}; missing {:?}; extra {:?}",
+                q,
+                got.len(),
+                expect.len(),
+                missing,
+                extra
+            );
+        }
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
