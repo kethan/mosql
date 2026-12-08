@@ -150,9 +150,13 @@ fn field_cond(field: &str, v: &Json) -> Result<FieldCond, DbError> {
 
 /// Live mask for a chunk: tombstones excluded, tail bits cleared (SPEC §5.1).
 fn live_mask(c: &Collection, base: usize, n: usize) -> Mask {
+    // Bits are chunk-relative. Each mask word covers rows
+    // [base + 64w, base + 64w + 64), which is the deleted bitmap's window at
+    // offset base + 64w (word base/64 + w, shifted by base % 64).
+    let shift = base % 64;
     let mut live = Mask::all();
     for (w, slot) in live.0.iter_mut().enumerate() {
-        *slot &= !window_word(&c.deleted, base / 64 + w, base % 64);
+        *slot &= !window_word(&c.deleted, base / 64 + w, shift);
     }
     live.clear_beyond(n);
     live

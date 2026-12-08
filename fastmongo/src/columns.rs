@@ -126,6 +126,7 @@ pub fn window_word(words: &[u64], w: usize, shift: usize) -> u64 {
         return lo;
     }
     let hi = words.get(w + 1).copied().unwrap_or(0);
+    // `shift` is in 1..=63 here, so `64 - shift` is in 1..=63: no UB.
     (lo >> shift) | (hi << (64 - shift))
 }
 
