@@ -754,6 +754,25 @@ mod tests {
         c
     }
 
+    /// The primitive: shifting by k*1024 must move bit b to bit b with the
+    /// right word, for every k and every bit that matters.
+    #[test]
+    fn shift_left_moves_bits_within_the_window() {
+        for shift in [0usize, 1, 63, 64, 65, 960, 1023] {
+            let mut src = [0u64; crate::columns::VECTOR_WORDS];
+            // Set source bit 100; after shifting by `shift` it must be at
+            // 100 + shift (if it still fits) and nowhere else.
+            src[1] |= 1u64 << 36; // bit 100
+            let out = shift_left(&src, shift);
+            let want = 100 + shift;
+            for bit in 0..1024 {
+                let set = (out[bit / 64] >> (bit % 64)) & 1 == 1;
+                let expect = bit == want && want < 1024;
+                assert_eq!(set, expect, "shift {}: bit {} was {}", shift, bit, set);
+            }
+        }
+    }
+
     /// One full-window mask reused across chunks must equal per-row truth.
     #[test]
     fn full_window_reuse_is_position_independent() {
