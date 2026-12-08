@@ -248,14 +248,21 @@ run_bench() { # scenario server url [extra hey args...]
     exit 1
   }
   rps=$(awk '/Requests\/sec:/{print $2}' <<<"$out")
-  p99=$(awk '/99% in/{printf "%.2f", $3 * 1000}' <<<"$out")
-  p99="${p99:-n/a}"
+  # p99: tolerate "99% in0.0021 secs" and "99% in 0.0021 secs" — take the first
+  # numeric token after the percent sign, in seconds -> ms.
+  p99=$(awk '/99%/{for(i=1;i<=NF;i++){ if($i ~ /%/) continue; t=$i; gsub(/[^0-9.]/,"",t); if(t!=""){printf "%.2f", t*1000; exit}}}' <<<"$out")
   [ -n "$rps" ] || { echo "no rps parsed for $server / $scenario" >&2; exit 1; }
   # Which statuses came back? A404 storm looks like great throughput.
-  codes=$(awk '/Status code distribution:/{f=1;next} f && $1 ~ /^[0-9]+$/ {printf "%s ", $1}' <<<"$out")
-  printf '%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "$p99" >> "$RESULTS"
-  echo "$scenario | $server | $rps req/s | p99 ${p99}ms"
-  echo "::notice title=bench $scenario/$server::$rps rps, p99 ${p99}ms, codes: ${codes:-none}"
+  # hey prints "  [200]:58835" (or with a space after the colon) — strip to digits.
+  codes=$(awk '/Status code distribution:/{f=1;next} /Latency distribution:/{f=0} f && /\[/ {
+    s=$0; gsub(/[^0-9:]/," ",s); m=split(s,a,":"); if(m>=2) printf "%s:%s ", a[1]+0, a[2]+0
+  }' <<<"$out")
+  if [ -z "$p99" ] || [ -z "$codes" ]; then
+    # Capture hey's raw output once so the final annotation can carry a sample.
+    [ -f "$WORK/hey-sample.txt" ] || printf '%s' "$out" > "$WORK/hey-sample.txt"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "${p99:-na}" "${codes:-none}" >> "$RESULTS"
+  echo "$scenario | $server | $rps req/s | p99 ${p99:-na}ms | codes ${codes:-none}"
 }
 
 STATIC=( -H 'accept: */*' )
@@ -308,7 +315,7 @@ METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/jso
 
 # --- report ------------------------------------------------------------------
 cell() { # scenario server
-  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {printf "%.0f rps (%s ms)", $3, $4}' "$RESULTS"
+  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {printf "%.0f rps (p99 %s ms, [%s])", $3, $4, $5}' "$RESULTS"
 }
 {
   echo "### Market benchmark — mosql-file serve vs the field"
@@ -331,15 +338,13 @@ cell() { # scenario server
   echo "so that advantage is invisible here; our server has no validators yet)."
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-# Compact headline for the checks annotation (the summary page is not an API).
-HEADLINE=$(awk -F'\t' '
-  { r[$2 FS $1] = $3 }
-  END {
-    printf "tiny: ours %d vs nginx %d vs caddy %d vs serve %d vs python %d | html: ours %d vs nginx %d | js: ours %d vs nginx %d | query: ours %d vs fastify %d (req/s)",
-      r["mosql-file serve" FS "tiny"], r["nginx" FS "tiny"], r["caddy" FS "tiny"],
-      r["serve (npm)" FS "tiny"], r["python http.server" FS "tiny"],
-      r["mosql-file serve" FS "html"], r["nginx" FS "html"],
-      r["mosql-file serve" FS "js"], r["nginx" FS "js"],
-      r["mosql-file serve" FS "query"], r["fastify (node)" FS "query"]
-  }' "$RESULTS")
-echo "::notice title=market-bench::$HEADLINE"
+# ONE annotation for the whole table (GitHub caps annotations at 10 per step,
+# so per-run notices were dropped). Carry a raw hey sample if any parse missed.
+FULLTABLE=$(for s in tiny html js query; do
+  printf '%s: ' "$s"
+  awk -F'\t' -v s="$s" '$1==s {printf "%s=%s rps p99=%sms [%s]; ", $2, $3, $4, $5}' "$RESULTS"
+  printf '\n'
+done | tr '\n' ' ')
+SAMPLE=""
+[ -f "$WORK/hey-sample.txt" ] && SAMPLE=" HEYSAMPLE: $(head -c 600 "$WORK/hey-sample.txt" | tr '\n' '~')"
+echo "::notice title=market-bench::${FULLTABLE}${SAMPLE}"
