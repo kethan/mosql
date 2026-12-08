@@ -26,7 +26,9 @@ N_PY=8184      # python http.server
 N_OURS=8185    # mosql-file serve
 N_FF=8186      # fastify
 
-WORK="$HOME/mosql-bench"
+# /tmp: world-traversable (nginx's www-data must read it without depending on
+# $HOME permissions).
+WORK="/tmp/mosql-bench"
 DIR="$WORK/www"
 rm -rf "$WORK"
 mkdir -p "$DIR" "$WORK/ff"
@@ -144,10 +146,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Ubuntu's nginx.conf includes sites-enabled/*, not conf.d/* — the vhost has
-# to live where the stock config actually looks. `nginx -t` before reload so a
-# config mistake fails loudly instead of leaving8181 dead.
-sudo tee /etc/nginx/sites-available/mosql-bench >/dev/null <<EOF
+# Ubuntu's nginx.conf includes sites-enabled/* (sometimes *.conf-suffixed —
+# name it to match both). Start via the sysv script: GitHub runners have no
+# systemd to auto-start services after apt install.
+sudo tee /etc/nginx/sites-available/mosql-bench.conf >/dev/null <<EOF
 server {
     listen 127.0.0.1:$N_HTTP;
     root $DIR;
@@ -157,9 +159,10 @@ server {
     keepalive_timeout 65;
 }
 EOF
-sudo ln -sf /etc/nginx/sites-available/mosql-bench /etc/nginx/sites-enabled/mosql-bench
+sudo ln -sf /etc/nginx/sites-available/mosql-bench.conf /etc/nginx/sites-enabled/mosql-bench.conf
 sudo nginx -t
-sudo nginx -s reload 2>/dev/null || sudo nginx
+sudo service nginx start 2>/dev/null || sudo nginx
+sudo nginx -s reload 2>/dev/null || true
 
 caddy run --config "$WORK/Caddyfile" >/dev/null 2>&1 &
 PIDS+=($!)
@@ -173,17 +176,19 @@ node "$WORK/ff/fastify.mjs" "$DIR/data.ndjson" "$N_FF" >/dev/null 2>&1 &
 PIDS+=($!)
 
 wait_up() {
-  local url="$1" method="${2:-GET}"
+  local url="$1" method="${2:-GET}" code=000
   for _ in $(seq 1 45); do
     if [ "$method" = GET ]; then
-      curl -sf -o /dev/null "$url" && return 0
+      code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
     else
-      curl -sf -o /dev/null -X POST -H 'content-type: application/json' \
-        --data @"$WORK/query.json" "$url" && return 0
+      code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        -H 'content-type: application/json' \
+        --data @"$WORK/query.json" "$url" || true)
     fi
+    if [ "$code" = 200 ]; then return 0; fi
     sleep 1
   done
-  echo "::error title=bench::server never came up: $url" >&2
+  echo "::error title=bench::never200: $url (last http_code=$code; 000 = not listening)" >&2
   return 1
 }
 wait_up "http://127.0.0.1:$N_HTTP/index.html"
@@ -192,6 +197,10 @@ wait_up "http://127.0.0.1:$N_SERVE/index.html"
 wait_up "http://127.0.0.1:$N_PY/index.html"
 wait_up "http://127.0.0.1:$N_OURS/health"
 wait_up "http://127.0.0.1:$N_FF/count" POST
+
+# One glance at the environment: is our vhost in the effective config, and
+# which bench ports are actually listening?
+echo "::notice title=bench diag::vhost lines in nginx -T: $(sudo nginx -T 2>/dev/null | grep -c "listen 127.0.0.1:$N_HTTP" || true); listening: $(ss -ltn | grep -E ':(8181|8182|8183|8184|8185|8186) ' | awk '{print $4}' | tr '\n' ' ')"
 
 # --- sanity: same bytes, same answer ----------------------------------------
 test "$(curl -sf "http://127.0.0.1:$N_OURS/health")" = "$(cat "$DIR/tiny.txt")"
