@@ -1,6 +1,13 @@
 # fastmongo — implementation spec (rev. 2)
 
-> **Status:** supersedes the original objective. Every number below is either
+> **Status (2026-12-08):** the skeleton described below is **built and green** —
+> 8 tests pass on ubuntu-latest and macos-latest, `clippy -D warnings` is clean,
+> and the stripped release binary is **454,672 bytes (444 KB)**, inside the
+> 450 KB target and well inside the 750 KB hard gate. What is *not* done:
+> §4.2 streaming ingest, §8.4's benchmark harness, and the 5M-doc gates (all
+> marked PROVISIONAL). See §13 for the verified/unverified split.
+>
+> Every number below is either
 > **MEASURED** on a real stable-Rust build (probe crate, ubuntu-latest, 4 vCPU,
 > 5M docs — raw output on PR #25 and in `FASTMONGO_FEASIBILITY.md`) or marked
 > **PROVISIONAL** with the reason. Nothing in this document is a guess wearing
@@ -598,6 +605,34 @@ gates are reachable; M4's 450 KB includes the CLI surface the probe lacked.
    the harness prints machine specs so numbers are attributable.
 
 ---
+
+## 12a. Implementation status (verified 2026-12-08)
+
+| spec item | state | evidence |
+| --- | --- | --- |
+| C1 one dependency | ✅ verified | `tests/gates.rs::single_dependency_is_libc`, CI dependency step |
+| C2 `< 750 KB` (target `< 450 KB`) | ✅ verified | **454,672 B (444 KB)** on ubuntu-latest |
+| C3 no `unwrap`/`expect`/`panic!` in lib | ✅ verified | `clippy::unwrap_used/expect_used/panic` denied + `tests/gates.rs` grep |
+| C4 zero warnings | ✅ verified | `cargo clippy --all-targets -- -D warnings` |
+| C5 cross-process lock | ✅ verified | `tests/faults.rs::second_process_is_locked_out` (child process) |
+| C6 fault injection §8.1–8.3 | ✅ verified | torn WAL, stale tmp, truncation fuzz, mask-vs-naive, vacuum |
+| `find()` streams | ✅ verified | `Find` iterator over 1,024-row masks |
+| `$group` min/max correctness | ⚠️ implemented, gate pending | §8.4 reference check not yet written |
+| §4.2 streaming ingest | ❌ not started | ingest currently parses whole NDJSON then batches |
+| §8.4 5M benchmark + gates | ❌ not started | PROVISIONAL numbers stand until it runs |
+
+Bugs the tests caught during construction, kept here because they are the
+reason the gates exist:
+
+1. `Mask::clear_beyond` zeroed the partial word *then* masked it, silently
+   dropping up to 63 rows per short chunk. Found by `short_final_chunk_is_exact`.
+2. `live_mask` passed the absolute chunk base to a chunk-relative shift,
+   tombstone-windowing the wrong bits.
+3. Cross-chunk mask reuse is invalid for `$or`/`$exists` (position-relative
+   masks); removed rather than special-cased.
+4. `update_one` staged `{doc}` while replay expected `{id, sets}`.
+5. Dry-run replay against pk-less shallow copies rejected every update/delete;
+   replaced with structural op validation (`store::validate_ops`).
 
 ## 12. Acceptance checklist (release 1.0)
 

@@ -1,0 +1,32 @@
+# fastmongo
+
+Embedded, crash-safe, single-file document database with a vectorized
+MongoDB-style query engine. **The contract is [`SPEC.md`](SPEC.md); read that
+first.**
+
+```bash
+cargo test --release          # 10 tests incl. the fault-injection suite
+cargo build --release         # 444 KB stripped (target < 450 KB, gate < 750 KB)
+./target/release/fastmongo --file app.fdb -e 'insert clicks {"_id":1,"city":"Pune"}'
+./target/release/fastmongo --file app.fdb -e 'find clicks {"city":"Pune"}'
+./target/release/fastmongo --file app.fdb -e 'aggregate clicks [{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+./target/release/fastmongo --file app.fdb ingest data.ndjson --coll clicks
+./target/release/fastmongo --file app.fdb compact
+```
+
+One dependency (`libc`, for `flock` and directory `fsync`); everything else is
+`std`: the JSON parser, the column store, the 1,024-bit masks, the WAL with
+CRC32C frames, and atomic compaction.
+
+## What this is not
+
+A 5M-document analytics engine. The single-file, single-writer design targets
+working sets of ~50–250 MB. `SPEC.md` §9 lists what is deliberately deferred
+(zone maps, compression, arrays, `$lookup`, mmap) with the reason for each.
+
+## Status
+
+Rev-2 spec + working skeleton (2026-12-08): fault-injection, lock, dependency,
+lint and size gates all green on Linux and macOS. Streaming ingest (§4.2) and
+the 5M benchmark harness (§8.4) are the remaining work; `SPEC.md` §12a tracks
+each item as verified or pending.
