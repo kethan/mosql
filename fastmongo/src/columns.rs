@@ -42,7 +42,10 @@ impl Mask {
         }
         let full = n / 64;
         let rem = n % 64;
-        for w in full..VECTOR_WORDS {
+        // Zero whole words strictly after the partial one first, then mask the
+        // partial word. Doing it in the other order wipes the bits we keep.
+        let start = if rem == 0 { full } else { full + 1 };
+        for w in start..VECTOR_WORDS {
             self.0[w] = 0;
         }
         if rem != 0 {
