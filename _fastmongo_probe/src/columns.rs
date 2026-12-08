@@ -695,11 +695,13 @@ impl Collection {
                     continue;
                 }
                 let v = match c {
-                    Col::Int { v, .. } => Json::Int(v[row]),
-                    Col::Float { v, .. } => Json::Float(v[row]),
+                    Col::Int { v, .. } => Json::Int(*v.get(row).unwrap_or(&0)),
+                    Col::Float { v, .. } => Json::Float(*v.get(row).unwrap_or(&0.0)),
                     Col::Bool { bits, .. } => Json::Bool(get_bit(bits, row)),
                     Col::Dict { ids, dict, .. } => Json::Str(
-                        dict.get(ids[row] as usize).cloned().unwrap_or_default(),
+                        dict.get(ids.get(row).copied().unwrap_or(0) as usize)
+                            .cloned()
+                            .unwrap_or_default(),
                     ),
                 };
                 kv.push((name.clone(), v));
@@ -855,6 +857,7 @@ pub fn tally_dict_sum(
 // ---------------------------------------------------------------------------
 
 pub fn write_col(out: &mut Vec<u8>, c: &Col, rows: usize) {
+    let _ = rows;
     let tag: u8 = match c {
         Col::Int { .. } => 0,
         Col::Float { .. } => 1,
@@ -862,19 +865,36 @@ pub fn write_col(out: &mut Vec<u8>, c: &Col, rows: usize) {
         Col::Dict { .. } => 3,
     };
     out.push(tag);
-    let nulls = c.null_mask();
+    // The decoder derives `rows` from the null-mask word count, so the payload
+    // must be emitted for exactly that many slots. Pad short columns with
+    // nulls; a column longer than the mask is a bug and is truncated.
+    let slots = c.null_mask().len() * 64;
+    let mut nulls = c.null_mask().to_vec();
+    if slots > rows {
+        // keep the format self-consistent: rows outside the collection are
+        // marked null in the emitted mask copy
+        for r in rows..slots {
+            let w = r >> 6;
+            if w >= nulls.len() {
+                nulls.resize(w + 1, 0);
+            }
+            nulls[w] |= 1u64 << (r & 63);
+        }
+    }
     out.extend_from_slice(&(nulls.len() as u32).to_le_bytes());
-    for w in nulls {
+    for w in &nulls {
         out.extend_from_slice(&w.to_le_bytes());
     }
     match c {
         Col::Int { v, .. } => {
-            for x in v.iter().take(rows) {
+            for r in 0..slots {
+                let x = v.get(r).copied().unwrap_or(0);
                 out.extend_from_slice(&x.to_le_bytes());
             }
         }
         Col::Float { v, .. } => {
-            for x in v.iter().take(rows) {
+            for r in 0..slots {
+                let x = v.get(r).copied().unwrap_or(0.0);
                 out.extend_from_slice(&x.to_bits().to_le_bytes());
             }
         }
@@ -890,7 +910,8 @@ pub fn write_col(out: &mut Vec<u8>, c: &Col, rows: usize) {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
-            for id in ids.iter().take(rows) {
+            for r in 0..slots {
+                let id = ids.get(r).copied().unwrap_or(0);
                 out.extend_from_slice(&id.to_le_bytes());
             }
         }
