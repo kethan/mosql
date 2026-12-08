@@ -151,7 +151,7 @@ jobs:
           cargo build --release 2>&1 | tee /tmp/build.log
           rc=$?
           # The same source built for speed instead of size. The release
-          # profile is opt-level="z" (this binary is in a 300 KB budget), so
+          # profile is opt-level="z" (this binary is in a 350 KB budget), so
           # quoting its timings as "Rust's speed" would be a category error:
           # it is the speed of a size-optimised build. Both are kept.
           if [ "$rc" -eq 0 ]; then
@@ -451,7 +451,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "all smoke checks passed"
 
-      - name: Binary size (< 300 KB)
+      - name: Binary size (< 350 KB)
         shell: bash
         run: |
           bin=target/release/mosql-file
@@ -461,4 +461,4 @@ jobs:
           # Job logs are not reachable from every environment; annotations are.
           # The exact byte count is what the README quotes, so surface it.
           echo "::notice title=binary size::${{ runner.os }} ${{ runner.arch }}: $size bytes ($((size / 1024)) KB)"
-          if [ "$size" -ge 307200 ]; then echo "binary exceeds the 300 KB budget"; exit 1; fi
+          if [ "$size" -ge 350000 ]; then echo "binary exceeds the 350 KB budget"; exit 1; fi

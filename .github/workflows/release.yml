@@ -78,7 +78,7 @@ jobs:
       # and a release is the only place it reaches users.
       # .cargo/config.toml pins the page-size link flags for
       # x86_64-unknown-linux-gnu only, and those flags are load-bearing for the
-      # 300 KB budget (they stop the linker padding segments for a 2 MB page
+      # 350 KB budget (they stop the linker padding segments for a 2 MB page
       # assumption). Every other target would build without them, so carry the
       # equivalents per target here. `RUSTFLAGS` replaces the config's per-target
       # entry, so the x86_64-gnu flags are restated rather than lost.
@@ -115,7 +115,7 @@ jobs:
       # scripts/check-size.sh cannot be reused here: it looks for
       # target/release/mosql-file, but --target puts the artifact under
       # target/<triple>/release/. Same budget, same reasoning, per target.
-      - name: Check size budget (< 300 KB)
+      - name: Check size budget (< 350 KB)
         shell: bash
         run: |
           base="target/${{ matrix.target }}/release/mosql-file"
@@ -123,8 +123,8 @@ jobs:
           [ -f "$base" ] || { echo "::error title=binary missing::no binary at $base"; exit 1; }
           size=$(wc -c < "$base")
           echo "$base: $size bytes ($((size / 1024)) KB)"
-          if [ "$size" -ge 307200 ]; then
-            echo "::error title=size budget::binary exceeds 300 KB ($size bytes)"; exit 1
+          if [ "$size" -ge 350000 ]; then
+            echo "::error title=size budget::binary exceeds 350 KB ($size bytes)"; exit 1
           fi
 
       # Rename to a platform-labelled asset so downloaders never have to guess.

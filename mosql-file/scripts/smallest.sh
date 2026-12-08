@@ -2,7 +2,7 @@
 # Smaller build via `-Z build-std` + `panic_immediate_abort` (~150 KB).
 #
 # The supported artifact is the plain `cargo build --release` binary produced by
-# scripts/check-size.sh (already < 300 KB). This script is optional and needs:
+# scripts/check-size.sh (already < 350 KB). This script is optional and needs:
 #   * a nightly toolchain            (rustup toolchain install nightly)
 #   * the `rust-src` component       (rustup component add rust-src)
 #   * a copy of the library/ sources with the `panic_immediate_abort` feature

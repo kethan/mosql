@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use crate::codec::{self, Format};
 use crate::json::{self, Val};
+use crate::serve;
 use crate::stdio;
 use crate::store::{self, Options, Request, Target};
 use crate::sys;
@@ -28,6 +29,7 @@ USAGE
   mosql-file --db <dir> collections
   mosql-file --db <dir> drop <collection>
   mosql-file --stdio
+  mosql-file serve [--addr ip:port] [--static dir]
 
 COMMANDS
   find [query] [select]        find documents
@@ -42,6 +44,9 @@ COMMANDS
   aggregate <pipeline>         run an aggregation pipeline
   schema                       describe the file: fields, types, ranges, nulls
                                (one streaming pass; --sample <n> sets its depth)
+  serve                        HTTP server in-process: POST /query (one JSON
+                               body -> engine), GET/HEAD static files from
+                               --static; loopback by default
 
 FLAGS
   --db <dir>                database directory (collections are <name>.<ext>)
@@ -66,6 +71,8 @@ FLAGS
   --sample <n>              rows schema reads before it stops (default 20000)
   --pretty                  pretty-print JSON output
   --stdio                   persistent newline-delimited JSON-RPC on stdin
+  --addr <ip:port>          serve listen address (default 127.0.0.1:8787)
+  --static <dir>            serve files from <dir> (GET / -> index.html)
 
 JSON arguments accept relaxed syntax (unquoted keys, single quotes, trailing
 commas) and `@file.json` to read the payload from a file.
@@ -105,9 +112,9 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
 }
 
 /// Commands accepted in the command slot.
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 15] = [
     "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
-    "delete", "delete-one", "aggregate", "collections", "schema",
+    "delete", "delete-one", "aggregate", "collections", "schema", "serve",
 ];
 
 /// A positional that is not a command is the file target (first one) or an
@@ -124,6 +131,10 @@ struct Parsed {
     opts: Options,
     pretty: bool,
     stdio: bool,
+    /// `serve`: listen address (`ip:port`).
+    addr: Option<String>,
+    /// `serve`: static-files directory.
+    static_dir: Option<String>,
     help: bool,
     version: bool,
 }
@@ -137,6 +148,8 @@ impl Parsed {
             opts: Options::default(),
             pretty: false,
             stdio: false,
+            addr: None,
+            static_dir: None,
             help: false,
             version: false,
         }
@@ -167,6 +180,14 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         let arg = args[i].clone();
         match arg.as_str() {
             "--stdio" => parsed.stdio = true,
+            "--addr" => {
+                let v = parsed.take_value("--addr", args, &mut i)?;
+                parsed.addr = Some(v);
+            }
+            "--static" => {
+                let v = parsed.take_value("--static", args, &mut i)?;
+                parsed.static_dir = Some(v);
+            }
             "--help" | "-h" => parsed.help = true,
             "--version" | "-V" => parsed.version = true,
             "--db" => {
@@ -424,6 +445,17 @@ pub fn run(args: Vec<String>) -> i32 {
     if parsed.stdio {
         return match stdio::run() {
             Ok(_) => 0,
+            Err(e) => fail(&e, 1),
+        };
+    }
+    if parsed.command.as_deref() == Some("serve") {
+        let addr = parsed
+            .addr
+            .clone()
+            .unwrap_or_else(|| String::from("127.0.0.1:8787"));
+        // The server owns the process from here: no request build, no store.
+        return match serve::run(&addr, parsed.static_dir.as_deref()) {
+            Ok(()) => 0,
             Err(e) => fail(&e, 1),
         };
     }

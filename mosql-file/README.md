@@ -32,7 +32,7 @@ Two hard constraints shaped the design:
 | Constraint | How it is met |
 | --- | --- |
 | `[dependencies]` completely empty | Pure `core` + `alloc`; every OS call is a handful of `extern "C"` declarations in `src/sys.rs`. |
-| Release binary `< 300 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
+| Release binary `< 350 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
 
 `std` alone blows the budget before a single line of our code is linked:
 
@@ -84,7 +84,7 @@ run.
 cd mosql-file
 cargo build --release
 ls -l target/release/mosql-file          # 240 KB on x86_64-linux (245,760 bytes)
-scripts/check-size.sh                    # enforces < 300 KB + zero deps
+scripts/check-size.sh                    # enforces < 350 KB + zero deps
 ```
 
 Tests:
@@ -102,7 +102,7 @@ builds never enable it.)
 Optional: an even smaller build (~150 KB) by recompiling `core`/`alloc` with
 `panic_immediate_abort` via `-Z build-std` (nightly) — see `scripts/smallest.sh`.
 The plain `cargo build --release` binary is the supported artifact and already
-satisfies the 300 KB budget.
+satisfies the 350 KB budget.
 
 ---
 
@@ -575,7 +575,7 @@ Rust is not slower than C. At the same scope, `rust` and `c` are 13 and 15 ms �
 a difference smaller than this runner's run-to-run noise (C measured 10 and
 12 ms on earlier runs of the same commit). What looked like C beating Rust was
 C beating *a different program*: `mosql-file` is a general engine compiled with
-`opt-level="z"` to stay inside a 300 KB budget, so its time is the price of
+`opt-level="z"` to stay inside a 350 KB budget, so its time is the price of
 that decision, not of the language. Building the identical source at
 `opt-level=3` moves it from 45 ms to 30 ms — the size budget costs about a
 third of the speed, which is a trade worth knowing and easy to measure.
@@ -751,7 +751,7 @@ mosql-file/
 │   ├── vs-native.mjs   CLI vs the same query in Node/Python
 │   └── vs-compiled.mjs CLI vs the same query compiled
 └── scripts/
-    ├── check-size.sh   verifies zero deps + < 300 KB (and runs the test suite)
+    ├── check-size.sh   verifies zero deps + < 350 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe
 ```
 
