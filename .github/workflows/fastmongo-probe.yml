@@ -90,7 +90,7 @@ jobs:
           [ "$rc" -eq 0 ] || { echo "::error title=bench failed::$(tail -3 /tmp/bench.log | tr '\n' ' ')"; exit 1; }
 
       - name: Publish numbers
-        if: always() && github.event_name == 'pull_request'
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,8 +105,12 @@ jobs:
             echo '```'
             grep -aE '^(gen|read|parse|ingest|rss|heap|find|aggregate|  top|db loaded|wal|compact|restart|RESULT)' /tmp/bench.log 2>/dev/null || echo "(bench missing)"
             echo '```'
+            echo
+            echo '```'
+            tail -25 /tmp/test.log 2>/dev/null || true
+            echo '```'
           } > "$body"
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file "$body" || true
+          gh pr comment 25 --body-file "$body" || true
 
       - name: Upload artifacts
         if: always()
