@@ -4,18 +4,13 @@ name: bench
 # http.server, fastify — on loopback with hey. The results land in the job
 # summary (and a compact headline in a check annotation).
 #
-# Runs when the server or the harness changes (PR), and on demand once the
-# file exists on main (`gh workflow run bench.yml --ref <branch>`).
+# Runs when the server or the harness changes on main, and on demand
+# (`gh workflow run bench.yml --ref <branch>`). Deliberately NOT on
+# pull_request: a run costs ~8 free-tier minutes, and PR checks already
+# cover correctness — benchmarks are for measured changes, not every push.
 on:
   workflow_dispatch:
   push:
-    branches: ["main"]
-    paths:
-      - "mosql-file/scripts/bench.sh"
-      - "mosql-file/src/serve.rs"
-      - "mosql-file/src/sys.rs"
-      - ".github/workflows/bench.yml"
-  pull_request:
     branches: ["main"]
     paths:
       - "mosql-file/scripts/bench.sh"
