@@ -84,6 +84,10 @@ PY
 # tiny.txt: byte-identical to our /health body (fair tiny-payload scenario).
 printf '%s' '{"ok":true,"service":"mosql-file"}' > "$DIR/tiny.txt"
 
+# serve@14 redirects /index.html -> /index (cleanUrls); every server must
+# answer the same URL with a plain 200 or the numbers aren't comparable.
+printf '%s' '{"cleanUrls": false}' > "$DIR/serve.json"
+
 # data.ndjson: 20,000 docs (~1.8 MB), deterministic ages.
 python3 - <<'PY' > "$DIR/data.ndjson"
 import json
@@ -170,7 +174,7 @@ sudo nginx -s reload 2>/dev/null || true
 # annotation (job logs live on a CDN this sandbox cannot fetch).
 caddy run --config "$WORK/Caddyfile" >"$WORK/caddy.log" 2>&1 &
 PIDS+=($!)
-npx --yes serve@14 -l "$N_SERVE" -n -u -L "$DIR" >"$WORK/serve.log" 2>&1 &
+npx --yes serve@14 -l "$N_SERVE" -n -u -L -c "$DIR/serve.json" "$DIR" >"$WORK/serve.log" 2>&1 &
 PIDS+=($!)
 python3 -m http.server "$N_PY" --bind 127.0.0.1 --directory "$DIR" >"$WORK/python.log" 2>&1 &
 PIDS+=($!)
