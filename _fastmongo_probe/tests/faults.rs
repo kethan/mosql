@@ -69,7 +69,7 @@ fn interrupted_compaction_leaves_live_file_intact() {
     {
         let mut db = store::Db::open(&path, true).unwrap();
         let op = (1u8, "t".to_string(), doc(r#"{"_id":1,"v":"a"}"#));
-        db.commit(1, &op).unwrap();
+        db.commit(1, std::slice::from_ref(&op)).unwrap();
         db.commit(2, &[(1u8, "t".to_string(), doc(r#"{"_id":2,"v":"b"}"#))]).unwrap();
     }
     // A half-written tmp file, exactly what a crash mid-compaction leaves.
