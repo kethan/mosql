@@ -697,3 +697,37 @@ fn num_of(v: &Json) -> Option<f64> {
         _ => None,
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::columns::Collection;
+    use crate::json;
+
+    fn build(n: usize) -> Collection {
+        let mut c = Collection::new("t");
+        for i in 0..n {
+            let city = ["Pune", "Delhi", "Mumbai"][i % 3];
+            let doc = json::parse(format!(r#"{{"_id":{},"city":"{}","n":{}}}"#, i, city, i).as_bytes())
+                .expect("json");
+            let row = c.insert_row(&doc).expect("row");
+            c.pk.insert(crate::columns::id_hash(doc.get("_id").unwrap_or(&Json::Null)), row as u32);
+            c.live += 1;
+        }
+        c
+    }
+
+    /// One full-window mask reused across chunks must equal per-row truth.
+    #[test]
+    fn full_window_reuse_is_position_independent() {
+        let c = build(2500);
+        let f = compile_filter(&json::parse(br#"{"city":"Pune"}"#).unwrap()).expect("compile");
+        let got: Vec<i64> = find_all(&c, &f)
+            .iter()
+            .filter_map(|d| d.get("_id").and_then(Json::as_i64))
+            .collect();
+        let want: Vec<i64> = (0..2500).filter(|i| i % 3 == 0).map(|i| i as i64).collect();
+        assert_eq!(got, want);
+    }
+}
