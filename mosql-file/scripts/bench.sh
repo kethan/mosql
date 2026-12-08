@@ -109,6 +109,8 @@ if ! command -v nginx >/dev/null; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx
 fi
 command -v caddy >/dev/null || go install github.com/caddyserver/caddy/v2/cmd/caddy@latest
+command -v hey >/dev/null || { echo "::error title=bench::hey not on PATH after go install"; exit 1; }
+command -v caddy >/dev/null || { echo "::error title=bench::caddy not on PATH after go install"; exit 1; }
 
 cat > "$WORK/ff/fastify.mjs" <<'JS'
 import Fastify from 'fastify';
@@ -164,15 +166,17 @@ sudo nginx -t
 sudo service nginx start 2>/dev/null || sudo nginx
 sudo nginx -s reload 2>/dev/null || true
 
-caddy run --config "$WORK/Caddyfile" >/dev/null 2>&1 &
+# Logs, not /dev/null: a background death must be readable in the failure
+# annotation (job logs live on a CDN this sandbox cannot fetch).
+caddy run --config "$WORK/Caddyfile" >"$WORK/caddy.log" 2>&1 &
 PIDS+=($!)
-npx --yes serve@14 -l "$N_SERVE" -n -u -L "$DIR" >/dev/null 2>&1 &
+npx --yes serve@14 -l "$N_SERVE" -n -u -L "$DIR" >"$WORK/serve.log" 2>&1 &
 PIDS+=($!)
-python3 -m http.server "$N_PY" --bind 127.0.0.1 --directory "$DIR" >/dev/null 2>&1 &
+python3 -m http.server "$N_PY" --bind 127.0.0.1 --directory "$DIR" >"$WORK/python.log" 2>&1 &
 PIDS+=($!)
-"$BIN" serve --addr "127.0.0.1:$N_OURS" --static "$DIR" >/dev/null 2>&1 &
+"$BIN" serve --addr "127.0.0.1:$N_OURS" --static "$DIR" >"$WORK/ours.log" 2>&1 &
 PIDS+=($!)
-node "$WORK/ff/fastify.mjs" "$DIR/data.ndjson" "$N_FF" >/dev/null 2>&1 &
+node "$WORK/ff/fastify.mjs" "$DIR/data.ndjson" "$N_FF" >"$WORK/fastify.log" 2>&1 &
 PIDS+=($!)
 
 wait_up() {
@@ -189,6 +193,12 @@ wait_up() {
     sleep 1
   done
   echo "::error title=bench::never200: $url (last http_code=$code; 000 = not listening)" >&2
+  echo "::notice title=bench diag::listening: $(ss -ltn | grep -E ':(8181|8182|8183|8184|8185|8186) ' | awk '{print $4}' | tr '\n' ' ')" >&2
+  for f in caddy serve python ours fastify; do
+    if [ -f "$WORK/$f.log" ]; then
+      echo "::notice title=bench $f.log::$(tail -c 400 "$WORK/$f.log" | tr '\n' ' ')" >&2
+    fi
+  done
   return 1
 }
 wait_up "http://127.0.0.1:$N_HTTP/index.html"
@@ -198,9 +208,6 @@ wait_up "http://127.0.0.1:$N_PY/index.html"
 wait_up "http://127.0.0.1:$N_OURS/health"
 wait_up "http://127.0.0.1:$N_FF/count" POST
 
-# One glance at the environment: is our vhost in the effective config, and
-# which bench ports are actually listening?
-echo "::notice title=bench diag::vhost lines in nginx -T: $(sudo nginx -T 2>/dev/null | grep -c "listen 127.0.0.1:$N_HTTP" || true); listening: $(ss -ltn | grep -E ':(8181|8182|8183|8184|8185|8186) ' | awk '{print $4}' | tr '\n' ' ')"
 
 # --- sanity: same bytes, same answer ----------------------------------------
 test "$(curl -sf "http://127.0.0.1:$N_OURS/health")" = "$(cat "$DIR/tiny.txt")"
