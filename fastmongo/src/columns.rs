@@ -713,16 +713,3 @@ impl Collection {
     }
 }
 
-impl Json {
-    /// Integer view of a JSON number (floats only when exactly integral).
-    /// A method, not a free function, so `Json` stays a plain data enum.
-    pub fn as_i64(&self) -> Option<i64> {
-        match *self {
-            Json::Int(i) => Some(i),
-            Json::Float(f) if f.is_finite() && f == f.trunc() && f.abs() <= i64::MAX as f64 => {
-                Some(f as i64)
-            }
-            _ => None,
-        }
-    }
-}
