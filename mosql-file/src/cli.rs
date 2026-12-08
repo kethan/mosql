@@ -396,7 +396,11 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
 
 /// Entry point shared by the real `main` and tests. Always exits.
 pub fn run_and_exit(args: Vec<String>) -> ! {
+    // Render `…` correctly on Windows consoles; restored below so the
+    // window's code page is the caller's business again afterwards.
+    sys::enable_utf8_console();
     let code = run(args);
+    sys::restore_utf8_console();
     sys::exit(code)
 }
 

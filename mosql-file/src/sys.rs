@@ -1052,6 +1052,64 @@ fn read_stdin(chunk: &mut [u8]) -> Result<usize, String> {
 }
 
 /// Write raw bytes to stdout.
+/// Switch the attached Windows console to UTF-8 (code page 65001) for the
+/// duration of the run; pair with [`restore_utf8_console`].
+///
+/// Output bytes are always UTF-8, but a console *renders* them with whatever
+/// code page it was born with. On a default OEM install that is CP437, which
+/// turns `…` (E2 80 A6) into `ΓÇª` — byte E2 is Γ, 80 is Ç, A6 is ª.
+/// cmd.exe and Windows PowerShell decode with the same page, so every
+/// non-ASCII byte is mojibake until the page says UTF-8. With no console
+/// attached (pipes, files, CI) this is a no-op, and redirected output is
+/// byte-identical either way.
+#[cfg(windows)]
+pub fn enable_utf8_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+    // SAFETY: both calls take no pointers. A failure (no console attached)
+    // returns zero and changes nothing, which is exactly the pipe case.
+    unsafe {
+        let previous = GetConsoleOutputCP();
+        if previous == 0 {
+            return;
+        }
+        SAVED_OUTPUT_CP.store(previous, core::sync::atomic::Ordering::Relaxed);
+        SetConsoleOutputCP(65001);
+    }
+}
+
+/// Restore the console code page saved by [`enable_utf8_console`].
+///
+/// The page is global to the console window, so leaving it at 65001 would
+/// make the *next* legacy program in the same window render as mojibake.
+#[cfg(windows)]
+pub fn restore_utf8_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+    let previous = SAVED_OUTPUT_CP.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if previous != 0 {
+        // SAFETY: same call as above; worst case it fails and the window
+        // keeps the UTF-8 page, which is the pre-fix behaviour anyway.
+        unsafe { SetConsoleOutputCP(previous) };
+    }
+}
+
+#[cfg(windows)]
+static SAVED_OUTPUT_CP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Other platforms' consoles are UTF-8 already; see the Windows version.
+#[cfg(not(windows))]
+pub fn enable_utf8_console() {}
+
+/// See [`enable_utf8_console`].
+#[cfg(not(windows))]
+pub fn restore_utf8_console() {}
+
 pub fn stdout_write(bytes: &[u8]) {
     #[cfg(unix)]
     {
