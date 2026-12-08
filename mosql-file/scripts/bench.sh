@@ -261,12 +261,18 @@ run_bench() { # scenario server url [extra hey args...]
     # Capture hey's raw output once so the final annotation can carry a sample.
     [ -f "$WORK/hey-sample.txt" ] || printf '%s' "$out" > "$WORK/hey-sample.txt"
   fi
+  # Save every run's full hey output — the final annotation carries the raw
+  # status/error sections so formats and any404 storm stay verifiable from CI.
+  printf '%s' "$out" > "$WORK/out-${scenario// /_}-${server// /_}.txt"
   printf '%s\t%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "${p99:-na}" "${codes:-none}" >> "$RESULTS"
   echo "$scenario | $server | $rps req/s | p99 ${p99:-na}ms | codes ${codes:-none}"
 }
 
 STATIC=( -H 'accept: */*' )
-echo "== tiny payload (ours: /health, no disk; others:36-byte file) =="
+# Two passes, cells pick the max: shared runners swing wildly (round7 serve
+# ran 21 rps once and 12k the next), so best-of-two dents the noise floor.
+for pass in 1 2; do
+echo "== pass $pass: tiny payload (ours: /health, no disk; others:36-byte file) =="
 for pair in \
   "mosql-file serve|http://127.0.0.1:$N_OURS/health" \
   "nginx|http://127.0.0.1:$N_HTTP/tiny.txt" \
@@ -312,10 +318,11 @@ METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/jso
 METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/json' \
   run_bench "query" "fastify (node)" "http://127.0.0.1:$N_FF/count" \
   -m POST -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
+done # pass
 
 # --- report ------------------------------------------------------------------
-cell() { # scenario server
-  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {printf "%.0f rps (p99 %s ms, [%s])", $3, $4, $5}' "$RESULTS"
+cell() { # scenario server  (max rps across passes)
+  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {if($3+0>b){b=$3+0;p=$4;c=$5}} END{if(b)printf "%.0f rps (p99 %s ms, [%s])", b,p,c}' "$RESULTS"
 }
 {
   echo "### Market benchmark — mosql-file serve vs the field"
@@ -339,12 +346,16 @@ cell() { # scenario server
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 # ONE annotation for the whole table (GitHub caps annotations at 10 per step,
-# so per-run notices were dropped). Carry a raw hey sample if any parse missed.
+# so per-run notices were dropped). Cells = best pass; raw status/error
+# sections from every run follow so codes stay verifiable even if the parse
+# misses hey's exact format.
 FULLTABLE=$(for s in tiny html js query; do
   printf '%s: ' "$s"
-  awk -F'\t' -v s="$s" '$1==s {printf "%s=%s rps p99=%sms [%s]; ", $2, $3, $4, $5}' "$RESULTS"
+  awk -F'\t' -v s="$s" '
+    $1==s { k=$2; if(!(k in b) || $3+0>b[k]) { b[k]=$3+0; p[k]=$4; c[k]=$5 }
+            if(!(k in seen)) { seen[k]=1; ord[++n]=k } }
+    END { for(i=1;i<=n;i++){ k=ord[i]; printf "%s=%s rps p99=%sms [%s]; ", k, b[k], p[k], c[k] } }' "$RESULTS"
   printf '\n'
 done | tr '\n' ' ')
-SAMPLE=""
-[ -f "$WORK/hey-sample.txt" ] && SAMPLE=" HEYSAMPLE: $(head -c 600 "$WORK/hey-sample.txt" | tr '\n' '~')"
-echo "::notice title=market-bench::${FULLTABLE}${SAMPLE}"
+RAW=$(grep -h -A3 -E "Status code distribution|Error distribution" "$WORK"/out-*.txt 2>/dev/null | head -c 1800 | tr '\n' '~')
+echo "::notice title=market-bench::${FULLTABLE} RAW: ${RAW}"
