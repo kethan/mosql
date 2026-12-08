@@ -130,6 +130,17 @@ pub fn window_word(words: &[u64], w: usize, shift: usize) -> u64 {
     (lo >> shift) | (hi << (64 - shift))
 }
 
+/// Read `VECTOR_SIZE` bits starting at `start` from a bitmap and return them
+/// as a chunk-relative mask. `start` need not be 64-aligned.
+pub fn read_window(words: &[u64], start: usize) -> Mask {
+    let mut m = Mask::zero();
+    let shift = start % 64;
+    for (w, slot) in m.0.iter_mut().enumerate() {
+        *slot = window_word(words, start / 64 + w, shift);
+    }
+    m
+}
+
 /// A column: contiguous typed values plus a 1-bit-per-row "field absent" mask.
 pub enum Col {
     Int { v: Vec<i64>, null: Vec<u64> },

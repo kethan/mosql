@@ -6,7 +6,7 @@
 //! matched rows, returning only the (small) grouped result.
 
 use crate::columns::{
-    get_bit, window_word, CmpOp, Col, Collection, Mask, VECTOR_SIZE,
+    get_bit, read_window, window_word, CmpOp, Col, Collection, Mask, VECTOR_SIZE,
 };
 use crate::json::Json;
 use crate::DbError;
@@ -344,11 +344,11 @@ pub struct Find<'a> {
     base: usize,
     chunk: Vec<usize>,
     next: usize,
-    /// The filter's result for a full `[0, VECTOR_SIZE)` window. The filter
-    /// language is position-independent, so a full window computed once is
-    /// also the answer for every full chunk: the executor evaluates the
-    /// predicate once, then reuses one bitmap for the remaining ~5K chunks.
-    full: Option<Mask>,
+    /// Absolute mask of the filter over the column's first `VECTOR_SIZE`
+    /// rows. The filter language is position-independent, so this bitmap
+    /// shifted to each chunk's base is that chunk's answer: one predicate
+    /// evaluation for the whole collection.
+    mask0: Option<Mask>,
 }
 
 impl<'a> Find<'a> {
@@ -356,17 +356,19 @@ impl<'a> Find<'a> {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
             let live = live_mask(self.coll, self.base, n);
-            let m = if n == VECTOR_SIZE {
-                match self.full {
-                    Some(m) => m,
+            let m = if n < VECTOR_SIZE {
+                // A short final chunk must be evaluated on its own.
+                eval(self.coll, self.filter, &live, self.base, n)
+            } else {
+                match self.mask0 {
+                    Some(m0) => read_window(&m0.0, self.base % VECTOR_SIZE),
                     None => {
-                        let m = eval(self.coll, self.filter, &live, self.base, n);
-                        self.full = Some(m);
-                        m
+                        let live0 = live_mask(self.coll, 0, VECTOR_SIZE);
+                        let m0 = eval(self.coll, self.filter, &live0, 0, VECTOR_SIZE);
+                        self.mask0 = Some(m0);
+                        read_window(&m0.0, self.base % VECTOR_SIZE)
                     }
                 }
-            } else {
-                eval(self.coll, self.filter, &live, self.base, n)
             };
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
@@ -414,7 +416,7 @@ pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
         base: 0,
         chunk: Vec::new(),
         next: 0,
-        full: None,
+        mask0: None,
     }
 }
 
