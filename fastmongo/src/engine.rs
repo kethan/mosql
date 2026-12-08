@@ -344,11 +344,6 @@ pub struct Find<'a> {
     base: usize,
     chunk: Vec<usize>,
     next: usize,
-    /// Absolute mask of the filter over the column's first `VECTOR_SIZE`
-    /// rows. The filter language is position-independent, so this bitmap
-    /// shifted to each chunk's base is that chunk's answer: one predicate
-    /// evaluation for the whole collection.
-    mask0: Option<Mask>,
 }
 
 impl<'a> Find<'a> {
@@ -356,25 +351,12 @@ impl<'a> Find<'a> {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
             let live = live_mask(self.coll, self.base, n);
-            // The filter is position-independent, so chunk k's mask is chunk
-            // 0's mask shifted left by k*VECTOR_SIZE bits. Shifting is masks-
-            // only; only the first full chunk touches column values.
-            let shift = self.base % VECTOR_SIZE;
-            let m = if n < VECTOR_SIZE {
-                // A short final chunk must be evaluated on its own.
-                eval(self.coll, self.filter, &live, self.base, n)
-            } else {
-                let m0 = match self.mask0 {
-                    Some(m0) => m0,
-                    None => {
-                        let live0 = live_mask(self.coll, 0, VECTOR_SIZE);
-                        let m0 = eval(self.coll, self.filter, &live0, 0, VECTOR_SIZE);
-                        self.mask0 = Some(m0);
-                        m0
-                    }
-                };
-                Mask(shift_left(&m0.0, shift))
-            };
+            // Every chunk is evaluated in place. Cross-chunk mask reuse was
+            // tried and removed: `$or`/`$exists` build position-relative
+            // masks, so "the filter is position-independent" is false for them
+            // and shifting a chunk-relative mask is subtly wrong. §5.1's
+            // streaming scan is the measured path; leave it honest.
+            let m = eval(self.coll, self.filter, &live, self.base, n);
 
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
@@ -422,7 +404,6 @@ pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
         base: 0,
         chunk: Vec::new(),
         next: 0,
-        mask0: None,
     }
 }
 
@@ -624,34 +605,6 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
     Ok(result)
 }
 
-/// Shift a 1,024-bit bitmap left by `shift` bits (`shift < 1024`), zero-fill.
-/// Bit i of the result is bit (i - shift) of the source, so a mask built for
-/// rows [0, 1024) becomes the mask for rows [shift, shift + 1024): exactly one
-/// predicate evaluation for the whole collection.
-fn shift_left(src: &[u64; crate::columns::VECTOR_WORDS], shift: usize) -> [u64; crate::columns::VECTOR_WORDS] {
-    let mut out = [0u64; crate::columns::VECTOR_WORDS];
-    if shift == 0 {
-        out.copy_from_slice(src);
-        return out;
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut word = 0u64;
-        for b in 0..64 {
-            let dst_bit = i * 64 + b;
-            if dst_bit < shift {
-                continue;
-            }
-            let src_bit = dst_bit - shift;
-            let sb = src.get(src_bit / 64).copied().unwrap_or(0) >> (src_bit % 64);
-            if sb & 1 == 1 {
-                word |= 1u64 << b;
-            }
-        }
-        *slot = word;
-    }
-    out
-}
-
 fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -754,26 +707,7 @@ mod tests {
         c
     }
 
-    /// The primitive: shifting by k*1024 must move bit b to bit b with the
-    /// right word, for every k and every bit that matters.
-    #[test]
-    fn shift_left_moves_bits_within_the_window() {
-        for shift in [0usize, 1, 63, 64, 65, 960, 1023] {
-            let mut src = [0u64; crate::columns::VECTOR_WORDS];
-            // Set source bit 100; after shifting by `shift` it must be at
-            // 100 + shift (if it still fits) and nowhere else.
-            src[1] |= 1u64 << 36; // bit 100
-            let out = shift_left(&src, shift);
-            let want = 100 + shift;
-            for bit in 0..1024 {
-                let set = (out[bit / 64] >> (bit % 64)) & 1 == 1;
-                let expect = bit == want && want < 1024;
-                assert_eq!(set, expect, "shift {}: bit {} was {}", shift, bit, set);
-            }
-        }
-    }
-
-    /// One full-window mask reused across chunks must equal per-row truth.
+    /// Find streams chunk by chunk; results must equal per-row truth.
     #[test]
     fn full_window_reuse_is_position_independent() {
         let c = build(2500);
