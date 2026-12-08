@@ -6,7 +6,7 @@
 //! matched rows, returning only the (small) grouped result.
 
 use crate::columns::{
-    get_bit, read_window, window_word, CmpOp, Col, Collection, Mask, VECTOR_SIZE,
+    get_bit, window_word, CmpOp, Col, Collection, Mask, VECTOR_SIZE,
 };
 use crate::json::Json;
 use crate::DbError;
@@ -356,20 +356,26 @@ impl<'a> Find<'a> {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
             let live = live_mask(self.coll, self.base, n);
+            // The filter is position-independent, so chunk k's mask is chunk
+            // 0's mask shifted left by k*VECTOR_SIZE bits. Shifting is masks-
+            // only; only the first full chunk touches column values.
+            let shift = self.base % VECTOR_SIZE;
             let m = if n < VECTOR_SIZE {
                 // A short final chunk must be evaluated on its own.
                 eval(self.coll, self.filter, &live, self.base, n)
             } else {
-                match self.mask0 {
-                    Some(m0) => read_window(&m0.0, self.base % VECTOR_SIZE),
+                let m0 = match self.mask0 {
+                    Some(m0) => m0,
                     None => {
                         let live0 = live_mask(self.coll, 0, VECTOR_SIZE);
                         let m0 = eval(self.coll, self.filter, &live0, 0, VECTOR_SIZE);
                         self.mask0 = Some(m0);
-                        read_window(&m0.0, self.base % VECTOR_SIZE)
+                        m0
                     }
-                }
+                };
+                Mask(shift_left(&m0.0, shift))
             };
+
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
                 let mut bits = m.0.get(w).copied().unwrap_or(0);
@@ -616,6 +622,34 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
         }
     }
     Ok(result)
+}
+
+/// Shift a 1,024-bit bitmap left by `shift` bits (`shift < 1024`), zero-fill.
+/// Bit i of the result is bit (i - shift) of the source, so a mask built for
+/// rows [0, 1024) becomes the mask for rows [shift, shift + 1024): exactly one
+/// predicate evaluation for the whole collection.
+fn shift_left(src: &[u64; crate::columns::VECTOR_WORDS], shift: usize) -> [u64; crate::columns::VECTOR_WORDS] {
+    let mut out = [0u64; crate::columns::VECTOR_WORDS];
+    if shift == 0 {
+        out.copy_from_slice(src);
+        return out;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut word = 0u64;
+        for b in 0..64 {
+            let dst_bit = i * 64 + b;
+            if dst_bit < shift {
+                continue;
+            }
+            let src_bit = dst_bit - shift;
+            let sb = src.get(src_bit / 64).copied().unwrap_or(0) >> (src_bit % 64);
+            if sb & 1 == 1 {
+                word |= 1u64 << b;
+            }
+        }
+        *slot = word;
+    }
+    out
 }
 
 fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {
