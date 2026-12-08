@@ -1,0 +1,216 @@
+//! The mandatory fault-injection tests (SPEC §8.1–8.3, 8.5).
+
+use fastmongo::columns::Collection;
+use fastmongo::json::{self, Json};
+use fastmongo::store::{Db, Mode};
+use fastmongo::tx::StagedOp;
+use fastmongo::wal;
+use std::io::Write;
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("fm-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("tmpdir");
+    d
+}
+
+fn doc(s: &str) -> Json {
+    json::parse(s.as_bytes()).expect("test json")
+}
+
+/// §8.1 — three committed transactions survive, a half-written fourth does not.
+#[test]
+fn torn_wal_write_rolls_back_only_the_torn_tx() {
+    let d = tmpdir("torn");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..3 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"v":{}}}"#, i, i))).expect("stage");
+            tx.commit().expect("commit");
+        }
+    }
+    let frame = wal::encode_frame(
+        99,
+        &[StagedOp {
+            kind: fastmongo::tx::OpKind::Insert,
+            coll: "t".into(),
+            payload: doc(r#"{"_id":99,"v":99}"#),
+        }],
+    );
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).expect("append");
+        f.write_all(&frame[..frame.len() / 2]).expect("torn write");
+        f.sync_all().expect("sync");
+    }
+    let db = Db::open(&path, Mode::ReadWrite).expect("reopen");
+    let c = db.coll("t").expect("collection");
+    assert_eq!(c.live, 3, "committed transactions must survive");
+    assert!(db.torn_bytes > 0, "torn tail must be reported");
+    for i in 0..3 {
+        assert!(c.find_row(&doc(&i.to_string())).is_some());
+    }
+    assert!(c.find_row(&doc("99")).is_none(), "torn tx must be invisible");
+    drop(db);
+    // The file stays writable after recovery.
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("reopen 2");
+    let mut tx = db.begin();
+    tx.insert("t", doc(r#"{"_id":100}"#)).expect("stage");
+    tx.commit().expect("commit after recovery");
+    drop(db);
+    let db = Db::open(&path, Mode::ReadWrite).expect("reopen 3");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(4));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// §8.2 — a leftover tmp file from a crashed compaction is never read.
+#[test]
+fn interrupted_compaction_leaves_live_file_intact() {
+    let d = tmpdir("compact");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..2 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"v":"v{}"}}"#, i, i))).expect("stage");
+            tx.commit().expect("commit");
+        }
+    }
+    let tmp = d.join("app.fdb.tmp");
+    std::fs::write(&tmp, b"FDB1\x01\x00\x00\x00garbage from a dead process").expect("plant tmp");
+    let before = std::fs::read(&path).expect("read live");
+
+    let db = Db::open(&path, Mode::ReadWrite).expect("open over stale tmp");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(2));
+    assert_eq!(std::fs::read(&path).expect("reread"), before, "open must not rewrite the live file");
+    drop(db);
+
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open for compaction");
+    db.compact().expect("compaction over stale tmp");
+    drop(db);
+    let db = Db::open(&path, Mode::ReadWrite).expect("open after compaction");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(2));
+    assert!(!tmp.exists(), "tmp is consumed by the rename");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// §8.3 — a genuinely separate process must see `DatabaseLocked`.
+#[test]
+fn second_process_is_locked_out() {
+    let d = tmpdir("lock");
+    let path = d.join("app.fdb");
+    let db = Db::open(&path, Mode::ReadWrite).expect("first open");
+
+    let err = match Db::open(&path, Mode::ReadWrite) {
+        Ok(_) => panic!("second handle must be refused"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("DatabaseLocked"), "got: {}", err);
+
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "lock_helper_process", "--ignored", "--nocapture"])
+        .env("FM_LOCK_PATH", &path)
+        .spawn()
+        .expect("spawn helper");
+    let status = child.wait().expect("wait helper");
+    assert!(status.success(), "child must observe DatabaseLocked");
+
+    drop(db);
+    let again = Db::open(&path, Mode::ReadWrite).expect("lock released on drop");
+    drop(again);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore]
+fn lock_helper_process() {
+    let Ok(p) = std::env::var("FM_LOCK_PATH") else { return };
+    match Db::open(std::path::Path::new(&p), Mode::ReadWrite) {
+        Ok(_) => panic!("helper acquired a lock it must not get"),
+        Err(e) => assert!(e.to_string().contains("DatabaseLocked"), "unexpected: {}", e),
+    }
+}
+
+/// §8.1 fuzz — every truncation point is rejected without panicking.
+#[test]
+fn truncation_fuzz_never_panics() {
+    let frame = wal::encode_frame(
+        1,
+        &[StagedOp {
+            kind: fastmongo::tx::OpKind::Insert,
+            coll: "t".into(),
+            payload: doc(r#"{"_id":1}"#),
+        }],
+    );
+    for cut in 0..frame.len() {
+        let mut colls = std::collections::HashMap::new();
+        let rep = wal::replay(&frame[..cut], &mut colls);
+        assert_eq!(rep.frames, 0, "partial frame at {} applied", cut);
+        assert_eq!(colls.get("t").map(Collection::live_rows).unwrap_or(0), 0);
+    }
+}
+
+/// §8.5 — mask results must equal a naive scan for every operator.
+#[test]
+fn masks_agree_with_naive_scan() {
+    use fastmongo::engine;
+    let d = tmpdir("masks");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let mut tx = db.begin();
+    for i in 0..2500 {
+        let city = ["Pune", "Delhi", "Mumbai"][i % 3];
+        tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}","n":{}}}"#, i, city, i)))
+            .expect("stage");
+    }
+    tx.commit().expect("commit");
+    let cases: [(&str, fn(usize) -> bool); 5] = [
+        (r#"{"city":"Pune"}"#, |i| i % 3 == 0),
+        (r#"{"n":{"$gte":2000}}"#, |i| i >= 2000),
+        (r#"{"n":{"$in":[1,1023,1024,1025]}}"#, |i| matches!(i, 1 | 1023 | 1024 | 1025)),
+        (r#"{"$or":[{"city":"Delhi"},{"n":{"$gt":2497}}]}"#, |i| i % 3 == 1 || i > 2497),
+        (r#"{"n":{"$gte":1020,"$lte":1030}}"#, |i| (1020..=1030).contains(&i)),
+    ];
+    let c = db.coll("t").expect("collection");
+    for (q, want) in cases {
+        let f = engine::compile_filter(&doc(q)).expect("compile");
+        let mut got: Vec<i64> = engine::find_all(c, &f)
+            .iter()
+            .filter_map(|d| d.get("_id").and_then(Json::as_i64))
+            .collect();
+        got.sort_unstable();
+        let expect: Vec<i64> = (0..2500).filter(|i| want(*i)).map(|i| i as i64).collect();
+        assert_eq!(got, expect, "filter {}", q);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// §8.5 — tombstones and compaction keep the live invariant.
+#[test]
+fn compaction_vacuums_tombstones() {
+    let d = tmpdir("vacuum");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let mut tx = db.begin();
+    for i in 0..1000 {
+        tx.insert("t", doc(&format!(r#"{{"_id":{},"v":{}}}"#, i, i))).expect("stage");
+    }
+    tx.commit().expect("commit");
+    let mut tx = db.begin();
+    for i in 0..500 {
+        tx.delete_one("t", doc(&i.to_string())).expect("stage delete");
+    }
+    tx.commit().expect("commit deletes");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(500));
+    assert!(db.coll("t").map(Collection::invariant_holds).unwrap_or(false));
+    db.compact().expect("compact");
+    let c = db.coll("t").expect("collection");
+    assert_eq!(c.live, 500);
+    assert_eq!(c.rows, 500, "vacuum drops tombstoned rows");
+    assert!(c.invariant_holds());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

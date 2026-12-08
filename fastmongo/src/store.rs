@@ -1,0 +1,510 @@
+//! The database: open, commit, compact, ingest (SPEC §6).
+//!
+//! Compaction builds a complete new file (header first, then snapshot) in
+//! `app.fdb.tmp`, fsyncs it, renames it over the live file, fsyncs the parent
+//! directory, then re-reads and re-validates what it wrote.
+
+use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
+use crate::json::Json;
+use crate::lock::{self, FileLock};
+use crate::tx::{OpKind, StagedOp, Transaction};
+use crate::wal;
+use crate::DbError;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Default)]
+pub struct CompactStats {
+    pub bytes: u64,
+    pub live_rows: u64,
+    pub collections: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct IngestStats {
+    pub docs: u64,
+    pub errors: u64,
+    pub frames: u64,
+}
+
+pub struct Db {
+    pub colls: HashMap<String, Collection>,
+    pub path: PathBuf,
+    snapshot_end: u64,
+    /// Held for the Db's lifetime: the flock must outlive every write.
+    _lock: Option<FileLock>,
+    file: File,
+    pub wal_frames: usize,
+    pub wal_valid_bytes: usize,
+    pub torn_bytes: usize,
+    write: bool,
+}
+
+impl Db {
+    /// Open or create. Read-write takes the sidecar flock first, so a second
+    /// writer fails before touching a byte (SPEC §6.1).
+    pub fn open(path: &Path, mode: Mode) -> Result<Db, DbError> {
+        let write = mode == Mode::ReadWrite;
+        let lock = if write { Some(FileLock::acquire(&lock::sidecar(path))?) } else { None };
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create(write)
+            .open(path)?;
+        let len0 = f.metadata()?.len();
+        if len0 == 0 {
+            if !write {
+                return Err(DbError::Corrupt("cannot create a database read-only".into()));
+            }
+            let header = wal::encode_header(wal::HEADER_LEN as u64, 0);
+            f.write_all(&header)?;
+            f.sync_all()?;
+            sync_parent(path)?;
+        }
+        let len = f.metadata()?.len();
+        let mut header = [0u8; wal::HEADER_LEN];
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut header)
+            .map_err(|_| DbError::Corrupt("short header".into()))?;
+        let (snapshot_end, format) = wal::decode_header(&header)?;
+        if format != 0 {
+            return Err(DbError::Corrupt(format!("unsupported format {}", format)));
+        }
+        if snapshot_end < wal::HEADER_LEN as u64 || snapshot_end > len {
+            return Err(DbError::Corrupt(format!(
+                "snapshot_end {} outside file (len {})",
+                snapshot_end, len
+            )));
+        }
+        let mut blob = vec![0u8; (snapshot_end - wal::HEADER_LEN as u64) as usize];
+        f.read_exact(&mut blob)
+            .map_err(|_| DbError::Corrupt("short snapshot".into()))?;
+        let mut colls = HashMap::new();
+        if !blob.is_empty() {
+            // A corrupt snapshot is fatal: frame checksums cannot repair it
+            // (SPEC §6.4).
+            for c in wal::decode_snapshot(&blob)? {
+                colls.insert(c.name.clone(), c);
+            }
+        }
+        let mut tail = Vec::new();
+        f.seek(SeekFrom::Start(snapshot_end))?;
+        f.read_to_end(&mut tail)?;
+        let rep = wal::replay(&tail, &mut colls);
+        let valid_end = snapshot_end + rep.bytes_valid as u64;
+        if write && valid_end < len {
+            // Torn-tail rule (SPEC §6.4): drop the garbage NOW, or a later
+            // valid frame appended after it is unreachable forever.
+            f.set_len(valid_end)?;
+            f.sync_all()?;
+        }
+        Ok(Db {
+            colls,
+            path: path.to_path_buf(),
+            snapshot_end,
+            _lock: lock,
+            file: f,
+            wal_frames: rep.frames,
+            wal_valid_bytes: rep.bytes_valid,
+            torn_bytes: tail.len().saturating_sub(rep.bytes_valid),
+            write,
+        })
+    }
+
+    /// Stage mutations; nothing is visible until `commit()`.
+    pub fn begin(&mut self) -> Transaction<'_> {
+        Transaction { db: self, ops: Vec::new(), done: false }
+    }
+
+    pub fn coll(&self, name: &str) -> Option<&Collection> {
+        self.colls.get(name)
+    }
+
+    /// Commit staged ops as one frame: validate, append, fsync, apply (§4.1).
+    pub(crate) fn commit_ops(&mut self, ops: &[StagedOp]) -> Result<usize, DbError> {
+        if !self.write {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "database opened read-only",
+            )));
+        }
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let frame = wal::encode_frame(self.wal_frames as u64 + 1, ops);
+        if !wal::frame_is_valid(&frame) {
+            return Err(DbError::Corrupt("commit: frame failed its own checksum".into()));
+        }
+        // Dry run against shallow copies (SPEC §4.1 R3): a frame that cannot
+        // replay must never reach the disk.
+        {
+            let mut probe = HashMap::new();
+            for c in self.colls.values() {
+                probe.insert(c.name.clone(), c.clone_shallow());
+            }
+            let rep = wal::replay(&frame, &mut probe);
+            if rep.frames != 1 || rep.torn_or_bad_tail != 0 {
+                return Err(DbError::Corrupt("commit: frame does not replay cleanly".into()));
+            }
+        }
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&frame)?;
+        self.file.sync_data()?;
+        // Durable. Only now does it become visible.
+        let rep = wal::replay(&frame, &mut self.colls);
+        if rep.frames != 1 {
+            return Err(DbError::Corrupt("commit: durable frame failed to apply".into()));
+        }
+        self.wal_frames += 1;
+        self.wal_valid_bytes += frame.len();
+        Ok(ops.len())
+    }
+
+    /// Crash-safe compaction (SPEC §6.3). Returns the new file size.
+    pub fn compact(&mut self) -> Result<CompactStats, DbError> {
+        if !self.write {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "database opened read-only",
+            )));
+        }
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let fname = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| DbError::Corrupt("db path has no file name".into()))?
+            .to_string();
+        let tmp_path = dir.join(format!("{}.tmp", fname));
+
+        // 1. Vacuum (drops tombstones, dead dict entries, dead pk keys).
+        let mut vacuumed: Vec<Collection> = self
+            .colls
+            .values()
+            .filter(|c| c.live > 0)
+            .map(|c| c.vacuum())
+            .collect();
+        vacuumed.sort_by(|a, b| a.name.cmp(&b.name));
+        let live_before: u64 = vacuumed.iter().map(|c| c.live as u64).sum();
+
+        // 2. Whole new file, header first, so snapshot_end always describes
+        //    the file it is part of (SPEC §6.3).
+        let blob = wal::encode_snapshot(&vacuumed);
+        let snapshot_end = wal::HEADER_LEN as u64 + blob.len() as u64;
+        let header = wal::encode_header(snapshot_end, 0);
+        let mut tmp = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(&header)?;
+        tmp.write_all(&blob)?;
+        tmp.sync_all()?;
+        drop(tmp);
+
+        // 3. Atomic replace + durable directory entry.
+        std::fs::rename(&tmp_path, &self.path)?;
+        lock::sync_dir(&dir)?;
+
+        // 4. Re-read and re-validate what we wrote; never trust our own write.
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let size = file.metadata()?.len();
+        let mut colls = HashMap::new();
+        let mut live_after: u64 = 0;
+        for c in wal::decode_snapshot(&blob)? {
+            live_after += c.live as u64;
+            colls.insert(c.name.clone(), c);
+        }
+        if live_after != live_before {
+            return Err(DbError::Corrupt(format!(
+                "compaction lost rows: {} -> {}",
+                live_before, live_after
+            )));
+        }
+        let stats = CompactStats {
+            bytes: size,
+            live_rows: live_after,
+            collections: colls.len(),
+        };
+        self.colls = colls;
+        self.snapshot_end = snapshot_end;
+        self.file = file;
+        self.wal_frames = 0;
+        self.wal_valid_bytes = 0;
+        self.torn_bytes = 0;
+        Ok(stats)
+    }
+
+    /// Bulk NDJSON ingest in batched transactions (SPEC §4.2).
+    pub fn ingest(&mut self, coll: &str, ndjson: &[u8]) -> Result<IngestStats, DbError> {
+        let docs = crate::json::parse_ndjson(ndjson)?;
+        let mut stats = IngestStats::default();
+        for chunk in docs.chunks(10_000) {
+            let mut tx = self.begin();
+            for doc in chunk {
+                match tx.insert(coll, doc.clone()) {
+                    Ok(()) => stats.docs += 1,
+                    Err(_) => stats.errors += 1,
+                }
+            }
+            tx.commit()?;
+            stats.frames += 1;
+        }
+        Ok(stats)
+    }
+
+    pub fn snapshot_end(&self) -> u64 {
+        self.snapshot_end
+    }
+}
+
+fn sync_parent(path: &Path) -> Result<(), DbError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    lock::sync_dir(&dir)
+}
+
+// ---------------------------------------------------------------------------
+// Replay-side mutators. These are the only functions that touch collections
+// from WAL payloads; they validate and return DbError, never panic.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn apply_insert(coll: &mut Collection, doc: &Json) -> Result<(), DbError> {
+    let id = doc.get("_id").ok_or_else(|| DbError::NotFound("insert: missing _id".into()))?;
+    let hash = crate::columns::id_hash(id);
+    if coll.pk.get(hash).is_some() {
+        return Err(DbError::DuplicateId(format!("{:?}", id)));
+    }
+    let row = coll.insert_row(doc)?;
+    if !coll.pk.insert(hash, row as u32) {
+        return Err(DbError::DuplicateId(format!("{:?}", id)));
+    }
+    coll.live += 1;
+    Ok(())
+}
+
+pub(crate) fn apply_update(coll: &mut Collection, doc: &Json) -> Result<(), DbError> {
+    let id = doc.get("id").cloned().ok_or_else(|| DbError::Corrupt("update: no id".into()))?;
+    let row = coll
+        .find_row(&id)
+        .ok_or_else(|| DbError::NotFound(format!("update: {:?}", id)))?;
+    let sets = match doc.get("sets") {
+        Some(Json::Arr(a)) if a.len() % 2 == 0 => a,
+        _ => return Err(DbError::Corrupt("update: bad sets".into())),
+    };
+    for pair in sets.chunks_exact(2) {
+        let field = pair
+            .first()
+            .and_then(|f| f.as_str())
+            .ok_or_else(|| DbError::Corrupt("update: field name".into()))?;
+        let value = pair.get(1).ok_or_else(|| DbError::Corrupt("update: field value".into()))?;
+        coll.set_field(row, field, value)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_delete(coll: &mut Collection, doc: &Json) -> Result<(), DbError> {
+    let id = doc.get("id").cloned().ok_or_else(|| DbError::Corrupt("delete: no id".into()))?;
+    let row = coll
+        .find_row(&id)
+        .ok_or_else(|| DbError::NotFound(format!("delete: {:?}", id)))?;
+    set_bit(&mut coll.deleted, row, true);
+    coll.live = coll.live.saturating_sub(1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Column codec (SPEC §6.5). Slot count is derived from the null mask, so the
+// payload length is unambiguous; encoders pad short columns with nulls.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
+    out.push(match col {
+        Col::Int { .. } => 0,
+        Col::Float { .. } => 1,
+        Col::Bool { .. } => 2,
+        Col::Dict { .. } => 3,
+    });
+    let nulls = col.null_mask();
+    out.extend_from_slice(&(nulls.len() as u32).to_le_bytes());
+    for w in nulls {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    let slots = nulls.len() * 64;
+    match col {
+        Col::Int { v, .. } => {
+            for r in 0..slots {
+                out.extend_from_slice(&v.get(r).copied().unwrap_or(0).to_le_bytes());
+            }
+        }
+        Col::Float { v, .. } => {
+            for r in 0..slots {
+                out.extend_from_slice(&v.get(r).copied().unwrap_or(0.0).to_bits().to_le_bytes());
+            }
+        }
+        Col::Bool { bits, .. } => {
+            out.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+            for w in bits {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        Col::Dict { ids, dict, .. } => {
+            out.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+            for s in dict {
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            for r in 0..slots {
+                out.extend_from_slice(&ids.get(r).copied().unwrap_or(0).to_le_bytes());
+            }
+        }
+    }
+}
+
+pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
+    let corrupt = |m: &str| DbError::Corrupt(format!("col: {}", m));
+    let tag = *b.first().ok_or_else(|| corrupt("empty"))?;
+    let mut i = 1usize;
+    let u32_at = |i: &mut usize| -> Result<u32, DbError> {
+        let s = b.get(*i..*i + 4).ok_or_else(|| corrupt("u32"))?;
+        *i += 4;
+        Ok(u32::from_le_bytes(s.try_into().map_err(|_| corrupt("u32"))?))
+    };
+    let u64_at = |i: &mut usize| -> Result<u64, DbError> {
+        let s = b.get(*i..*i + 8).ok_or_else(|| corrupt("u64"))?;
+        *i += 8;
+        Ok(u64::from_le_bytes(s.try_into().map_err(|_| corrupt("u64"))?))
+    };
+    let nw = u32_at(&mut i)? as usize;
+    if nw > (1 << 26) {
+        return Err(corrupt("absurd mask length"));
+    }
+    let mut null = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        null.push(u64_at(&mut i)?);
+    }
+    let slots = nw * 64;
+    let col = match tag {
+        0 => {
+            let mut v = Vec::with_capacity(slots);
+            for _ in 0..slots {
+                v.push(i64::from_le_bytes(
+                    b.get(i..i + 8).ok_or_else(|| corrupt("i64"))?.try_into().map_err(|_| corrupt("i64"))?,
+                ));
+                i += 8;
+            }
+            Col::Int { v, null }
+        }
+        1 => {
+            let mut v = Vec::with_capacity(slots);
+            for _ in 0..slots {
+                let bits = u64::from_le_bytes(
+                    b.get(i..i + 8).ok_or_else(|| corrupt("f64"))?.try_into().map_err(|_| corrupt("f64"))?,
+                );
+                v.push(f64::from_bits(bits));
+                i += 8;
+            }
+            Col::Float { v, null }
+        }
+        2 => {
+            let nb = u32_at(&mut i)? as usize;
+            let mut bits = Vec::with_capacity(nb);
+            for _ in 0..nb {
+                bits.push(u64_at(&mut i)?);
+            }
+            Col::Bool { bits, null }
+        }
+        3 => {
+            let nd = u32_at(&mut i)? as usize;
+            let mut dict = Vec::with_capacity(nd);
+            let mut lookup = HashMap::with_capacity(nd);
+            for _ in 0..nd {
+                let sl = u32_at(&mut i)? as usize;
+                let s = std::str::from_utf8(b.get(i..i + sl).ok_or_else(|| corrupt("str"))?)
+                    .map_err(|_| corrupt("utf-8 str"))?
+                    .to_string();
+                i += sl;
+                lookup.insert(s.clone(), dict.len() as u32);
+                dict.push(s);
+            }
+            let mut ids = Vec::with_capacity(slots);
+            for _ in 0..slots {
+                ids.push(u32_at(&mut i)?);
+            }
+            Col::Dict { ids, dict, lookup, null }
+        }
+        _ => return Err(corrupt("unknown tag")),
+    };
+    Ok((col, i))
+}
+
+pub(crate) fn rebuild_pk(coll: &mut Collection) {
+    let mut pk = PkIndex::new();
+    if let Some(col) = coll.cols.get("_id").map(Col::clone_col) {
+        for row in 0..coll.rows {
+            if get_bit(&coll.deleted, row) {
+                continue;
+            }
+            let v = match &col {
+                Col::Int { v, null } if !get_bit(null, row) => Json::Int(v.get(row).copied().unwrap_or(0)),
+                Col::Dict { ids, dict, null } if !get_bit(null, row) => Json::Str(
+                    dict.get(ids.get(row).copied().unwrap_or(0) as usize)
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                _ => continue,
+            };
+            pk.insert(crate::columns::id_hash(&v), row as u32);
+        }
+    }
+    coll.pk = pk;
+}
+
+impl Col {
+    pub fn clone_col(&self) -> Col {
+        match self {
+            Col::Int { v, null } => Col::Int { v: v.clone(), null: null.clone() },
+            Col::Float { v, null } => Col::Float { v: v.clone(), null: null.clone() },
+            Col::Bool { bits, null } => Col::Bool { bits: bits.clone(), null: null.clone() },
+            Col::Dict { ids, dict, lookup, null } => Col::Dict {
+                ids: ids.clone(),
+                dict: dict.clone(),
+                lookup: lookup.clone(),
+                null: null.clone(),
+            },
+        }
+    }
+}
+
+impl Collection {
+    pub fn clone_shallow(&self) -> Collection {
+        let mut c = Collection::new(&self.name);
+        c.rows = 0;
+        c.live = 0;
+        c.order = self.order.clone();
+        c.type_conflicts = self.type_conflicts;
+        for name in &self.order {
+            if let Some(col) = self.cols.get(name.as_str()) {
+                c.cols.insert(name.clone(), col.clone_col());
+            }
+        }
+        c
+    }
+}

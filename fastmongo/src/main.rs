@@ -1,0 +1,268 @@
+//! `fastmongo` CLI (SPEC §7).
+//!
+//! ```text
+//! fastmongo --file app.fdb                    interactive shell
+//! fastmongo --file app.fdb -e '<cmd>'         one-liner
+//! fastmongo --file app.fdb --run q.json:name  pipeline from a file
+//! fastmongo --file app.fdb ingest data.ndjson --coll clicks
+//! fastmongo --file app.fdb compact
+//! ```
+//!
+//! Output is NDJSON on stdout; errors are `{"error":{...}}` on stderr, exit 2.
+
+use fastmongo::engine::{self, Filter, Stage};
+use fastmongo::json::{self, Json};
+use fastmongo::store::{Db, Mode};
+use fastmongo::DbError;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            report(&e);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn report(e: &DbError) {
+    let kind = match e {
+        DbError::Io(_) => "io",
+        DbError::Corrupt(_) => "corrupt",
+        DbError::DatabaseLocked { .. } => "locked",
+        DbError::DuplicateId(_) => "duplicate_id",
+        DbError::NotFound(_) => "not_found",
+        DbError::InvalidFilter(_) => "invalid_filter",
+        DbError::UnsupportedPipeline(_) => "unsupported_pipeline",
+        DbError::UnsupportedField(_) => "unsupported_field",
+        DbError::TypeConflict { .. } => "type_conflict",
+    };
+    let mut s = String::from("{\"error\":{\"kind\":\"");
+    s.push_str(kind);
+    s.push_str("\",\"message\":");
+    json::write_json(&Json::Str(e.to_string()), &mut s);
+    s.push_str("}}");
+    eprintln!("{}", s);
+}
+
+struct Args {
+    file: Option<PathBuf>,
+    expr: Option<String>,
+    run: Option<String>,
+    rest: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, DbError> {
+    let mut a = Args { file: None, expr: None, run: None, rest: Vec::new() };
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--file" | "-f" => {
+                i += 1;
+                a.file = args.get(i).map(PathBuf::from);
+            }
+            "-e" | "--exec" => {
+                i += 1;
+                a.expr = args.get(i).cloned();
+            }
+            "--run" => {
+                i += 1;
+                a.run = args.get(i).cloned();
+            }
+            other => a.rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if a.file.is_none() {
+        return Err(DbError::InvalidFilter(
+            "usage: fastmongo --file <db> [-e <cmd> | --run file.json:name | ingest <ndjson> --coll <c> | compact]"
+                .into(),
+        ));
+    }
+    Ok(a)
+}
+
+fn run(args: &[String]) -> Result<(), DbError> {
+    let a = parse_args(args)?;
+    let path = match a.file.as_ref() {
+        Some(p) => p.clone(),
+        None => return Err(DbError::InvalidFilter("--file is required".into())),
+    };
+    match a.rest.first().map(String::as_str) {
+        // `compact` is the only command that needs no shell.
+        Some("compact") => {
+            let mut db = Db::open(&path, Mode::ReadWrite)?;
+            let stats = db.compact()?;
+            let line = format!(
+                "{{\"compacted\":true,\"bytes\":{},\"live_rows\":{},\"collections\":{}}}",
+                stats.bytes, stats.live_rows, stats.collections
+            );
+            println!("{}", line);
+            Ok(())
+        }
+        Some("ingest") => {
+            let file = a
+                .rest
+                .get(1)
+                .ok_or_else(|| DbError::InvalidFilter("ingest needs a file".into()))?;
+            let coll = flag(&a.rest, "--coll").unwrap_or_else(|| "docs".to_string());
+            let bytes = std::fs::read(file)?;
+            let mut db = Db::open(&path, Mode::ReadWrite)?;
+            let stats = db.ingest(&coll, &bytes)?;
+            println!(
+                "{{\"ingested\":{},\"errors\":{},\"frames\":{}}}",
+                stats.docs, stats.errors, stats.frames
+            );
+            Ok(())
+        }
+        _ => {
+            if let Some(cmd) = a.expr {
+                let mut db = Db::open(&path, Mode::ReadWrite)?;
+                exec(&mut db, &cmd)
+            } else if let Some(spec) = a.run {
+                let mut db = Db::open(&path, Mode::ReadWrite)?;
+                exec_file(&mut db, &spec)
+            } else {
+                let mut db = Db::open(&path, Mode::ReadWrite)?;
+                shell(&mut db)
+            }
+        }
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// One command: `find <coll> <filter-json>`, `aggregate <coll> <pipeline>`,
+/// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `compact`, `stats`.
+fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
+    let mut it = line.splitn(4, ' ');
+    let cmd = it.next().unwrap_or("").trim();
+    let coll = it.next().unwrap_or("").trim();
+    let arg = it.next().unwrap_or("").trim();
+    match cmd {
+        "" => Ok(()),
+        "stats" => {
+            let cols = db.colls.len();
+            let rows: usize = db.colls.values().map(|c| c.live).sum();
+            println!(
+                "{{\"collections\":{},\"live_rows\":{},\"wal_frames\":{},\"torn_bytes\":{}}}",
+                cols, rows, db.wal_frames, db.torn_bytes
+            );
+            Ok(())
+        }
+        "compact" => {
+            let s = db.compact()?;
+            println!("{{\"ok\":true,\"bytes\":{},\"live_rows\":{}}}", s.bytes, s.live_rows);
+            Ok(())
+        }
+        "insert" => {
+            let doc = json::parse(arg.as_bytes())?;
+            let mut tx = db.begin();
+            tx.insert(coll, doc)?;
+            let n = tx.commit()?;
+            println!("{{\"inserted\":{}}}", n);
+            Ok(())
+        }
+        "find" => {
+            let filter_json = if arg.is_empty() { "{}" } else { arg };
+            let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
+            let Some(c) = db.coll(coll) else {
+                return Ok(());
+            };
+            let out = std::io::stdout();
+            let mut lock = out.lock();
+            for doc in engine::find(c, &f) {
+                let mut s = String::new();
+                json::write_json(&doc, &mut s);
+                let _ = writeln!(lock, "{}", s);
+            }
+            Ok(())
+        }
+        "aggregate" => {
+            let stages = engine::compile_pipeline(&json::parse(arg.as_bytes())?)?;
+            let Some(c) = db.coll(coll) else {
+                return Ok(());
+            };
+            let out = engine::aggregate(c, &stages)?;
+            for doc in out {
+                let mut s = String::new();
+                json::write_json(&doc, &mut s);
+                println!("{}", s);
+            }
+            Ok(())
+        }
+        "updateOne" | "deleteOne" => Err(DbError::InvalidFilter(format!(
+            "{} needs the shell form; use the library API for now",
+            cmd
+        ))),
+        other => Err(DbError::InvalidFilter(format!("unknown command {}", other))),
+    }
+}
+
+fn exec_file(db: &mut Db, spec: &str) -> Result<(), DbError> {
+    let (file, name) = match spec.split_once(':') {
+        Some((f, n)) => (f, n),
+        None => (spec, ""),
+    };
+    let text = std::fs::read_to_string(file)?;
+    let root = json::parse(text.as_bytes())?;
+    let query = if name.is_empty() { root } else { pick(&root, name) };
+    let doc = query.ok_or_else(|| DbError::InvalidFilter(format!("no query named {}", name)))?;
+    // A query file is `{"name": {"coll": "c", "aggregate": [...] } }`.
+    let coll = doc.get("coll").and_then(|v| v.as_str()).unwrap_or("docs");
+    if let Some(stages) = doc.get("aggregate") {
+        let compiled: Vec<Stage> = engine::compile_pipeline(stages)?;
+        let Some(c) = db.coll(coll) else { return Ok(()) };
+        for out in engine::aggregate(c, &compiled)? {
+            let mut s = String::new();
+            json::write_json(&out, &mut s);
+            println!("{}", s);
+        }
+        return Ok(());
+    }
+    let filter: Filter = engine::compile_filter(doc.get("find").unwrap_or(&Json::Obj(Vec::new())))?;
+    let Some(c) = db.coll(coll) else { return Ok(()) };
+    for out in engine::find(c, &filter) {
+        let mut s = String::new();
+        json::write_json(&out, &mut s);
+        println!("{}", s);
+    }
+    Ok(())
+}
+
+fn pick<'a>(root: &'a Json, name: &str) -> Option<Json> {
+    root.get(name).cloned()
+}
+
+fn shell(db: &mut Db) -> Result<(), DbError> {
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("fastmongo> ");
+        let _ = std::io::stdout().flush();
+        line.clear();
+        let n = stdin.lock().read_line(&mut line).map_err(DbError::Io)?;
+        if n == 0 {
+            println!();
+            return Ok(());
+        }
+        let cmd = line.trim();
+        if cmd == "quit" || cmd == "exit" || cmd == "\\q" {
+            return Ok(());
+        }
+        if let Err(e) = exec(db, cmd) {
+            report(&e);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _path_is_used(p: &Path) -> &Path {
+    p
+}

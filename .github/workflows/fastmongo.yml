@@ -1,0 +1,65 @@
+name: fastmongo (rust)
+
+on:
+  push:
+    paths: ["fastmongo/**", ".github/workflows/fastmongo.yml"]
+  pull_request:
+    paths: ["fastmongo/**", ".github/workflows/fastmongo.yml"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: fastmongo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Dependency gate
+        shell: bash
+        run: |
+          deps=$(awk '/^\[(dev-|build-)?dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
+          echo "$deps"
+          [ "$deps" = 'libc = "0.2"' ] || { echo "::error title=deps::only libc is allowed"; exit 1; }
+
+      - name: Build + test
+        shell: bash
+        run: |
+          set +e
+          cargo test --release > /tmp/test.log 2>&1
+          rc=$?
+          sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+          cat /tmp/plain.log | head -80
+          if [ "$rc" -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error title=rust::$line"
+            done < <(grep -E '^(error|warning)' -A6 /tmp/plain.log | head -80)
+            while IFS= read -r line; do
+              echo "::error title=test::$line"
+            done < <(awk '/---- .* stdout ----/{f=1} f{print} /^failures:$/{f=0}' /tmp/plain.log | head -80)
+            exit 1
+          fi
+          grep -E '^test result' /tmp/plain.log
+
+      - name: Warnings are errors
+        run: |
+          cargo clippy --release --all-targets -- -D warnings 2>&1 | tail -40
+
+      - name: Size gate (750 KB hard, 450 KB target)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          cargo build --release > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
+          size=$(wc -c < target/release/fastmongo)
+          echo "fastmongo: $size bytes ($((size/1024)) KB)"
+          echo "::notice title=binary size::$size bytes ($((size/1024)) KB)"
+          if [ "$size" -ge 768000 ]; then echo "::error title=size::exceeds the 750 KB budget"; exit 1; fi

@@ -1,0 +1,714 @@
+//! Schemaless columnar store (SPEC §3).
+//!
+//! One typed contiguous vector per field, a 1-bit-per-row null mask, a
+//! collection-wide tombstone mask, and a flat `_id` index. Scans produce
+//! 1,024-bit masks (SPEC §5.1) — no per-row allocation, no document decode
+//! until a row survives.
+
+use crate::json::Json;
+use std::collections::HashMap;
+
+/// Rows per vectorized chunk. The mask is exactly this many bits.
+pub const VECTOR_SIZE: usize = 1024;
+pub const VECTOR_WORDS: usize = VECTOR_SIZE / 64; // 16
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CmpOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+/// 1,024-bit selection mask. Chunk-sized so it stays in L1.
+#[derive(Clone, Copy)]
+pub struct Mask(pub [u64; VECTOR_WORDS]);
+
+impl Mask {
+    pub const fn zero() -> Mask {
+        Mask([0; VECTOR_WORDS])
+    }
+    pub const fn all() -> Mask {
+        Mask([u64::MAX; VECTOR_WORDS])
+    }
+
+    /// Clear bits at/after `n` (`n <= VECTOR_SIZE`).
+    pub fn clear_beyond(&mut self, n: usize) {
+        if n >= VECTOR_SIZE {
+            return;
+        }
+        let full = n / 64;
+        let rem = n % 64;
+        let mut w = full;
+        while w < VECTOR_WORDS {
+            self.0[w] = 0;
+            w += 1;
+        }
+        if rem != 0 {
+            if let Some(word) = self.0.get_mut(full) {
+                *word &= (1u64 << rem) - 1;
+            }
+        }
+    }
+
+    pub fn and(&mut self, o: &Mask) {
+        let mut w = 0;
+        while w < VECTOR_WORDS {
+            self.0[w] &= o.0[w];
+            w += 1;
+        }
+    }
+    pub fn or(&mut self, o: &Mask) {
+        let mut w = 0;
+        while w < VECTOR_WORDS {
+            self.0[w] |= o.0[w];
+            w += 1;
+        }
+    }
+    /// `self = !o & live` — the `$ne` / `$exists:false` complement (SPEC §5.2).
+    pub fn not_within(&mut self, o: &Mask, live: &Mask, n: usize) {
+        for w in 0..VECTOR_WORDS {
+            self.0[w] = !o.0[w] & live.0[w];
+        }
+        self.clear_beyond(n);
+    }
+    pub fn bit(&self, i: usize) -> bool {
+        self.0.get(i >> 6).map(|w| (w >> (i & 63)) & 1 == 1).unwrap_or(false)
+    }
+    pub fn set(&mut self, i: usize, on: bool) {
+        if let Some(w) = self.0.get_mut(i >> 6) {
+            if on {
+                *w |= 1u64 << (i & 63);
+            } else {
+                *w &= !(1u64 << (i & 63));
+            }
+        }
+    }
+    pub fn popcount(&self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit accessors. Every one is bounds-safe: out-of-range reads are 0 (absent)
+// and out-of-range writes grow the bitmap. SPEC §2 C3 forbids slice indexing
+// on any path fed by external input, and these are that path.
+// ---------------------------------------------------------------------------
+
+pub fn get_bit(words: &[u64], i: usize) -> bool {
+    words.get(i >> 6).map(|w| (w >> (i & 63)) & 1 == 1).unwrap_or(false)
+}
+
+pub fn set_bit(words: &mut Vec<u64>, i: usize, on: bool) {
+    let word = i >> 6;
+    if word >= words.len() {
+        words.resize(word + 1, 0);
+    }
+    if let Some(w) = words.get_mut(word) {
+        if on {
+            *w |= 1u64 << (i & 63);
+        } else {
+            *w &= !(1u64 << (i & 63));
+        }
+    }
+}
+
+/// Word `w` of a bitmap seen through a `shift`-bit window, for chunk masks
+/// whose base is not 64-aligned. This is the UB-prone spot called out in
+/// SPEC §11; the `if shift == 0` arm exists because Rust's `<< 64` is UB.
+pub fn window_word(words: &[u64], w: usize, shift: usize) -> u64 {
+    let lo = words.get(w).copied().unwrap_or(0);
+    if shift == 0 {
+        return lo;
+    }
+    let hi = words.get(w + 1).copied().unwrap_or(0);
+    (lo >> shift) | (hi << (64 - shift))
+}
+
+/// A column: contiguous typed values plus a 1-bit-per-row "field absent" mask.
+pub enum Col {
+    Int { v: Vec<i64>, null: Vec<u64> },
+    Float { v: Vec<f64>, null: Vec<u64> },
+    Bool { bits: Vec<u64>, null: Vec<u64> },
+    Dict { ids: Vec<u32>, dict: Vec<String>, lookup: HashMap<String, u32>, null: Vec<u64> },
+}
+
+impl Col {
+    pub fn rows(&self) -> usize {
+        match self {
+            Col::Int { v, .. } => v.len(),
+            Col::Float { v, .. } => v.len(),
+            Col::Bool { null, .. } => null.len() * 64,
+            Col::Dict { ids, .. } => ids.len(),
+        }
+    }
+    pub fn null_mask(&self) -> &[u64] {
+        match self {
+            Col::Int { null, .. } | Col::Float { null, .. } => null,
+            Col::Bool { null, .. } => null,
+            Col::Dict { null, .. } => null,
+        }
+    }
+    pub fn is_null(&self, row: usize) -> bool {
+        get_bit(self.null_mask(), row)
+    }
+    /// Column payload bytes. Lower bound; RSS is the number that matters
+    /// (SPEC §3.3).
+    pub fn heap_bytes(&self) -> usize {
+        let nulls = self.null_mask().len() * 8;
+        match self {
+            Col::Int { v, .. } => v.len() * 8 + nulls,
+            Col::Float { v, .. } => v.len() * 8 + nulls,
+            Col::Bool { bits, .. } => bits.len() * 8 + nulls,
+            Col::Dict { ids, dict, .. } => {
+                ids.len() * 4 + nulls + dict.iter().map(|s| s.len() + 24).sum::<usize>()
+            }
+        }
+    }
+}
+
+/// Flat open-addressing `hash(_id) -> row` index (SPEC §3.5).
+#[derive(Clone)]
+pub struct PkIndex {
+    keys: Vec<u64>,
+    rows: Vec<u32>,
+    len: usize,
+}
+
+impl Default for PkIndex {
+    fn default() -> Self {
+        PkIndex { keys: Vec::new(), rows: Vec::new(), len: 0 }
+    }
+}
+
+impl PkIndex {
+    pub fn new() -> PkIndex {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn heap_bytes(&self) -> usize {
+        self.keys.len() * 8 + self.rows.len() * 4
+    }
+    fn mix(mut h: u64) -> u64 {
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h | 1 // 0 marks an empty slot
+    }
+    fn grow(&mut self) {
+        let newcap = if self.keys.is_empty() { 1024 } else { self.keys.len() * 2 };
+        let old_keys = std::mem::replace(&mut self.keys, vec![0u64; newcap]);
+        let old_rows = std::mem::replace(&mut self.rows, vec![0u32; newcap]);
+        self.len = 0;
+        for (i, k) in old_keys.iter().enumerate() {
+            if *k == 0 {
+                continue;
+            }
+            let mut slot = (*k as usize) & (newcap - 1);
+            while self.keys.get(slot).copied().unwrap_or(1) != 0 {
+                slot = (slot + 1) & (newcap - 1);
+            }
+            if let (Some(dst), Some(row)) = (self.keys.get_mut(slot), old_rows.get(i)) {
+                *dst = *k;
+                if let Some(r) = self.rows.get_mut(slot) {
+                    *r = *row;
+                }
+                self.len += 1;
+            }
+        }
+    }
+    /// Insert; false on duplicate key (SPEC §3.5: tombstones keep their key).
+    pub fn insert(&mut self, hash: u64, row: u32) -> bool {
+        if self.keys.is_empty() || (self.len + 1) * 10 > self.keys.len() * 7 {
+            self.grow();
+        }
+        let k = Self::mix(hash);
+        let cap = self.keys.len();
+        if cap == 0 {
+            return false;
+        }
+        let mut slot = (k as usize) & (cap - 1);
+        loop {
+            match self.keys.get(slot).copied() {
+                None => return false,
+                Some(0) => {
+                    if let Some(s) = self.keys.get_mut(slot) {
+                        *s = k;
+                    }
+                    if let Some(r) = self.rows.get_mut(slot) {
+                        *r = row;
+                    }
+                    self.len += 1;
+                    return true;
+                }
+                Some(cur) if cur == k => return false,
+                Some(_) => slot = (slot + 1) & (cap - 1),
+            }
+        }
+    }
+    pub fn get(&self, hash: u64) -> Option<u32> {
+        let cap = self.keys.len();
+        if cap == 0 {
+            return None;
+        }
+        let k = Self::mix(hash);
+        let mut slot = (k as usize) & (cap - 1);
+        loop {
+            match self.keys.get(slot).copied() {
+                None | Some(0) => return None,
+                Some(cur) if cur == k => return self.rows.get(slot).copied(),
+                Some(_) => slot = (slot + 1) & (cap - 1),
+            }
+        }
+    }
+}
+
+/// FNV-1a over a typed `_id`, the pk key (u64 space; collisions are handled by
+/// the full-value check in the caller, SPEC §3.5).
+pub fn id_hash(v: &Json) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    match v {
+        Json::Int(i) => {
+            feed(1);
+            for b in i.to_le_bytes() {
+                feed(b);
+            }
+        }
+        Json::Str(s) => {
+            feed(2);
+            for b in s.as_bytes() {
+                feed(*b);
+            }
+        }
+        Json::Float(f) => {
+            feed(3);
+            for b in f.to_bits().to_le_bytes() {
+                feed(b);
+            }
+        }
+        Json::Bool(b) => feed(4 + u8::from(*b)),
+        _ => feed(9),
+    }
+    h
+}
+
+/// A collection: schema-ordered columns, tombstones, pk.
+pub struct Collection {
+    pub name: String,
+    pub rows: usize,
+    pub live: usize,
+    pub order: Vec<String>,
+    pub cols: HashMap<String, Col>,
+    pub deleted: Vec<u64>,
+    pub pk: PkIndex,
+    pub type_conflicts: u64,
+}
+
+impl Collection {
+    pub fn new(name: &str) -> Collection {
+        Collection {
+            name: name.to_string(),
+            rows: 0,
+            live: 0,
+            order: Vec::new(),
+            cols: HashMap::new(),
+            deleted: Vec::new(),
+            pk: PkIndex::new(),
+            type_conflicts: 0,
+        }
+    }
+
+    /// Invariant checked by tests and compaction (SPEC §3.2).
+    pub fn invariant_holds(&self) -> bool {
+        let dead = (0..self.rows).filter(|r| get_bit(&self.deleted, *r)).count();
+        self.rows.saturating_sub(dead) == self.live
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.deleted.len() * 8 + self.pk.heap_bytes() + self.cols.values().map(Col::heap_bytes).sum::<usize>()
+    }
+
+    pub fn col(&self, name: &str) -> Option<&Col> {
+        self.cols.get(name)
+    }
+
+    pub fn find_row(&self, id: &Json) -> Option<usize> {
+        let row = self.pk.get(id_hash(id))? as usize;
+        if get_bit(&self.deleted, row) {
+            None
+        } else {
+            Some(row)
+        }
+    }
+
+    /// Get or create a column, backfilling nothing (the caller pads to
+    /// `self.rows`). Split into two steps so no branch has to conjure a
+    /// reference: correctness over cleverness (SPEC §2 C3).
+    fn ensure_col(&mut self, name: &str, seed: &Json) {
+        if self.cols.contains_key(name) {
+            return;
+        }
+        let col = match seed {
+            Json::Int(_) => Col::Int { v: Vec::new(), null: Vec::new() },
+            Json::Float(_) => Col::Float { v: Vec::new(), null: Vec::new() },
+            Json::Bool(_) => Col::Bool { bits: Vec::new(), null: Vec::new() },
+            _ => Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() },
+        };
+        self.order.push(name.to_string());
+        self.cols.insert(name.to_string(), col);
+    }
+
+    fn backfill(&mut self) {
+        let rows = self.rows;
+        for name in self.order.clone() {
+            if let Some(c) = self.cols.get_mut(&name) {
+                while c.rows() < rows {
+                    c.push_null();
+                }
+            }
+        }
+    }
+
+    /// Append a row's columns; the pk and `live` are the caller's job
+    /// (`store::apply_insert`), because they need duplicate detection first.
+    pub(crate) fn insert_row(&mut self, doc: &Json) -> Result<usize, crate::DbError> {
+        let kv = match doc {
+            Json::Obj(kv) => kv,
+            _ => {
+                return Err(crate::DbError::UnsupportedField("document must be an object".into()))
+            }
+        };
+        if kv.len() > 255 {
+            return Err(crate::DbError::UnsupportedField("more than 255 fields".into()));
+        }
+        for (k, v) in kv {
+            if k.len() > 255 {
+                return Err(crate::DbError::UnsupportedField("field name longer than 255".into()));
+            }
+            if matches!(v, Json::Arr(_) | Json::Obj(_)) && k != "_id" {
+                return Err(crate::DbError::UnsupportedField(format!(
+                    "{}: nested values are v2 (SPEC §3.1)",
+                    k
+                )));
+            }
+        }
+        self.backfill();
+        let row = self.rows;
+        for name in self.order.clone() {
+            let found = kv.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+            let mut conflict = false;
+            if let Some(c) = self.cols.get_mut(&name) {
+                match found {
+                    Some(v) if !matches!(v, Json::Null) => {
+                        if !c.push_json(v) {
+                            conflict = true;
+                        }
+                    }
+                    _ => c.push_null(),
+                }
+            }
+            if conflict {
+                self.type_conflicts += 1;
+            }
+        }
+        for (k, v) in kv {
+            if self.cols.contains_key(k) || matches!(v, Json::Null) {
+                continue;
+            }
+            self.ensure_col(k, v);
+            if let Some(c) = self.cols.get_mut(k) {
+                while c.rows() < row {
+                    c.push_null();
+                }
+                if !c.push_json(v) {
+                    self.type_conflicts += 1;
+                }
+            }
+        }
+        self.rows += 1;
+        set_bit(&mut self.deleted, row, false);
+        Ok(row)
+    }
+
+    /// In-place `$set`/`$unset`. Adding a field materializes a new column
+    /// backfilled with nulls (SPEC §4.3).
+    pub(crate) fn set_field(&mut self, row: usize, field: &str, value: &Json) -> Result<(), crate::DbError> {
+        if field == "_id" {
+            return Err(crate::DbError::UnsupportedField("_id is immutable".into()));
+        }
+        if !self.cols.contains_key(field) {
+            if matches!(value, Json::Null) {
+                return Ok(());
+            }
+            let seed = value.clone();
+            self.ensure_col(field, &seed);
+            let target = self.rows;
+            if let Some(c) = self.cols.get_mut(field) {
+                while c.rows() < target {
+                    c.push_null();
+                }
+            }
+        }
+        let mut conflict = false;
+        if let Some(c) = self.cols.get_mut(field) {
+            if matches!(value, Json::Null) {
+                c.unset(row);
+            } else if !c.set_json(row, value) {
+                conflict = true;
+            }
+        }
+        if conflict {
+            self.type_conflicts += 1;
+        }
+        Ok(())
+    }
+
+    pub fn row_json(&self, row: usize) -> Json {
+        let mut kv = Vec::with_capacity(self.order.len());
+        for name in &self.order {
+            let Some(c) = self.cols.get(name) else { continue };
+            if c.is_null(row) {
+                continue;
+            }
+            if let Some(v) = c.value_json(row) {
+                kv.push((name.clone(), v));
+            }
+        }
+        Json::Obj(kv)
+    }
+
+    /// Drop tombstones, rebuild densely, forget dead dictionary entries.
+    pub fn vacuum(&self) -> Collection {
+        let mut out = Collection::new(&self.name);
+        for row in 0..self.rows {
+            if get_bit(&self.deleted, row) {
+                continue;
+            }
+            let doc = self.row_json(row);
+            if let Ok(r) = out.insert_row(&doc) {
+                let id = doc.get("_id").cloned().unwrap_or(Json::Null);
+                if out.pk.insert(id_hash(&id), r as u32) {
+                    out.live += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Col {
+    pub(crate) fn push_null(&mut self) {
+        let n = self.rows();
+        match self {
+            Col::Int { v, null } => {
+                v.push(0);
+                set_bit(null, n, true);
+            }
+            Col::Float { v, null } => {
+                v.push(0.0);
+                set_bit(null, n, true);
+            }
+            Col::Bool { bits, null } => {
+                set_bit(bits, n, false);
+                set_bit(null, n, true);
+            }
+            Col::Dict { ids, null, .. } => {
+                ids.push(0);
+                set_bit(null, n, true);
+            }
+        }
+    }
+
+    /// Append a value; false means type conflict (stored as null).
+    pub(crate) fn push_json(&mut self, j: &Json) -> bool {
+        let n = self.rows();
+        match self {
+            Col::Int { v, null } => match j {
+                Json::Int(i) => {
+                    v.push(*i);
+                    set_bit(null, n, false);
+                    true
+                }
+                Json::Null => {
+                    v.push(0);
+                    set_bit(null, n, true);
+                    false
+                }
+                _ => {
+                    v.push(0);
+                    set_bit(null, n, true);
+                    false
+                }
+            },
+            Col::Float { v, null } => match j {
+                Json::Float(f) => {
+                    v.push(*f);
+                    set_bit(null, n, false);
+                    true
+                }
+                Json::Int(i) => {
+                    v.push(*i as f64);
+                    set_bit(null, n, false);
+                    true
+                }
+                _ => {
+                    v.push(0.0);
+                    set_bit(null, n, true);
+                    false
+                }
+            },
+            Col::Bool { bits, null } => match j {
+                Json::Bool(b) => {
+                    set_bit(bits, n, *b);
+                    set_bit(null, n, false);
+                    true
+                }
+                _ => {
+                    set_bit(bits, n, false);
+                    set_bit(null, n, true);
+                    false
+                }
+            },
+            Col::Dict { ids, dict, lookup, null } => match j {
+                Json::Str(s) => {
+                    let id = match lookup.get(s) {
+                        Some(id) => *id,
+                        None => {
+                            let id = dict.len() as u32;
+                            dict.push(s.clone());
+                            lookup.insert(s.clone(), id);
+                            id
+                        }
+                    };
+                    ids.push(id);
+                    set_bit(null, n, false);
+                    true
+                }
+                _ => {
+                    ids.push(0);
+                    set_bit(null, n, true);
+                    false
+                }
+            },
+        }
+    }
+
+    pub(crate) fn set_json(&mut self, row: usize, j: &Json) -> bool {
+        match self {
+            Col::Int { v, null } => match j {
+                Json::Int(i) => {
+                    if let Some(s) = v.get_mut(row) {
+                        *s = *i;
+                    }
+                    set_bit(null, row, false);
+                    true
+                }
+                _ => false,
+            },
+            Col::Float { v, null } => match j {
+                Json::Float(f) => {
+                    if let Some(s) = v.get_mut(row) {
+                        *s = *f;
+                    }
+                    set_bit(null, row, false);
+                    true
+                }
+                Json::Int(i) => {
+                    if let Some(s) = v.get_mut(row) {
+                        *s = *i as f64;
+                    }
+                    set_bit(null, row, false);
+                    true
+                }
+                _ => false,
+            },
+            Col::Bool { bits, null } => match j {
+                Json::Bool(b) => {
+                    set_bit(bits, row, *b);
+                    set_bit(null, row, false);
+                    true
+                }
+                _ => false,
+            },
+            Col::Dict { ids, dict, lookup, null } => match j {
+                Json::Str(s) => {
+                    let id = match lookup.get(s) {
+                        Some(id) => *id,
+                        None => {
+                            let id = dict.len() as u32;
+                            dict.push(s.clone());
+                            lookup.insert(s.clone(), id);
+                            id
+                        }
+                    };
+                    if let Some(slot) = ids.get_mut(row) {
+                        *slot = id;
+                    }
+                    set_bit(null, row, false);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn unset(&mut self, row: usize) {
+        match self {
+            Col::Int { v, null } => {
+                if let Some(s) = v.get_mut(row) {
+                    *s = 0;
+                }
+                set_bit(null, row, true);
+            }
+            Col::Float { v, null } => {
+                if let Some(s) = v.get_mut(row) {
+                    *s = 0.0;
+                }
+                set_bit(null, row, true);
+            }
+            Col::Bool { bits, null } => {
+                set_bit(bits, row, false);
+                set_bit(null, row, true);
+            }
+            Col::Dict { ids, null, .. } => {
+                if let Some(s) = ids.get_mut(row) {
+                    *s = 0;
+                }
+                set_bit(null, row, true);
+            }
+        }
+    }
+
+    pub(crate) fn value_json(&self, row: usize) -> Option<Json> {
+        match self {
+            Col::Int { v, .. } => v.get(row).map(|x| Json::Int(*x)),
+            Col::Float { v, .. } => v.get(row).map(|x| Json::Float(*x)),
+            Col::Bool { bits, .. } => Some(Json::Bool(get_bit(bits, row))),
+            Col::Dict { ids, dict, .. } => Some(Json::Str(
+                dict.get(ids.get(row).copied().unwrap_or(0) as usize).cloned().unwrap_or_default(),
+            )),
+        }
+    }
+}
+
+impl Collection {
+    /// Live row count. Named method so tests can use it via `map`.
+    pub fn live_rows(&self) -> usize {
+        self.live
+    }
+}
