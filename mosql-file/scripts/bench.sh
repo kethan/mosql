@@ -133,7 +133,7 @@ JS
 (cd "$WORK/ff" && npm init -y >/dev/null && npm i --silent fastify@5)
 
 cat > "$WORK/Caddyfile" <<EOF
-:{$N_CADDY} {
+:$N_CADDY {
 	root * $DIR
 	file_server
 }
