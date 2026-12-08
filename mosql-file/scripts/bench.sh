@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Market benchmark: `mosql-file serve` against servers people actually ship.
+#
+#   static : nginx, caddy, serve (npm), python http.server, mosql-file serve
+#   dynamic: fastify (stateless scan of the same NDJSON per request — the same
+#            contract our /query has) vs mosql-file serve /query
+#
+# Loopback, hey (-z8s), fixed assets. Numbers are indicative: GitHub-hosted
+# runners are shared machines. Competitors run at their shipped defaults
+# (nginx sendfile on, serve ETag on, python stdlib = HTTP/1.0, no keep-alive).
+# Our server is the production `cargo build --release` binary: sequential
+# accept, no sendfile, no app-level cache (the OS page cache is the cache).
+#
+# Usage: bench.sh [path-to-mosql-file-binary]
+set -euo pipefail
+
+BIN="${1:-mosql-file/target/release/mosql-file}"
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+[ -x "$BIN" ] || { echo "binary not found: $BIN"; exit 1; }
+
+N_HTTP=8181    # nginx
+N_CADDY=8182   # caddy
+N_SERVE=8183   # serve (npm)
+N_PY=8184      # python http.server
+N_OURS=8185    # mosql-file serve
+N_FF=8186      # fastify
+
+WORK="$HOME/mosql-bench"
+DIR="$WORK/www"
+rm -rf "$WORK"
+mkdir -p "$DIR" "$WORK/ff"
+
+# --- assets -----------------------------------------------------------------
+# index.html: a realistic SPA shell (~1.4 KB).
+cat > "$DIR/index.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>offline demo</title>
+<style>
+:root{--fg:#14181f;--bg:#fbfcfe;--ac:#2f6feb}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--fg);background:var(--bg)}
+header{padding:14px 22px;border-bottom:1px solid #e4e8ee;display:flex;gap:14px;align-items:center}
+main{max-width:920px;margin:26px auto;padding:0 20px}
+.card{background:#fff;border:1px solid #e4e8ee;border-radius:10px;padding:18px 20px;margin:14px 0}
+button{background:var(--ac);color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer}
+button:hover{filter:brightness(1.08)}
+table{border-collapse:collapse;width:100%;margin-top:10px}
+th,td{border-bottom:1px solid #edf0f4;text-align:left;padding:7px 9px;font-size:14px}
+th{color:#5b6572;font-weight:600}
+code{background:#eef1f5;border-radius:5px;padding:1px 6px;font-size:13px}
+</style>
+</head>
+<body>
+<header><strong>offline</strong> <span>single-binary dashboard</span></header>
+<main>
+<h1>Query playground</h1>
+<div class="card">
+<p>Posts run against <code>POST /query</code> served by the same process as this page.</p>
+<button id="go">Run count</button>
+<pre id="out">…</pre>
+</div>
+<div class="card">
+<table id="t"><thead><tr><th>region</th><th>rows</th></tr></thead><tbody></tbody></table>
+</div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+HTML
+
+# app.js: ~64 KB of ordinary code.
+python3 - <<'PY' > "$DIR/app.js"
+for i in range(1400):
+    print(f"function handler{i}(x) {{ return x * {i} + {i % 97}; }}")
+PY
+
+# tiny.txt: byte-identical to our /health body (fair tiny-payload scenario).
+printf '%s' '{"ok":true,"service":"mosql-file"}' > "$DIR/tiny.txt"
+
+# data.ndjson: 20,000 docs (~1.8 MB), deterministic ages.
+python3 - <<'PY' > "$DIR/data.ndjson"
+import json
+for i in range(20000):
+    print(json.dumps({
+        "_id": f"u{i:06d}",
+        "age": (i * 7) % 89 + 1,
+        "name": f"user{i}",
+        "region": ("north", "south", "east", "west")[i % 4],
+    }))
+PY
+chmod -R a+rX "$WORK"
+
+# Same request for both dynamic servers. Single-quoted so $gte survives.
+printf '{"id":1,"file":"%s","op":"count","query":{"age":{"$gte":30}}}' \
+  "$DIR/data.ndjson" > "$WORK/query.json"
+
+# --- deps -------------------------------------------------------------------
+export PATH="$PATH:$(go env GOPATH)/bin"
+command -v hey >/dev/null || go install github.com/rakyll/hey@latest
+if ! command -v nginx >/dev/null; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx
+fi
+command -v caddy >/dev/null || go install github.com/caddyserver/caddy/v2/cmd/caddy@latest
+
+cat > "$WORK/ff/fastify.mjs" <<'JS'
+import Fastify from 'fastify';
+import { readFileSync } from 'node:fs';
+const [, , file, port] = process.argv;
+const app = Fastify({ logger: false });
+app.post('/count', async (req) => {
+  const min = req.body?.query?.age?.$gte ?? -Infinity;
+  // Stateless scan per request: the same contract mosql-file /query honours.
+  const text = readFileSync(file, 'utf8');
+  let n = 0;
+  for (const line of text.split('\n')) {
+    if (line === '') continue;
+    if (JSON.parse(line).age >= min) n += 1;
+  }
+  return { count: n };
+});
+app.listen({ port: Number(port), host: '127.0.0.1' });
+JS
+(cd "$WORK/ff" && npm init -y >/dev/null && npm i --silent fastify@5)
+
+cat > "$WORK/Caddyfile" <<EOF
+:{$N_CADDY} {
+	root * $DIR
+	file_server
+}
+EOF
+
+# --- servers ----------------------------------------------------------------
+PIDS=()
+cleanup() {
+  for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
+  pkill -f 'serve@14' 2>/dev/null || true
+  sudo nginx -s quit 2>/dev/null || true
+}
+trap cleanup EXIT
+
+sudo tee /etc/nginx/conf.d/mosql-bench.conf >/dev/null <<EOF
+server {
+    listen 127.0.0.1:$N_HTTP;
+    root $DIR;
+    access_log off;
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 65;
+}
+EOF
+sudo nginx -s reload 2>/dev/null || sudo nginx
+
+caddy run --config "$WORK/Caddyfile" >/dev/null 2>&1 &
+PIDS+=($!)
+npx --yes serve@14 -l "$N_SERVE" -n -u -L "$DIR" >/dev/null 2>&1 &
+PIDS+=($!)
+python3 -m http.server "$N_PY" --bind 127.0.0.1 --directory "$DIR" >/dev/null 2>&1 &
+PIDS+=($!)
+"$BIN" serve --addr "127.0.0.1:$N_OURS" --static "$DIR" >/dev/null 2>&1 &
+PIDS+=($!)
+node "$WORK/ff/fastify.mjs" "$DIR/data.ndjson" "$N_FF" >/dev/null 2>&1 &
+PIDS+=($!)
+
+wait_up() {
+  local url="$1" method="${2:-GET}"
+  for _ in $(seq 1 45); do
+    if [ "$method" = GET ]; then
+      curl -sf -o /dev/null "$url" && return 0
+    else
+      curl -sf -o /dev/null -X POST -H 'content-type: application/json' \
+        --data @"$WORK/query.json" "$url" && return 0
+    fi
+    sleep 1
+  done
+  echo "server never came up: $url" >&2
+  return 1
+}
+wait_up "http://127.0.0.1:$N_HTTP/index.html"
+wait_up "http://127.0.0.1:$N_CADDY/index.html"
+wait_up "http://127.0.0.1:$N_SERVE/index.html"
+wait_up "http://127.0.0.1:$N_PY/index.html"
+wait_up "http://127.0.0.1:$N_OURS/health"
+wait_up "http://127.0.0.1:$N_FF/count" POST
+
+# --- sanity: same bytes, same answer ----------------------------------------
+test "$(curl -sf "http://127.0.0.1:$N_OURS/health")" = "$(cat "$DIR/tiny.txt")"
+ours_count=$(curl -sf -X POST -H 'content-type: application/json' \
+  --data @"$WORK/query.json" "http://127.0.0.1:$N_OURS/query" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"])')
+ff_count=$(curl -sf -X POST -H 'content-type: application/json' \
+  --data @"$WORK/query.json" "http://127.0.0.1:$N_FF/count" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')
+if [ "$ours_count" != "$ff_count" ]; then
+  echo "count mismatch: mosql-file=$ours_count fastify=$ff_count" >&2
+  exit 1
+fi
+echo "sanity ok: health bytes match, both engines count=$ours_count"
+
+# --- measurement -------------------------------------------------------------
+RESULTS="$WORK/results.tsv"
+: > "$RESULTS"
+
+run_bench() { # scenario server url [extra hey args...]
+  local scenario="$1" server="$2" url="$3"
+  shift 3
+  curl -sf -o /dev/null -X "${METHOD:-GET}" ${BODY:+--data @"$BODY"} \
+    -H "${CTYPE:-content-type: text/plain}" "$url" || true
+  local out rps p99
+  out=$(hey -z "8s" -c "${CONC:-32}" "$@" "$url" 2>&1) || {
+    echo "hey failed for $server / $scenario:" >&2
+    echo "$out" >&2
+    exit 1
+  }
+  rps=$(awk '/Requests\/sec:/{print $2}' <<<"$out")
+  p99=$(awk '/99% in/{printf "%.2f", $3 * 1000}' <<<"$out")
+  p99="${p99:-n/a}"
+  [ -n "$rps" ] || { echo "no rps parsed for $server / $scenario" >&2; exit 1; }
+  printf '%s\t%s\t%s\t%s\n' "$scenario" "$server" "$rps" "$p99" >> "$RESULTS"
+  echo "$scenario | $server | $rps req/s | p99 ${p99}ms"
+}
+
+STATIC=( -H 'accept: */*' )
+echo "== tiny payload (ours: /health, no disk; others:36-byte file) =="
+for pair in \
+  "mosql-file serve|http://127.0.0.1:$N_OURS/health" \
+  "nginx|http://127.0.0.1:$N_HTTP/tiny.txt" \
+  "caddy|http://127.0.0.1:$N_CADDY/tiny.txt" \
+  "serve (npm)|http://127.0.0.1:$N_SERVE/tiny.txt" \
+  "python http.server|http://127.0.0.1:$N_PY/tiny.txt"
+do
+  server="${pair%%|*}"; url="${pair#*|}"
+  run_bench "tiny" "$server" "$url" "${STATIC[@]}"
+done
+
+echo "== index.html (~1.4 KB) =="
+for pair in \
+  "mosql-file serve|http://127.0.0.1:$N_OURS/index.html" \
+  "nginx|http://127.0.0.1:$N_HTTP/index.html" \
+  "caddy|http://127.0.0.1:$N_CADDY/index.html" \
+  "serve (npm)|http://127.0.0.1:$N_SERVE/index.html" \
+  "python http.server|http://127.0.0.1:$N_PY/index.html"
+do
+  server="${pair%%|*}"; url="${pair#*|}"
+  run_bench "html" "$server" "$url" "${STATIC[@]}"
+done
+
+echo "== app.js (~64 KB) =="
+for pair in \
+  "mosql-file serve|http://127.0.0.1:$N_OURS/app.js" \
+  "nginx|http://127.0.0.1:$N_HTTP/app.js" \
+  "caddy|http://127.0.0.1:$N_CADDY/app.js" \
+  "serve (npm)|http://127.0.0.1:$N_SERVE/app.js" \
+  "python http.server|http://127.0.0.1:$N_PY/app.js"
+do
+  server="${pair%%|*}"; url="${pair#*|}"
+  run_bench "js" "$server" "$url" "${STATIC[@]}"
+done
+
+echo "== POST /query: count(age>=30) over20k NDJSON rows, stateless scan =="
+METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/json' \
+  run_bench "query" "mosql-file serve" "http://127.0.0.1:$N_OURS/query" \
+  -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
+METHOD=POST CONC=16 BODY="$WORK/query.json" CTYPE='content-type: application/json' \
+  run_bench "query" "fastify (node)" "http://127.0.0.1:$N_FF/count" \
+  -H 'content-type: application/json' -d "$(cat "$WORK/query.json")"
+
+# --- report ------------------------------------------------------------------
+cell() { # scenario server
+  awk -F'\t' -v s="$1" -v n="$2" '$1==s && $2==n {printf "%.0f rps (%s ms)", $3, $4}' "$RESULTS"
+}
+{
+  echo "### Market benchmark — mosql-file serve vs the field"
+  echo
+  echo "ubuntu-latest, loopback, hey (8 s windows; static -c32, query -c16). Shared runners ⇒ indicative."
+  echo "Our binary: production \`cargo build --release\` (opt-level=z), sequential accept, no sendfile."
+  echo "Competitors: shipped defaults (nginx sendfile on; serve ETag on; python stdlib = HTTP/1.0, no keep-alive)."
+  echo "Query row: same stateless contract — full NDJSON scan + filter per request, counts verified equal (\`$ours_count\`)."
+  echo
+  echo "| server | tiny payload | index.html ~1.4 KB | app.js ~64 KB | POST /count (20k rows) |"
+  echo "|---|---|---|---|---|"
+  for server in "mosql-file serve" "nginx" "caddy" "serve (npm)" "python http.server" "fastify (node)"; do
+    printf '| %s | %s | %s | %s | %s |\n' "$server" \
+      "$(cell tiny "$server")" "$(cell html "$server")" \
+      "$(cell js "$server")" "$(cell query "$server")"
+  done
+  echo
+  echo "Notes: our /health does no disk read; others serve a byte-identical36-byte file."
+  echo "nginx/caddy/serve send ETag/Last-Modified (browsers get304s on revisit — hey never asks,"
+  echo "so that advantage is invisible here; our server has no validators yet)."
+} | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+# Compact headline for the checks annotation (the summary page is not an API).
+HEADLINE=$(awk -F'\t' '
+  { r[$2 FS $1] = $3 }
+  END {
+    printf "tiny: ours %d vs nginx %d vs caddy %d vs serve %d vs python %d | html: ours %d vs nginx %d | js: ours %d vs nginx %d | query: ours %d vs fastify %d (req/s)",
+      r["mosql-file serve" FS "tiny"], r["nginx" FS "tiny"], r["caddy" FS "tiny"],
+      r["serve (npm)" FS "tiny"], r["python http.server" FS "tiny"],
+      r["mosql-file serve" FS "html"], r["nginx" FS "html"],
+      r["mosql-file serve" FS "js"], r["nginx" FS "js"],
+      r["mosql-file serve" FS "query"], r["fastify (node)" FS "query"]
+  }' "$RESULTS")
+echo "::notice title=market-bench::$HEADLINE"
