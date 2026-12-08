@@ -117,6 +117,11 @@ mosql-file --db <dir> <collection> drop          # same thing
 mosql-file --stdio
 ```
 
+On Windows the console is switched to UTF-8 while the command runs (and put
+back afterwards), so `…` and other non-ASCII output renders instead of the
+CP437 mojibake (`ΓÇª`) a default OEM console would show; redirected output is
+UTF-8 either way.
+
 `-` reads the table from stdin. In `--db` mode every `<collection>.<ext>` file in
 `<dir>` is a collection; reads resolve in this order:
 `ndjson → csv → tsv → json → txt`. Writes create `<dir>` and `<collection>.ndjson`
