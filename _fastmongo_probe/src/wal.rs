@@ -337,7 +337,7 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Snapshot, String> {
         if coll.rows > rows {
             return Err("column longer than declared row count".into());
         }
-        crate::columns::rebuild_pk(&mut coll)?;
+        crate::columns::rebuild_pk(&mut coll);
         out.push(coll);
     }
     Ok(Snapshot { collections: out })

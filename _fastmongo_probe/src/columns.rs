@@ -663,8 +663,9 @@ impl Collection {
                 Some(c) => c,
                 None => {
                     let seed = v.clone();
+                    let target = self.rows;
                     let c = self.ensure_col(k, &seed);
-                    while c.rows() < self.rows {
+                    while c.rows() < target {
                         c.push_null();
                     }
                     c
