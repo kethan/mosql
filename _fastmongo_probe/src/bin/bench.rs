@@ -205,8 +205,8 @@ fn main() {
         "compact: {} ms -> {:.1} MB snapshot, {} live rows, {} collections",
         compact_ms,
         stats.bytes as f64 / 1e6,
-        stats.rows,
-        stats.live_collections
+        stats.live_rows,
+        db.colls.len()
     );
     let after_compact_rss = rss_kb();
     println!("rss: {:.1} MB after compaction (base was {:.1} MB)", after_compact_rss as f64 / 1024.0, base_rss as f64 / 1024.0);
