@@ -285,23 +285,6 @@ impl Db {
         Ok(stats)
     }
 
-/// Give a document an `_id` if it lacks one (SPEC §4.2 ingest).
-///
-/// An NDJSON export of a real collection usually has `_id`; a CSV conversion
-/// or a hand-written fixture usually does not. Deriving a stable, collision-free
-/// integer id from the line position makes both ingestible, which is the only
-/// reason ingest exists as a separate verb.
-fn with_id(doc: &Json, next_id: &mut i64) -> Json {
-    if doc.get("_id").is_some() {
-        *next_id += 1;
-        return doc.clone();
-    }
-    let mut kv = vec![("_id".to_string(), Json::Int(*next_id))];
-    *next_id += 1;
-    kv.extend(doc.fields().iter().cloned());
-    Json::Obj(kv)
-}
-
 /// Would `doc` apply cleanly against the collection plus the ops queued
     /// for this frame? Mirrors `validate_ops` so ingest cannot build a frame
     /// that is doomed to fail its own commit.
@@ -624,4 +607,21 @@ impl Collection {
         }
         c
     }
+}
+
+/// Give a document an `_id` if it lacks one (SPEC §4.2 ingest).
+///
+/// An NDJSON export of a real collection usually has `_id`; a CSV conversion
+/// or a hand-written fixture usually does not. Deriving a stable, collision-free
+/// integer id from the line position makes both ingestible, which is the only
+/// reason ingest exists as a separate verb.
+fn with_id(doc: &Json, next_id: &mut i64) -> Json {
+    if doc.get("_id").is_some() {
+        *next_id += 1;
+        return doc.clone();
+    }
+    let mut kv = vec![("_id".to_string(), Json::Int(*next_id))];
+    *next_id += 1;
+    kv.extend(doc.fields().iter().cloned());
+    Json::Obj(kv)
 }
