@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mosql-file dashboard</title>
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#d7dce5;--dim:#8a93a3;--acc:#4da3ff;--ok:#3ddc84;--bad:#ff6b6b;--num:#ffca85;--str:#9fd0ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0}
+h1{font-size:14px;margin:0;font-weight:600}
+h1 span{color:var(--dim);font-weight:400}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block}
+.dot.on{background:var(--ok)}.dot.off{background:var(--bad)}
+.controls{display:flex;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);align-items:center}
+input,button{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font:inherit}
+input:focus{outline:none;border-color:var(--acc)}
+button{cursor:pointer}
+button:hover{border-color:var(--acc);color:var(--acc)}
+label{color:var(--dim);display:flex;align-items:center;gap:5px}
+#file{flex:1;min-width:170px}
+#q{flex:1;min-width:130px}
+#limit{width:74px}
+.meta{padding:8px 14px;color:var(--dim);font-size:12px}
+.meta b{color:var(--fg);font-weight:600}
+#err{display:none;margin:0 14px 10px;padding:8px 10px;border:1px solid var(--bad);border-radius:6px;color:var(--bad);background:rgba(255,107,107,.08);white-space:pre-wrap}
+.tw{overflow:auto;max-height:calc(100vh - 170px);margin:0 14px;border:1px solid var(--line);border-radius:8px}
+table{border-collapse:collapse;width:100%}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;max-width:420px;overflow:hidden;text-overflow:ellipsis}
+th{position:sticky;top:0;background:var(--panel);color:var(--dim);font-weight:600;z-index:1}
+tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
+tbody tr:hover{background:rgba(77,163,255,.07)}
+td.n{color:var(--num)}
+td.s{color:var(--str)}
+td.z{color:#555}
+.empty{padding:26px;color:var(--dim);text-align:center}
+footer{padding:10px 14px 14px;color:var(--dim);font-size:11px}
+footer code{color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+<h1>mosql-file <span>&middot; dashboard</span></h1>
+<span class="dot" id="dot" title="health"></span>
+<span id="hp" style="color:var(--dim);font-size:12px">&hellip;</span>
+<span style="flex:1"></span>
+<span id="stamp" style="color:var(--dim);font-size:12px"></span>
+</header>
+<div class="controls">
+<input id="file" placeholder="./data.ndjson" spellcheck="false" aria-label="file path">
+<input id="q" placeholder='query e.g. {"age":{"$gte":18}}' spellcheck="false" aria-label="query">
+<label>limit <input id="limit" type="number" value="50" min="1" max="10000"></label>
+<button id="go">Refresh</button>
+<label><input type="checkbox" id="auto"> auto 2s</label>
+</div>
+<div id="err"></div>
+<div class="meta" id="meta"></div>
+<div class="tw" id="tw"><div class="empty">enter a file path and press Refresh</div></div>
+<footer>POST <code>/query</code> &middot; <code>{"op":"find","file":"...","query":{},"limit":50}</code> &middot; also <code>/health</code>, <code>--static</code> for your own pages</footer>
+<script>
+var n=0,timer=null;
+var $=function(id){return document.getElementById(id)};
+var fp=new URLSearchParams(location.search).get("file");
+if(fp)$("file").value=fp;
+function health(){
+fetch("/health").then(function(r){return r.json()}).then(function(j){
+$("dot").className="dot"+(j.ok?" on":" off");
+$("hp").textContent=j.ok?"live":"degraded";
+}).catch(function(){$("dot").className="dot off";$("hp").textContent="down"});
+}
+function showErr(m){var e=$("err");e.style.display="block";e.textContent=m}
+function hideErr(){$("err").style.display="none"}
+function render(rows){
+var cols=[],seen=Object.create(null),i,k,r,c;
+for(i=0;i<rows.length;i++){r=rows[i];if(r&&typeof r==="object"){
+for(k in r)if(!seen[k]){seen[k]=1;cols.push(k)}}}
+i=cols.indexOf("_id");
+if(i>0){cols.splice(i,1);cols.unshift("_id")}
+var tw=$("tw");
+if(!rows.length){tw.innerHTML='<div class="empty">0 rows</div>';$("meta").innerHTML="";return}
+var t=document.createElement("table"),thead=document.createElement("thead"),
+hr=document.createElement("tr"),th;
+for(i=0;i<cols.length;i++){th=document.createElement("th");th.textContent=cols[i];hr.appendChild(th)}
+thead.appendChild(hr);t.appendChild(thead);
+var tb=document.createElement("tbody");
+for(i=0;i<rows.length;i++){
+r=rows[i];var tr=document.createElement("tr");
+for(c=0;c<cols.length;c++){
+var td=document.createElement("td"),v=(r==null)?undefined:r[cols[c]];
+if(v===null){td.className="z";td.textContent="null"}
+else if(v===undefined){td.className="z";td.textContent=""}
+else if(typeof v==="number"||typeof v==="boolean"){td.className="n";td.textContent=String(v)}
+else if(typeof v==="object"){td.textContent=JSON.stringify(v)}
+else{td.className="s";td.textContent=String(v)}
+tr.appendChild(td)}
+tb.appendChild(tr)}
+t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);
+$("meta").innerHTML="<b>"+rows.length+"</b> rows &middot; <b>"+cols.length+"</b> columns";
+}
+function refresh(){
+var file=$("file").value.trim();
+if(!file){showErr("enter a file path (or open /dashboard?file=...)");return}
+var query={};
+try{var qs=$("q").value.trim();if(qs)query=JSON.parse(qs)}
+catch(e){showErr("query: "+e.message);return}
+var limit=parseInt($("limit").value,10)||50;
+if(limit<1)limit=1;if(limit>10000)limit=10000;
+n++;
+fetch("/query",{method:"POST",headers:{"content-type":"application/json"},
+body:JSON.stringify({id:n,file:file,op:"find",query:query,limit:limit})})
+.then(function(r){return r.json()})
+.then(function(j){
+if(!j.ok)throw new Error(j.error||"request failed");
+hideErr();
+render(Array.isArray(j.data)?j.data:[]);
+$("stamp").textContent="refreshed "+new Date().toLocaleTimeString();
+health();
+}).catch(function(e){showErr(e.message)});
+}
+$("go").onclick=refresh;
+$("auto").onchange=function(){
+if(timer){clearInterval(timer);timer=null}
+if(this.checked)timer=setInterval(refresh,2000)};
+$("q").addEventListener("keydown",function(e){if(e.key==="Enter")refresh()});
+$("file").addEventListener("keydown",function(e){if(e.key==="Enter")refresh()});
+health();refresh();
+</script>
+</body>
+</html>

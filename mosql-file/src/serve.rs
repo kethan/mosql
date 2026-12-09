@@ -3,6 +3,9 @@
 //! * `POST /query` — one JSON request body, answered by [`stdio::handle_line`]
 //!   **in-process**: no child process, no second copy of the protocol.
 //! * `GET|HEAD /health` — liveness probe.
+//! * `GET|HEAD /dashboard` — the embedded dashboard (one inlined HTML page,
+//!   compiled in via `include_str!`, no CDN and no `--static` needed). `/`
+//!   serves it too when no `--static` dir is configured.
 //! * `GET|HEAD /…` — static files when `--static <dir>` is set: percent-decoded,
 //!   `..`-rejected, `realpath`-jailed (symlink escapes land outside the root
 //!   and are refused), `index.html` for directory paths.
@@ -39,6 +42,10 @@ const FIRST_HEADER_TIMEOUT_MS: i32 = 15_000;
 const IDLE_TIMEOUT_MS: i32 = 300;
 const MAX_REQUESTS_PER_CONN: usize = 100;
 const READ_CHUNK: usize = 4096;
+
+/// The dashboard page, compiled into the binary (`static/dashboard.html`).
+/// Kept under 20 KB — the unit test below pins it.
+const DASHBOARD: &str = include_str!("../static/dashboard.html");
 
 /// Run the server until the process is killed. Setup failures return `Err`;
 /// the accept loop itself never exits.
@@ -638,8 +645,29 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         head_only,
                         false,
                     )
+                } else if path == "/dashboard" {
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        Some("text/html; charset=utf-8"),
+                        CORS,
+                        DASHBOARD.as_bytes(),
+                        keep,
+                        head_only,
+                    )
                 } else if let Some(r) = root {
                     serve_static(&mut stream, r, &target, head_only, keep)
+                } else if path == "/" {
+                    // No `--static`: the embedded dashboard is the landing page.
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        Some("text/html; charset=utf-8"),
+                        CORS,
+                        DASHBOARD.as_bytes(),
+                        keep,
+                        head_only,
+                    )
                 } else {
                     respond_json(
                         &mut stream,
@@ -807,6 +835,19 @@ mod tests {
         assert!(parse_head(b"GET / HTTP/2.0\r\n\r\n").is_err());
         assert!(parse_head(b"NOT A REQUEST LINE AT ALL\r\n\r\n").is_err());
         assert!(parse_head(b"GET / HTTP/1.1\r\ncontent-length: x\r\n\r\n").is_err());
+    }
+
+    /// The dashboard is compiled into the binary — pin the size promise.
+    #[test]
+    fn embedded_dashboard_under_20kb() {
+        assert!(
+            DASHBOARD.len() < 20_000,
+            "dashboard.html is {} bytes (budget 20 KB)",
+            DASHBOARD.len()
+        );
+        assert!(DASHBOARD.starts_with("<!doctype html>"));
+        assert!(DASHBOARD.contains("fetch(\"/query\""));
+        assert!(DASHBOARD.contains("/health"));
     }
 
     #[test]
