@@ -1009,17 +1009,23 @@ mod column_shape_tests {
             .expect("insert");
         }
         // Tombstone every third row (the same effect `apply_delete` has).
+        // `insert_row` maintains neither the pk nor `live` — that is
+        // `apply_insert`'s job — so both are set here by hand.
         let mut expect: Vec<(i64, i64, String, f64, bool)> = Vec::new();
-        for i in 0..50i64 {
+        for i in 0..50usize {
             if i % 3 == 0 {
-                // insert_row does not maintain the pk (apply_insert does), so
-                // tombstone by position: row i is the i-th inserted document.
-                set_bit(&mut c.deleted, i as usize, true);
-                c.live -= 1;
+                set_bit(&mut c.deleted, i, true);
             } else {
-                expect.push((i, i * 10, format!("v{}", i % 3), i as f64 / 2.0, i % 2 == 0));
+                expect.push((
+                    i as i64,
+                    i as i64 * 10,
+                    format!("v{}", i % 3),
+                    i as f64 / 2.0,
+                    i % 2 == 0,
+                ));
             }
         }
+        c.live = expect.len();
         assert_eq!(c.live, expect.len());
         let v = c.vacuum();
         assert_eq!(v.live, expect.len(), "live preserved");
