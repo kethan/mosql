@@ -856,55 +856,79 @@ mod bulk_decode_tests {
     /// encode -> decode must be lossless, including padding for short columns.
     #[test]
     fn column_round_trips_through_encode_and_decode() {
-        let mut col = crate::columns::Collection::new("t");
         let ints = vec![0i64, 1, -1, i64::MAX, i64::MIN];
-        col.cols.insert(
-            "i".into(),
-            crate::columns::Col::Int { v: ints.clone(), null: vec![0b0000_0001] },
+        let mut buf = Vec::new();
+        write_col(
+            &mut buf,
+            &crate::columns::Col::Int { v: ints.clone(), null: vec![0b0000_0001] },
         );
-        let floats = vec![1.5f64, -2.25, 0.0];
-        col.cols.insert(
-            "f".into(),
-            crate::columns::Col::Float { v: floats.clone(), null: vec![0] },
-        );
-        col.cols.insert(
-            "d".into(),
-            crate::columns::Col::Dict {
-                ids: vec![0, 1, 0],
-                dict: vec!["a".into(), "b".into()],
-                lookup: [("a".to_string(), 0u32), ("b".to_string(), 1u32)].into_iter().collect(),
-                null: vec![0],
-            },
-        );
-
-        for (name, want) in [("i", ints), ("f", floats)] {
-            let mut buf = Vec::new();
-            let c = col.cols.get(name).expect("col");
-            write_col(&mut buf, c);
-            let (back, used) = read_col(&buf).expect("decode");
-            assert_eq!(used, buf.len(), "decoder consumed everything for {}", name);
-            match (&back, name) {
-                (crate::columns::Col::Int { v, .. }, "i") => {
-                    assert_eq!(&v[..want.len()], &want[..]);
-                }
-                (crate::columns::Col::Float { v, .. }, "f") => {
-                    for (a, b) in v.iter().zip(&want) {
-                        assert_eq!(a.to_bits(), b.to_bits());
-                    }
-                }
-                _ => panic!("wrong column type for {}", name),
+        let (back, used) = read_col(&buf).expect("decode int");
+        assert_eq!(used, buf.len(), "decoder must consume the whole column");
+        match back {
+            crate::columns::Col::Int { v, null } => {
+                assert_eq!(&v[..ints.len()], &ints[..]);
+                assert_eq!(null, vec![0b0000_0001]);
             }
+            _ => panic!("expected int column"),
+        }
+
+        let floats = vec![1.5f64, -2.25, 0.0];
+        let mut buf = Vec::new();
+        write_col(
+            &mut buf,
+            &crate::columns::Col::Float { v: floats.clone(), null: vec![0] },
+        );
+        let (back, used) = read_col(&buf).expect("decode float");
+        assert_eq!(used, buf.len());
+        match back {
+            crate::columns::Col::Float { v, .. } => {
+                for (a, b) in v.iter().zip(&floats) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "bit-exact f64");
+                }
+            }
+            _ => panic!("expected float column"),
         }
 
         let mut buf = Vec::new();
-        write_col(&mut buf, col.cols.get("d").expect("dict"));
-        let (back, _) = read_col(&buf).expect("decode dict");
+        write_col(
+            &mut buf,
+            &crate::columns::Col::Dict {
+                ids: vec![0, 1, 0],
+                dict: vec!["a".into(), "b".into()],
+                lookup: [("a".to_string(), 0u32), ("b".to_string(), 1u32)]
+                    .into_iter()
+                    .collect(),
+                null: vec![0],
+            },
+        );
+        let (back, used) = read_col(&buf).expect("decode dict");
+        assert_eq!(used, buf.len());
         match back {
             crate::columns::Col::Dict { ids, dict, .. } => {
                 assert_eq!(dict, vec!["a".to_string(), "b".to_string()]);
                 assert_eq!(&ids[..3], &[0u32, 1, 0]);
             }
-            _ => panic!("expected dict"),
+            _ => panic!("expected dict column"),
+        }
+    }
+
+    /// A column shorter than its null mask must pad with zeros, not panic.
+    #[test]
+    fn short_column_pads_to_slot_count() {
+        let mut buf = Vec::new();
+        // 1 null word = 64 slots, but only 3 real values.
+        write_col(
+            &mut buf,
+            &crate::columns::Col::Int { v: vec![7, 8, 9], null: vec![0] },
+        );
+        let (back, _) = read_col(&buf).expect("decode padded");
+        match back {
+            crate::columns::Col::Int { v, .. } => {
+                assert_eq!(v.len(), 64, "padded to one word");
+                assert_eq!(&v[..3], &[7, 8, 9]);
+                assert!(v[3..].iter().all(|x| *x == 0), "padding is zero");
+            }
+            _ => panic!("expected int column"),
         }
     }
 
