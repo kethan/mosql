@@ -236,6 +236,7 @@ impl Db {
             .to_string();
         let tmp_path = dir.join(format!("{}.tmp", fname));
 
+        let t_c = std::time::Instant::now();
         // 1. Vacuum (drops tombstones, dead dict entries, dead pk keys).
         let mut vacuumed: Vec<Collection> = self
             .colls
@@ -248,7 +249,9 @@ impl Db {
 
         // 2. Whole new file, header first, so snapshot_end always describes
         //    the file it is part of (SPEC §6.3).
+        let t_vacuum = t_c.elapsed();
         let blob = wal::encode_snapshot(&vacuumed);
+        let t_encode = t_c.elapsed();
         let snapshot_end = wal::HEADER_LEN as u64 + blob.len() as u64;
         let header = wal::encode_header(snapshot_end, SNAPSHOT_FORMAT);
         let mut tmp = OpenOptions::new()
@@ -273,6 +276,7 @@ impl Db {
         // last WAL append left it — before the snapshot we just wrote. A later
         // commit seeking to End(0) would then land at a stale offset and its
         // frame would be silently overwritten. Never reuse it.
+        let t_fsync = t_c.elapsed();
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         let size = file.metadata()?.len();
         // Swap in the fresh handle; the old one is dropped here, closing a
@@ -289,6 +293,16 @@ impl Db {
                 "compaction lost rows: {} -> {}",
                 live_before, live_after
             )));
+        }
+        if std::env::var_os("FM_PROFILE").is_some() {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            eprintln!(
+                "  compact: vacuum {:.1} encode {:.1} write+fsync+rename {:.1} verify {:.1} ms",
+                ms(t_vacuum),
+                ms(t_encode - t_vacuum),
+                ms(t_fsync - t_encode),
+                ms(t_c.elapsed() - t_fsync),
+            );
         }
         let stats = CompactStats {
             bytes: size,
