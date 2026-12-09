@@ -29,7 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      RESULTS: ${{ runner.temp }}/bench-results.md
+      # A plain path: the `runner` context is not available here.
+      RESULTS: /tmp/bench-results.md
     steps:
       - uses: actions/checkout@v4
 
