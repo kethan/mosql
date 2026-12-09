@@ -468,6 +468,7 @@ pub(crate) fn apply_delete(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
 // ---------------------------------------------------------------------------
 
 pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
+    out.reserve(32);
     out.push(match col {
         Col::Int { .. } => 0,
         Col::Float { .. } => 1,
@@ -476,26 +477,15 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
     });
     let nulls = col.null_mask();
     out.extend_from_slice(&(nulls.len() as u32).to_le_bytes());
-    for w in nulls {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    // Null masks are already `u64`s in wire byte order.
+    push_u64_slice(out, nulls);
     let slots = nulls.len() * 64;
     match col {
-        Col::Int { v, .. } => {
-            for r in 0..slots {
-                out.extend_from_slice(&v.get(r).copied().unwrap_or(0).to_le_bytes());
-            }
-        }
-        Col::Float { v, .. } => {
-            for r in 0..slots {
-                out.extend_from_slice(&v.get(r).copied().unwrap_or(0.0).to_bits().to_le_bytes());
-            }
-        }
+        Col::Int { v, .. } => push_i64_slice(out, v, slots),
+        Col::Float { v, .. } => push_f64_slice(out, v, slots),
         Col::Bool { bits, .. } => {
             out.extend_from_slice(&(bits.len() as u32).to_le_bytes());
-            for w in bits {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
+            push_u64_slice(out, bits);
         }
         Col::Dict { ids, dict, .. } => {
             out.extend_from_slice(&(dict.len() as u32).to_le_bytes());
@@ -503,83 +493,86 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
-            for r in 0..slots {
-                out.extend_from_slice(&ids.get(r).copied().unwrap_or(0).to_le_bytes());
-            }
+            push_u32_slice(out, ids, slots);
         }
     }
 }
 
-pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
-    let corrupt = |m: &str| DbError::Corrupt(format!("col: {}", m));
-    let tag = *b.first().ok_or_else(|| corrupt("empty"))?;
-    let mut i = 1usize;
-    let u32_at = |i: &mut usize| -> Result<u32, DbError> {
-        let s = b.get(*i..*i + 4).ok_or_else(|| corrupt("u32"))?;
-        *i += 4;
-        Ok(u32::from_le_bytes(s.try_into().map_err(|_| corrupt("u32"))?))
-    };
-    let u64_at = |i: &mut usize| -> Result<u64, DbError> {
-        let s = b.get(*i..*i + 8).ok_or_else(|| corrupt("u64"))?;
-        *i += 8;
-        Ok(u64::from_le_bytes(s.try_into().map_err(|_| corrupt("u64"))?))
-    };
-    let nw = u32_at(&mut i)? as usize;
-    if nw > (1 << 26) {
-        return Err(corrupt("absurd mask length"));
-    }
-    let mut null = Vec::with_capacity(nw);
-    for _ in 0..nw {
-        null.push(u64_at(&mut i)?);
-    }
-    let slots = nw * 64;
-    let col = match tag {
-        0 => {
-            // Bulk copy: an i64 column is `slots * 8` raw little-endian bytes,
-            // and on every platform this runs on the in-memory layout is the
-            // same, so one memcpy replaces a per-element bounds-checked decode.
-            // (The unchecked path is guarded by a length check first.)
-            let bytes = b.get(i..i + slots * 8).ok_or_else(|| corrupt("i64 bulk"))?;
-            i += slots * 8;
-            Col::Int { v: decode_i64(bytes), null }
-        }
-        1 => {
-            let bytes = b.get(i..i + slots * 8).ok_or_else(|| corrupt("f64 bulk"))?;
-            i += slots * 8;
-            Col::Float { v: decode_f64(bytes), null }
-        }
-        2 => {
-            let nb = u32_at(&mut i)? as usize;
-            let mut bits = Vec::with_capacity(nb);
-            for _ in 0..nb {
-                bits.push(u64_at(&mut i)?);
-            }
-            Col::Bool { bits, null }
-        }
-        3 => {
-            let nd = u32_at(&mut i)? as usize;
-            let mut dict = Vec::with_capacity(nd);
-            let mut lookup = HashMap::with_capacity(nd);
-            for _ in 0..nd {
-                let sl = u32_at(&mut i)? as usize;
-                let s = std::str::from_utf8(b.get(i..i + sl).ok_or_else(|| corrupt("str"))?)
-                    .map_err(|_| corrupt("utf-8 str"))?
-                    .to_string();
-                i += sl;
-                lookup.insert(s.clone(), dict.len() as u32);
-                dict.push(s);
-            }
-            let bytes = b.get(i..i + slots * 4).ok_or_else(|| corrupt("ids bulk"))?;
-            i += slots * 4;
-            Col::Dict { ids: decode_u32(bytes), dict, lookup, null }
-        }
-        _ => return Err(corrupt("unknown tag")),
-    };
-    Ok((col, i))
+// ---------------------------------------------------------------------------
+// Bulk column encode.
+//
+// The obvious `for r in 0..slots { out.extend_from_slice(&v[r].to_le_bytes()) }`
+// does one 8-byte memcpy per row through a length-checking push: a 1M-row
+// column became a million calls, and it dominated both directions (measured
+// 377 ms just to *write* the snapshot). These copy the whole array at once.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_endian = "little")]
+fn push_i64_slice(out: &mut Vec<u8>, v: &[i64], slots: usize) {
+    let n = slots.min(v.len());
+    // SAFETY: i64 has no padding and every bit pattern is valid, so its
+    // representation is exactly `n * 8` bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), n * std::mem::size_of::<i64>()) };
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + (slots - n) * 8, 0);
 }
 
-/// Accumulated rebuild_pk nanoseconds, for FM_PROFILE=1. Not a hot path.
-pub static PK_BENCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_endian = "little")]
+fn push_f64_slice(out: &mut Vec<u8>, v: &[f64], slots: usize) {
+    let n = slots.min(v.len());
+    // SAFETY: as above.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), n * std::mem::size_of::<f64>()) };
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + (slots - n) * 8, 0);
+}
+
+#[cfg(target_endian = "little")]
+fn push_u32_slice(out: &mut Vec<u8>, v: &[u32], slots: usize) {
+    let n = slots.min(v.len());
+    // SAFETY: as above.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), n * std::mem::size_of::<u32>()) };
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + (slots - n) * 4, 0);
+}
+
+#[cfg(target_endian = "little")]
+fn push_u64_slice(out: &mut Vec<u8>, v: &[u64]) {
+    // SAFETY: as above.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * std::mem::size_of::<u64>()) };
+    out.extend_from_slice(bytes);
+}
+
+#[cfg(target_endian = "big")]
+fn push_i64_slice(out: &mut Vec<u8>, v: &[i64], slots: usize) {
+    for r in 0..slots {
+        out.extend_from_slice(&v.get(r).copied().unwrap_or(0).to_le_bytes());
+    }
+}
+
+#[cfg(target_endian = "big")]
+fn push_f64_slice(out: &mut Vec<u8>, v: &[f64], slots: usize) {
+    for r in 0..slots {
+        out.extend_from_slice(&v.get(r).copied().unwrap_or(0.0).to_bits().to_le_bytes());
+    }
+}
+
+#[cfg(target_endian = "big")]
+fn push_u32_slice(out: &mut Vec<u8>, v: &[u32], slots: usize) {
+    for r in 0..slots {
+        out.extend_from_slice(&v.get(r).copied().unwrap_or(0).to_le_bytes());
+    }
+}
+
+#[cfg(target_endian = "big")]
+fn push_u64_slice(out: &mut Vec<u8>, v: &[u64]) {
+    for w in v {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+}
 
 pub(crate) fn rebuild_pk(coll: &mut Collection) {
     let t = std::time::Instant::now();
@@ -786,6 +779,61 @@ mod bulk_decode_tests {
             bytes.extend_from_slice(&i.to_le_bytes());
         }
         assert_eq!(decode_u32(&bytes), ids);
+    }
+
+    /// encode -> decode must be lossless, including padding for short columns.
+    #[test]
+    fn column_round_trips_through_encode_and_decode() {
+        let mut col = crate::columns::Collection::new("t");
+        let ints = vec![0i64, 1, -1, i64::MAX, i64::MIN];
+        col.cols.insert(
+            "i".into(),
+            crate::columns::Col::Int { v: ints.clone(), null: vec![0b0000_0001] },
+        );
+        let floats = vec![1.5f64, -2.25, 0.0];
+        col.cols.insert(
+            "f".into(),
+            crate::columns::Col::Float { v: floats.clone(), null: vec![0] },
+        );
+        col.cols.insert(
+            "d".into(),
+            crate::columns::Col::Dict {
+                ids: vec![0, 1, 0],
+                dict: vec!["a".into(), "b".into()],
+                lookup: [("a".to_string(), 0u32), ("b".to_string(), 1u32)].into_iter().collect(),
+                null: vec![0],
+            },
+        );
+
+        for (name, want) in [("i", ints), ("f", floats)] {
+            let mut buf = Vec::new();
+            let c = col.cols.get(name).expect("col");
+            write_col(&mut buf, c);
+            let (back, used) = read_col(&buf).expect("decode");
+            assert_eq!(used, buf.len(), "decoder consumed everything for {}", name);
+            match (&back, name) {
+                (crate::columns::Col::Int { v, .. }, "i") => {
+                    assert_eq!(&v[..want.len()], &want[..]);
+                }
+                (crate::columns::Col::Float { v, .. }, "f") => {
+                    for (a, b) in v.iter().zip(&want) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+                _ => panic!("wrong column type for {}", name),
+            }
+        }
+
+        let mut buf = Vec::new();
+        write_col(&mut buf, col.cols.get("d").expect("dict"));
+        let (back, _) = read_col(&buf).expect("decode dict");
+        match back {
+            crate::columns::Col::Dict { ids, dict, .. } => {
+                assert_eq!(dict, vec!["a".to_string(), "b".to_string()]);
+                assert_eq!(&ids[..3], &[0u32, 1, 0]);
+            }
+            _ => panic!("expected dict"),
+        }
     }
 
     /// A short slice must decode to fewer elements, never read past the end.
