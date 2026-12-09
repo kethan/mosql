@@ -13,8 +13,18 @@ ROWS=${1:-1000000}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
 command -v cargo >/dev/null || {
-  echo "no cargo on PATH. CI remains the only build channel here;" >&2
-  echo "run .github/workflows/fastmongo-bench.yml, or install Rust." >&2
+  cat >&2 <<'MSG'
+no cargo on PATH.
+
+Install Rust for the fast loop:   https://rustup.rs
+Or, if you cannot install anything, run the same harness on a GitHub runner:
+    gh api -X POST repos/kethan/mosql/actions/workflows/fastmongo-bench.yml/dispatches \
+      -f ref=main
+  Results are committed to the `bench-results` branch as out/BENCH.md.
+
+CI is a fallback for measuring, not the plan: shared runners are noisy and
+each round trip costs minutes. Use it to confirm, not to explore.
+MSG
   exit 1
 }
 
