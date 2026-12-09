@@ -1012,9 +1012,9 @@ mod column_shape_tests {
         let mut expect: Vec<(i64, i64, String, f64, bool)> = Vec::new();
         for i in 0..50i64 {
             if i % 3 == 0 {
-                let row = c.find_row(&json::parse(i.to_string().as_bytes()).expect("id"));
-                let row = row.expect("row for id");
-                set_bit(&mut c.deleted, row, true);
+                // insert_row does not maintain the pk (apply_insert does), so
+                // tombstone by position: row i is the i-th inserted document.
+                set_bit(&mut c.deleted, i as usize, true);
                 c.live -= 1;
             } else {
                 expect.push((i, i * 10, format!("v{}", i % 3), i as f64 / 2.0, i % 2 == 0));
