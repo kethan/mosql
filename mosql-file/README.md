@@ -214,7 +214,9 @@ $ curl -s localhost:8787/query -H 'content-type: application/json' \
 * **`GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]`** —
   Feathers/uflite-style REST (find · get · create · update · patch · remove)
   over the same engine: flat `field[$op]` query params, real status codes,
-  Feathers error envelope. Drop-in for a uflite service client.
+  Feathers error envelope. Drop-in for a uflite service client. `--paginate`
+  (and `--paginate-max`) switch find to Feathers `{total,limit,skip,data}`
+  page objects.
 * **`GET|HEAD /dashboard`** — the built-in table UI, compiled into the binary.
 * **`GET|HEAD /…`** — static files from `--static`: percent-decoded,
   `..`-rejected, symlink-jailed, `/dir` → `index.html`.

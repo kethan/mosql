@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use crate::codec::{self, Format};
 use crate::json::{self, Val};
+use crate::rest;
 use crate::serve;
 use crate::stdio;
 use crate::store::{self, Options, Request, Target};
@@ -29,7 +30,7 @@ USAGE
   mosql-file --db <dir> collections
   mosql-file --db <dir> drop <collection>
   mosql-file --stdio
-  mosql-file serve [--addr ip:port] [--static dir]
+  mosql-file serve [--addr ip:port] [--static dir] [--paginate n]
 
 COMMANDS
   find [query] [select]        find documents
@@ -73,6 +74,9 @@ FLAGS
   --stdio                   persistent newline-delimited JSON-RPC on stdin
   --addr <ip:port>          serve listen address (default 127.0.0.1:8787)
   --static <dir>            serve files from <dir> (GET / -> index.html)
+  --paginate <n>            REST find returns Feathers pages {total,limit,skip,data}
+                            of n rows (default page size = paginate.default)
+  --paginate-max <n>        cap the effective $limit (paginate.max; needs --paginate)
 
 JSON arguments accept relaxed syntax (unquoted keys, single quotes, trailing
 commas) and `@file.json` to read the payload from a file.
@@ -135,6 +139,10 @@ struct Parsed {
     addr: Option<String>,
     /// `serve`: static-files directory.
     static_dir: Option<String>,
+    /// `serve`: Feathers `paginate.default` — page size for REST finds.
+    paginate: Option<i64>,
+    /// `serve`: Feathers `paginate.max` — cap on the effective `$limit`.
+    paginate_max: Option<i64>,
     help: bool,
     version: bool,
 }
@@ -150,6 +158,8 @@ impl Parsed {
             stdio: false,
             addr: None,
             static_dir: None,
+            paginate: None,
+            paginate_max: None,
             help: false,
             version: false,
         }
@@ -187,6 +197,22 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--static" => {
                 let v = parsed.take_value("--static", args, &mut i)?;
                 parsed.static_dir = Some(v);
+            }
+            "--paginate" => {
+                let v = parsed.take_value("--paginate", args, &mut i)?;
+                let n = parse_i64("--paginate", &v)?;
+                if n < 1 {
+                    return Err(String::from("--paginate expects a positive integer"));
+                }
+                parsed.paginate = Some(n);
+            }
+            "--paginate-max" => {
+                let v = parsed.take_value("--paginate-max", args, &mut i)?;
+                let n = parse_i64("--paginate-max", &v)?;
+                if n < 1 {
+                    return Err(String::from("--paginate-max expects a positive integer"));
+                }
+                parsed.paginate_max = Some(n);
             }
             "--help" | "-h" => parsed.help = true,
             "--version" | "-V" => parsed.version = true,
@@ -325,6 +351,11 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         }
     }
 
+    // `--paginate-max` without a default would silently never apply.
+    if parsed.paginate_max.is_some() && parsed.paginate.is_none() {
+        return Err(String::from("--paginate-max requires --paginate <n>"));
+    }
+
     Ok(parsed)
 }
 
@@ -453,8 +484,13 @@ pub fn run(args: Vec<String>) -> i32 {
             .addr
             .clone()
             .unwrap_or_else(|| String::from("127.0.0.1:8787"));
+        // Feathers paginate.default / paginate.max, threaded to REST finds.
+        let paginate = parsed.paginate.map(|default| rest::Pagination {
+            default,
+            max: parsed.paginate_max,
+        });
         // The server owns the process from here: no request build, no store.
-        return match serve::run(&addr, parsed.static_dir.as_deref()) {
+        return match serve::run(&addr, parsed.static_dir.as_deref(), paginate) {
             Ok(()) => 0,
             Err(e) => fail(&e, 1),
         };
@@ -756,5 +792,33 @@ mod tests {
         assert_eq!(run_ok(&[&p, "delete", "{}"]), 1);
         assert_eq!(run_ok(&[&p, "delete", "{}", "--allow-delete-all"]), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--paginate` / `--paginate-max` validation. parse_args only — `serve`
+    /// itself owns the process, so the flags are never dispatched here.
+    #[test]
+    fn parses_paginate_flags() {
+        let mk = |rest: &[&str]| {
+            let mut v = vec![String::from("mosql-file"), String::from("serve")];
+            v.extend(rest.iter().map(|s| String::from(*s)));
+            v
+        };
+
+        let p = parse_args(&mk(&["--paginate", "10", "--paginate-max", "50"])).unwrap();
+        assert_eq!(p.paginate, Some(10));
+        assert_eq!(p.paginate_max, Some(50));
+
+        let p = parse_args(&mk(&["--paginate", "25"])).unwrap();
+        assert_eq!(p.paginate, Some(25));
+        assert_eq!(p.paginate_max, None);
+
+        // max without a default would never apply.
+        assert!(parse_args(&mk(&["--paginate-max", "50"])).is_err());
+        // Non-positive / non-integer page sizes are refused.
+        assert!(parse_args(&mk(&["--paginate", "0"])).is_err());
+        assert!(parse_args(&mk(&["--paginate", "-3"])).is_err());
+        assert!(parse_args(&mk(&["--paginate", "ten"])).is_err());
+        // Values are required.
+        assert!(parse_args(&mk(&["--paginate"])).is_err());
     }
 }

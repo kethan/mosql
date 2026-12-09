@@ -62,6 +62,20 @@ GET /api/v1/notes?$or[0][status][$ne]=done&$or[1][assignee]=me
   `$regex`/`$type` values never coerce. Exact string matching stays one
   `POST /query` away.
 
+**Pagination** — opt-in, matching Feathers' `paginate` object: start serve
+with `--paginate <default>` (and optionally `--paginate-max <max>`) and
+`find` answers with a page object instead of a plain array:
+
+```json
+{"total":42,"limit":10,"skip":20,"data":[…]}
+```
+
+`total` counts records matching the query **before** `$skip`/`$limit`,
+`limit` is the effective page size (`$limit`, falling back to `--paginate`,
+clamped to `--paginate-max`), and `$limit=0` stays count-only: `data: []`
+with the total intact. Without `--paginate` the plain array — the uflite
+default — is unchanged.
+
 **Collections** are single path segments, resolved like `--db` does: a known
 extension (`.ndjson .jsonl .json .csv .tsv .txt`) is used as-is, otherwise
 `name.{ndjson,jsonl,csv,tsv,json,txt}` is probed; a brand-new collection

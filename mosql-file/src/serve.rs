@@ -11,7 +11,8 @@
 //!   and are refused), `index.html` for directory paths.
 //! * `GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]` — Feathers /
 //!   uflite-compatible REST (find · get · create · update · patch · remove)
-//!   over the same engine; see [`rest`].
+//!   over the same engine; `--paginate` opts find into Feathers
+//!   `{total,limit,skip,data}` page objects. See [`rest`].
 //! * CORS (`access-control-allow-origin: *`) on `/query` and preflights, so a
 //!   browser frontend on any origin can talk to it.
 //!
@@ -52,8 +53,13 @@ const READ_CHUNK: usize = 4096;
 const DASHBOARD: &str = include_str!("../static/dashboard.html");
 
 /// Run the server until the process is killed. Setup failures return `Err`;
-/// the accept loop itself never exits.
-pub fn run(addr: &str, static_dir: Option<&str>) -> Result<(), String> {
+/// the accept loop itself never exits. `paginate` is the Feathers pagination
+/// config for `/api/v1` finds (`--paginate` / `--paginate-max`).
+pub fn run(
+    addr: &str,
+    static_dir: Option<&str>,
+    paginate: Option<rest::Pagination>,
+) -> Result<(), String> {
     let (ip, port) = parse_addr(addr)?;
     let root = match static_dir {
         Some(dir) => Some(sys::realpath(dir)?),
@@ -73,7 +79,7 @@ pub fn run(addr: &str, static_dir: Option<&str>) -> Result<(), String> {
         // anything else (EMFILE, aborted connection) drops and continues, the
         // same shape every production accept loop uses.
         if let Ok(stream) = listener.accept() {
-            let _ = serve_conn(stream, root.as_deref());
+            let _ = serve_conn(stream, root.as_deref(), paginate);
         }
     }
 }
@@ -551,6 +557,7 @@ fn rest_reply(
     body: &[u8],
     keep: bool,
     head_only: bool,
+    paginate: Option<rest::Pagination>,
 ) -> Result<(), String> {
     let (path, query) = match target.find('?') {
         Some(i) => (&target[..i], &target[i + 1..]),
@@ -564,7 +571,7 @@ fn rest_reply(
         Method::Delete => "DELETE",
         _ => "GET",
     };
-    let resp = rest::handle(verb, path, query, body);
+    let resp = rest::handle_with_pagination(verb, path, query, body, paginate);
     let mut extra: Vec<(&str, &str)> = CORS.to_vec();
     if let Some(a) = resp.allow {
         extra.push(("allow", a));
@@ -584,7 +591,11 @@ fn rest_reply(
 // Connection loop
 // ---------------------------------------------------------------------------
 
-fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), String> {
+fn serve_conn(
+    mut stream: sys::TcpStream,
+    root: Option<&str>,
+    paginate: Option<rest::Pagination>,
+) -> Result<(), String> {
     let mut rbuf: Vec<u8> = Vec::with_capacity(HEADER_CAP + READ_CHUNK);
     let mut pos: usize = 0;
     let mut requests = 0usize;
@@ -684,7 +695,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
             ),
             Method::Get | Method::Head => {
                 if path.starts_with("/api/v1") {
-                    rest_reply(&mut stream, method, &target, &body, keep, head_only)
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate)
                 } else if path == "/health" {
                     respond_json(
                         &mut stream,
@@ -730,7 +741,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
             }
             Method::Post | Method::Put | Method::Patch | Method::Delete => {
                 if path.starts_with("/api/v1") {
-                    rest_reply(&mut stream, method, &target, &body, keep, head_only)
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate)
                 } else if method == Method::Post && path == "/query" {
                     let text = match core::str::from_utf8(&body) {
                         Ok(t) => t,

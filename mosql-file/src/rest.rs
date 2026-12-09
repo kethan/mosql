@@ -6,7 +6,9 @@
 //! * `GET    /api/v1/health` — liveness, same body as `/health`.
 //! * `GET    /api/v1/{c}` — `find` with Feathers flat query params
 //!   (`field=v`, `field[$op]=v`, `$limit`, `$skip`, `$sort[f]=±1`,
-//!   `$select[]=f`, `$or[0][f][$op]=v`) → `200` with a plain array.
+//!   `$select[]=f`, `$or[0][f][$op]=v`) → `200` with a plain array, or the
+//!   `{total,limit,skip,data}` page object when serve runs with `--paginate`
+//!   (Feathers `paginate.default` / `paginate.max`).
 //! * `POST   /api/v1/{c}` — `insert`; body is one object or an array → `201`
 //!   with the created document(s), `_id` assigned by the engine.
 //! * `GET    /api/v1/{c}/{id}` — `find-one {_id:id}` → `200` row | `404`.
@@ -44,12 +46,35 @@ pub struct Response {
     pub allow: Option<&'static str>,
 }
 
+/// Feathers pagination settings (`serve --paginate` / `--paginate-max`).
+/// `Some` switches `GET /{c}` from a plain array to the page object
+/// `{total,limit,skip,data}`; `None` (the default) keeps the uflite shape.
+#[derive(Clone, Copy)]
+pub struct Pagination {
+    /// `paginate.default` — page size when `$limit` is absent.
+    pub default: i64,
+    /// `paginate.max` — caps the effective `$limit` even when higher.
+    pub max: Option<i64>,
+}
+
 const HEALTH: &str = "{\"ok\":true,\"service\":\"mosql-file\"}";
 
 /// Handle one REST request. `verb` is GET/POST/PUT/PATCH/DELETE (HEAD arrives
 /// as GET), `path` the raw target path, `raw_query` the query string without
-/// `?`, `body` the already-read request body.
+/// `?`, `body` the already-read request body. Pagination is off (plain array).
 pub fn handle(verb: &str, path: &str, raw_query: &str, body: &[u8]) -> Response {
+    handle_with_pagination(verb, path, raw_query, body, None)
+}
+
+/// [`handle`] with the server's Feathers pagination config threaded through
+/// to `find`.
+pub fn handle_with_pagination(
+    verb: &str,
+    path: &str,
+    raw_query: &str,
+    body: &[u8],
+    paginate: Option<Pagination>,
+) -> Response {
     // Fragments are never sent by clients; strip defensively.
     let path = match path.find('#') {
         Some(i) => &path[..i],
@@ -78,7 +103,7 @@ pub fn handle(verb: &str, path: &str, raw_query: &str, body: &[u8]) -> Response 
     }
     if segs.len() == 1 {
         return match verb {
-            "GET" => list(&collection, raw_query),
+            "GET" => list(&collection, raw_query, paginate),
             "POST" => create(&collection, body),
             _ => method_not_allowed("GET, HEAD, POST"),
         };
@@ -101,12 +126,15 @@ pub fn handle(verb: &str, path: &str, raw_query: &str, body: &[u8]) -> Response 
 
 // ---------------------------------------------------------------- route ops
 
-fn list(collection: &str, raw_query: &str) -> Response {
+fn list(collection: &str, raw_query: &str, paginate: Option<Pagination>) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
     };
     let file = resolve_collection(collection);
+    if let Some(pag) = paginate {
+        return list_page(&file, qs, pag);
+    }
     let mut o = Obj::new();
     o.insert(String::from("op"), Val::Str(String::from("find")));
     o.insert(String::from("query"), Val::Obj(qs.query));
@@ -126,6 +154,61 @@ fn list(collection: &str, raw_query: &str) -> Response {
         Ok(v) => out("200 OK", json::serialize(&v), None),
         Err(e) => engine_err(e),
     }
+}
+
+/// Feathers paginated find: `count` for the window-free total, `find` for the
+/// page — the same COUNT + SELECT pair every Feathers adapter issues. The
+/// response keys follow the documented order (`total,limit,skip,data`), so
+/// the bytes match what a feathers-memory client expects.
+fn list_page(file: &str, qs: Qs, pag: Pagination) -> Response {
+    let mut limit = qs.limit.unwrap_or(pag.default);
+    let skip = qs.skip.unwrap_or(0);
+    if limit < 0 || skip < 0 {
+        return bad("$limit and $skip must not be negative");
+    }
+    if let Some(m) = pag.max {
+        if limit > m {
+            limit = m;
+        }
+    }
+
+    // total = matches before the window: no limit/skip/sort (a sort would
+    // force a full load, and neither changes how many rows match).
+    let mut c = Obj::new();
+    c.insert(String::from("op"), Val::Str(String::from("count")));
+    c.insert(String::from("query"), Val::Obj(qs.query.clone()));
+    let total = match run(file, c) {
+        Ok(v) => v.as_i64().unwrap_or(0),
+        Err(e) => return engine_err(e),
+    };
+
+    // data = the page itself.
+    let mut o = Obj::new();
+    o.insert(String::from("op"), Val::Str(String::from("find")));
+    o.insert(String::from("query"), Val::Obj(qs.query));
+    o.insert(String::from("limit"), Val::int(limit));
+    o.insert(String::from("skip"), Val::int(skip));
+    if let Some(v) = qs.sort {
+        o.insert(String::from("sort"), v);
+    }
+    if let Some(v) = qs.select {
+        o.insert(String::from("select"), v);
+    }
+    let data = match run(file, o) {
+        Ok(v) => v,
+        Err(e) => return engine_err(e),
+    };
+
+    let mut body = String::from("{\"total\":");
+    body.push_str(&json::serialize(&Val::int(total)));
+    body.push_str(",\"limit\":");
+    body.push_str(&json::serialize(&Val::int(limit)));
+    body.push_str(",\"skip\":");
+    body.push_str(&json::serialize(&Val::int(skip)));
+    body.push_str(",\"data\":");
+    body.push_str(&json::serialize(&data));
+    body.push('}');
+    out("200 OK", body, None)
 }
 
 fn create(collection: &str, body: &[u8]) -> Response {
@@ -950,6 +1033,101 @@ mod tests {
         assert!(eobj.get("message").is_some() && eobj.get("name").is_some());
         let r = handle("POST", &base, "", b"{not json");
         assert_eq!(r.status, "400 Bad Request");
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Feathers pagination: `--paginate` flips find from a plain array to the
+    /// `{total,limit,skip,data}` page object — total counts matches before the
+    /// window, `$limit` defaults to `paginate.default`, `paginate.max` caps
+    /// it, `$limit=0` stays count-only, and the key order is Feathers'.
+    #[test]
+    fn pagination_returns_the_feathers_page_object() {
+        let name = format!("mosql-rest-page-{}", std::process::id());
+        let file = format!("{}.ndjson", name);
+        let _ = std::fs::remove_file(&file);
+        let base = format!("/api/v1/{}", name);
+        let pag = Some(Pagination {
+            default: 2,
+            max: Some(3),
+        });
+
+        for i in 0..5 {
+            let doc = format!("{{\"n\":{}}}", i);
+            let r = handle("POST", &base, "", doc.as_bytes());
+            assert_eq!(r.status, "201 Created", "body: {}", r.body);
+        }
+
+        // Default window: total counts all 5, data holds paginate.default=2.
+        let r = handle_with_pagination("GET", &base, "", b"", pag);
+        assert_eq!(r.status, "200 OK", "body: {}", r.body);
+        assert!(
+            r.body.starts_with("{\"total\":"),
+            "Feathers key order expected: {}",
+            r.body
+        );
+        let page = json::parse(&r.body).expect("page is JSON");
+        let pobj = page.as_obj().expect("page object");
+        assert_eq!(pobj.get("total"), Some(&Val::int(5)));
+        assert_eq!(pobj.get("limit"), Some(&Val::int(2)));
+        assert_eq!(pobj.get("skip"), Some(&Val::int(0)));
+        assert_eq!(
+            pobj.get("data").and_then(|v| v.as_arr()).map(|a| a.len()),
+            Some(2)
+        );
+
+        // $skip pages forward; total stays window-free.
+        let r = handle_with_pagination("GET", &base, "$skip=4", b"", pag);
+        let page = json::parse(&r.body).expect("page");
+        let pobj = page.as_obj().unwrap();
+        assert_eq!(pobj.get("total"), Some(&Val::int(5)));
+        assert_eq!(pobj.get("skip"), Some(&Val::int(4)));
+        assert_eq!(
+            pobj.get("data").and_then(|v| v.as_arr()).map(|a| a.len()),
+            Some(1)
+        );
+
+        // $limit above paginate.max is clamped to max.
+        let r = handle_with_pagination("GET", &base, "$limit=99", b"", pag);
+        let page = json::parse(&r.body).expect("page");
+        let pobj = page.as_obj().unwrap();
+        assert_eq!(pobj.get("limit"), Some(&Val::int(3)));
+        assert_eq!(
+            pobj.get("data").and_then(|v| v.as_arr()).map(|a| a.len()),
+            Some(3)
+        );
+
+        // $limit=0 is count-only: total intact, empty data.
+        let r = handle_with_pagination("GET", &base, "$limit=0", b"", pag);
+        let page = json::parse(&r.body).expect("page");
+        let pobj = page.as_obj().unwrap();
+        assert_eq!(pobj.get("total"), Some(&Val::int(5)));
+        assert_eq!(pobj.get("limit"), Some(&Val::int(0)));
+        assert_eq!(
+            pobj.get("data").and_then(|v| v.as_arr()).map(|a| a.len()),
+            Some(0)
+        );
+
+        // total counts the filter, not the file.
+        let r = handle_with_pagination("GET", &base, "n[$gte]=3", b"", pag);
+        let page = json::parse(&r.body).expect("page");
+        let pobj = page.as_obj().unwrap();
+        assert_eq!(pobj.get("total"), Some(&Val::int(2)));
+
+        // Negative window values are a 400, not a silent clamp.
+        let r = handle_with_pagination("GET", &base, "$limit=-1", b"", pag);
+        assert_eq!(r.status, "400 Bad Request");
+        let r = handle_with_pagination("GET", &base, "$skip=-2", b"", pag);
+        assert_eq!(r.status, "400 Bad Request");
+
+        // Pagination off (the default) keeps the plain-array contract.
+        let r = handle("GET", &base, "", b"");
+        assert_eq!(r.status, "200 OK");
+        assert!(
+            json::parse(&r.body).expect("array").as_arr().is_some(),
+            "no pagination must stay a plain array: {}",
+            r.body
+        );
 
         let _ = std::fs::remove_file(&file);
     }
