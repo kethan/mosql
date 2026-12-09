@@ -704,11 +704,17 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
                 }
                 prev = *v;
             }
+            let child_len = u32_at(&mut i)? as usize;
+            if child_len != prev as usize {
+                return Err(corrupt("arr offsets disagree with recorded child length"));
+            }
             let rest = b.get(i..).ok_or_else(|| corrupt("arr child"))?;
             let (child, used) = read_col(rest)?;
             i += used;
-            if prev as usize != child.rows() {
-                return Err(corrupt("arr offsets disagree with child length"));
+            // The child is padded to a whole null word in memory, so this is
+            // >= child_len; anything smaller means the bytes are inconsistent.
+            if child.rows() < child_len {
+                return Err(corrupt("arr child shorter than its recorded length"));
             }
             Col::Arr { start, child: Box::new(child), null }
         }
@@ -758,6 +764,11 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
             for v in start {
                 out.extend_from_slice(&v.to_le_bytes());
             }
+            // The child's true length, not `child.rows()`: a fixed-width child
+            // is padded to a whole null word, so rows() would overstate it and
+            // the reader could not tell padding from data.
+            let child_len = start.last().copied().unwrap_or(0);
+            out.extend_from_slice(&child_len.to_le_bytes());
             write_col(out, child);
         }
     }
