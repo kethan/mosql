@@ -425,7 +425,9 @@ impl<'a> Rows<'a> {
             // and shifting a chunk-relative mask is subtly wrong. §5.1's
             // streaming scan is the measured path; leave it honest.
             let m = eval(self.coll, self.filter, &live, self.base, n);
-            // Every row in the chunk was looked at, whether it matched or not.
+            // Rows TESTED by the filter, matched or not. That is the metric
+            // an index is supposed to reduce; counting yielded rows would
+            // measure matches instead and would make an index look useless.
             self.examined += n;
 
             self.chunk.clear();
@@ -466,7 +468,9 @@ impl<'a> Iterator for Rows<'a> {
             if self.next < self.chunk.len() {
                 let row = self.chunk.get(self.next).copied()?;
                 self.next += 1;
-                self.examined += 1;
+                // Do NOT count here: `fill_chunk` already charged every row in
+                // the vector as examined. Counting yielded rows as well double
+                // counted matches (200 tested + 2 matched = 202).
                 return Some(row);
             }
             if !self.fill_chunk() {
@@ -475,6 +479,7 @@ impl<'a> Iterator for Rows<'a> {
         }
     }
 }
+
 
 /// Stream the row indices matching `filter`.
 pub fn rows<'a>(coll: &'a Collection, filter: &'a Filter) -> Rows<'a> {
