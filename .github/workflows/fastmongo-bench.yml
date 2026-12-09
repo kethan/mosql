@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rows: ["200000"]
+        rows: ["200000", "1000000"]
     steps:
       - uses: actions/checkout@v4
 
