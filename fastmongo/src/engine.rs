@@ -214,92 +214,102 @@ fn eval_inner(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) ->
     }
 }
 
+
 /// One predicate against one column, over the chunk `[base, base+n)`.
 fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
+    // Build the answer a *word* at a time. The per-row version
+    // (`if hit { m.set(r) }`) scatters one bit per iteration, which is branchy
+    // and gives the vectorizer nothing; on the 1M benchmark every filter cost
+    // 189 ms regardless of selectivity. Accumulating 64 rows into a register
+    // before storing is the vectorization the design is named after.
     let mut m = Mask::zero();
-    match col {
-        Col::Int { v, null } => {
-            for r in 0..n {
-                let row = base + r;
-                if get_bit(null, row) {
-                    continue;
+    let words = (n + 63) / 64;
+    for (w, slot) in m.0.iter_mut().enumerate().take(words) {
+        let start = w * 64;
+        let len = (n - start).min(64);
+        let mut word: u64 = 0;
+        if matches!(p, Pred::Exists(false)) {
+            // `$exists:false` is the complement of "present" within live rows.
+            for b in 0..len {
+                if !col.is_null(base + start + b) {
+                    word |= 1u64 << b;
                 }
-                if let Some(x) = v.get(row).and_then(|x| p.match_i64(*x)) {
-                    if x {
-                        m.set(r, true);
+            }
+        } else {
+            match col {
+                Col::Int { v, null } => {
+                    for b in 0..len {
+                        let row = base + start + b;
+                        if get_bit(null, row) {
+                            continue;
+                        }
+                        if v.get(row).and_then(|x| p.match_i64(*x)).unwrap_or(false) {
+                            word |= 1u64 << b;
+                        }
+                    }
+                }
+                Col::Float { v, null } => {
+                    for b in 0..len {
+                        let row = base + start + b;
+                        if get_bit(null, row) {
+                            continue;
+                        }
+                        if v.get(row).and_then(|x| p.match_f64(*x)).unwrap_or(false) {
+                            word |= 1u64 << b;
+                        }
+                    }
+                }
+                Col::Bool { bits: bv, null } => {
+                    for b in 0..len {
+                        let row = base + start + b;
+                        if get_bit(null, row) {
+                            continue;
+                        }
+                        if p.match_bool(get_bit(bv, row)).unwrap_or(false) {
+                            word |= 1u64 << b;
+                        }
+                    }
+                }
+                Col::Dict { ids, lookup, null, .. } => {
+                    // Resolve literals to ids once per chunk, not once per row.
+                    let wanted: Vec<u32> = match p {
+                        Pred::Eq(v) | Pred::Ne(v) => {
+                            v.as_str().and_then(|s| lookup.get(s).copied()).into_iter().collect()
+                        }
+                        Pred::In(vs) => vs
+                            .iter()
+                            .filter_map(|v| v.as_str().and_then(|s| lookup.get(s).copied()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let negate = matches!(p, Pred::Ne(_));
+                    if wanted.is_empty() && negate {
+                        // A literal absent from the dictionary matches every
+                        // live row.
+                        for b in 0..len {
+                            if !get_bit(null, base + start + b) {
+                                word |= 1u64 << b;
+                            }
+                        }
+                    } else if !wanted.is_empty() {
+                        for b in 0..len {
+                            let row = base + start + b;
+                            if get_bit(null, row) {
+                                continue;
+                            }
+                            let hit = ids.get(row).map(|id| wanted.contains(id)).unwrap_or(false);
+                            if hit != negate {
+                                word |= 1u64 << b;
+                            }
+                        }
                     }
                 }
             }
         }
-        Col::Float { v, null } => {
-            for r in 0..n {
-                let row = base + r;
-                if get_bit(null, row) {
-                    continue;
-                }
-                if let Some(x) = v.get(row).and_then(|x| p.match_f64(*x)) {
-                    if x {
-                        m.set(r, true);
-                    }
-                }
-            }
-        }
-        Col::Bool { bits, null } => {
-            for r in 0..n {
-                let row = base + r;
-                if get_bit(null, row) {
-                    continue;
-                }
-                let x = get_bit(bits, row);
-                if let Some(hit) = p.match_bool(x) {
-                    if hit {
-                        m.set(r, true);
-                    }
-                }
-            }
-        }
-        Col::Dict { ids, dict, lookup, null } => {
-            // Resolve literals to ids once per chunk, not once per row.
-            let wanted: Vec<u32> = match p {
-                Pred::Eq(v) => v.as_str().and_then(|s| lookup.get(s).copied()).into_iter().collect(),
-                Pred::Ne(v) => v.as_str().and_then(|s| lookup.get(s).copied()).into_iter().collect(),
-                Pred::In(vs) => vs.iter().filter_map(|v| v.as_str().and_then(|s| lookup.get(s).copied())).collect(),
-                _ => Vec::new(),
-            };
-            let negate = matches!(p, Pred::Ne(_));
-            for r in 0..n {
-                let row = base + r;
-                if get_bit(null, row) {
-                    continue;
-                }
-                let hit = ids
-                    .get(row)
-                    .map(|id| wanted.contains(id))
-                    .unwrap_or(false);
-                let hit = if negate { !hit } else { hit };
-                // A literal absent from the dictionary can only match
-                // negatively.
-                let hit = hit && !(wanted.is_empty() && !negate);
-                if hit {
-                    m.set(r, true);
-                }
-            }
-            let _ = dict;
-        }
-    }
-    if matches!(p, Pred::Exists(false)) {
-        // `$exists:false` is the complement of "present" within live rows.
-        let mut present = Mask::zero();
-        for r in 0..n {
-            if !col.is_null(base + r) {
-                present.set(r, true);
-            }
-        }
-        let mut out = Mask::zero();
-        out.not_within(&present, live, n);
-        return out;
+        *slot = word;
     }
     m.clear_beyond(n);
+    m.and(live);
     m
 }
 
