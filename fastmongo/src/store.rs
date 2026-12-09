@@ -340,8 +340,13 @@ impl Db {
         self.file = file;
         let mut colls = HashMap::new();
         let mut live_after: u64 = 0;
-        for c in wal::decode_snapshot(&blob, SNAPSHOT_FORMAT)? {
+        for mut c in wal::decode_snapshot(&blob, SNAPSHOT_FORMAT)? {
             live_after += c.live as u64;
+            // Same reason as `open`: the definitions came back from the blob,
+            // the hash maps did not. Without this, createIndex followed by
+            // compact leaves the index declared but not built in this
+            // process, so the very next query falls back to a scan.
+            c.rebuild_declared_indexes();
             colls.insert(c.name.clone(), c);
         }
         if live_after != live_before {

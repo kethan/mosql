@@ -1038,6 +1038,12 @@ impl Collection {
     pub fn vacuum(&self) -> Collection {
         let mut out = Collection::new(&self.name);
         out.order = self.order.clone();
+        // Vacuum builds a fresh Collection, so every derived structure has to
+        // be carried across explicitly. `index_names` is a *persisted
+        // definition*, not derived, so dropping it here meant createIndex
+        // followed by compact -- which is exactly what create_index does --
+        // silently erased the index it had just been asked to save.
+        out.index_names = self.index_names.clone();
         // Rows that survive, in order, and where each one lands.
         let keep: Vec<usize> = (0..self.rows)
             .filter(|r| !get_bit(&self.deleted, *r))

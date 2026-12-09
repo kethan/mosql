@@ -1188,8 +1188,9 @@ fn array_membership_matches_an_element() {
 #[test]
 fn array_size_counts_elements() {
     let (d, p) = arr_db("op-size");
-    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":2}}"#), vec![1]);
-    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":1}}"#), vec![2, 4]);
+    // tags: id1 [rust,db]=2, id2 [rust]=1, id3 []=0, id4 [go,web]=2
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":2}}"#), vec![1, 4]);
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":1}}"#), vec![2]);
     // An empty array is present and has size 0 -- distinct from null.
     assert_eq!(ids_matching(&p, r#"{"tags":{"$size":0}}"#), vec![3]);
     let _ = std::fs::remove_dir_all(&d);
@@ -1321,6 +1322,45 @@ fn v1_snapshot_without_index_block_still_opens() {
     {
         let db = Db::open(&path, Mode::ReadOnly).expect("format 1 must still open");
         assert_eq!(db.coll("t").map_or(0, |c| c.live), 1);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$exists:false` must return rows where the field is ABSENT.
+///
+/// This was inverted in `pred_mask`: it answered "present" for "does not
+/// exist", and no test covered it, so it shipped wrong.
+#[test]
+fn exists_false_returns_absent_rows() {
+    let d = tmpdir("op-exists");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        // `_id` is on every row; `x` only on the first and third.
+        for s in [
+            r#"{"_id":1,"x":10}"#,
+            r#"{"_id":2}"#,
+            r#"{"_id":3,"x":30}"#,
+            r#"{"_id":4}"#,
+        ] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(s)).expect("stage");
+            tx.commit().expect("commit");
+        }
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("open");
+        let c = db.coll("t").expect("coll");
+        let mut ids = |q: &str| -> Vec<i64> {
+            let f = fastmongo::engine::compile_filter(&doc(q)).expect("filter");
+            let mut v: Vec<i64> = fastmongo::engine::rows(c, &f)
+                .filter_map(|r| c.row_json(r).get("_id").and_then(|i| i.as_i64()))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(ids(r#"{"x":{"$exists":true}}"#), vec![1, 3]);
+        assert_eq!(ids(r#"{"x":{"$exists":false}}"#), vec![2, 4], "$exists:false is inverted");
     }
     let _ = std::fs::remove_dir_all(&d);
 }

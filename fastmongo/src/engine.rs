@@ -305,9 +305,16 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
         let len = (n - start).min(64);
         let mut word: u64 = 0;
         if matches!(p, Pred::Exists(false)) {
-            // `$exists:false` is the complement of "present" within live rows.
+            // `$exists:false` is the complement of "present". The condition
+            // here read `!col.is_null(..)` -- i.e. it answered present -- so
+            // `$exists:false` returned exactly the rows that HAVE the field.
+            // No test covered it, which is why it survived.
+            //
+            // Note this is also why `$exists` is handled before the column
+            // match: the answer depends only on the null mask, and every
+            // column type has one.
             for b in 0..len {
-                if !col.is_null(base + start + b) {
+                if col.is_null(base + start + b) {
                     word |= 1u64 << b;
                 }
             }
