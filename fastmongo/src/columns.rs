@@ -1113,8 +1113,8 @@ impl Col {
             }
             Col::Arr { start, child, null } => {
                 let end = child.rows() as u32;
-                if start.len() <= n {
-                    start.resize(n + 1, end);
+                if start.len() < n + 2 {
+                    start.resize(n + 2, end);
                 }
                 start[n] = end;
                 start[n + 1] = end;
@@ -1194,8 +1194,10 @@ impl Col {
                             child.push_null();
                         }
                     }
-                    if start.len() <= n {
-                        start.resize(n + 1, begin);
+                    // `start` holds rows+1 offsets, so writing row n needs
+                    // indices n AND n+1: resize to len n+2, not n+1.
+                    if start.len() < n + 2 {
+                        start.resize(n + 2, begin);
                     }
                     start[n] = begin;
                     start[n + 1] = child.rows() as u32;
@@ -1203,10 +1205,10 @@ impl Col {
                     true
                 }
                 Json::Null => {
-                    if start.len() <= n {
-                        start.resize(n + 1, child.rows() as u32);
-                    }
                     let end = child.rows() as u32;
+                    if start.len() < n + 2 {
+                        start.resize(n + 2, end);
+                    }
                     start[n] = end;
                     start[n + 1] = end;
                     set_bit(null, n, true);
