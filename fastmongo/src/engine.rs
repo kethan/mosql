@@ -138,6 +138,30 @@ pub fn compile_filter(j: &Json) -> Result<Filter, DbError> {
     Ok(Filter::And(parts))
 }
 
+/// Parse a bare operator object (`{"$gt": 3}`) into predicates.
+///
+/// Shared with `$elemMatch`, which applies operators to a single element
+/// rather than to a named field. Keeping one implementation means the two
+/// cannot drift into different operator sets.
+fn operator_preds(arg: &Json) -> Result<Vec<Pred>, DbError> {
+    let bad = |m: &str| DbError::InvalidFilter(m.to_string());
+    let kv = match arg {
+        Json::Obj(kv) => kv,
+        _ => return Err(bad("expected an operator object")),
+    };
+    if kv.is_empty() {
+        return Err(bad("empty operator object"));
+    }
+    let mut preds = Vec::with_capacity(kv.len());
+    for (op, a) in kv {
+        if !op.starts_with('$') {
+            return Err(bad("$elemMatch takes operators, not field names"));
+        }
+        preds.push(one_pred(op, a)?);
+    }
+    Ok(preds)
+}
+
 fn field_cond(field: &str, v: &Json) -> Result<FieldCond, DbError> {
     let bad = |m: &str| DbError::InvalidFilter(m.to_string());
     let has_ops = matches!(v, Json::Obj(kv) if kv.iter().any(|(k, _)| k.starts_with('$')));
@@ -145,53 +169,59 @@ fn field_cond(field: &str, v: &Json) -> Result<FieldCond, DbError> {
         let val = Val::from_json(v).ok_or_else(|| bad("bad equality value"))?;
         return Ok(FieldCond { field: field.to_string(), preds: vec![Pred::Eq(val)] });
     }
-    let kv = match v {
-        Json::Obj(kv) => kv,
-        _ => return Err(bad("condition must be an object")),
-    };
-    let mut preds = Vec::with_capacity(kv.len());
-    for (op, arg) in kv {
-        let one = |arg: &Json| Val::from_json(arg).ok_or_else(|| bad("bad operand"));
-        match op.as_str() {
-            "$eq" => preds.push(Pred::Eq(one(arg)?)),
-            "$ne" => preds.push(Pred::Ne(one(arg)?)),
-            "$gt" => preds.push(Pred::Cmp(CmpOp::Gt, one(arg)?)),
-            "$gte" => preds.push(Pred::Cmp(CmpOp::Gte, one(arg)?)),
-            "$lt" => preds.push(Pred::Cmp(CmpOp::Lt, one(arg)?)),
-            "$lte" => preds.push(Pred::Cmp(CmpOp::Lte, one(arg)?)),
-            "$in" => {
-                let a = match arg {
-                    Json::Arr(a) => a,
-                    _ => return Err(bad("$in needs an array")),
-                };
-                preds.push(Pred::In(a.iter().map(one).collect::<Result<Vec<_>, _>>()?));
-            }
-            "$exists" => match arg {
-                Json::Bool(b) => preds.push(Pred::Exists(*b)),
-                _ => return Err(bad("$exists needs a bool")),
-            },
-            "$size" => match arg.as_i64() {
-                Some(n) if n >= 0 => preds.push(Pred::Size(n)),
-                _ => return Err(bad("$size needs a non-negative integer")),
-            },
-            "$all" => {
-                let a = match arg {
-                    Json::Arr(a) => a,
-                    _ => return Err(bad("$all needs an array")),
-                };
-                preds.push(Pred::All(a.iter().map(one).collect::<Result<Vec<_>, _>>()?));
-            }
-            "$elemMatch" => {
-                // The operand is a filter over one element. Compiling it with
-                // the same compiler means `$elemMatch` supports exactly the
-                // operators a normal query does -- no second, weaker dialect.
-                let f = compile_filter(arg)?;
-                preds.push(Pred::ElemMatch(Box::new(f)));
-            }
-            other => return Err(bad(&format!("unsupported operator {}", other))),
-        }
-    }
+    // Reuse the same per-operator parser `$elemMatch` uses, so the two cannot
+    // drift into different operator sets.
+    let preds = operator_preds(v)?;
     Ok(FieldCond { field: field.to_string(), preds })
+}
+
+/// One operator to one predicate: the single place an operator name is mapped
+/// to its meaning. Shared by `field_cond` (`{n: {$gt: 1}}`) and `$elemMatch`
+/// (`{$gt: 1}` against one element).
+fn one_pred(op: &str, arg: &Json) -> Result<Pred, DbError> {
+    let bad = |m: &str| DbError::InvalidFilter(m.to_string());
+    let one = |a: &Json| Val::from_json(a).ok_or_else(|| bad("bad operand"));
+    Ok(match op {
+        "$eq" => Pred::Eq(one(arg)?),
+        "$ne" => Pred::Ne(one(arg)?),
+        "$gt" => Pred::Cmp(CmpOp::Gt, one(arg)?),
+        "$gte" => Pred::Cmp(CmpOp::Gte, one(arg)?),
+        "$lt" => Pred::Cmp(CmpOp::Lt, one(arg)?),
+        "$lte" => Pred::Cmp(CmpOp::Lte, one(arg)?),
+        "$in" => match arg {
+            Json::Arr(a) => Pred::In(a.iter().map(one).collect::<Result<Vec<_>, _>>()?),
+            _ => return Err(bad("$in needs an array")),
+        },
+        "$exists" => match arg {
+            Json::Bool(b) => Pred::Exists(*b),
+            _ => return Err(bad("$exists needs a bool")),
+        },
+        "$size" => match arg.as_i64() {
+            Some(n) if n >= 0 => Pred::Size(n),
+            _ => return Err(bad("$size needs a non-negative integer")),
+        },
+        "$all" => match arg {
+            Json::Arr(a) => Pred::All(a.iter().map(one).collect::<Result<Vec<_>, _>>()?),
+            _ => return Err(bad("$all needs an array")),
+        },
+        "$elemMatch" => {
+            // The operand is a set of operators over ONE element:
+            // `{"$gt": 3}`, not `{"n": {"$gt": 3}}`. Feeding it to
+            // `compile_filter` would reject it as an unknown `$` operator.
+            let ps = operator_preds(arg)?;
+            Pred::ElemMatch(Box::new(Filter::And(
+                ps.into_iter()
+                    .map(|p| {
+                        Filter::Field(FieldCond {
+                            field: String::new(),
+                            preds: vec![p],
+                        })
+                    })
+                    .collect(),
+            )))
+        }
+        other => return Err(bad(&format!("unsupported operator {}", other))),
+    })
 }
 
 /// Live mask for a chunk: tombstones excluded, tail bits cleared (SPEC §5.1).
@@ -497,7 +527,6 @@ fn pred_matches_json(p: &Pred, v: &Json) -> bool {
         Pred::Cmp(op, w) => match (v.as_i64(), w.as_i64()) {
             (Some(a), Some(b)) => match op {
                 CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
                 CmpOp::Gt => a > b,
                 CmpOp::Gte => a >= b,
                 CmpOp::Lt => a < b,
