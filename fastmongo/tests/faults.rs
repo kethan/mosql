@@ -1377,3 +1377,114 @@ fn exists_false_returns_absent_rows() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// The CLI itself.
+//
+// Everything above tests `Db` methods. A CLI user types command strings, and
+// that surface had no test at all -- which is how `createIndex` shipped with
+// no callers, and how the help text shipped with an invalid escape. These
+// spawn the real binary and use the real argument syntax.
+// ---------------------------------------------------------------------------
+
+/// Run one `-e` command; return (stdout, success).
+fn cli(path: &std::path::Path, cmd: &str) -> (String, bool) {
+    let exe = env!("CARGO_BIN_EXE_fastmongo");
+    let out = std::process::Command::new(exe)
+        .arg("--file")
+        .arg(path)
+        .arg("-e")
+        .arg(cmd)
+        .output()
+        .expect("spawn fastmongo");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        out.status.success(),
+    )
+}
+
+/// The full CLI path: insert, createIndex, find, list, drop, reopen.
+#[test]
+fn cli_create_index_and_query() {
+    let d = tmpdir("cli-index");
+    let path = d.join("app.fdb");
+    for i in 0..40 {
+        let (_, ok) = cli(
+            &path,
+            &format!(r#"insert t {{"_id":{},"city":"{}"}}"#, i, i % 4),
+        );
+        assert!(ok, "insert failed");
+    }
+    let (out, ok) = cli(&path, "createIndex t city");
+    assert!(ok, "createIndex failed: {}", out);
+    assert!(out.contains("\"created\""), "unexpected output: {}", out);
+
+    let (out, ok) = cli(&path, "indexes t");
+    assert!(ok);
+    assert!(out.contains("\"city\""), "index not listed: {}", out);
+
+    let (out, ok) = cli(&path, r#"count t {"city":"2"}"#);
+    assert!(ok);
+    // `count` prints a bare integer, so compare exactly: "10" is a substring
+    // of "100" and a contains() assertion would pass on the wrong answer.
+    assert_eq!(out.trim(), "10", "40 rows / 4 cities = 10");
+
+    let (out, ok) = cli(&path, "dropIndex t city");
+    assert!(ok, "dropIndex failed: {}", out);
+    assert!(out.contains("\"dropped\":true"), "output: {}", out);
+
+    let (out, _) = cli(&path, "indexes t");
+    assert!(!out.contains("city"), "index still listed: {}", out);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--version` and `--help` work with no `--file`.
+#[test]
+fn cli_version_and_help_need_no_file() {
+    let exe = env!("CARGO_BIN_EXE_fastmongo");
+    for flag in ["--version", "--help"] {
+        let out = std::process::Command::new(exe)
+            .arg(flag)
+            .output()
+            .expect("spawn");
+        assert!(out.status.success(), "{} must exit 0", flag);
+        assert!(!out.stdout.is_empty(), "{} printed nothing", flag);
+    }
+    let help = std::process::Command::new(exe)
+        .arg("--help")
+        .output()
+        .expect("spawn");
+    let text = String::from_utf8_lossy(&help.stdout);
+    for cmd in ["createIndex", "dropIndex", "indexes", "aggregate", "$set"] {
+        assert!(text.contains(cmd), "help omits {}", cmd);
+    }
+}
+
+/// Array operators through the CLI, which is how a user meets them.
+#[test]
+fn cli_array_operators() {
+    let d = tmpdir("cli-array");
+    let path = d.join("app.fdb");
+    for (i, tags) in [
+        r#"["rust","db"]"#,
+        r#"["rust"]"#,
+        r#"[]"#,
+        r#"["go"]"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (out, ok) = cli(&path, &format!(r#"insert t {{"_id":{},"tags":{}}}"#, i, tags));
+        assert!(ok, "insert failed: {}", out);
+    }
+    let (out, ok) = cli(&path, r#"count t {"tags":"rust"}"#);
+    assert!(ok);
+    assert_eq!(out.trim(), "2", "membership");
+    let (out, ok) = cli(&path, r#"count t {"tags":{"$size":0}}"#);
+    assert!(ok);
+    assert_eq!(out.trim(), "1", "$size 0");
+    let (out, ok) = cli(&path, r#"count t {"tags":{"$elemMatch":{"$eq":"go"}}}"#);
+    assert!(ok);
+    assert_eq!(out.trim(), "1", "$elemMatch");
+    let _ = std::fs::remove_dir_all(&d);
+}
