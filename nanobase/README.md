@@ -774,6 +774,17 @@ An app's document says which engine its rows are in. The rows themselves
 are collections of documents — the same shape everywhere — so the code
 that serves an app does not change when the engine does.
 
+Every engine that is not local is reached over HTTP, so the outbound
+client is on the hot path of every read and every write. It is
+measured, and the measurement is in
+[http-benchmark.md](../http-benchmark.md): a request through a child
+process costs six milliseconds over plain HTTP and ten over TLS, where
+the same request over a kept connection costs twenty-five microseconds
+and ninety. So the client keeps its connections, and the TLS comes from
+the system's libcurl called in this process rather than from a `curl`
+that is spawned once per request. The child process is still there, for
+a machine that has the binary and not the library.
+
 | engine | where the rows are |
 |---|---|
 | `memory` | in the process, and gone when it stops |
@@ -1048,8 +1059,8 @@ docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 The image carries the binary, `curl` — which is how the platform speaks
-HTTPS, it has no TLS stack of its own — and the certificate bundle that
-makes an answer from a bucket trustworthy. The published image is
+HTTPS when it has no TLS stack of its own — and the certificate bundle
+that makes an answer from a bucket trustworthy. The published image is
 `ghcr.io/kethan/mosql`, with a tag per release.
 
 [docs/deployment.md](docs/deployment.md) is the guide: the plain binary, the

@@ -9,6 +9,20 @@
 //!
 //! The host chooses the transport. [`PlainHttpClient`] speaks `http://`
 //! only; [`CurlHttpClient`] speaks both.
+//!
+//! What the transport costs is measured in `http-benchmark.md`, and the
+//! answer is that the transport used to be the request. Running `curl` as
+//! a child process, once per request, cost six milliseconds over plain
+//! HTTP and ten over TLS where a kept connection costs twenty-five
+//! microseconds and ninety. So:
+//!
+//! - [`PlainHttpClient`] keeps its connections. It is the fastest client
+//!   measured over plain HTTP, and it needs nothing at all.
+//! - [`CurlFfiHttpClient`] calls the system's libcurl in this process
+//!   rather than spawning it. It is the same library, so the TLS and
+//!   the certificates are the same, and the connection is kept.
+//! - [`CurlHttpClient`], the child process, is still here for a machine
+//!   that has the `curl` binary and not the library.
 
 #[cfg(feature = "curl")]
 use std::io::Write;
@@ -128,13 +142,15 @@ impl<C: HttpClient> AsyncHttpClient for SyncHttpClient<C> {
     }
 }
 
-/// A plain `std::net` HTTP/1.1 client. `https://` is refused: there is no
-/// TLS in this build, and pretending otherwise would be worse than an
-/// error the operator can act on.
+/// A plain `std::net` HTTP/1.1 client that keeps its connections.
+///
+/// `https://` is refused: there is no TLS in this build, and pretending
+/// otherwise would be worse than an error the operator can act on.
 #[cfg(feature = "native")]
 pub use pool::PlainHttpClient;
 
-/// The client that speaks through libcurl, in this process.
+/// The client that speaks through libcurl, in this process, rather than
+/// through a child process.
 #[cfg(feature = "transport-curl")]
 pub use ffi::CurlFfiHttpClient;
 
