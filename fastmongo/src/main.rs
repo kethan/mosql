@@ -525,3 +525,55 @@ fn shell(db: &mut Db) -> Result<(), DbError> {
 fn _path_is_used(p: &Path) -> &Path {
     p
 }
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_args;
+
+    /// The bug this function exists to fix: a space inside a JSON string used
+    /// to truncate the argument.
+    #[test]
+    fn keeps_spaces_inside_strings() {
+        let v = split_args(r#"insert users {"_id":1,"name":"Ann Lee"}"#, 4);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v.get(1).map(String::as_str), Some("users"));
+        assert_eq!(v.get(2).map(String::as_str), Some(r#"{"_id":1,"name":"Ann Lee"}"#));
+    }
+
+    /// The tail field is the whole rest of the line, spaces included.
+    #[test]
+    fn final_field_keeps_inner_spaces() {
+        let v = split_args(r#"updateOne t {"_id":1} {"$set": {"a": 1}}"#, 4);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v.get(3).map(String::as_str), Some(r#"{"$set": {"a": 1}}"#));
+    }
+
+    /// A quoted brace must not change depth.
+    #[test]
+    fn braces_inside_strings_do_not_nest() {
+        let v = split_args(r#"insert t {"k":"}{"}"#, 4);
+        assert_eq!(v.len(), 3, "quoted braces confused the depth counter");
+    }
+
+    /// An escaped quote does not end the string.
+    #[test]
+    fn escaped_quote_is_not_a_terminator() {
+        let v = split_args(r#"find t {"name":"A \"B\" C"}"#, 4);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v.get(2).map(String::as_str), Some(r#"{"name":"A \"B\" C"}"#));
+    }
+
+    #[test]
+    fn short_lines_yield_only_what_was_given() {
+        assert_eq!(split_args("compact", 4).len(), 1);
+        assert!(split_args("", 4).is_empty());
+        assert!(split_args("   ", 4).is_empty());
+    }
+
+    /// `find t {} --limit 20` keeps the flag and its value in the tail.
+    #[test]
+    fn limit_flag_stays_in_tail() {
+        let v = split_args(r#"find t {} --limit 20"#, 4);
+        assert_eq!(v.get(3).map(String::as_str), Some("--limit 20"));
+    }
+}
