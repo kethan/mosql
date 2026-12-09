@@ -127,7 +127,8 @@ def main():
         os.remove(db)
     t0 = time.perf_counter()
     r = subprocess.run([fm, "--file", db, "ingest", ndjson, "--coll", "users"],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env=dict(os.environ, FM_PROFILE="1"), check=False)
     t_ingest = (time.perf_counter() - t0) * 1000
     if r.returncode != 0:
         sys.exit(f"fastmongo ingest failed: {r.stderr.decode()[:400]}")
@@ -142,6 +143,9 @@ def main():
         sys.exit(f"fastmongo ingested {summary.get('ingested')} of {n} "
                  f"with {summary.get('errors')} errors")
     say("ingest (once)", t_ingest, f"{n / (t_ingest / 1000):,.0f} docs/s")
+    for line in r.stderr.decode().splitlines():
+        if line.startswith(("ingest:", "  ")):
+            print(f"    {line}")
 
     def fm_query(cmd):
         r = subprocess.run([fm, "--file", db, "-e", cmd],

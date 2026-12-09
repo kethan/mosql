@@ -286,15 +286,24 @@ impl Db {
     /// *before* the frame is built: one bad row must not roll back 10,000
     /// good ones.
     pub fn ingest(&mut self, coll: &str, ndjson: &[u8]) -> Result<IngestStats, DbError> {
+        let profile = std::env::var_os("FM_PROFILE").is_some();
+        let t_all = std::time::Instant::now();
         let docs = crate::json::parse_ndjson(ndjson)?;
+        let t_parse = t_all.elapsed();
         let mut stats = IngestStats::default();
         let mut next_id: i64 = 0;
+        let mut t_validate = std::time::Duration::ZERO;
+        let mut t_insert = std::time::Duration::ZERO;
+        let mut t_commit = std::time::Duration::ZERO;
         for chunk in docs.chunks(10_000) {
             let mut good = Vec::with_capacity(chunk.len());
             let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
             for doc in chunk {
+                let t_v = std::time::Instant::now();
                 let doc = with_id(doc, &mut next_id);
-                match self.would_apply(coll, &seen, &doc) {
+                let v = self.would_apply(coll, &seen, &doc);
+                t_validate += t_v.elapsed();
+                match v {
                     Ok(()) => {
                         if let Some(id) = doc.get("_id") {
                             seen.insert(crate::columns::id_hash(id));
@@ -308,11 +317,15 @@ impl Db {
                 continue;
             }
             let mut tx = self.begin();
+            let t_i = std::time::Instant::now();
             for doc in good {
                 tx.insert(coll, doc)?;
                 stats.docs += 1;
             }
+            t_insert += t_i.elapsed();
+            let t_c = std::time::Instant::now();
             tx.commit()?;
+            t_commit += t_c.elapsed();
             stats.frames += 1;
         }
         // Leave a compacted snapshot behind. Without this the "database" is
@@ -320,8 +333,26 @@ impl Db {
         // (~3 us/doc ⇒ 3.2 s per open at 1M docs) instead of decoding
         // columns. Ingest is the bulk-load verb; folding it in is the whole
         // point. A crash before this point is still safe: the frames replay.
+        let t_pre_compact = t_all.elapsed();
         if stats.docs > 0 {
             self.compact()?;
+        }
+        if profile {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let rate = |d: std::time::Duration| stats.docs as f64 / d.as_secs_f64().max(1e-9);
+            eprintln!(
+                "ingest: {} docs\n  parse        {:>8.1} ms ({:>9.0} docs/s)\n  validate+id  {:>8.1} ms\n  stage        {:>8.1} ms\n  commit       {:>8.1} ms ({:>9.0} docs/s)\n  compact      {:>8.1} ms\n  total        {:>8.1} ms ({:>9.0} docs/s)",
+                stats.docs,
+                ms(t_parse),
+                rate(t_parse),
+                ms(t_validate),
+                ms(t_insert),
+                ms(t_commit),
+                rate(t_commit),
+                ms(t_all.elapsed() - t_pre_compact),
+                ms(t_all.elapsed()),
+                rate(t_all.elapsed()),
+            );
         }
         Ok(stats)
     }
