@@ -23,7 +23,7 @@ A runnable example lives at
 | --- | --- | --- |
 | `POST` | `/query` | One JSON request body → the engine (all 15 ops). `access-control-allow-origin: *`, preflight answered. |
 | `GET`, `HEAD` | `/health` | `{"ok":true,"service":"mosql-file"}` |
-| `GET`, `HEAD` | `/dashboard` | Built-in dashboard — one HTML page compiled into the binary (file picker, query box, table, auto-refresh). Also served at `/` when `--static` is unset. |
+| `GET`, `HEAD` | `/dashboard` | Built-in dashboard — one HTML page compiled into the binary: browse/sort/filter any file, schema strip, row inspector, add & delete rows, auto-refresh. Also served at `/` when `--static` is unset. |
 | `GET`, `HEAD` | `/…` | Static files from `--static` (percent-decoded, `..`-rejected, symlink-jailed, `/dir` → `index.html`) |
 | `OPTIONS` | any | CORS preflight (`204`) |
 
