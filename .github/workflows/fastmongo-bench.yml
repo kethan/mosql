@@ -5,16 +5,12 @@ name: fastmongo bench
 # so regressions show up without anyone having to remember.
 
 on:
-  push:
-    paths:
-      - "fastmongo/**"
-      - ".github/workflows/fastmongo-bench.yml"
   workflow_dispatch:
     inputs:
       rows:
         description: corpus size in documents
         required: false
-        default: "200000"
+        default: "1000000"
   schedule:
     - cron: "0 4 * * 1"
 
