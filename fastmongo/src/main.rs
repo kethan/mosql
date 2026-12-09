@@ -145,6 +145,7 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
     let cmd = it.next().unwrap_or("").trim();
     let coll = it.next().unwrap_or("").trim();
     let arg = it.next().unwrap_or("").trim();
+    let rest = it.next().unwrap_or("").trim();
     match cmd {
         "" => Ok(()),
         "stats" => {
@@ -169,18 +170,41 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             println!("{{\"inserted\":{}}}", n);
             Ok(())
         }
+        "count" => {
+            let filter_json = if arg.is_empty() { "{}" } else { arg };
+            let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
+            let Some(c) = db.coll(coll) else {
+                println!("0");
+                return Ok(());
+            };
+            let n = engine::rows(c, &f).count();
+            println!("{}", n);
+            Ok(())
+        }
         "find" => {
             let filter_json = if arg.is_empty() { "{}" } else { arg };
             let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
             let Some(c) = db.coll(coll) else {
                 return Ok(());
             };
+            // `find <coll> <filter> --limit N` stops the scan early.
+            let limit = rest
+                .split_whitespace()
+                .position(|t| t == "--limit")
+                .and_then(|i| rest.split_whitespace().nth(i + 1))
+                .and_then(|v| v.parse::<usize>().ok());
             let out = std::io::stdout();
             let mut lock = out.lock();
-            for doc in engine::find(c, &f) {
+            let mut it = engine::find(c, &f);
+            let mut n = 0usize;
+            while let Some(doc) = it.next() {
                 let mut s = String::new();
                 json::write_json(&doc, &mut s);
                 let _ = writeln!(lock, "{}", s);
+                n += 1;
+                if limit.is_some_and(|l| n >= l) {
+                    break;
+                }
             }
             Ok(())
         }

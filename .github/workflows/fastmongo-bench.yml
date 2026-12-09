@@ -1,0 +1,46 @@
+name: fastmongo bench
+
+# Head-to-head benchmark: fastmongo vs mosql-file vs sqlite.
+# Manual dispatch so it never slows the correctness gate, plus a weekly run
+# so regressions show up without anyone having to remember.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: corpus size in documents
+        required: false
+        default: "200000"
+  schedule:
+    - cron: "0 4 * * 1"
+
+jobs:
+  bench:
+    name: bench (${{ matrix.rows }} rows)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rows: ["200000"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build fastmongo
+        working-directory: fastmongo
+        run: cargo build --release
+
+      - name: Build mosql-file
+        working-directory: mosql-file
+        run: cargo build --release
+
+      - name: Benchmark
+        run: |
+          python3 fastmongo/bench/compare.py --rows "${{ matrix.rows }}" 2>&1 | tee /tmp/bench.txt
+          {
+            echo '### fastmongo bench'
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

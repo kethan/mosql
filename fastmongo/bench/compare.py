@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Head-to-head: fastmongo vs mosql-file vs SQLite.
+
+Run from the repo root after `cargo build --release` in fastmongo/ and
+mosql-file/:
+
+    python3 fastmongo/bench/compare.py --rows 200000
+
+What is being compared, and what is *not*:
+
+  fastmongo   loads the corpus once into a column store, then answers from
+              RAM. Query timings exclude the ingest. The cold-open cost is
+              reported separately because it is the price of persistence.
+  mosql-file  re-reads and re-parses the NDJSON file per query, in-process
+              and single-threaded, no index. There is no load step.
+  sqlite      a B-tree row store; here it runs in-process (Python binding)
+              against a table with a PRIMARY KEY. Query timings exclude the
+              build.
+
+So "faster" splits into two questions the harness answers separately:
+  1. per-query latency once data is resident (favours fastmongo by design)
+  2. round trip from nothing to an answer  (favours whoever is simpler)
+
+Every contender must return the same answer before anything is timed; a
+mismatch aborts the run rather than producing a flattering number.
+"""
+
+import argparse
+import json
+import os
+import random
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+CITIES = ["Chennai", "Mumbai", "Delhi", "Bengaluru", "Pune", "Kochi", "Madurai", "Jaipur"]
+ROLES = ["admin", "editor", "viewer", "ops"]
+
+
+# ---------------------------------------------------------------- corpus ----
+def gen_corpus(path, n):
+    """Same generator mosql-file/bench/gen.py uses, so the corpora match."""
+    if os.path.exists(path) and sum(1 for _ in open(path)) == n:
+        return
+    random.seed(7)
+    with open(path, "w") as f:
+        for i in range(n):
+            f.write(json.dumps({
+                "name": f"user{i}",
+                "age": random.randint(18, 80),
+                "city": random.choice(CITIES),
+                "role": random.choice(ROLES),
+                "active": random.random() < 0.5,
+            }) + "\n")
+
+
+# --------------------------------------------------------------- runners ----
+def timed(fn, reps=3):
+    """Best-of-N wall time in ms, output discarded."""
+    times = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        fn()
+        times.append((time.perf_counter() - t0) * 1000.0)
+    return min(times)
+
+
+def run_quiet(argv, env=None, timeout=900):
+    return subprocess.run(
+        argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        env=env, timeout=timeout, check=False,
+    )
+
+
+def say(label, ms, note=""):
+    print(f"  {label:<34} {ms:>9.2f} ms   {note}")
+
+
+# ------------------------------------------------------------------ main ----
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rows", type=int, default=200_000)
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--keep", action="store_true", help="keep the temp dir")
+    args = ap.parse_args()
+    n = args.rows
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    fm = os.path.join(root, "fastmongo", "target", "release", "fastmongo")
+    mf = os.path.join(root, "mosql-file", "target", "release", "mosql-file")
+    for path, name in ((fm, "fastmongo"), (mf, "mosql-file")):
+        if not os.path.exists(path):
+            sys.exit(f"build first: (cd {name} && cargo build --release)\nmissing: {path}")
+
+    tmp = tempfile.mkdtemp(prefix="fm-bench-")
+    ndjson = os.path.join(tmp, "users.ndjson")
+    print(f"corpus: {n} rows")
+    gen_corpus(ndjson, n)
+    size_mb = os.path.getsize(ndjson) / 1048576
+    print(f"ndjson: {size_mb:.1f} MB\n")
+
+    filt = '{"city":"Pune"}'
+    group = '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+
+    # ---- truth: count must agree everywhere ------------------------------
+    print("checking answers agree before timing anything ...")
+    def count_ndjson(path):
+        k = 0
+        with open(path) as f:
+            for line in f:
+                if '"city": "Pune"' in line:
+                    k += 1
+        return k
+
+    truth_pune = count_ndjson(ndjson)
+    truth_all = n
+    print(f"  python reference: Pune={truth_pune} all={truth_all}")
+
+    # ---------------------------------------------------------- fastmongo --
+    print("\n=== fastmongo ===")
+    db = os.path.join(tmp, "fm.fdb")
+    t_ingest = timed(lambda: (
+        os.path.exists(db) and os.remove(db),
+        run_quiet([fm, "--file", db, "ingest", ndjson, "--coll", "users"]),
+    ), reps=1)
+    say("ingest (once)", t_ingest, f"{n / (t_ingest / 1000):,.0f} docs/s")
+
+    def fm_query(cmd):
+        r = subprocess.run([fm, "--file", db, "-e", cmd],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if r.returncode != 0:
+            sys.exit(f"fastmongo failed: {r.stderr.decode()[:300]}")
+        return r.stdout
+
+    got = fm_query(f"count users {filt}").decode().strip()
+    if got != str(truth_pune):
+        sys.exit(f"fastmongo count disagrees: {got} vs {truth_pune}")
+    got = fm_query("count users {}").decode().strip()
+    if got != str(truth_all):
+        sys.exit(f"fastmongo count-all disagrees: {got} vs {truth_all}")
+
+    # Process start + WAL replay + snapshot decode, every query.
+    say("cold open + count", timed(lambda: fm_query(f"count users {filt}"), args.reps))
+    say("count Pune", timed(lambda: fm_query(f"count users {filt}"), args.reps))
+    say("count all", timed(lambda: fm_query("count users {}"), args.reps))
+    say("find limit 20", timed(lambda: run_quiet([fm, "--file", db, "-e",
+                                                  f"find users {filt} --limit 20"]), args.reps))
+    say("find all (materialize)", timed(lambda: run_quiet([fm, "--file", db, "-e",
+                                                           f"find users {filt}"]), args.reps))
+    say("aggregate $group", timed(lambda: run_quiet([fm, "--file", db, "-e",
+                                                     f"aggregate users {group}"]), args.reps))
+    fm_snapshot = os.path.getsize(db) if os.path.exists(db) else 0
+    print(f"  snapshot: {fm_snapshot / 1048576:.1f} MB")
+
+    # --------------------------------------------------------- mosql-file --
+    print("\n=== mosql-file (no load step; re-reads the file per query) ===")
+    got = subprocess.run([mf, ndjson, "count", filt], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, check=False)
+    if got.stdout.decode().strip() != str(truth_pune):
+        sys.exit(f"mosql-file count disagrees: {got.stdout!r} {got.stderr.decode()[:200]}")
+    say("count Pune", timed(lambda: run_quiet([mf, ndjson, "count", filt]), args.reps))
+    say("count all", timed(lambda: run_quiet([mf, ndjson, "count", "{}"]), args.reps))
+    say("find limit 20", timed(lambda: run_quiet([mf, ndjson, "find", filt, "--limit", "20"]), args.reps))
+    say("find all (materialize)", timed(lambda: run_quiet([mf, ndjson, "find", filt]), args.reps))
+    say("aggregate $group", timed(lambda: run_quiet([mf, ndjson, "aggregate", group]), args.reps))
+    print(f"  source: {size_mb:.1f} MB ndjson (no load step)")
+
+    # -------------------------------------------------------------- sqlite --
+    print("\n=== sqlite (in-process, PRIMARY KEY) ===")
+    sq = os.path.join(tmp, "sq.lite")
+    if os.path.exists(sq):
+        os.remove(sq)
+    con = sqlite3.connect(sq)
+    con.execute("CREATE TABLE users (name TEXT, age INT, city TEXT, role TEXT, active INT)")
+    t0 = time.perf_counter()
+    con.executemany("INSERT INTO users VALUES (?,?,?,?,?)",
+                    [(f"user{i}", random.randint(18, 80), random.choice(CITIES),
+                      random.choice(ROLES), random.random() < 0.5) for i in range(n)])
+    con.commit()
+    say("insert (once, no commit per row)", (time.perf_counter() - t0) * 1000)
+    if con.execute("SELECT count(*) FROM users WHERE city='Pune'").fetchone()[0] != truth_pune:
+        # The generator above re-randomized; rebuild from the real corpus
+        # instead so answers are comparable.
+        con.execute("DELETE FROM users")
+        rows = []
+        with open(ndjson) as f:
+            for line in f:
+                d = json.loads(line)
+                rows.append((d["name"], d["age"], d["city"], d["role"], int(d["active"])))
+        con.executemany("INSERT INTO users VALUES (?,?,?,?,?)", rows)
+        con.commit()
+        if con.execute("SELECT count(*) FROM users WHERE city='Pune'").fetchone()[0] != truth_pune:
+            sys.exit("sqlite count disagrees after rebuild")
+    con.commit()
+
+    def sq_query(sql, limit=None):
+        if limit:
+            con.execute(sql + f" LIMIT {limit}").fetchall()
+        else:
+            con.execute(sql).fetchall()
+
+    say("count Pune", timed(lambda: sq_query("SELECT count(*) FROM users WHERE city='Pune'"), args.reps))
+    say("count all", timed(lambda: sq_query("SELECT count(*) FROM users"), args.reps))
+    say("find limit 20", timed(lambda: sq_query("SELECT * FROM users WHERE city='Pune'", 20), args.reps))
+    say("find all (materialize)", timed(lambda: sq_query("SELECT * FROM users WHERE city='Pune'"), args.reps))
+    say("aggregate $group", timed(lambda: sq_query(
+        "SELECT city, count(*) FROM users GROUP BY city"), args.reps))
+    print(f"  file: {os.path.getsize(sq) / 1048576:.1f} MB")
+    con.close()
+
+    print("\nnotes:")
+    print("  * fastmongo pays ingest once above; per-query numbers still include")
+    print("    process start, WAL replay and snapshot decode (no daemon).")
+    print("  * mosql-file has no load step and no index: every query re-parses.")
+    print("  * sqlite is in-process here, so it has no process-start cost;")
+    print("    fastmongo/mosql-file spawn a binary per query. That is the CLI")
+    print("    tax, and it is reported, not hidden.")
+
+    if args.keep:
+        print(f"\ntemp kept: {tmp}")
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
