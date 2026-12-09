@@ -83,3 +83,13 @@ jobs:
           echo "fastmongo: $size bytes ($((size/1024)) KB)"
           echo "::notice title=binary size::$size bytes ($((size/1024)) KB)"
           if [ "$size" -ge 768000 ]; then echo "::error title=size::exceeds the 750 KB budget"; exit 1; fi
+
+      # A built binary, so measurements can be made against the exact artifact
+      # CI gated rather than recompiled locally (or guessed at).
+      - name: Upload binary
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastmongo-linux
+          path: target/release/fastmongo
+          retention-days: 7
