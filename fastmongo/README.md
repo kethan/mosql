@@ -18,6 +18,37 @@ One dependency (`libc`, for `flock` and directory `fsync`); everything else is
 `std`: the JSON parser, the column store, the 1,024-bit masks, the WAL with
 CRC32C frames, and atomic compaction.
 
+## Why not just use mosql-file?
+
+`mosql-file` is excellent at what it does: query CSV/NDJSON/JSON files with
+Mongo syntax, zero install, 300 KB, and the data stays a text file you can
+`git diff`. If that is your problem, **use mosql-file** — fastmongo is not a
+better version of it.
+
+They differ in what happens after the first write.
+
+| | mosql-file | fastmongo |
+| --- | --- | --- |
+| Storage | your text file, in place | its own binary snapshot + WAL |
+| `fsync` | **none anywhere** (`grep fsync src/sys.rs` = 0) | per commit, per compaction step |
+| Crash safety | atomic rename only; asserted by inspection, *"no crash-safety tests"* (its README) | WAL frames with CRC-32C, torn-tail truncation, 8 fault-injection tests |
+| `_id` uniqueness | **not enforced** on the append path (its README) | pk index, `DuplicateId` |
+| Concurrent writers | *"not coordinated"* (its README) | cross-process `flock`, tested with a real child process |
+| Repeated queries | re-parses the file every time | decode once, then ~5 ms per filter |
+| Update/delete cost | rewrites the whole file | tombstone + WAL frame |
+
+The rename is meaningfully atomic — a reader never sees a half-written file.
+Without `fsync` it does not survive power loss: the rename can land while the
+data does not, leaving an empty or truncated file. That is a deliberate
+trade (speed, zero dependencies) and the README is honest about it.
+
+**Choose fastmongo when** the data is a database rather than a file you edit
+by hand: you need uniqueness, durability across a power cut, concurrent
+safety, and more than a couple of queries against the same data.
+
+**Choose mosql-file when** the file *is* the deliverable, or you need CSV
+interop, one-shot queries, or a 300 KB binary.
+
 ## What this is not
 
 A 5M-document analytics engine. The single-file, single-writer design targets
