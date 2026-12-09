@@ -28,7 +28,6 @@
 //! while file cells are typed; exact string matching stays one `POST /query`
 //! away. `$regex` / `$type` / `$options` values are never coerced.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -371,16 +370,26 @@ fn resolve_collection(name: &str) -> String {
         return String::from(name);
     }
     for fmt in RESOLVE_ORDER.iter() {
-        let cand = format!("{}.{}", name, fmt.extension());
+        let cand = join_ext(name, fmt.extension());
         if sys::realpath(&cand).is_ok() {
             return cand;
         }
     }
-    let jsonl = format!("{}.jsonl", name);
+    let jsonl = join_ext(name, "jsonl");
     if sys::realpath(&jsonl).is_ok() {
         return jsonl;
     }
-    format!("{}.ndjson", name)
+    join_ext(name, "ndjson")
+}
+
+/// `name.ext` by concatenation — `format!` per candidate is dead weight in
+/// a size-budgeted binary.
+fn join_ext(name: &str, ext: &str) -> String {
+    let mut s = String::with_capacity(name.len() + ext.len() + 1);
+    s.push_str(name);
+    s.push('.');
+    s.push_str(ext);
+    s
 }
 
 // ------------------------------------------------------------- query string
@@ -407,7 +416,7 @@ fn parse_qs(raw: &str) -> Result<Qs, String> {
             let val = percent_decode(v, true)?;
             let (base, parts) = split_key(&key)?;
             if base.is_empty() {
-                return Err(format!("empty parameter name in '{}'", key));
+                return Err(String::from("empty parameter name"));
             }
             let leaf_op = parts
                 .last()
@@ -618,32 +627,26 @@ fn index_of(tok: &str) -> Result<usize, String> {
 /// REST query values arrive as text; file cells are typed. Coerce the usual
 /// literals so `?age[$gte]=18` matches a numeric column — except the ops
 /// whose values are patterns/names, and leading-zero ids like `"007"`.
+///
+/// Parsing goes through the engine's own relaxed `json::parse` (already in
+/// the binary, EOF-checked) rather than `str::parse::<f64>`: pulling core's
+/// float FromStr into a size-budgeted binary costs tens of KB for one call.
 fn coerce(s: &str, op: Option<&str>) -> Val {
     if let Some(o) = op {
         if o == "$regex" || o == "$type" || o == "$options" {
             return Val::Str(String::from(s));
         }
     }
-    match s {
-        "true" => return Val::Bool(true),
-        "false" => return Val::Bool(false),
-        _ => {}
-    }
     let digits = s.strip_prefix('-').unwrap_or(s);
-    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-        if digits.len() > 1 && digits.starts_with('0') {
-            return Val::Str(String::from(s));
-        }
-        if let Ok(n) = s.parse::<i64>() {
-            return Val::int(n);
-        }
+    if s.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Val::Str(String::from(s));
     }
-    if let Ok(f) = s.parse::<f64>() {
-        if f.is_finite() {
-            return Val::Num(f);
-        }
+    match json::parse(s) {
+        Ok(v @ Val::Num(_)) | Ok(v @ Val::Bool(_)) | Ok(v @ Val::Null) => v,
+        _ => Val::Str(String::from(s)),
     }
-    Val::Str(String::from(s))
 }
 
 // --------------------------------------------------------------- responses
@@ -715,11 +718,9 @@ fn percent_decode(s: &str, plus_as_space: bool) -> Result<String, String> {
                 if i + 2 >= bytes.len() {
                     return Err(String::from("truncated percent-encoding"));
                 }
-                let hex = core::str::from_utf8(&bytes[i + 1..i + 3])
-                    .map_err(|_| String::from("invalid percent-encoding"))?;
-                let v = u8::from_str_radix(hex, 16)
-                    .map_err(|_| String::from("invalid percent-encoding"))?;
-                out.push(v);
+                let hi = hex_val(bytes[i + 1])?;
+                let lo = hex_val(bytes[i + 2])?;
+                out.push((hi << 4) | lo);
                 i += 3;
             }
             b'+' if plus_as_space => {
@@ -735,11 +736,22 @@ fn percent_decode(s: &str, plus_as_space: bool) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| String::from("not valid UTF-8"))
 }
 
+/// One hex digit of a percent-escape, by table rather than `from_str_radix`.
+fn hex_val(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(String::from("invalid percent-encoding")),
+    }
+}
+
 // -------------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn parse(q: &str) -> Qs {
         parse_qs(q).expect("query must parse")
