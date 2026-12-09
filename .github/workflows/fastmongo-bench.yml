@@ -5,6 +5,10 @@ name: fastmongo bench
 # so regressions show up without anyone having to remember.
 
 on:
+  push:
+    paths:
+      - "fastmongo/bench/**"
+      - ".github/workflows/fastmongo-bench.yml"
   workflow_dispatch:
     inputs:
       rows:
