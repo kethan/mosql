@@ -6,7 +6,7 @@ name: fastmongo bench
 
 on:
   push:
-    paths: ["fastmongo/bench/**"]
+    paths: ["fastmongo/**"]
   workflow_dispatch:
     inputs:
       rows:
