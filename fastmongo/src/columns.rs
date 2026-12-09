@@ -476,6 +476,14 @@ pub fn flatten(
                 format!("field name longer than 255: {}", k)
             }));
         }
+        // `_id` is the primary key, not a namespace: flattening it would
+        // produce a column called "_id.a", leave the document with no `_id`
+        // key, and make a row nothing can look up.
+        if prefix.is_empty() && k == "_id" && !id_is_valid(v) {
+            return Err(crate::DbError::UnsupportedField(
+                "_id must be a string, int, float, or bool".into(),
+            ));
+        }
         let name = if prefix.is_empty() {
             k.clone()
         } else {
@@ -526,6 +534,11 @@ pub fn validate_storable(doc: &Json, prefix: &str) -> Result<(), crate::DbError>
             } else {
                 format!("field name longer than 255: {}", k)
             }));
+        }
+        if prefix.is_empty() && k == "_id" && !id_is_valid(v) {
+            return Err(crate::DbError::UnsupportedField(
+                "_id must be a string, int, float, or bool".into(),
+            ));
         }
         match v {
             Json::Obj(_) => {

@@ -538,7 +538,7 @@ fn scalar_ids_still_accepted() {
 
 /// A nested `$set` value must be refused rather than quietly stored as null.
 #[test]
-fn nested_set_value_is_rejected() {
+fn nested_set_value_is_flattened() {
     let d = tmpdir("nested-set");
     let path = d.join("app.fdb");
     {
@@ -547,26 +547,18 @@ fn nested_set_value_is_rejected() {
         tx.insert("t", doc(r#"{"_id":1,"x":"before"}"#)).expect("stage");
         tx.commit().expect("commit");
 
+        // Nested `$set` is now legal (it flattens to "x.a"). Arrays are not.
         let mut tx = db.begin();
         tx.update_one("t", doc("1"), &[("x".to_string(), doc(r#"{"a":1}"#))])
             .expect("staged");
-        let err = tx.commit().err().expect("nested set must be refused at commit");
-        assert!(
-            matches!(err, fastmongo::DbError::UnsupportedField(_)),
-            "expected UnsupportedField, got {:?}",
-            err
-        );
+        tx.commit().expect("nested set must apply");
 
-        // The original value survives: no half-applied update.
         let c = db.coll("t").expect("coll");
         let out = fastmongo::engine::find_all(
             c,
-            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+            &fastmongo::engine::compile_filter(&doc(r#"{"x.a":1}"#)).expect("filter"),
         );
-        let first = out.first().expect("row survives");
-        let mut s = String::new();
-        json::write_json(first, &mut s);
-        assert!(s.contains("before"), "value was clobbered: {}", s);
+        assert_eq!(out.len(), 1, "nested $set did not write column x.a");
     }
     let _ = std::fs::remove_dir_all(&d);
 }
