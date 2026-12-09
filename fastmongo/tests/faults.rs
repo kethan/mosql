@@ -441,3 +441,167 @@ fn cli_update_missing_reports_zero() {
     assert!(out.contains(r#""matched":0"#), "got {}", out);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// `_id` shape and nested `$set` values.
+//
+// `_id` is a Dict column and `id_hash` maps every object/array/null id to the
+// same constant, so a nested id used to insert "successfully" (stored as null)
+// and make the *next* nested id fail with a misleading `DuplicateId`.
+// `$set` had the mirror-image bug: nested values were silently stored as null.
+// ---------------------------------------------------------------------------
+
+/// A nested `_id` must be refused, not stored as a null cell.
+#[test]
+fn nested_id_is_rejected() {
+    let d = tmpdir("nested-id");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        let err = tx
+            .insert("t", doc(r#"{"_id":{"a":1},"v":1}"#))
+            .err()
+            .expect("nested _id must not stage");
+        assert!(
+            matches!(err, fastmongo::DbError::UnsupportedField(_)),
+            "expected UnsupportedField, got {:?}",
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The bug had a sequel: a second nested `_id` reported `DuplicateId` because
+/// every non-scalar id shares one hash. Both must be refused as shape errors,
+/// and neither may collide with the other.
+#[test]
+fn two_different_nested_ids_do_not_collide() {
+    let d = tmpdir("nested-id-collide");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [r#"{"_id":{"a":1},"v":1}"#, r#"{"_id":{"a":2},"v":2}"#] {
+            let mut tx = db.begin();
+            let err = tx.insert("t", doc(body)).err().expect("must be refused");
+            assert!(
+                matches!(err, fastmongo::DbError::UnsupportedField(_)),
+                "second nested _id reported {:?}, expected UnsupportedField",
+                err
+            );
+        }
+        // Nothing was written: the collection is still empty.
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 0, "no row may survive");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A null `_id` is the same class of bug: it hashes to the shared constant.
+#[test]
+fn null_id_is_rejected() {
+    let d = tmpdir("null-id");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        let err = tx.insert("t", doc(r#"{"_id":null,"v":1}"#)).err().expect("refused");
+        assert!(matches!(err, fastmongo::DbError::UnsupportedField(_)));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Scalar ids of every supported type still work.
+#[test]
+fn scalar_ids_still_accepted() {
+    let d = tmpdir("scalar-id");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [
+            r#"{"_id":1,"v":"int"}"#,
+            r#"{"_id":"k","v":"str"}"#,
+            r#"{"_id":1.5,"v":"float"}"#,
+            r#"{"_id":true,"v":"bool"}"#,
+        ] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(body)).expect("scalar id must stage");
+            tx.commit().expect("commit");
+        }
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 4);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A nested `$set` value must be refused rather than quietly stored as null.
+#[test]
+fn nested_set_value_is_rejected() {
+    let d = tmpdir("nested-set");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"x":"before"}"#)).expect("stage");
+        tx.commit().expect("commit");
+
+        let mut tx = db.begin();
+        let err = tx
+            .update_one("t", doc("1"), &[("x".to_string(), doc(r#"{"a":1}"#))])
+            .err()
+            .expect("nested set must be refused");
+        assert!(
+            matches!(err, fastmongo::DbError::UnsupportedField(_)),
+            "expected UnsupportedField, got {:?}",
+            err
+        );
+
+        // The original value survives: no half-applied update.
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let first = out.first().expect("row survives");
+        let mut s = String::new();
+        json::write_json(first, &mut s);
+        assert!(s.contains("before"), "value was clobbered: {}", s);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$set` of `_id` must be refused even when the value is scalar.
+#[test]
+fn set_of_id_is_rejected() {
+    let d = tmpdir("set-id");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"x":1}"#)).expect("stage");
+        tx.commit().expect("commit");
+        let mut tx = db.begin();
+        let err = tx
+            .update_one("t", doc("1"), &[("_id".to_string(), doc("2"))])
+            .err()
+            .expect("_id set must be refused");
+        assert!(matches!(err, fastmongo::DbError::UnsupportedField(_)));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Ingest must refuse a nested `_id` too, before the frame is built.
+#[test]
+fn ingest_refuses_nested_id() {
+    let d = tmpdir("ingest-nested-id");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let nd = b"{\"_id\":{\"a\":1},\"v\":1}\n";
+        let err = db.ingest("t", nd).expect_err("nested _id must be refused");
+        assert!(
+            matches!(err, fastmongo::DbError::UnsupportedField(_)),
+            "expected UnsupportedField, got {:?}",
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

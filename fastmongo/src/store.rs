@@ -193,6 +193,14 @@ impl Db {
         // proven equivalent to `replay` by a unit test.
         let rep = wal::apply_ops(ops, &mut self.colls);
         let t_replay = t0.elapsed();
+        if rep.frames == 0 {
+            // The ops are already durable at this point, so this cannot be
+            // rolled back -- but reporting success would be a lie and would
+            // hide the divergence between the WAL and memory.
+            return Err(DbError::Corrupt(
+                "commit: frame was durable but an op failed to apply".into(),
+            ));
+        }
         if std::env::var_os("FM_PROFILE").is_some() && self.wal_frames == 0 {
             // First frame only: 100 near-identical lines bury the rest of the
             // report, and the shape is what matters.
@@ -406,6 +414,14 @@ impl Db {
         doc: &Json,
     ) -> Result<(), DbError> {
         let id = doc.get("_id").ok_or_else(|| DbError::NotFound("ingest: missing _id".into()))?;
+        // Shape first: every non-scalar id hashes to the same constant, so the
+        // duplicate checks below would report a bogus "duplicate _id" for what
+        // is really an unsupported key.
+        if !crate::columns::id_is_valid(id) {
+            return Err(DbError::UnsupportedField(
+                "ingest: _id must be a string, int, float, or bool".into(),
+            ));
+        }
         let hash = crate::columns::id_hash(id);
         if self.colls.get(coll).and_then(|c| c.pk.get(hash)).is_some() {
             return Err(DbError::DuplicateId("ingest: duplicate _id".into()));
@@ -415,8 +431,8 @@ impl Db {
         }
         // Nested objects/arrays are rejected at insert (SPEC §4.3); catch it
         // here so the frame is never built with a row that cannot apply.
-        for (_, v) in doc.fields() {
-            if matches!(v, Json::Obj(_) | Json::Arr(_)) {
+        for (k, v) in doc.fields() {
+            if k != "_id" && matches!(v, Json::Obj(_) | Json::Arr(_)) {
                 return Err(DbError::UnsupportedField("ingest: nested value".into()));
             }
         }
@@ -453,6 +469,20 @@ fn validate_ops(
                 false,
             ),
         };
+        if is_insert && !crate::columns::id_is_valid(id) {
+            // Checked before the frame is written, not just before it is
+            // applied: a frame that cannot apply must never be fsynced.
+            return Err(DbError::UnsupportedField(
+                "_id must be a string, int, float, or bool".into(),
+            ));
+        }
+        if op.kind == OpKind::UpdateOne {
+            let sets = match op.payload.get("sets") {
+                Some(Json::Arr(a)) if a.len() % 2 == 0 => a,
+                _ => return Err(DbError::Corrupt("update: bad sets".into())),
+            };
+            validate_sets(sets)?;
+        }
         let h = crate::columns::id_hash(id);
         let key = (op.coll.as_str(), h);
         let live_exists = if is_insert {
@@ -513,6 +543,30 @@ pub(crate) fn apply_insert(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
     Ok(())
 }
 
+/// Can every `$set` pair be stored? No `_id` (immutable), no nested value
+/// (v2). `set_field` only rejects `_id` and quietly stores anything else it
+/// cannot represent as null, so both the pre-write validator and the applier
+/// must run this or a nested `$set` becomes silent data loss.
+pub(crate) fn validate_sets(sets: &[Json]) -> Result<(), DbError> {
+    for pair in sets.chunks_exact(2) {
+        let field = pair
+            .first()
+            .and_then(|f| f.as_str())
+            .ok_or_else(|| DbError::Corrupt("update: field name".into()))?;
+        let value = pair.get(1).ok_or_else(|| DbError::Corrupt("update: field value".into()))?;
+        if field == "_id" {
+            return Err(DbError::UnsupportedField("_id is immutable".into()));
+        }
+        if matches!(value, Json::Obj(_) | Json::Arr(_)) {
+            return Err(DbError::UnsupportedField(format!(
+                "{}: nested values are v2 (SPEC §3.1)",
+                field
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_update(coll: &mut Collection, doc: &Json) -> Result<(), DbError> {
     let id = doc.get("id").cloned().ok_or_else(|| DbError::Corrupt("update: no id".into()))?;
     let row = coll
@@ -522,6 +576,9 @@ pub(crate) fn apply_update(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
         Some(Json::Arr(a)) if a.len() % 2 == 0 => a,
         _ => return Err(DbError::Corrupt("update: bad sets".into())),
     };
+    // Validate the whole payload before the first mutation, so a bad pair
+    // cannot leave the row half-updated.
+    validate_sets(sets)?;
     for pair in sets.chunks_exact(2) {
         let field = pair
             .first()

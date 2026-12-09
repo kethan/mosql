@@ -47,8 +47,8 @@ It is **not**:
 - an in-memory database for 5M+ documents with per-document fsync commits;
 - a multi-writer server (that is the mosql-file HTTP/REST layer's job, if ever);
 - a document store for arbitrarily nested, deeply varying documents (v1
-  stores **flat scalar fields plus arrays of scalars**, §3.2 — nested objects
-  are rejected with a structured error, not silently mangled).
+  stores **flat scalar fields only** — no nested objects and no arrays, §3.2.
+  Both are rejected with a structured error, not silently mangled).
 
 The fit is: one file you can copy, one process that owns it, fsync durability
 per transaction, and a query path fast enough that an embedding application
@@ -88,6 +88,16 @@ A document is a JSON object. v1 supports:
 - **scalar fields:** `null`, `bool`, `int` (i64), `float` (f64), `string`;
 - **`_id`:** `int` or `string`, required, unique, immutable;
 - **arrays of scalars:** optional, v2 only (§11).
+
+`_id` must be a **string, int, float, or bool** — a scalar. The pk index is a
+map from a 64-bit hash to a row, and every object, array and null id hashes to
+the same constant, so a non-scalar `_id` cannot round-trip: two different
+nested ids collide and neither can be looked up. Non-scalar ids are rejected at
+insert, at ingest, and before a frame is written (§4.1 R3).
+
+`$set` values obey the same field rule as inserted fields: no nested objects or
+arrays, and never `_id`. A value the store cannot represent is a structured
+error, never a silent null.
 
 Rejected with `DbError::UnsupportedField` at **insert time** (never at read
 time): nested objects, arrays (v1), field names longer than 255 bytes,

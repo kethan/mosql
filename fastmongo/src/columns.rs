@@ -432,6 +432,17 @@ fn id_hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
 
 /// Same digest as `id_hash(&Json::Int(i))`, without constructing the `Json`.
 /// Snapshot open hashes one `_id` per row and this is on that path.
+/// Is this a legal primary key?
+///
+/// `_id` is a `Dict` column, and `id_hash` maps *every* object, array and null
+/// to the same constant (`id_hash_bytes(9, &[])`). Without this check a nested
+/// `_id` passed the (exempt-from-nesting) insert validation, was stored as a
+/// null cell, and made the *next* nested `_id` fail with a misleading
+/// `DuplicateId` — while neither document could be found by `_id`.
+pub fn id_is_valid(v: &Json) -> bool {
+    matches!(v, Json::Int(_) | Json::Float(_) | Json::Str(_) | Json::Bool(_))
+}
+
 #[inline]
 pub fn id_hash_int(i: i64) -> u64 {
     id_hash_bytes(1, &i.to_le_bytes())
@@ -536,7 +547,18 @@ impl Collection {
             if k.len() > 255 {
                 return Err(crate::DbError::UnsupportedField("field name longer than 255".into()));
             }
-            if matches!(v, Json::Arr(_) | Json::Obj(_)) && k != "_id" {
+            if k == "_id" {
+                // Not just nesting: any non-scalar key collides in the pk
+                // index and cannot round-trip, so reject it here rather than
+                // store a row that no `_id` lookup can reach.
+                if !id_is_valid(v) {
+                    return Err(crate::DbError::UnsupportedField(
+                        "_id must be a string, int, float, or bool".into(),
+                    ));
+                }
+                continue;
+            }
+            if matches!(v, Json::Arr(_) | Json::Obj(_)) {
                 return Err(crate::DbError::UnsupportedField(format!(
                     "{}: nested values are v2 (SPEC §3.1)",
                     k
