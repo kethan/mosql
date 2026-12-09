@@ -403,7 +403,16 @@ fn under_root(root: &str, path: &str) -> bool {
     {
         return false;
     }
-    p.len() == r.len() || p[r.len()] == b'/' || (r.len() == 1 && r[0] == b'/')
+    if p.len() == r.len() {
+        return true;
+    }
+    // The separator that must follow the root prefix. Canonical Windows
+    // paths use `\`, POSIX paths `/`; the path itself says which: a POSIX
+    // path always contains `/`, so a backslash (legal in a POSIX file
+    // name) can never be read as a separator, while a Windows path with
+    // no `/` takes `\`.
+    let sep = if p.contains(&b'/') { b'/' } else { b'\\' };
+    p[r.len()] == sep || (r.len() == 1 && r[0] == b'/')
 }
 
 fn mime_of(path: &str) -> &'static str {
@@ -885,6 +894,12 @@ mod tests {
         assert!(!under_root("/srv/app", "/srv/app2/x")); // sibling prefix
         assert!(!under_root("/srv/app", "/etc/passwd"));
         assert!(under_root("/", "/anything"));
+        // A backslash is a legal POSIX file-name byte, never a separator:
+        assert!(!under_root("/srv/app", "/srv/app\\evil"));
+        // Windows-style canonical paths (no `/` anywhere) take `\`:
+        assert!(under_root(r"C:\srv\app", r"C:\srv\app\index.html"));
+        assert!(!under_root(r"C:\srv\app", r"C:\srv\app2\x"));
+        assert!(!under_root(r"C:\srv\app", r"C:\other\x"));
     }
 
     #[test]

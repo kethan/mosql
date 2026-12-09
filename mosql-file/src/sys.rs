@@ -1790,7 +1790,16 @@ mod unix {
 
     #[repr(C)]
     struct SockAddrIn {
+        // Linux opens with sin_family (u16); BSD/Darwin open with sin_len
+        // (u8) followed by an 8-bit sin_family. A u16 family written at
+        // offset 0 reads as sin_family = 0 (AF_UNSPEC) on macOS, and bind()
+        // refuses the address.
+        #[cfg(target_os = "linux")]
         family: u16,
+        #[cfg(not(target_os = "linux"))]
+        sin_len: u8,
+        #[cfg(not(target_os = "linux"))]
+        sin_family: u8,
         port: u16,
         addr: [u8; 4],
         _pad: [u8; 8],
@@ -1828,16 +1837,23 @@ mod unix {
 
     const AF_INET: i32 = 2;
     const SOCK_STREAM: i32 = 1;
+    // Linux: SOL_SOCKET = 1; BSD/Darwin/Solaris: 0xffff. A wrong level makes
+    // every setsockopt fail with EINVAL — on macOS that is `serve` dying at
+    // startup with `setsockopt: errno 22` before it can bind.
+    #[cfg(target_os = "linux")]
     const SOL_SOCKET: i32 = 1;
+    #[cfg(not(target_os = "linux"))]
+    const SOL_SOCKET: i32 = 0xffff;
     #[cfg(target_os = "linux")]
     const SO_REUSEADDR: i32 = 2;
     #[cfg(not(target_os = "linux"))]
     const SO_REUSEADDR: i32 = 4;
     const IPPROTO_TCP: i32 = 6;
-    #[cfg(target_os = "linux")]
+    // TCP_NODELAY is 1 on Linux and on BSD/Darwin alike (Apple's
+    // netinet/tcp.h defines it 0x01); the old cfg handed Darwin 0x101,
+    // which the kernel rejects — and macOS serve died right after the
+    // SOL_SOCKET fix would have let it past the first setsockopt.
     const TCP_NODELAY: i32 = 1;
-    #[cfg(not(target_os = "linux"))]
-    const TCP_NODELAY: i32 = 0x101; // Darwin
     const POLLIN: i16 = 1;
     const SIGPIPE: i32 = 13;
     const SIG_IGN: usize = 1;
@@ -1891,8 +1907,17 @@ mod unix {
             unsafe { c_close(fd) };
             return Err(e);
         }
+        #[cfg(target_os = "linux")]
         let addr = SockAddrIn {
             family: AF_INET as u16,
+            port: port.to_be(),
+            addr: ip,
+            _pad: [0; 8],
+        };
+        #[cfg(not(target_os = "linux"))]
+        let addr = SockAddrIn {
+            sin_len: 16, // sizeof(struct sockaddr_in)
+            sin_family: AF_INET as u8,
             port: port.to_be(),
             addr: ip,
             _pad: [0; 8],
