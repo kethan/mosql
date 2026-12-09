@@ -142,7 +142,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
             let response = client
                 .request(nyquest::blocking::Request::get(url.to_string()))
                 .map_err(|e| e.to_string())?;
-            let status = response.status().as_u16();
+            let status = response.status().code();
             let body = response.text().map_err(|e| e.to_string())?.into_bytes();
             Ok((status, body))
         };
