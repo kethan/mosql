@@ -53,6 +53,22 @@ jobs:
         run: |
           cargo clippy --release --all-targets -- -D warnings 2>&1 | tail -40
 
+      # Diagnostic only, Linux only. Answers "what is the smallest std binary
+      # this profile can produce?" so the size target is grounded in a
+      # measurement rather than an aspiration.
+      - name: Size floor (diagnostic)
+        if: runner.os == 'Linux'
+        working-directory: fastmongo
+        run: |
+          echo "=== std floor ladder (strip + opt-level=z + lto + panic=abort) ==="
+          for ex in floor floor_alloc; do
+            cargo build --release --example "$ex" >/dev/null 2>&1
+            if [ -f "target/release/examples/$ex" ]; then
+              printf '  %-16s %8d bytes\n' "$ex" "$(stat -c%s "target/release/examples/$ex")"
+            fi
+          done
+          printf '  %-16s %8d bytes\n' "fastmongo" "$(stat -c%s target/release/fastmongo)"
+
       - name: Size gate (750 KB hard, 450 KB target)
         if: runner.os == 'Linux'
         shell: bash
