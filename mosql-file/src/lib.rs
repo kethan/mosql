@@ -19,6 +19,7 @@
 //! * [`store`]   — database-directory / single-file resolution + executor
 //! * [`stdio`]   — persistent `--stdio` JSON-RPC loop
 //! * [`serve`]   — HTTP front door: `POST /query` + optional static files
+//! * [`rest`]    — `/api/v1/{collection}` Feathers/uflite-compatible REST
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -37,6 +38,7 @@ pub mod engine;
 pub mod json;
 pub mod pattern;
 pub mod prefilter;
+pub mod rest;
 pub mod schema;
 pub mod serve;
 pub mod stdio;

@@ -158,6 +158,7 @@ $ mosql-file serve --static ./public
 #   http://127.0.0.1:8787/query   POST the same JSON as --stdio, all ops
 #   http://127.0.0.1:8787/health  {"ok":true,"service":"mosql-file"}
 #   http://127.0.0.1:8787/dashboard  built-in dashboard: browse/sort/add/delete (works without --static too)
+#   http://127.0.0.1:8787/api/v1/…    Feathers-style REST: GET/POST/PUT/PATCH/DELETE
 ```
 
 **Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in

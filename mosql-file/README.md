@@ -211,6 +211,11 @@ $ curl -s localhost:8787/query -H 'content-type: application/json' \
 * **`POST /query`** — any of the 15 ops above, request body = one `--stdio`
   request (`file` or `db`+`collection` targeting), CORS `*`.
 * **`GET|HEAD /health`** — liveness probe.
+* **`GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]`** —
+  Feathers/uflite-style REST (find · get · create · update · patch · remove)
+  over the same engine: flat `field[$op]` query params, real status codes,
+  Feathers error envelope. Drop-in for a uflite service client.
+* **`GET|HEAD /dashboard`** — the built-in table UI, compiled into the binary.
 * **`GET|HEAD /…`** — static files from `--static`: percent-decoded,
   `..`-rejected, symlink-jailed, `/dir` → `index.html`.
 * Loopback by default (`--addr 127.0.0.1:8787`), IPv4 literal, no TLS,

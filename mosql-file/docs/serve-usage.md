@@ -30,6 +30,56 @@ A runnable example lives at
 Without `--static`, `/` serves the embedded dashboard; other non-health paths
 return `{"ok":false,"error":"not found (no --static dir configured)"}` with 404.
 
+## REST — Feathers / uflite compatible
+
+`/api/v1` speaks the same wire format as a uflite or Feathers service, so a
+client written against those drops straight in:
+
+| Method | Path | Engine op | Success |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health` | — | `200` `{"ok":true,…}` |
+| `GET` | `/api/v1/{c}` | `find` | `200` plain array |
+| `POST` | `/api/v1/{c}` | `insert` | `201` created doc (`_id` assigned) |
+| `GET` | `/api/v1/{c}/{id}` | `find-one {_id}` | `200` row |
+| `PUT` | `/api/v1/{c}/{id}` | `update-one` full replace | `200` replaced row |
+| `PATCH` | `/api/v1/{c}/{id}` | `update-one` `$set` | `200` patched row |
+| `DELETE` | `/api/v1/{c}/{id}` | `delete-one {_id}` | `200` removed row |
+
+**Query params** — Feathers flat syntax on the collection/item routes:
+
+```text
+GET /api/v1/notes?$limit=10&$skip=20&$sort[createdAt]=-1&$select[]=title
+GET /api/v1/notes?status=open&age[$gte]=18&tag[$in]=a&tag[$in]=b
+GET /api/v1/notes?$or[0][status][$ne]=done&$or[1][assignee]=me
+```
+
+* `field=v` equality · `field[$op]=v` (`$eq $ne $gt $gte $lt $lte $in $nin
+  $regex $exists …`) · repeated keys become arrays
+* `$limit` `$skip` `$sort[field]=±1` `$select[]=f` are window/projection;
+  everything else is the filter document the engine already evaluates
+  (`$or`, `$and`, `$regex`, …)
+* Values coerce: `"18"` → number, `"true"` → bool, `"007"` stays a string;
+  `$regex`/`$type` values never coerce. Exact string matching stays one
+  `POST /query` away.
+
+**Collections** are single path segments, resolved like `--db` does: a known
+extension (`.ndjson .jsonl .json .csv .tsv .txt`) is used as-is, otherwise
+`name.{ndjson,jsonl,csv,tsv,json,txt}` is probed; a brand-new collection
+defaults to `.ndjson`. Rows need `_id` to be reachable by `/{id}`
+(auto-assigned on insert; CSV rows without one are list-only).
+
+**Errors** carry the Feathers envelope and a real status:
+
+```json
+{"name":"NotFound","message":"not found","code":404}
+```
+
+`400` bad body/query · `404` missing row/collection · `405` known path, wrong
+verb (with `Allow`) · `500` IO. `PUT` replaces in **one** atomic rewrite
+(`$set` = body, `$unset` = every other field, `_id` preserved) and answers
+`404` when the row does not exist — creates are `POST`. Extra filters on
+`/{id}` routes act as additional match criteria (Feathers `params.query`).
+
 ## Request / response protocol
 
 The body of `POST /query` is exactly one `--stdio` request:

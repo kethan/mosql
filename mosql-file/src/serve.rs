@@ -9,6 +9,9 @@
 //! * `GET|HEAD /…` — static files when `--static <dir>` is set: percent-decoded,
 //!   `..`-rejected, `realpath`-jailed (symlink escapes land outside the root
 //!   and are refused), `index.html` for directory paths.
+//! * `GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]` — Feathers /
+//!   uflite-compatible REST (find · get · create · update · patch · remove)
+//!   over the same engine; see [`rest`].
 //! * CORS (`access-control-allow-origin: *`) on `/query` and preflights, so a
 //!   browser frontend on any origin can talk to it.
 //!
@@ -24,6 +27,7 @@
 //! * **IPv4 literal addresses** — `--addr 127.0.0.1:8787` (the default binds
 //!   loopback; anything non-local is an explicit act by the operator).
 
+use crate::rest;
 use crate::stdio;
 use crate::sys;
 use alloc::format;
@@ -118,6 +122,9 @@ enum Method {
     Get,
     Head,
     Post,
+    Put,
+    Patch,
+    Delete,
     Options,
     Other,
 }
@@ -167,6 +174,9 @@ fn parse_head(head: &[u8]) -> Result<Head<'_>, String> {
         "GET" => Method::Get,
         "HEAD" => Method::Head,
         "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
         "OPTIONS" => Method::Options,
         _ => Method::Other,
     };
@@ -533,6 +543,43 @@ fn serve_static(
     )
 }
 
+/// Translate an `/api/v1/...` request into the REST layer and write the reply.
+fn rest_reply(
+    stream: &mut sys::TcpStream,
+    method: Method,
+    target: &str,
+    body: &[u8],
+    keep: bool,
+    head_only: bool,
+) -> Result<(), String> {
+    let (path, query) = match target.find('?') {
+        Some(i) => (&target[..i], &target[i + 1..]),
+        None => (target, ""),
+    };
+    let verb = match method {
+        Method::Get | Method::Head => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Patch => "PATCH",
+        Method::Delete => "DELETE",
+        _ => "GET",
+    };
+    let resp = rest::handle(verb, path, query, body);
+    let mut extra: Vec<(&str, &str)> = CORS.to_vec();
+    if let Some(a) = resp.allow {
+        extra.push(("allow", a));
+    }
+    respond(
+        stream,
+        resp.status,
+        Some("application/json; charset=utf-8"),
+        &extra,
+        resp.body.as_bytes(),
+        keep,
+        head_only,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Connection loop
 // ---------------------------------------------------------------------------
@@ -636,7 +683,9 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                 false,
             ),
             Method::Get | Method::Head => {
-                if path == "/health" {
+                if path.starts_with("/api/v1") {
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only)
+                } else if path == "/health" {
                     respond_json(
                         &mut stream,
                         "200 OK",
@@ -679,8 +728,10 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                     )
                 }
             }
-            Method::Post => {
-                if path == "/query" {
+            Method::Post | Method::Put | Method::Patch | Method::Delete => {
+                if path.starts_with("/api/v1") {
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only)
+                } else if method == Method::Post && path == "/query" {
                     let text = match core::str::from_utf8(&body) {
                         Ok(t) => t,
                         Err(_) => {
@@ -705,7 +756,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         false,
                         true,
                     )
-                } else {
+                } else if method == Method::Post {
                     respond_json(
                         &mut stream,
                         "404 Not Found",
@@ -714,13 +765,25 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         false,
                         false,
                     )
+                } else {
+                    // PUT/PATCH/DELETE outside /api/v1: recognized verbs with
+                    // nowhere to go, so say which paths would accept them.
+                    respond(
+                        &mut stream,
+                        "405 Method Not Allowed",
+                        Some("application/json; charset=utf-8"),
+                        &[("allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")],
+                        b"{\"name\":\"MethodNotAllowed\",\"message\":\"method not allowed\",\"code\":405}",
+                        keep,
+                        false,
+                    )
                 }
             }
             Method::Other => respond(
                 &mut stream,
                 "405 Method Not Allowed",
                 Some("application/json"),
-                &[("allow", "GET, HEAD, POST, OPTIONS")],
+                &[("allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")],
                 b"{\"ok\":false,\"error\":\"method not allowed\"}",
                 keep,
                 false,
@@ -831,6 +894,16 @@ mod tests {
         let raw3 = b"GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n";
         let head3 = parse_head(&raw3[..find_sub(raw3, b"\r\n\r\n").unwrap() + 4]).unwrap();
         assert!(keep_alive(&head3));
+
+        let raw4 = b"PATCH /api/v1/notes/x HTTP/1.1\r\ncontent-length: 2\r\n\r\n";
+        let head4 = parse_head(&raw4[..find_sub(raw4, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head4.method, Method::Patch);
+        let raw5 = b"DELETE /api/v1/notes/x HTTP/1.1\r\n\r\n";
+        let head5 = parse_head(&raw5[..find_sub(raw5, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head5.method, Method::Delete);
+        let raw6 = b"PUT /api/v1/notes/x HTTP/1.1\r\ncontent-length: 4\r\n\r\n";
+        let head6 = parse_head(&raw6[..find_sub(raw6, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head6.method, Method::Put);
 
         assert!(parse_head(b"GET / HTTP/2.0\r\n\r\n").is_err());
         assert!(parse_head(b"NOT A REQUEST LINE AT ALL\r\n\r\n").is_err());
