@@ -1,0 +1,45 @@
+name: bench
+
+# Market benchmark for `mosql-file serve`: nginx, caddy, serve (npm), python
+# http.server, fastify — on loopback with hey. The results land in the job
+# summary (and a compact headline in a check annotation).
+#
+# Runs when the server or the harness changes (PR), and on demand once the
+# file exists on main (`gh workflow run bench.yml --ref <branch>`).
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "mosql-file/scripts/bench.sh"
+      - "mosql-file/src/serve.rs"
+      - "mosql-file/src/sys.rs"
+      - ".github/workflows/bench.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "mosql-file/scripts/bench.sh"
+      - "mosql-file/src/serve.rs"
+      - "mosql-file/src/sys.rs"
+      - ".github/workflows/bench.yml"
+
+jobs:
+  market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The exact shipping artifact: opt-level="z", fat LTO, strip, and the
+      # .cargo/config.toml link flags (cwd picks them up).
+      - name: Build the production binary
+        working-directory: mosql-file
+        run: cargo build --release
+
+      - name: Market benchmark
+        run: bash mosql-file/scripts/bench.sh mosql-file/target/release/mosql-file

@@ -136,7 +136,14 @@ $ mosql-file logs.ndjson aggregate '[{"$group":{"_id":"$level","n":{"$sum":1}}}]
 # 2. Headerless files: pass --no-header, then $1, $2, … are positional columns
 $ mosql-file access.log find '{"$2":"ERROR"}' --no-header --select '{"$1":1,"$3":1}'
 
-# 3. Database mode over a directory of collections
+# 3. Append, don't rewrite: inserting into a large NDJSON/CSV/TSV file is one
+#    write at end-of-file, not a read + re-encode of the whole file
+$ mosql-file big.ndjson insert '{"name":"Ann","age":30}'
+
+# 4. Convert atomically — the extension picks the format
+$ mosql-file sales.csv find '{"city":"Pune"}' --write pune.ndjson
+
+# 5. Database mode over a directory of collections
 $ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
 {"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
 
@@ -191,22 +198,39 @@ No date-part operators, no casts, no array-transformation operators
 Absent: `$pop`, `$pullAll`, `$currentDate`, `$setOnInsert`.
 
 **Aggregation stages** — `$match`, `$project`, `$addFields`, `$set`, `$unset`,
-`$group`, `$sort`, `$skip`, `$limit`, `$count`, `$unwind` (all eleven verified in
-`aggregate()`).
+`$group`, `$sort`, `$skip`, `$limit`, `$count`, `$unwind`, `$lookup` (all twelve
+verified in `aggregate()`). `$lookup` is the equality form
+`{from, localField, foreignField, as}` and joins another collection in the same
+`--db` directory; the foreign side is indexed once, so a join is O(n+m).
 `$group` accumulators: `$sum`, `$avg`, `$min`, `$max`, `$count`, `$first`,
 `$last`, `$push`, `$addToSet`.
 Absent: `$sample`, `$bucket`, `$sortByCount`.
 
-**Commands:** `find`, `find-one`, `count`, `distinct`, `insert`, `insert-one`,
-`insert-many`, `update`, `update-one`, `delete`, `delete-one`, `aggregate`,
-`collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields for headerless
-`.txt` and CSV/TSV files.
+**Commands:** `find`, `find-one`, `count`, `distinct`, `schema`, `insert`,
+`insert-one`, `insert-many`, `update`, `update-one`, `delete`, `delete-one`,
+`aggregate`, `collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields
+for headerless `.txt` and CSV/TSV files.
 
-**Size:** the whole thing is `240 KB` — `#![no_std]` + `alloc`, **zero
-crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
+**Size:** the whole thing is `280 KB` (287,208 bytes on linux-x86_64) —
+`#![no_std]` + `alloc`, **zero crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
 macOS (arm64, x86-64) and Windows are on the
 [releases page](https://github.com/kethan/mosql/releases); source lives in
 [`mosql-file/`](mosql-file) with its own README.
+
+**Is it actually faster than doing it in my language?** On a cold query over a
+file your program has not parsed: yes, by 2–9× against Node and Python (200 k
+rows / 8.3 MB — `mosql-file` 27 ms vs Node 47–60 ms vs Python 228 ms). Against
+*compiled* code the answer changes: a tuned scanner in Go, Rust or C (12–15 ms)
+beats it by ~3×, tuned Zig is level, and the obvious `encoding/json` /
+`std.json.Value` version in Go or Zig is 4–5× slower than the CLI. Rust and C
+are a tie at equal scope (13 vs 15 ms); the CLI is slower only because it is
+built for size (`opt-level="z"`), and the same source at `opt-level=3` recovers
+a third of the gap (45 → 30 ms). On data already in
+memory, or files under ~1,000 rows, it loses — a spawn and a re-read cannot beat
+`rows.filter(...)`. Every figure is measured by
+[`bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs) and
+[`bench/vs-compiled.mjs`](mosql-file/bench/vs-compiled.mjs) in CI; the tables are
+in the [mosql-file README](mosql-file/README.md#is-the-cli-faster-than-doing-it-in-your-language).
 
 > Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
 > CLI over files on disk? That's `mosql-file`.
@@ -3334,6 +3358,7 @@ Runnable end-to-end scripts (all guarded — they no-op without their env vars):
 | `client.js` | One API across every backend (`node examples/client.js` runs driver-free; `PG_*`/`MYSQL_*`/`MONGO_*` light up live backends) |
 | `sqlite.js` / `pg.js` / `mysql.js` / `mongo.js` / `memory.js` | Per-backend `createSchemalessClient` tours |
 | `lite.js` / `tiny.js` | The small builders (`lite` notes its 7 basic stages) |
+| `mosql-file.mjs` | The Rust CLI driven from Node: append, `$lookup`, `--write` (`MOSQL_FILE` or `mosql-file` on PATH; exits with install instructions when absent). Run by CI in the `rust` workflow |
 | `serverless-neon.js` | `createSQLAdapter({ database: 'pg', execute: fetch→Neon, queryBuilder })` (`NEON_HTTP_URL`, `NEON_API_KEY`) |
 | `serverless-turso.js` | Same pattern for Turso (`TURSO_HTTP_URL`, `TURSO_TOKEN`) |
 | `serverless-planetscale.js` | Same pattern for PlanetScale (`PSCALE_DATA_API_URL`, `PSCALE_TOKEN`) |

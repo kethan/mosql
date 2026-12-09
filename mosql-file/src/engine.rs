@@ -1281,8 +1281,25 @@ pub fn sort_docs(docs: &mut [Val], keys: &[(String, bool)]) {
 // Aggregation
 // ---------------------------------------------------------------------------
 
-/// Execute an aggregation pipeline over `docs`.
+/// Execute an aggregation pipeline with no external collections available.
+///
+/// `$lookup` fails rather than returning empty arrays: a silent no-op would
+/// look like a correct empty join and hide a missing `listCollections` wiring.
 pub fn aggregate(docs: Vec<Val>, pipeline: &Val) -> EngineResult<Vec<Val>> {
+    aggregate_with(docs, pipeline, None::<fn(&str) -> EngineResult<Vec<Val>>>)
+}
+
+/// Execute an aggregation pipeline over `docs`.
+///
+/// `join` resolves a `$lookup`'s `from` collection to its documents. It is a
+/// closure rather than a path because only the store knows how to turn a
+/// collection name into a readable file. Passing `None` (the default used by
+/// [`aggregate`]) makes `$lookup` an error instead of silently returning
+/// empty arrays, so a caller that forgot to wire the join is told so.
+pub fn aggregate_with<F>(docs: Vec<Val>, pipeline: &Val, mut join: Option<F>) -> EngineResult<Vec<Val>>
+where
+    F: FnMut(&str) -> EngineResult<Vec<Val>>,
+{
     let stages = pipeline.as_arr().ok_or_else(|| String::from("pipeline must be a JSON array"))?;
     let mut current = docs;
     for stage in stages {
@@ -1354,6 +1371,63 @@ pub fn aggregate(docs: Vec<Val>, pipeline: &Val) -> EngineResult<Vec<Val>> {
                 current.into_iter().take(n).collect()
             }
             "$unwind" => unwind_stage(&current, arg)?,
+            "$lookup" => {
+                // `{from, localField, foreignField, as}` — the equality form.
+                // `let`/`pipeline` sub-lookups would need a nested pipeline run
+                // per document; that is a different feature and is rejected
+                // explicitly rather than half-implemented.
+                let spec = arg
+                    .as_obj()
+                    .ok_or_else(|| String::from("$lookup requires an object"))?;
+                if spec.contains_key("pipeline") || spec.contains_key("let") {
+                    return Err(String::from(
+                        "$lookup supports {from, localField, foreignField, as}; the `let`/`pipeline` form is not implemented",
+                    ));
+                }
+                let from = spec
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| String::from("$lookup requires a `from` collection name"))?;
+                let local = spec
+                    .get("localField")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| String::from("$lookup requires a `localField`"))?;
+                let foreign = spec
+                    .get("foreignField")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| String::from("$lookup requires a `foreignField`"))?;
+                let as_field = spec
+                    .get("as")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| String::from("$lookup requires an `as` field name"))?;
+                let resolver = join.as_mut().ok_or_else(|| {
+                    String::from("$lookup needs a collection to read from (use --db <dir>)")
+                })?;
+                // Resolve `from` once, then index it by the foreign key: O(n+m)
+                // rather than scanning the foreign table per document.
+                let foreign_docs = resolver(from)?;
+                let mut index: BTreeMap<String, Vec<Val>> = BTreeMap::new();
+                for fdoc in foreign_docs {
+                    // Serialise the key before moving `fdoc` into the index:
+                    // `get_path` borrows the document it reads from.
+                    let key = match get_path(&fdoc, foreign) {
+                        Some(k) => k.to_json(),
+                        None => continue,
+                    };
+                    index.entry(key).or_default().push(fdoc);
+                }
+                let mut out = Vec::with_capacity(current.len());
+                for doc in &current {
+                    let hits: Vec<Val> = match get_path(doc, local) {
+                        Some(key) => index.get(&key.to_json()).cloned().unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let mut next = doc.clone();
+                    set_path(&mut next, as_field, Val::Arr(hits));
+                    out.push(next);
+                }
+                out
+            }
             "$count" => {
                 let field = arg.as_str().ok_or_else(|| String::from("$count requires a field name string"))?;
                 if field.is_empty() {

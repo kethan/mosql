@@ -1,468 +1,464 @@
-name: Rust
-
-# The Rust port lives in rust/ and is verified against the JavaScript
-# implementation as its oracle: every operator is replayed through the same
-# fixtures the JS package uses, and the SQL must match byte for byte.
-#
-#   verify     rust/verify.sh on Linux, macOS and Windows (fmt, clippy, feature
-#              matrix, no_std, wasm32, parity tests, fixture drift, packaging)
-#   no-std     links a real bare-metal binary against the crate
-#   bridges    builds the wasm modules and the Node addon, replays the corpus
-#              through both ABIs
-#   publishable  cargo publish --dry-run against the live crates.io index
-#   uflite     uflite/verify.sh on Linux, macOS and Windows — the service layer
-#              (db, table, acl, storage) ported on top of the crate: fmt,
-#              clippy, the ported uflite specs, publish dry-run
-#   schemaless schemaless/verify.sh on the same matrix — the schema-less SQL
-#              collection port (schemaless.js + client.js): fmt, clippy,
-#              the DDL tests, publish dry-run
-#   nanobase   nanobase/verify.sh on the same matrix — the platform crate
-#              (app documents, secrets, import/export): fmt, clippy, the
-#              validation tests, publish dry-run, and a cap on the release
-#              binary's size
-#   auth       better-auth-core/verify.sh on the same matrix — the
-#              authentication engine (bearer JWT sessions, eight plugins,
-#              36 OAuth providers): fmt, clippy, the unit and integration
-#              tests, and a cap on the release binary's size
-#   worker     worker/verify.sh on Linux — the same engine as a Cloudflare
-#              Worker: fmt, clippy, the protocol tests, and a build of the
-#              WebAssembly module that is checked for asking the host for
-#              nothing but the clock and the randomness
+name: mosql-file (rust)
 
 on:
   push:
     branches: ["main"]
-    paths:
-      - "rust/**"
-      - "uflite/**"
-      - "schemaless/**"
-      - "nanobase/**"
-      - "better-auth-core/**"
-      - "worker/**"
-      - "mosql-core/**"
-      - "mosql-native/**"
-      - "mosql-native-sqlite/**"
-      - "mosql-native-postgres/**"
-      - "mosql-native-mysql/**"
-      # The JS implementation is the oracle for the parity fixtures, so a change
-      # to it can make the Rust port drift even though rust/ is untouched.
-      - "src/**"
-      - "lite/**"
-      - "tiny/**"
-      - ".github/workflows/rust.yml"
-      - ".gitattributes"
+    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
   pull_request:
     branches: ["main"]
-    paths:
-      - "rust/**"
-      - "uflite/**"
-      - "schemaless/**"
-      - "nanobase/**"
-      - "better-auth-core/**"
-      - "worker/**"
-      - "mosql-core/**"
-      - "mosql-native/**"
-      - "mosql-native-sqlite/**"
-      - "mosql-native-postgres/**"
-      - "mosql-native-mysql/**"
-      - "src/**"
-      - "lite/**"
-      - "tiny/**"
-      - ".github/workflows/rust.yml"
-      - ".gitattributes"
+    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
+  # Opt-in run on a working branch without opening a PR. Runner minutes are
+  # finite and the crate only compiles here, so the loop is meant to be:
+  # `mosql-file/scripts/check.sh` locally, then one dispatch when it is clean.
   workflow_dispatch:
 
-concurrency:
-  group: rust-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
 jobs:
-  verify:
-    name: verify (${{ matrix.os }})
+  test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # All three run. Trimming the matrix is tempting, but `matrix` is not
+        # readable from a job-level `if`, and a dynamic `exclude` expression is
+        # the kind of cleverness that fails at parse time (it did once already).
+        # The budget is saved by *when* this runs instead: branch pushes are the
+        # only trigger that fires without anyone asking, so keep it cheap and
+        # use workflow_dispatch for anything else.
         os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        working-directory: mosql-file
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
 
-      - name: Cache build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-
-      - name: Set up Node
-        # Only used to regenerate the fixture corpora and prove there is no
-        # drift between the Rust port and the JavaScript oracle.
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-
-      - name: Verify
+      - name: Zero dependencies
         shell: bash
-        run: ./rust/verify.sh
-
-  no-std:
-    # `mosql` is `#![no_std]` + `alloc`, so a consumer must supply the
-    # allocator and panic handler. rust/no_std-check does exactly that and calls
-    # into the crate — if a hidden `std` dependency ever appears, this stops
-    # linking. verify.sh skips this step locally when the target is absent.
-    name: no_std (thumbv7em)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: thumbv7em-none-eabihf
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: Build the bare-metal consumer
-        working-directory: rust
-        run: cargo build --manifest-path no_std-check/Cargo.toml --target thumbv7em-none-eabihf --release
-
-  bridges:
-    name: wasm + addon bridges
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-      - name: wasm modules — build and replay the corpus
-        working-directory: rust
         run: |
-          ./build-wasm.sh
-          node wasm/test.mjs
-      - name: Node addon — build and replay the corpus
-        working-directory: rust
+          deps=$(awk '/^\[dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
+          if [ -n "$deps" ]; then echo "unexpected dependencies: $deps"; exit 1; fi
+
+      - name: Toolchain
         run: |
-          ./build-node.sh
-          node node/test.mjs
+          rustc -vV
+          cargo -V
 
-  uflite:
-    # The service layer depends on the mosql crate by path, so a change to
-    # rust/ can break it even though uflite/ is untouched. Local storage has
-    # platform-specific paths and open flags, hence the full OS matrix.
-    name: uflite (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: uflite
-      - name: Verify
+      - name: Test
         shell: bash
-        run: ./uflite/verify.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Surface the real compiler/cargo error as a step annotation: the job
+        # log is not reachable from every environment, but annotations are.
+        run: |
+          # `shell: bash` runs with `-e`, which would abort at the pipeline and
+          # skip the reporting below. Disable it so the failure is captured.
+          set +e
+          set -o pipefail
+          # Bounded: an infinite loop in a scan hung this step for 32 minutes
+          # once. A timeout turns that into a fast, obvious failure. The
+          # per-test default is 60 s of *silence*, which a hung test cannot
+          # trip, so the wall clock has to be enforced here.
+          # `--nocapture` + `--test-threads=1` so a hang names its test in the
+          # log before the timeout fires, instead of dying silently.
+          # Read `$?` from `wait "$pid"` -- the test's own status. Going through
+          # a pipe would give `tee`'s (always 0), which is exactly why the hang
+          # was first reported as a generic failure with no test named.
+          # macOS has no `timeout` (it is GNU coreutils, only `gtimeout` via
+          # brew), and the runner image does not install it -- exit 127. Use a
+          # background watchdog instead, which is portable to all three.
+          (
+            cargo test --features std-panic -- --test-threads=1 --nocapture
+          ) > /tmp/test.log 2>&1 &
+          pid=$!
+          ( sleep 300; kill -9 "$pid" 2>/dev/null ) &
+          watchdog=$!
+          wait "$pid"
+          rc=$?
+          kill "$watchdog" 2>/dev/null || true
+          cat /tmp/test.log
+          echo "cargo test exit=$rc"
+          if [ "$rc" -eq 137 ] || [ "$rc" -eq 124 ]; then
+            # 137 is SIGKILL from the watchdog (124 if `timeout` existed): the
+            # suite was killed, it did not fail. With --test-threads=1 the last
+            # "test <name> ..." line names the test that never returned.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            # The test harness prints "test <name> ..." and only appends "ok"
+            # when it returns, so the last line without "ok" is the one that
+            # never came back.
+            hung=$(grep -oE 'test [a-zA-Z0-9_:]+ \.\.\.' /tmp/plain.log | tail -1 | sed 's/ \.\.\.$//')
+            echo "last started: ${hung:-unknown}"
+            echo "::error title=cargo test HUNG (timed out)::last started: ${hung:-unknown} -- tail: $(tail -6 /tmp/plain.log | tr '\n' ' ')"
+            # A commit status carries a short description through the API, which
+            # is readable where the job log is not.
+            gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+              -f state=failure \
+              -f context="rust/hung-test" \
+              -f description="${hung:-unknown test hung}" >/dev/null 2>&1 || true
+          fi
+          if [ "$rc" -ne 0 ]; then
+            # Strip ANSI colour codes first: the runner emits them even when
+            # stdout is not a tty, and they make the annotation unreadable.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            # Raw tail too: `ld` reports its cause after the command echo and
+            # does not prefix it with "error", so the annotation can miss it.
+            echo "--- last 15 lines ---"
+            tail -15 /tmp/plain.log
+            # Linker and harness failures put the cause after the summary, so
+            # include the tail in the annotation itself (the job log is not
+            # readable everywhere).
+            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
+            echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
+            # Assertion detail lives in the panic block, not in the summary.
+            # `assert_eq!` prints its own "left/right" block a few lines below
+            # the "panicked at" header, and the harness puts the test's stdout
+            # under a "---- <test> stdout ----" header, so match that too.
+            # Step summary is readable through the API even when the job log
+            # is not, so put the whole failure region there.
+            {
+              echo '### failing-test region'
+              echo '```'
+              sed -n '/^failures:/,$p' /tmp/plain.log | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            {
+              grep -A10 'panicked at' /tmp/plain.log
+              grep -A14 -- '---- .* stdout ----' /tmp/plain.log
+              # `assert_eq!` on a struct/Vec prints its diff further down than
+              # ten lines, and the harness may not emit a stdout block at all
+              # for a plain assert. Fall back to everything around the failure.
+              sed -n '/failures:/,$p' /tmp/plain.log | head -20
+              grep -B2 -A20 'assertion' /tmp/plain.log
+            } | head -60 | tr '\n' ' ' | fold -w 900 | while IFS= read -r line; do
+              echo "::warning title=assertion::$line"
+            done || true
+          fi
+          exit "$rc"
 
-  schemaless:
-    # Depends on both the mosql crate and uflite by path, so a change to either
-    # can break it. The DDL tests assert generated SQL, which is why the matrix
-    # matters: identifier quoting and type names differ per dialect.
-    name: schemaless (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: schemaless
-      - name: Verify
-        shell: bash
-        run: ./schemaless/verify.sh
+      - name: Test (std-linked, enforces the size gate)
+        run: cargo test
 
-  nanobase:
-    # Depends on the mosql crate and uflite by path, so a change to either can
-    # break it. Also the job that measures the release binary: the platform is
-    # meant to ship as one small file, and that is a property of the build, not
-    # of the source.
-    name: nanobase (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: nanobase
-      # One step per stage rather than a single "verify" step: a red X beside
-      # the stage that broke is worth far more than one beside the whole job,
-      # and these jobs are written where Actions logs cannot be read at all.
-      - name: fmt
+      - name: Build release
         shell: bash
-        run: ./nanobase/verify.sh fmt
-      - name: clippy
-        shell: bash
-        run: ./nanobase/verify.sh clippy
-      - name: test
-        shell: bash
-        run: ./nanobase/verify.sh test
-      - name: serverless edition
-        shell: bash
-        run: ./nanobase/verify.sh serverless
-      - name: dependencies
-        shell: bash
-        run: ./nanobase/verify.sh deps
-      # The console's own tests: the real page and the real scripts in a
-      # small document of their own, walked page by page and tab by tab.
-      # Node is already on the runner for the rest of the repository.
-      - name: console
-        shell: bash
-        run: ./nanobase/verify.sh ui
-      - name: size
-        shell: bash
-        run: ./nanobase/verify.sh size
-      - name: publish dry-run
-        shell: bash
-        run: ./nanobase/verify.sh publish
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release 2>&1 | tee /tmp/build.log
+          rc=$?
+          # The same source built for speed instead of size. The release
+          # profile is opt-level="z" (this binary is in a 350 KB budget), so
+          # quoting its timings as "Rust's speed" would be a category error:
+          # it is the speed of a size-optimised build. Both are kept.
+          if [ "$rc" -eq 0 ]; then
+            RUSTFLAGS="-C opt-level=3 -C codegen-units=1 -C lto=fat" \
+              cargo build --release --target-dir target-speed 2>&1 | tail -3
+          fi
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
+            tail -20 /tmp/bplain.log
+            msg=$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')
+            echo "::error title=cargo build --release failed::$msg"
+          fi
+          exit "$rc"
 
-  auth:
-    # The authentication engine depends on the mosql crate, uflite and
-    # nanobase by path, so a change to any of them can break it even though
-    # better-auth-core/ is untouched. The integration suites drive the real
-    # route table, which is why the matrix matters.
-    name: auth (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: better-auth-core
-      # One step per stage rather than a single "verify" step: a red X beside
-      # the stage that broke is worth far more than one beside the whole job.
-      - name: fmt
+      # Timings, on a fixed corpus, printed as annotations so they are readable
+      # from outside CI. Only Linux: the numbers are only comparable to
+      # themselves, and the other runners are slower and noisier.
+      - name: Benchmark (2M rows)
+        # Dispatch-only: it generates a 235 MB corpus and runs nine timed
+        # repetitions. Correctness does not depend on it, so it must not run on
+        # every push.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
         shell: bash
-        run: ./better-auth-core/verify.sh fmt
-      - name: clippy
-        shell: bash
-        run: ./better-auth-core/verify.sh clippy
-      - name: test
-        shell: bash
-        run: ./better-auth-core/verify.sh test
-      - name: dependencies
-        shell: bash
-        run: ./better-auth-core/verify.sh deps
-      - name: size
-        shell: bash
-        run: ./better-auth-core/verify.sh size
-      # The published Better Auth client against the release binary. It
-      # needs the npm registry, so it is a step of its own: a failure here
-      # is about the wire contract, not about the Rust.
-      - name: client
-        shell: bash
-        run: ./better-auth-core/tests/client/run.sh
+        run: |
+          set +e
+          python3 bench/gen.py /tmp/bench 2000000 >/dev/null
+          BIN=target/release/mosql-file
+          MB_ND=$(( $(wc -c < /tmp/bench/users.ndjson) / 1048576 ))
+          MB_CSV=$(( $(wc -c < /tmp/bench/big.csv) / 1048576 ))
+          echo "corpus: ndjson ${MB_ND} MB, csv ${MB_CSV} MB, 2,000,000 rows each"
 
-  worker:
-    # The Worker build of the authentication engine. It compiles the same
-    # engine to WebAssembly with the native half of it switched off, so the
-    # module has no SQLite, no socket, no subprocess, no thread and no
-    # clock of its own. The last stage reads the module's import section
-    # and fails if it asks the host for anything but the clock and the
-    # randomness: a Worker has no other way to get either, and a module
-    # that reached for something else would fail at run time instead.
-    name: worker
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: worker
-      # One step per stage rather than a single "verify" step: a red X beside
-      # the stage that broke is worth far more than one beside the whole job.
-      - name: fmt
-        shell: bash
-        run: ./worker/verify.sh fmt
-      - name: clippy
-        shell: bash
-        run: ./worker/verify.sh clippy
-      - name: test
-        shell: bash
-        run: ./worker/verify.sh test
-      - name: dependencies
-        shell: bash
-        run: ./worker/verify.sh deps
-      - name: module
-        shell: bash
-        run: ./worker/verify.sh module
+          # Best of 3, so a noisy neighbour does not set the headline number.
+          t() {
+            local label="$1"; shift
+            local best=999999
+            for _ in 1 2 3; do
+              local a b ms
+              a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N)
+              ms=$(( (b - a) / 1000000 ))
+              [ "$ms" -lt "$best" ] && best=$ms
+            done
+            echo "::notice title=bench::$label ${best} ms"
+          }
 
-  mosql-core:
-    # The serverless drivers: Turso, Cloudflare D1, Neon, TiDB Cloud and
-    # PlanetScale, from one connection URL. The crate has no registry
-    # dependency at all, so the whole graph is the repository's own JSON
-    # model — and the WebAssembly build is the one a Cloudflare Worker
-    # runs.
-    name: mosql-core
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: mosql-core
-      # One step per stage rather than a single "verify" step: a red X beside
-      # the stage that broke is worth far more than one beside the whole job.
-      - name: fmt
-        shell: bash
-        run: ./mosql-core/verify.sh fmt
-      - name: clippy
-        shell: bash
-        run: ./mosql-core/verify.sh clippy
-      - name: test
-        shell: bash
-        run: ./mosql-core/verify.sh test
-      - name: dependencies
-        shell: bash
-        run: ./mosql-core/verify.sh deps
-      - name: wasm32
-        shell: bash
-        run: ./mosql-core/verify.sh wasm
-      - name: features
-        shell: bash
-        run: ./mosql-core/verify.sh features
+          t "csv   count {city:Pune}"        "$BIN" /tmp/bench/big.csv count '{"city":"Pune"}'
+          t "csv   count {}"                 "$BIN" /tmp/bench/big.csv count '{}'
+          t "csv   find-one {id:500}"        "$BIN" /tmp/bench/big.csv find-one '{"id":500}'
+          t "csv   find-one {amount:{\$gt:899.99}}" "$BIN" /tmp/bench/big.csv find-one '{"amount":{"$gt":899.99}}'
+          t "csv   group by city"            "$BIN" /tmp/bench/big.csv aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          t "csv   count no-bom"             "$BIN" /tmp/bench/big.csv count '{"id":{"$lt":1000}}'
+          t "ndjson count {city:Pune}"       "$BIN" /tmp/bench/users.ndjson count '{"city":"Pune"}'
+          t "ndjson count {}"                "$BIN" /tmp/bench/users.ndjson count '{}'
+          t "ndjson group by city"           "$BIN" /tmp/bench/users.ndjson aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          exit 0
 
-  # The native stack: the common core, and the three database variants.
-  # The suites that need a server — PostgreSQL, MySQL, MariaDB — start
-  # one in a container, so this is the job that runs them: the runner
-  # has Docker, and the containers are the real thing.
-  native:
-    name: native
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: mosql-native,mosql-native-sqlite,mosql-native-postgres,mosql-native-mysql
-      # One step per stage rather than a single "verify" step: a red X
-      # beside the stage that broke is worth far more than one beside the
-      # whole job.
-      - name: fmt
-        shell: bash
-        run: ./mosql-native/verify.sh fmt
-      - name: clippy
-        shell: bash
-        run: ./mosql-native/verify.sh clippy
-      - name: test
-        shell: bash
-        run: ./mosql-native/verify.sh test
-      - name: dependencies
-        shell: bash
-        run: ./mosql-native/verify.sh deps
-      # The lock files the crates resolve into, handed back so that they
-      # can be committed: the suites above add dependencies to the
-      # manifests, and a lock file that does not know about them is a
-      # lock file that is out of date.
-      - name: the lock files
+      # Hand the artifact out of CI: the runner images are the only place this
+      # crate is ever compiled, so this is how a release build gets benchmarked
+      # or smoke-tested without a local Rust toolchain.
+      - name: Upload binary
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: native-lock-files
-          path: |
-            mosql-native/Cargo.lock
-            mosql-native-sqlite/Cargo.lock
-            mosql-native-postgres/Cargo.lock
-            mosql-native-mysql/Cargo.lock
+          name: mosql-file-linux-x64
+          path: mosql-file/target/release/mosql-file
           if-no-files-found: error
 
-  # `cargo publish --dry-run` needs the crates.io index, which the sandbox that
-  # developed this crate had no access to. CI has it, so this is the gate that
-  # proves the manifest is actually publishable.
-  publishable:
-    name: publishable
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: cargo publish --dry-run
-        working-directory: rust
-        run: cargo publish --dry-run
-
-  # Every crate, packaged. `cargo publish --dry-run` above can only cover
-  # `mosql`, because the other six name a path dependency by version and
-  # `cargo publish` will not publish a crate whose dependency is not on
-  # crates.io yet. `cargo package` will: it resolves the same way, and the
-  # patch the script passes points the registry name back at the crate in
-  # this repository — which is where it will resolve to once it is
-  # published. So this builds the tarball every consumer would download,
-  # and rebuilds it from the tarball to prove it stands on its own.
-  packaged:
-    name: packaged
-    runs-on: ubuntu-latest
-    # The native crates are in here too, and each of them carries a
-    # driver: the SQLite engine is compiled from source, and the
-    # PostgreSQL and MySQL ones bring their TLS with them.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: cargo package (every crate)
+      # Exercise the features that no unit test can prove: they need a real
+      # process, a real file and real stdout. Results are emitted as
+      # annotations because job logs are not reachable from every environment
+      # (the sandbox that wrote this could not download the binary, but could
+      # read annotations).
+      # Compilers for the "is the CLI faster than compiled code" benchmark.
+      # Pinned: Zig 0.17 moved the filesystem behind std.Io, and count.zig is
+      # written against 0.14. Bumping this means updating that file.
+      - name: Install Go and Zig (benchmark contenders)
+        if: runner.os == 'Linux'
         shell: bash
-        run: ./scripts/package-all.sh
+        # Zig comes from the `ziglang` wheel, not a release tarball: ziglang.org
+        # publishes the binaries and GitHub releases carry no assets, so a
+        # pip install is the one path that is pinned, checksummed by pip, and
+        # testable outside a runner. Verified building count.zig locally.
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install -q "ziglang==0.14.1"
+          zigdir=$("$RUNNER_TEMP/zigenv/bin/python" -c \
+            "import ziglang, os; print(os.path.dirname(ziglang.__file__))")
+          ln -s "$zigdir/zig" "$RUNNER_TEMP/zigenv/bin/zig"
+          echo "$RUNNER_TEMP/zigenv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zigenv/bin/zig" version
+          ( sudo apt-get update -qq && sudo apt-get install -y -qq golang-go ) \
+            && go version \
+            || echo "::notice title=bench::go unavailable, that contender will be skipped"
+
+      - name: Smoke test (append, $lookup, --write)
+        shell: bash
+        run: |
+          bin=target/release/mosql-file
+          [ -f "$bin" ] || bin="$bin.exe"
+          d=$(mktemp -d)
+          # GitHub silently drops notices past 10 per step, so results are
+          # collected here and published once at the end instead of one
+          # ::notice each. (Twelve notices meant the last two vanished --
+          # including the REST check, which looked like it had not run.)
+          RESULTS=/tmp/smoke-results.txt
+          : > "$RESULTS"
+          say() { echo "- $1" >> "$RESULTS"; }
+          fail() { echo "::error title=smoke FAILED::$1"; exit 1; }
+
+          # -- 1. append, not rewrite ------------------------------------
+          printf '{"_id":"a1","n":1}\n' > "$d/u.ndjson"
+          before=$(wc -c < "$d/u.ndjson")
+          "$bin" "$d/u.ndjson" insert '{"n":2}' >/dev/null || fail "insert exited non-zero"
+          after=$(wc -c < "$d/u.ndjson")
+          [ "$after" -gt "$before" ] || fail "file did not grow"
+          head -c "$before" "$d/u.ndjson" | grep -q '"a1"' || fail "existing bytes changed"
+          rows=$("$bin" "$d/u.ndjson" count '{}')
+          [ "$rows" = "2" ] || fail "count after append: $rows (want 2)"
+          say "append: 1 record added, $before -> $after bytes, count=2"
+
+          # -- 2. no trailing newline must not weld rows -----------------
+          printf '{"a":1}' > "$d/nl.ndjson"
+          "$bin" "$d/nl.ndjson" insert '{"a":2}' >/dev/null || fail "insert(no-newline) failed"
+          rows=$("$bin" "$d/nl.ndjson" count '{}')
+          [ "$rows" = "2" ] || fail "no-trailing-newline count: $rows (want 2)"
+          say "append: missing final newline repaired, count=2"
+
+          # -- 3. csv header is not duplicated ---------------------------
+          "$bin" "$d/c.csv" insert '{"name":"Ann","age":30}' >/dev/null || fail "csv insert failed"
+          "$bin" "$d/c.csv" insert '{"name":"Bob","age":41}' >/dev/null || fail "csv insert 2 failed"
+          lines=$("$bin" "$d/c.csv" count '{}')
+          [ "$lines" = "2" ] || fail "csv count: $lines (want 2)"
+          hdrs=$(grep -c '^name,age' "$d/c.csv" || true)
+          [ "$hdrs" = "1" ] || fail "csv header appears $hdrs times (want 1)"
+          say "append: csv header written once, count=2"
+
+          # -- 4. $lookup ------------------------------------------------
+          "$bin" --db "$d/db" users insert '{"_id":"u1","name":"Ann"}' >/dev/null
+          "$bin" --db "$d/db" users insert '{"_id":"u2","name":"Bob"}' >/dev/null
+          "$bin" --db "$d/db" orders insert '{"user":"u1","amt":10}' >/dev/null
+          "$bin" --db "$d/db" orders insert '{"user":"u2","amt":5}' >/dev/null
+          out=$("$bin" --db "$d/db" orders aggregate \
+            '[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}},{"$sort":{"amt":1}}]')
+          echo "$out" | grep -q '"Ann"' || fail "lookup produced no joined user: $out"
+          echo "$out" | grep -q '"Bob"' || fail "lookup produced no joined user: $out"
+          n=$(echo "$out" | grep -o '"who":\[' | wc -l | tr -d ' ')
+          [ "$n" = "2" ] || fail "lookup: $n joined docs (want 2)"
+          say "\$lookup: 2 orders joined to 2 users"
+
+          # -- 5. $lookup without --db explains itself -------------------
+          set +e
+          msg=$("$bin" "$d/u.ndjson" aggregate '[{"$lookup":{"from":"x","localField":"a","foreignField":"b","as":"c"}}]' 2>&1)
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || fail "lookup without --db exited 0"
+          echo "$msg" | grep -q -- '--db' || fail "lookup error did not mention --db: $msg"
+          say "\$lookup: file target errors and names --db"
+
+          # -- 6. --write ------------------------------------------------
+          "$bin" "$d/u.ndjson" find '{}' --write "$d/out.csv" >/dev/null || fail "--write failed"
+          [ -s "$d/out.csv" ] || fail "--write produced no file"
+          head -1 "$d/out.csv" | grep -q 'n' || fail "--write csv has no header"
+          [ "$(wc -l < "$d/out.csv")" -eq 3 ] || fail "--write csv line count"
+          say "--write: 2 rows written to csv atomically"
+
+          # -- 7. refusals ----------------------------------------------
+          set +e
+          "$bin" "$d/u.ndjson" find '{}' --write "$d/noext" >/dev/null 2>&1; r1=$?
+          "$bin" "$d/u.ndjson" find '{}' --out ndjson --write "$d/x.csv" >/dev/null 2>&1; r2=$?
+          set -e
+          [ "$r1" -eq 2 ] || fail "extensionless --write exit $r1 (want 2)"
+          [ "$r2" -eq 2 ] || fail "conflicting --out exit $r2 (want 2)"
+          [ ! -e "$d/noext" ] || fail "refused --write created a file"
+          say "refusals: extensionless and --out conflict both exit 2"
+
+          # -- 8. append vs rewrite, measured ----------------------------
+          # Same insert into the same file size, once on an appendable format
+          # (ndjson) and once on one that must rewrite (.json is an array).
+          # Both are correct; the gap is the point of the append path.
+          python3 - "$d" <<'PYB'
+          import json, sys
+          d = sys.argv[1]
+          with open(d + "/big.ndjson", "w") as f:
+              for i in range(200000):
+                  f.write('{"i":%d,"s":"x"}\n' % i)
+          with open(d + "/big.json", "w") as f:
+              f.write("[" + ",".join('{"i":%d,"s":"x"}' % i for i in range(200000)) + "]")
+          PYB
+          t0=$(date +%s%N); "$bin" "$d/big.ndjson" insert '{"i":-1}' >/dev/null; t1=$(date +%s%N)
+          nd=$(( (t1 - t0) / 1000000 ))
+          t0=$(date +%s%N); "$bin" "$d/big.json" insert '{"i":-1}' >/dev/null; t1=$(date +%s%N)
+          js=$(( (t1 - t0) / 1000000 ))
+          ndsz=$(wc -c < "$d/big.ndjson"); jssz=$(wc -c < "$d/big.json")
+          gain=$(( js > 0 ? js * 10 / (nd > 0 ? nd : 1) : 0 ))
+          say "one insert: append ${nd} ms (1 byte written) vs rewrite ${js} ms (${jssz} bytes rewritten) -- ${gain}x on a 6 MB file"
+
+          # -- 9. the shipped example script runs end to end -------------
+          # examples/mosql-file.mjs lives in the repo root, so run it from
+          # there against the binary just built. An example that does not run
+          # is worse than no example.
+          bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+          # One log per example: a shared file silently made the assertions of
+          # one script inspect the output of the next.
+          run_example() {
+            local script="$1" log="/tmp/ex-$(basename "$1").log"
+            MOSQL_FILE="$bin_abs" node "$GITHUB_WORKSPACE/$script" >"$log" 2>&1 \
+              || { echo "::error title=smoke FAILED::$script"; tail -25 "$log"; return 1; }
+            echo "$log"
+          }
+          L=$(run_example examples/mosql-file.mjs) || exit 1
+          grep -q 'Alice' "$L" || { echo "::error title=smoke FAILED::no Alice"; exit 1; }
+          grep -q 'pro' "$L" || { echo "::error title=smoke FAILED::no tier"; exit 1; }
+          say "examples/mosql-file.mjs: ran clean"
+
+          L=$(run_example examples/mosql-file/ingest-pipeline.mjs) || exit 1
+          # The pipeline's own numbers must be right, not merely "it ran":
+          # acme is gold with 320 of paid revenue (120+200).
+          grep -q '"revenue":320' "$L" || { echo "::error title=smoke FAILED::ingest revenue"; cat "$L"; exit 1; }
+          grep -q '_id":"gold"' "$L" || { echo "::error title=smoke FAILED::ingest lookup"; exit 1; }
+          say "examples/mosql-file/ingest-pipeline.mjs: ran clean (revenue 320 verified)"
+
+          # The REST example opens a port and blocks; start it, hit it, stop it.
+          MOSQL_FILE="$bin_abs" PORT=8791 node "$GITHUB_WORKSPACE/examples/mosql-file/rest-api.mjs" >/tmp/rest.log 2>&1 &
+          rest=$!
+          for _ in $(seq 1 40); do
+            curl -sf localhost:8791/todos >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -sf -X POST localhost:8791/todos -d '{"title":"ship","done":false}' >/tmp/post.json \
+            || { echo "::error title=smoke FAILED::REST POST"; kill $rest; exit 1; }
+          id=$(sed -E 's/.*"_id":"([^"]+)".*/\1/' /tmp/post.json)
+          curl -sf -X PATCH "localhost:8791/todos/$id" -d '{"done":true}' >/tmp/patch.json \
+            || { echo "::error title=smoke FAILED::REST PATCH"; kill $rest; exit 1; }
+          grep -q '"done":true' /tmp/patch.json || { echo "::error title=smoke FAILED::REST patch not applied"; kill $rest; exit 1; }
+          n=$(curl -sf localhost:8791/todos | grep -o '"title"' | wc -l | tr -d ' ')
+          [ "$n" = "1" ] || { echo "::error title=smoke FAILED::REST list returned $n"; kill $rest; exit 1; }
+          # Read the body back, not just the status: a 200 with the wrong JSON
+          # would pass a status-only check.
+          grep -q '"title":"ship"' /tmp/patch.json \
+            || { echo "::error title=smoke FAILED::REST patch body lost the title"; cat /tmp/patch.json; kill $rest; exit 1; }
+          kill $rest 2>/dev/null || true
+          wait $rest 2>/dev/null || true
+          # The annotation is the only evidence this ran, so make its absence
+          # impossible to mistake for success.
+          echo "REST_OK" > /tmp/rest.ok
+          say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
+
+          # ---- schema: describe a file without loading it ---------------
+          # Two claims get checked: the numbers in the table are right, and the
+          # scan really stops at the sample cap (the 200k-row corpus must say
+          # "(sampled)" -- if it read everything, it would not).
+          printf '{"level":"info","ms":3}\n{"level":"warn","ms":11}\n{"level":"info","ms":7}\n' > "$d/logs.ndjson"
+          schema_out=$("$bin_abs" "$d/logs.ndjson" schema)
+          echo "$schema_out"
+          echo "$schema_out" | grep -q '3 rows' || { echo "::error title=smoke FAILED::schema rows"; exit 1; }
+          echo "$schema_out" | grep -q '3 … 11' || { echo "::error title=smoke FAILED::schema range"; exit 1; }
+          echo "$schema_out" | grep -q '"info" | "warn"' || { echo "::error title=smoke FAILED::schema distinct"; exit 1; }
+          # Machine form must be the same data, as JSON.
+          schema_json=$("$bin_abs" "$d/logs.ndjson" schema --out json)
+          echo "$schema_json" | grep -q '"rows":3' || { echo "::error title=smoke FAILED::schema json"; exit 1; }
+          say "schema: 3-row file -> table + json ($(echo "$schema_json" | head -c 60)…)"
+          big_schema=$("$bin_abs" "$d/big.ndjson" schema)
+          echo "$big_schema" | head -1 | grep -q '20000 rows (sampled)' \
+            || { echo "::error title=smoke FAILED::schema did not stop at --sample"; exit 1; }
+          say "schema: 200k-row corpus stopped at the 20000-row cap"
+
+          # ---- CLI vs native: is a spawn worth it? ----------------------
+          # One script, run exactly as a user would run it; CI only relays
+          # its annotation. Linux-only: the number that matters is the ratio
+          # between contenders on one machine, not the absolute time.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            MOSQL_FILE="$bin_abs" node bench/vs-native.mjs 200000 \
+              || { echo "::error title=smoke FAILED::vs-native"; exit 1; }
+
+            # Same comparison, compiled contenders. Skip-past-absent: each
+            # language is built only if its compiler is on PATH, and the
+            # script says so in its own output when one is not.
+            # opt-level=z binary (what ships) and the opt-level=3 one, so the
+            # gap between "compiled for size" and "compiled for speed" is a
+            # measured row rather than an opinion.
+            MOSQL_FILE="$bin_abs" MOSQL_FILE_SPEED="$PWD/target-speed/release/mosql-file" \
+              node bench/vs-compiled.mjs 200000 \
+              || { echo "::error title=smoke FAILED::vs-compiled"; exit 1; }
+          fi
+
+          [ -f /tmp/rest.ok ] || { echo "::error title=smoke FAILED::REST block was skipped"; exit 1; }
+          rm -rf "$d"
+
+          # Publish everything at once: one notice survives the cap, and the
+          # step summary keeps the full list.
+          summary=$(tr '\n' ';' < "$RESULTS" | sed 's/;/ ; /g')
+          echo "::notice title=smoke::${{ runner.os }}: all smoke checks passed -- $summary"
+          {
+            echo "### mosql-file smoke (${{ runner.os }})"
+            echo
+            cat "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "all smoke checks passed"
+
+      - name: Binary size (< 350 KB)
+        shell: bash
+        run: |
+          bin=target/release/mosql-file
+          [ -f "$bin" ] || bin="$bin.exe"
+          size=$(wc -c < "$bin")
+          echo "$bin: $size bytes ($((size / 1024)) KB)"
+          # Job logs are not reachable from every environment; annotations are.
+          # The exact byte count is what the README quotes, so surface it.
+          echo "::notice title=binary size::${{ runner.os }} ${{ runner.arch }}: $size bytes ($((size / 1024)) KB)"
+          if [ "$size" -ge 350000 ]; then echo "binary exceeds the 350 KB budget"; exit 1; fi

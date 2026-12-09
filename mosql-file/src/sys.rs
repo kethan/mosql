@@ -1,7 +1,7 @@
 //! Tiny cross-platform OS layer for `mosql-file`.
 //!
 //! The crate is `#![no_std]` (alloc only) so the release binary can stay far
-//! below 300 KB — `std` alone drags in ~290 KB of panic/backtrace machinery on
+//! below 350 KB — `std` alone drags in ~290 KB of panic/backtrace machinery on
 //! Linux. Everything the CLI actually needs (argv, file I/O, stdio, a clock and
 //! the process id) is implemented here with a handful of direct FFI calls.
 //!
@@ -659,6 +659,89 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Append `data` to `path`, creating it when absent.
+pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| alloc::format!("cannot open for append: {}", e))?;
+        f.write_all(data).map_err(|e| alloc::format!("cannot append: {}", e))
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::append_file(path, data)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::append_file(path, data)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = (path, data);
+        Err(String::from("unsupported platform"))
+    }
+}
+
+/// The final byte of `path`, or `None` when the file is empty or unreadable.
+///
+/// An append must know whether the file ends with a newline: NDJSON and
+/// delimited records are newline-terminated, so appending a record to a file
+/// that lacks the final newline would weld two records onto one line
+/// (`{"a":1}{"a":2}`), which reads back as a single corrupt row.
+pub fn tail_byte(path: &str) -> Option<u8> {
+    #[cfg(test)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len == 0 {
+            return None;
+        }
+        f.seek(SeekFrom::End(-1)).ok()?;
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).ok()?;
+        Some(b[0])
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::tail_byte(path)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::tail_byte(path)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Size in bytes, or 0 when the file is absent or unreadable.
+pub fn file_size(path: &str) -> u64 {
+    #[cfg(test)]
+    {
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+    #[cfg(all(not(test), unix))]
+    {
+        unix::file_size(path)
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        windows::file_size(path)
+    }
+    #[cfg(all(not(test), not(any(unix, windows))))]
+    {
+        let _ = path;
+        0
+    }
+}
+
 /// Atomically replace `to` with `from`.
 pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
     #[cfg(unix)]
@@ -969,6 +1052,64 @@ fn read_stdin(chunk: &mut [u8]) -> Result<usize, String> {
 }
 
 /// Write raw bytes to stdout.
+/// Switch the attached Windows console to UTF-8 (code page 65001) for the
+/// duration of the run; pair with [`restore_utf8_console`].
+///
+/// Output bytes are always UTF-8, but a console *renders* them with whatever
+/// code page it was born with. On a default OEM install that is CP437, which
+/// turns `…` (E2 80 A6) into `ΓÇª` — byte E2 is Γ, 80 is Ç, A6 is ª.
+/// cmd.exe and Windows PowerShell decode with the same page, so every
+/// non-ASCII byte is mojibake until the page says UTF-8. With no console
+/// attached (pipes, files, CI) this is a no-op, and redirected output is
+/// byte-identical either way.
+#[cfg(windows)]
+pub fn enable_utf8_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+    // SAFETY: both calls take no pointers. A failure (no console attached)
+    // returns zero and changes nothing, which is exactly the pipe case.
+    unsafe {
+        let previous = GetConsoleOutputCP();
+        if previous == 0 {
+            return;
+        }
+        SAVED_OUTPUT_CP.store(previous, core::sync::atomic::Ordering::Relaxed);
+        SetConsoleOutputCP(65001);
+    }
+}
+
+/// Restore the console code page saved by [`enable_utf8_console`].
+///
+/// The page is global to the console window, so leaving it at 65001 would
+/// make the *next* legacy program in the same window render as mojibake.
+#[cfg(windows)]
+pub fn restore_utf8_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+    let previous = SAVED_OUTPUT_CP.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if previous != 0 {
+        // SAFETY: same call as above; worst case it fails and the window
+        // keeps the UTF-8 page, which is the pre-fix behaviour anyway.
+        unsafe { SetConsoleOutputCP(previous) };
+    }
+}
+
+#[cfg(windows)]
+static SAVED_OUTPUT_CP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Other platforms' consoles are UTF-8 already; see the Windows version.
+#[cfg(not(windows))]
+pub fn enable_utf8_console() {}
+
+/// See [`enable_utf8_console`].
+#[cfg(not(windows))]
+pub fn restore_utf8_console() {}
+
 pub fn stdout_write(bytes: &[u8]) {
     #[cfg(unix)]
     {
@@ -997,6 +1138,155 @@ pub fn stderr_write(bytes: &[u8]) {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = bytes;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP (for `serve`) — libc sockets on unix, ws2_32 on windows
+// ---------------------------------------------------------------------------
+
+/// A listening TCP socket.
+pub struct TcpListener {
+    #[cfg(unix)]
+    fd: i32,
+    #[cfg(windows)]
+    sock: usize,
+}
+
+/// One accepted connection. Closing happens on drop.
+pub struct TcpStream {
+    #[cfg(unix)]
+    fd: i32,
+    #[cfg(windows)]
+    sock: usize,
+}
+
+/// One-time network setup for this process: ignore `SIGPIPE` (unix) /
+/// `WSAStartup` (windows). Call before [`tcp_listen`].
+pub fn net_startup() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        return unix::net_startup();
+    }
+    #[cfg(windows)]
+    {
+        return windows::net_startup();
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(String::from("unsupported platform"))
+}
+
+/// Bind and listen on `ip:port` (callers default to loopback).
+pub fn tcp_listen(ip: [u8; 4], port: u16) -> Result<TcpListener, String> {
+    #[cfg(unix)]
+    {
+        return unix::tcp_listen(ip, port).map(|fd| TcpListener { fd });
+    }
+    #[cfg(windows)]
+    {
+        return windows::tcp_listen(ip, port).map(|sock| TcpListener { sock });
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (ip, port);
+        Err(String::from("unsupported platform"))
+    }
+}
+
+impl TcpListener {
+    /// Block until a connection arrives.
+    pub fn accept(&self) -> Result<TcpStream, String> {
+        #[cfg(unix)]
+        {
+            return unix::accept_fd(self.fd).map(|fd| TcpStream { fd });
+        }
+        #[cfg(windows)]
+        {
+            return windows::accept_fd(self.sock).map(|sock| TcpStream { sock });
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self;
+            Err(String::from("unsupported platform"))
+        }
+    }
+}
+
+impl TcpStream {
+    /// Read up to `buf.len()` bytes. `Ok(0)` is an orderly EOF.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        #[cfg(unix)]
+        {
+            return unix::read_fd(self.fd, buf);
+        }
+        #[cfg(windows)]
+        {
+            return windows::read_fd(self.sock, buf);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self, buf);
+            Err(String::from("unsupported platform"))
+        }
+    }
+
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            return unix::write_fd(self.fd, buf);
+        }
+        #[cfg(windows)]
+        {
+            return windows::write_fd(self.sock, buf);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self, buf);
+            Err(String::from("unsupported platform"))
+        }
+    }
+
+    /// Wait until readable. `Ok(false)` on timeout.
+    pub fn wait_readable(&self, timeout_ms: i32) -> Result<bool, String> {
+        #[cfg(unix)]
+        {
+            return unix::wait_readable(self.fd, timeout_ms);
+        }
+        #[cfg(windows)]
+        {
+            return windows::wait_readable(self.sock, timeout_ms);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self, timeout_ms);
+            Err(String::from("unsupported platform"))
+        }
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unix::close_fd(self.fd);
+        #[cfg(windows)]
+        windows::close_fd(self.sock);
+    }
+}
+
+/// Canonical absolute path, symlinks resolved — the static-file jail.
+pub fn realpath(path: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        return unix::realpath_of(path);
+    }
+    #[cfg(windows)]
+    {
+        return windows::realpath_of(path);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(String::from("unsupported platform"))
     }
 }
 
@@ -1218,6 +1508,102 @@ mod unix {
         res
     }
 
+    /// Append `data` to `path`, creating it when absent.
+    ///
+    /// Writes fail loudly rather than silently truncating; the file is created
+    /// when absent. See the comment inside for why the seek is explicit.
+    pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+        let c = cstr(path)?;
+        // `mode` is only consumed when O_CREAT is set, and on arm64 Darwin a
+        // fixed-arity declaration of the *variadic* `open` makes libc read that
+        // argument from the wrong place (see the `creat` note above: it created
+        // files unreadable on macOS). So never pass O_CREAT here:
+        //
+        //   * zero-byte or absent  -> `creat`, which is not variadic and whose
+        //     truncation is a no-op on an empty file;
+        //   * existing with data   -> `open(O_WRONLY)` with no mode argument,
+        //     which needs none, then an explicit seek to EOF.
+        //
+        // O_APPEND is deliberately not used: its value differs by platform and
+        // 0x400 is O_TRUNC on Darwin, so a single constant cannot be right
+        // everywhere.
+        let fd = if file_size(path) == 0 {
+            unsafe { c_creat(c.as_ptr(), 0o666) }
+        } else {
+            unsafe { c_open(c.as_ptr(), 1, 0) }
+        };
+        if fd < 0 {
+            return Err(format_no_std("cannot open for append"));
+        }
+        // SEEK_END, offset 0: position the descriptor at end-of-file.
+        let at = unsafe { lseek(fd, 0, 2) };
+        if at < 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return Err(format_no_std("cannot seek to end of file"));
+        }
+        let res = write_fd(fd, data);
+        unsafe {
+            c_close(fd);
+        }
+        res
+    }
+
+    /// The final byte, or `None` when empty/unreadable.
+    pub fn tail_byte(path: &str) -> Option<u8> {
+        let c = cstr(path).ok()?;
+        // No O_CREAT: the file must already exist, and passing a mode with a
+        // fixed-arity `open` is the arm64 Darwin hazard documented above.
+        let fd = unsafe { c_open(c.as_ptr(), 0, 0) };
+        if fd < 0 {
+            return None;
+        }
+        let end = unsafe { lseek(fd, 0, 2) };
+        if end <= 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return None;
+        }
+        let at = unsafe { lseek(fd, end - 1, 0) };
+        if at < 0 {
+            unsafe {
+                c_close(fd);
+            }
+            return None;
+        }
+        let mut b = [0u8; 1];
+        let n = unsafe { c_read(fd, b.as_mut_ptr(), 1) };
+        unsafe {
+            c_close(fd);
+        }
+        if n == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    /// Size in bytes, or 0 when the file is absent or unreadable.
+    pub fn file_size(path: &str) -> u64 {
+        let Ok(c) = cstr(path) else { return 0 };
+        let fd = unsafe { c_open(c.as_ptr(), 0, 0) };
+        if fd < 0 {
+            return 0;
+        }
+        // SEEK_END with offset 0 yields the size on both Linux and Darwin.
+        let n = unsafe { lseek(fd, 0, 2) };
+        unsafe {
+            c_close(fd);
+        }
+        if n < 0 {
+            0
+        } else {
+            n as u64
+        }
+    }
+
     /// Release a descriptor opened by `open_lines`.
     pub fn close_fd(fd: i32) {
         unsafe {
@@ -1343,6 +1729,177 @@ mod unix {
     fn format_no_std(msg: &str) -> String {
         String::from(msg)
     }
+
+    // ---- TCP (for `serve`) ------------------------------------------------
+
+    #[repr(C)]
+    struct SockAddrIn {
+        family: u16,
+        port: u16,
+        addr: [u8; 4],
+        _pad: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+        fn accept(fd: i32, addr: *mut core::ffi::c_void, len: *mut u32) -> i32;
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            name: i32,
+            value: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn htons(value: u16) -> u16;
+        #[link_name = "signal"]
+        fn c_signal(sig: i32, handler: usize) -> usize;
+        // nfds_t: unsigned long on linux, unsigned int on macOS.
+        #[cfg(target_os = "linux")]
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        #[cfg(not(target_os = "linux"))]
+        fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+        fn realpath(path: *const u8, resolved: *mut u8) -> *mut u8;
+    }
+
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const SOL_SOCKET: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const SO_REUSEADDR: i32 = 2;
+    #[cfg(not(target_os = "linux"))]
+    const SO_REUSEADDR: i32 = 4;
+    const IPPROTO_TCP: i32 = 6;
+    #[cfg(target_os = "linux")]
+    const TCP_NODELAY: i32 = 1;
+    #[cfg(not(target_os = "linux"))]
+    const TCP_NODELAY: i32 = 0x101; // Darwin
+    const POLLIN: i16 = 1;
+    const SIGPIPE: i32 = 13;
+    const SIG_IGN: usize = 1;
+
+    fn os_error(op: &str) -> String {
+        alloc::format!("{}: errno {}", op, errno())
+    }
+
+    pub(super) fn net_startup() -> Result<(), String> {
+        // A write to a closed peer must surface as an error, never as the
+        // default SIGPIPE killing the whole server.
+        let _ = unsafe { c_signal(SIGPIPE, SIG_IGN) };
+        Ok(())
+    }
+
+    pub(super) fn tcp_listen(ip: [u8; 4], port: u16) -> Result<i32, String> {
+        let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(os_error("socket"));
+        }
+        let on: i32 = 1;
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = os_error("setsockopt");
+            unsafe { c_close(fd) };
+            return Err(e);
+        }
+        // Small responses (headers, then a short body) must leave immediately:
+        // without TCP_NODELAY the second write waits for an ACK and pays the
+        // receiver's delayed-ACK timer (~40 ms) — the market benchmark
+        // measured exactly that (9 req/s on a36-byte payload).
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = os_error("setsockopt TCP_NODELAY");
+            unsafe { c_close(fd) };
+            return Err(e);
+        }
+        let addr = SockAddrIn {
+            family: AF_INET as u16,
+            port: port.to_be(),
+            addr: ip,
+            _pad: [0; 8],
+        };
+        if unsafe { bind(fd, &addr, 16) } != 0 {
+            let e = os_error("bind");
+            unsafe { c_close(fd) };
+            return Err(e);
+        }
+        if unsafe { listen(fd, 64) } != 0 {
+            let e = os_error("listen");
+            unsafe { c_close(fd) };
+            return Err(e);
+        }
+        Ok(fd)
+    }
+
+    pub(super) fn accept_fd(fd: i32) -> Result<i32, String> {
+        loop {
+            let c = unsafe { accept(fd, core::ptr::null_mut(), core::ptr::null_mut()) };
+            if c >= 0 {
+                return Ok(c);
+            }
+            if errno() == EINTR {
+                continue;
+            }
+            return Err(os_error("accept"));
+        }
+    }
+
+    pub(super) fn wait_readable(fd: i32, timeout_ms: i32) -> Result<bool, String> {
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
+            let r = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if r > 0 {
+                return Ok(true);
+            }
+            if r == 0 {
+                return Ok(false);
+            }
+            if errno() == EINTR {
+                continue;
+            }
+            return Err(os_error("poll"));
+        }
+    }
+
+    pub(super) fn realpath_of(path: &str) -> Result<String, String> {
+        let mut cpath = Vec::with_capacity(path.len() + 1);
+        cpath.extend_from_slice(path.as_bytes());
+        cpath.push(0);
+        let mut buf = [0u8; 4096];
+        let r = unsafe { realpath(cpath.as_ptr(), buf.as_mut_ptr()) };
+        if r.is_null() {
+            return Err(os_error("realpath"));
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,6 +1931,7 @@ mod windows {
         fn CreateDirectoryW(name: *const u16, security: *const core::ffi::c_void) -> i32;
         fn GetFileAttributesW(name: *const u16) -> u32;
         fn GetFileSizeEx(handle: isize, size: *mut i64) -> i32;
+        fn SetFilePointerEx(handle: isize, distance: i64, new_pos: *mut i64, method: u32) -> i32;
         fn GetStdHandle(which: u32) -> isize;
         fn GetProcessId() -> u32;
         fn GetSystemTimeAsFileTime(out: *mut u64);
@@ -1430,6 +1988,7 @@ mod windows {
     const CP_UTF8: u32 = 65001;
     const UTF8_CP_FLAGS: u32 = 0;
     const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_BEGIN: u32 = 0;
 
     fn wide(s: &str) -> Vec<u16> {
         let mut out: Vec<u16> = Vec::with_capacity(s.len() + 1);
@@ -1540,6 +2099,81 @@ mod windows {
             Ok(())
         } else {
             Err(format!("cannot write {}", path))
+        }
+    }
+
+    /// Append `data` to `path`, creating it when absent.
+    ///
+    /// `FILE_APPEND_DATA` is the Win32 equivalent of `O_APPEND`: the kernel
+    /// writes at end-of-file without the caller tracking the offset.
+    pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
+        const FILE_APPEND_DATA: u32 = 0x0004;
+        const OPEN_ALWAYS: u32 = 4;
+        let h = open_file(path, FILE_APPEND_DATA, OPEN_ALWAYS)?;
+        let mut pos = 0usize;
+        let mut ok = true;
+        while pos < data.len() {
+            let mut wrote: u32 = 0;
+            let rc = unsafe { WriteFile(h, data[pos..].as_ptr(), (data.len() - pos) as u32, &mut wrote, core::ptr::null()) };
+            if rc == 0 || wrote == 0 {
+                ok = false;
+                break;
+            }
+            pos += wrote as usize;
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("cannot append {}", path))
+        }
+    }
+
+    /// The final byte, or `None` when empty/unreadable.
+    pub fn tail_byte(path: &str) -> Option<u8> {
+        let h = open_file(path, GENERIC_READ, OPEN_EXISTING).ok()?;
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+        }
+        if size <= 0 {
+            unsafe {
+                CloseHandle(h);
+            }
+            return None;
+        }
+        unsafe {
+            SetFilePointerEx(h, size - 1, core::ptr::null_mut(), FILE_BEGIN);
+        }
+        let mut b = [0u8; 1];
+        let mut got: u32 = 0;
+        let rc = unsafe { ReadFile(h, b.as_mut_ptr(), 1, &mut got, core::ptr::null()) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if rc != 0 && got == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    /// Size in bytes, or 0 when the file is absent or unreadable.
+    pub fn file_size(path: &str) -> u64 {
+        let Ok(h) = open_file(path, GENERIC_READ, OPEN_EXISTING) else {
+            return 0;
+        };
+        let mut size: i64 = 0;
+        unsafe {
+            GetFileSizeEx(h, &mut size);
+            CloseHandle(h);
+        }
+        if size < 0 {
+            0
+        } else {
+            size as u64
         }
     }
 
@@ -1689,4 +2323,225 @@ mod windows {
         out
     }
 
+    // ---- TCP (for `serve`) ------------------------------------------------
+
+    #[repr(C)]
+    struct WsaData {
+        data: [u8; 512],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        family: u16,
+        port: u16,
+        addr: [u8; 4],
+        _pad: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        sock: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
+        fn socket(domain: i32, ty: i32, protocol: i32) -> usize;
+        fn bind(sock: usize, addr: *const SockAddrIn, len: i32) -> i32;
+        fn listen(sock: usize, backlog: i32) -> i32;
+        fn accept(sock: usize, addr: *mut core::ffi::c_void, len: *mut i32) -> usize;
+        fn closesocket(sock: usize) -> i32;
+        fn recv(sock: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+        fn send(sock: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+        fn setsockopt(
+            sock: usize,
+            level: i32,
+            name: i32,
+            value: *const core::ffi::c_void,
+            len: i32,
+        ) -> i32;
+        fn htons(value: u16) -> u16;
+        fn WSAGetLastError() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFullPathNameW(
+            src: *const u16,
+            len: u32,
+            out: *mut u16,
+            file_part: *mut *mut u16,
+        ) -> u32;
+    }
+
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_REUSEADDR: i32 = 4;
+    const POLLRDNORM: i16 = 0x0100;
+    const WSAEINTR: i32 = 10004;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_NODELAY: i32 = 1;
+
+    fn wsa_error(op: &str) -> String {
+        let code = unsafe { WSAGetLastError() };
+        format!("{}: winsock {}", op, code)
+    }
+
+    pub(super) fn net_startup() -> Result<(), String> {
+        let mut data = WsaData { data: [0; 512] };
+        let rc = unsafe { WSAStartup(0x0202, &mut data) };
+        if rc != 0 {
+            return Err(format!("WSAStartup failed: {}", rc));
+        }
+        Ok(())
+    }
+
+    pub(super) fn tcp_listen(ip: [u8; 4], port: u16) -> Result<usize, String> {
+        let sock = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+        if sock == usize::MAX {
+            return Err(wsa_error("socket"));
+        }
+        let on: i32 = 1;
+        let rc = unsafe {
+            setsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = wsa_error("setsockopt");
+            unsafe { closesocket(sock) };
+            return Err(e);
+        }
+        // Same delayed-ACK stall as unix: turn Nagle off (see unix tcp_listen).
+        let rc = unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                &on as *const i32 as *const core::ffi::c_void,
+                4,
+            )
+        };
+        if rc != 0 {
+            let e = wsa_error("setsockopt TCP_NODELAY");
+            unsafe { closesocket(sock) };
+            return Err(e);
+        }
+        let addr = SockAddrIn {
+            family: AF_INET as u16,
+            port: port.to_be(),
+            addr: ip,
+            _pad: [0; 8],
+        };
+        if unsafe { bind(sock, &addr, 16) } != 0 {
+            let e = wsa_error("bind");
+            unsafe { closesocket(sock) };
+            return Err(e);
+        }
+        if unsafe { listen(sock, 64) } != 0 {
+            let e = wsa_error("listen");
+            unsafe { closesocket(sock) };
+            return Err(e);
+        }
+        Ok(sock)
+    }
+
+    pub(super) fn accept_fd(sock: usize) -> Result<usize, String> {
+        loop {
+            let c = unsafe { accept(sock, core::ptr::null_mut(), core::ptr::null_mut()) };
+            if c != usize::MAX {
+                return Ok(c);
+            }
+            let code = unsafe { WSAGetLastError() };
+            if code == WSAEINTR {
+                continue;
+            }
+            return Err(format!("accept: winsock {}", code));
+        }
+    }
+
+    pub(super) fn read_fd(sock: usize, buf: &mut [u8]) -> Result<usize, String> {
+        loop {
+            let n = unsafe { recv(sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
+            if n > 0 {
+                return Ok(n as usize);
+            }
+            if n == 0 {
+                return Ok(0); // orderly EOF
+            }
+            let code = unsafe { WSAGetLastError() };
+            if code == WSAEINTR {
+                continue;
+            }
+            return Err(format!("recv: winsock {}", code));
+        }
+    }
+
+    pub(super) fn write_fd(sock: usize, mut buf: &[u8]) -> Result<(), String> {
+        while !buf.is_empty() {
+            let n = unsafe { send(sock, buf.as_ptr(), buf.len() as i32, 0) };
+            if n > 0 {
+                buf = &buf[n as usize..];
+                continue;
+            }
+            if n == 0 {
+                return Err(String::from("send: connection closed"));
+            }
+            let code = unsafe { WSAGetLastError() };
+            if code == WSAEINTR {
+                continue;
+            }
+            return Err(format!("send: winsock {}", code));
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait_readable(sock: usize, timeout_ms: i32) -> Result<bool, String> {
+        let mut pfd = PollFd {
+            sock,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        loop {
+            let r = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+            if r > 0 {
+                return Ok(true);
+            }
+            if r == 0 {
+                return Ok(false);
+            }
+            let code = unsafe { WSAGetLastError() };
+            if code == WSAEINTR {
+                continue;
+            }
+            return Err(format!("WSAPoll: winsock {}", code));
+        }
+    }
+
+    pub(super) fn close_fd(sock: usize) {
+        unsafe {
+            closesocket(sock);
+        }
+    }
+
+    pub(super) fn realpath_of(path: &str) -> Result<String, String> {
+        let mut w: Vec<u16> = path.encode_utf16().collect();
+        w.push(0);
+        let mut buf = [0u16; 4096];
+        let n = unsafe {
+            GetFullPathNameW(w.as_ptr(), 4096, buf.as_mut_ptr(), core::ptr::null_mut())
+        };
+        if n == 0 || n >= 4096 {
+            return Err(format!("GetFullPathNameW failed for '{}'", path));
+        }
+        Ok(String::from_utf16_lossy(&buf[..n as usize]))
+    }
 }

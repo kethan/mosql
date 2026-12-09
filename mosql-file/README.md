@@ -32,7 +32,7 @@ Two hard constraints shaped the design:
 | Constraint | How it is met |
 | --- | --- |
 | `[dependencies]` completely empty | Pure `core` + `alloc`; every OS call is a handful of `extern "C"` declarations in `src/sys.rs`. |
-| Release binary `< 300 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
+| Release binary `< 350 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
 
 `std` alone blows the budget before a single line of our code is linked:
 
@@ -84,7 +84,7 @@ run.
 cd mosql-file
 cargo build --release
 ls -l target/release/mosql-file          # 240 KB on x86_64-linux (245,760 bytes)
-scripts/check-size.sh                    # enforces < 300 KB + zero deps
+scripts/check-size.sh                    # enforces < 350 KB + zero deps
 ```
 
 Tests:
@@ -102,7 +102,7 @@ builds never enable it.)
 Optional: an even smaller build (~150 KB) by recompiling `core`/`alloc` with
 `panic_immediate_abort` via `-Z build-std` (nightly) — see `scripts/smallest.sh`.
 The plain `cargo build --release` binary is the supported artifact and already
-satisfies the 300 KB budget.
+satisfies the 350 KB budget.
 
 ---
 
@@ -117,6 +117,11 @@ mosql-file --db <dir> <collection> drop          # same thing
 mosql-file --stdio
 ```
 
+On Windows the console is switched to UTF-8 while the command runs (and put
+back afterwards), so `…` and other non-ASCII output renders instead of the
+CP437 mojibake (`ΓÇª`) a default OEM console would show; redirected output is
+UTF-8 either way.
+
 `-` reads the table from stdin. In `--db` mode every `<collection>.<ext>` file in
 `<dir>` is a collection; reads resolve in this order:
 `ndjson → csv → tsv → json → txt`. Writes create `<dir>` and `<collection>.ndjson`
@@ -130,6 +135,7 @@ mosql-file --stdio
 | `find-one` | `find-one [query] [select]` | `null` when nothing matches |
 | `count` | `count [query]` | respects `--skip/--limit`, `--distinct` dedupes docs |
 | `distinct` | `distinct <field> [query]` | arrays are flattened |
+| `schema` | `schema` | describe the file: types, presence, ranges, distinct values |
 | `insert` | `insert <doc_or_array>` | `_id` auto-generated when missing |
 | `update` | `update <query> <update>` | all matches |
 | `update-one` | `update-one <query> <update>` | first match |
@@ -157,7 +163,9 @@ mosql-file --stdio
 | `--raw` | keep CSV/TSV/TXT cells as strings (no type coercion) |
 | `--auto-id` / `--no-id` | force / forbid `_id` generation |
 | `--format <ext>` | format used when creating a collection |
+| `--write <path>` | write results to `<path>` instead of stdout (format from its extension) |
 | `--dry-run` | compute the mutation, print the result, touch nothing |
+| `--sample <n>` | rows `schema` reads before it stops (default 20000) |
 | `--pretty` | pretty-print JSON output |
 | `--stdio` | persistent JSON-RPC mode (see below) |
 
@@ -201,7 +209,26 @@ name or its first value. (Encoding on write does not add one.)
 
 Writes are atomic: data goes to `<path>.tmp.<pid>`, is flushed, then renamed over
 the target (with a remove-and-retry fallback for Windows). `--dry-run` skips the
-write entirely.
+write entirely. `insert` into an existing `ndjson`/`csv`/`tsv` skips this path
+and appends instead — see [Guarantees & limits](#guarantees--limits).
+
+### Converting between formats
+
+`--write <path>` sends the result of any read command to a file, choosing the
+format from that file's extension. It is the one-step form of `--out` + a shell
+redirect, and it is atomic:
+
+```bash
+# NDJSON in, CSV out, no shell redirect
+mosql-file dump.ndjson find '{"paid":true}' --write paid.csv
+
+# CSV in, NDJSON out
+mosql-file sales.csv find '{"region":"APAC"}' --write apac.ndjson
+```
+
+The extension must be one of the five formats; an extensionless path is refused
+rather than guessed. Combining `--write out.csv` with a conflicting `--out ndjson`
+is an error rather than a silent mismatch.
 
 ---
 
@@ -229,7 +256,7 @@ the update document (e.g. `{$set:{...},"$inc":{...}}` starts from zero).
 
 ### Aggregation stages
 
-`$match $project $group $sort $skip $limit $unwind $count`
+`$match $project $group $sort $skip $limit $unwind $count $lookup`
 
 * `$project`: include (`1`/`true`), exclude (`0`/`false`), rename (`"$other"`) and
   computed expressions — `$concat $toLower $toUpper $add $subtract $multiply
@@ -238,6 +265,18 @@ the update document (e.g. `{$set:{...},"$inc":{...}}` starts from zero).
   accumulators `$sum $avg $min $max $count $first $last $push $addToSet`.
 * `$sort`: `1 | -1 | "asc" | "desc"`, multi-key.
 * `$unwind`: `"$tags"` or `{path, preserveNullAndEmptyArrays, includeArrayIndex}`.
+* `$lookup`: `{from, localField, foreignField, as}` — the equality form, joining
+  another collection in the same `--db` directory. The foreign side is indexed
+  once, so the join is O(n+m) rather than a scan per document:
+
+  ```bash
+  mosql-file --db ./shop orders aggregate \
+    '[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"buyer"}}]'
+  ```
+
+  The `let`/`pipeline` sub-lookup form is not implemented and is rejected by
+  name rather than silently returning an empty array. `$lookup` needs a `--db`
+  directory (a single-file target has no collection to read).
 
 ---
 
@@ -346,6 +385,221 @@ printf '%s\n' \
 ```
 
 ---
+
+## Describing a file you did not create
+
+The first question about any file you did not write is "what is in it?", and
+`find --limit 1` only answers it for the first row. `schema` reads the file
+once and reports, per top-level field: its type (with a `mixed(...)` breakdown
+when the file disagrees with itself), how often the field appears, the numeric
+range, the distinct string values, and a sample value.
+
+```text
+$ mosql-file stock.ndjson schema
+4 rows
+  name   string                always   "ACME" | "Anvil" | "Belt" | "Rocket"
+  price  number                always   1.25 … 24
+  stock  number                always   0 … 12
+  tags   array                 75%      [1 items]
+```
+
+Fields are ordered by presence, so the ones that are always there come first.
+`always` means at least 99.95% of rows; anything less shows its percentage.
+Strings list every distinct value up to 25 (beyond that: `>25 distinct`),
+numbers show `min … max`, everything else shows a sample value.
+
+It is one streaming pass with memory proportional to field count — the rows
+themselves are never held. By default it reads at most 20000 rows (`--sample
+<n>` changes that), and the header says `(sampled)` when the file was longer.
+
+For pipes, `--out json` (or `--stdio`) returns the same numbers as an object:
+
+```text
+$ mosql-file stock.ndjson schema --out json
+{"rows":4,"sampled":false,"fields":[{"field":"name","type":"string","percent":100,
+ "distinct":["ACME","Anvil","Belt","Rocket"],"sample":"\"Anvil\""}, ...]}
+```
+
+`schema` needs a file on disk; reading from stdin (`-`) is refused, because
+there is nothing to come back to.
+
+---
+
+## Recipes: the three features added in 0.3.0
+
+The append, `$lookup` and `--write` examples are exercised by CI against the
+real binary on Linux, macOS and Windows — see the "Smoke test" step in
+`.github/workflows/rust.yml`. The edge cases (the `--out` conflict message
+below) are covered by unit tests rather than the smoke run.
+
+### Appending instead of rewriting
+
+`insert` adds records at end-of-file for `ndjson`, `csv` and `tsv`, instead of
+reading and re-encoding the whole file. One insert into a 6 MB file measured
+**3–5 ms**, against **150–294 ms** to rewrite it.
+
+```bash
+# a file that does not exist yet gets created, header and all
+$ mosql-file users.ndjson insert '{"name":"Ann","age":30}'
+{"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
+
+$ mosql-file users.ndjson insert '[{"name":"Bob","age":41},{"name":"Cid","age":33}]'
+{"insertedCount":2,"insertedIds":["...","..."]}
+
+# present in both
+$ mosql-file users.ndjson count '{}'
+3
+```
+
+CSV appends reuse the on-disk header and never repeat it:
+
+```bash
+$ mosql-file sales.csv insert '{"city":"Pune","amount":899}'
+$ head -2 sales.csv
+city,amount
+Pune,899
+```
+
+A file whose last line is missing its newline is repaired rather than corrupted:
+appending to `{"a":1}` would otherwise weld two records into one line, which
+parses as a single object and silently loses a row. `.json` (an array) and
+`.txt` (positional) still rewrite, because a record cannot be appended to them.
+
+**`_id` is not unique.** Checking for a duplicate needs a full scan — the exact
+cost the append path removes. Use `update … --upsert` when you need
+match-or-create:
+
+```bash
+$ mosql-file users.ndjson update '{"_id":"a1"}' '{"$set":{"name":"Zed"}}' --upsert
+```
+
+### Joining collections with `$lookup`
+
+The equality form joins another collection in the same `--db` directory. The
+foreign side is indexed once, so the join is O(n+m) rather than a scan per
+document.
+
+```bash
+$ mosql-file --db ./shop customers insert '{"_id":"c1","name":"Alice","tier":"pro"}'
+$ mosql-file --db ./shop orders    insert '{"customer":"c1","total":120}'
+$ mosql-file --db ./shop orders    insert '{"customer":"c1","total":30}'
+
+$ mosql-file --db ./shop orders aggregate '[
+    {"$lookup":{"from":"customers","localField":"customer","foreignField":"_id","as":"buyer"}},
+    {"$group":{"_id":"$buyer.0.name","orders":{"$sum":1},"revenue":{"$sum":"$total"}}}
+  ]'
+[{"_id":"Alice","orders":2,"revenue":150}]
+```
+
+Note `$buyer.0.name`: `as` always produces an **array** (as in MongoDB), and
+dot paths index arrays numerically — a non-numeric segment on an array resolves
+to `null`, not to "first element". `from` is a collection name, so this needs
+`--db`; a single-file target reports that rather than returning an empty join. The `let`/`pipeline` sub-lookup form
+is rejected by name — it is not implemented, and an empty array would be a lie.
+
+### Converting formats with `--write`
+
+The extension of the destination picks the format, and the write is atomic
+(temp file + rename), so an interrupted conversion cannot leave a partial file.
+
+```bash
+$ mosql-file sales.csv find '{"amount":{"$gt":500}}' --write big.ndjson
+$ mosql-file dump.ndjson find '{"paid":true}' --write paid.csv
+```
+
+It is the one-step form of `--out` plus a shell redirect. Asking for both is an
+error rather than a silent mismatch:
+
+```bash
+$ mosql-file sales.csv find '{}' --out ndjson --write out.csv
+mosql-file: --write 'out.csv' is csv but --out says ndjson: drop one of them
+$ echo $?
+2
+```
+
+An extensionless destination is refused instead of guessed, and a refused
+`--write` leaves no file behind.
+
+## Is the CLI faster than doing it in your language?
+
+Fair question, and it depends on the workload. Benchmark:
+[`bench/vs-native.mjs`](bench/vs-native.mjs), one self-contained script, same
+question and same file for every contender, all answers cross-checked before
+anything is timed.
+
+```bash
+MOSQL_FILE=/path/to/mosql-file node bench/vs-native.mjs 200000
+```
+
+GitHub `ubuntu-latest`, 200,000 rows / 8.3 MB, median of 5 runs:
+
+| Workload | mosql-file | native Node | native Python |
+| --- | --- | --- | --- |
+| one cold `count {city:"Pune"}` | **26 ms** | 62 ms (stream) / 54 ms (bulk) | 226 ms |
+| same query 20×, per query | **20 ms** (`--stdio`) | 51 ms (re-reads) | — |
+| data already in a JS array | — | **2 ms** | — |
+| 1,000 rows, one cold query | 3 ms | **0.3 ms** | — |
+
+The first row is the case the CLI is for: a cold query over a file your process
+never parsed. A compiled reader with a byte-level prefilter does in one pass what
+`JSON.parse` does in two, so it wins by **2–9×** on the same bytes, and it wins
+biggest against Python.
+
+The last two rows are where the CLI loses, and they are the common cases in a
+long-running app. If the records are already objects in memory, a CLI has to
+serialize a request, start a process and re-read the file to answer a question
+`rows.filter(...)` answers in 2 ms. Under ~1,000 rows even a JSON parse costs
+less than a process spawn. Use the CLI to fetch or pre-aggregate, then answer
+repeated questions from memory — `--stdio` keeps one process alive and removes
+the spawn (20 ms vs 26 ms), but it cannot remove the file read.
+
+### And against compiled languages?
+
+Same question, same 8.3 MB / 200 k-row file, each language compiled and run with
+its own optimiser flags (`go build`, `zig build-exe -O ReleaseFast`, `cc -O2`) —
+`bench/vs-compiled.mjs`. Sources in `bench/native/`; each language is written
+twice, naive and tuned.
+
+| Contender | Time | What it does |
+| --- | --- | --- |
+| go tuned | **12 ms** | scans bytes for `"city"`, compares in place |
+| rust | **13 ms** | same scanner as C, same scope, `rustc -O` |
+| C | **15 ms** | hand-written scanner, never allocates (130 lines) |
+| mosql-file `-O3` | 30 ms | **the same engine, built for speed instead of size** |
+| zig tuned | 40 ms | `std.json.Scanner` tokens, no tree per line |
+| **mosql-file** | **45 ms** | the shipped build: `opt-level="z"`, 280 KB |
+| go | 195 ms | `encoding/json` into a struct per line |
+| zig | 224 ms | `std.json.Value` tree per line |
+
+Rust is not slower than C. At the same scope, `rust` and `c` are 13 and 15 ms —
+a difference smaller than this runner's run-to-run noise (C measured 10 and
+12 ms on earlier runs of the same commit). What looked like C beating Rust was
+C beating *a different program*: `mosql-file` is a general engine compiled with
+`opt-level="z"` to stay inside a 350 KB budget, so its time is the price of
+that decision, not of the language. Building the identical source at
+`opt-level=3` moves it from 45 ms to 30 ms — the size budget costs about a
+third of the speed, which is a trade worth knowing and easy to measure.
+
+Read the gaps, not the ranking. The spread **inside** one language (go 12 ms vs
+195 ms; zig 40 ms vs 224 ms) is 5–16×, far larger than the spread between
+languages. Both versions of each are ~40 lines of stdlib. What decides the
+number is whether you build a document per row: the CLI and the tuned versions
+scan and compare in place, the naive versions allocate a tree and throw it away.
+
+So the honest summary is **the CLI is not faster than a well-written compiled
+program — it is faster than the obvious one, and it is already written**. It
+lands within noise of tuned Zig and 2.5–3× off tuned Go, Rust and C, while the
+naive Go/Zig idiom it replaces is 4–5× slower than it. That is the trade: you write no
+scanner, and you get CSV, `$group`, `$lookup`, `--sort` and error handling for
+free.
+
+One caution on the tuned rows, since they are the ones that make the CLI look
+average: each was written by someone who already knew where the cost was, after
+measuring the naive one — and `rust`/`c` reuse the same byte-offset shortcut. `count_tuned.go` also compares `"city":` by byte offset,
+which holds for this corpus but not for `{"city" : "Pune"}` with a space,
+or a nested object that happens to contain the same key. The CLI has to be right
+about all of that; these 40-line programs do not. Comparing them is fair on
+speed and generous to the native side on scope.
 
 ## Performance
 
@@ -492,9 +746,12 @@ mosql-file/
 │   └── sys.rs          libc (unix) / kernel32 (windows) FFI, allocator, panic
 ├── bench/
 │   ├── gen.py          deterministic 200k/1M-row corpus generator
-│   └── run.sh          times the common access patterns
+│   ├── run.sh          times the common access patterns
+│   ├── native/         the same query in Go, Zig and C (naive + tuned)
+│   ├── vs-native.mjs   CLI vs the same query in Node/Python
+│   └── vs-compiled.mjs CLI vs the same query compiled
 └── scripts/
-    ├── check-size.sh   verifies zero deps + < 300 KB (and runs the test suite)
+    ├── check-size.sh   verifies zero deps + < 350 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe
 ```
 
@@ -510,6 +767,16 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
 * `delete` / `delete-one` with an empty `{}` query exit non-zero unless
   `--allow-delete-all` is given (verified in `cli::tests` and `store::tests`).
 * Mutations are atomic per file; concurrent writers are not coordinated.
+* `insert` appends rather than rewrites for `ndjson`, `csv` and `tsv`, so adding
+  one row to a large file costs one `write` instead of a full read + rewrite.
+  `.json` (an array) and `.txt` (positional) still rewrite, and `--dry-run`
+  never touches the file.
+* **`_id` is not unique.** The append path cannot check for an existing `_id`
+  without reading the whole file, which is the cost it exists to avoid.
+  Appending a document whose `_id` already exists succeeds and produces a
+  duplicate, where MongoDB would return `E11000`. Use `update ... --upsert`
+  when you need match-or-create semantics. This is the deliberate trade:
+  *file tool, not database*.
 * `$regex` is the wildcard subset above — no backreferences, alternation or
   character-class shorthands (`\d`, `\w`).
 * Documents are held in `BTreeMap` (O(log n) lookups), so in-memory objects are

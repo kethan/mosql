@@ -13,8 +13,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::codec::Format;
+use crate::codec::{self, Format};
 use crate::json::{self, Val};
+use crate::serve;
 use crate::stdio;
 use crate::store::{self, Options, Request, Target};
 use crate::sys;
@@ -28,6 +29,7 @@ USAGE
   mosql-file --db <dir> collections
   mosql-file --db <dir> drop <collection>
   mosql-file --stdio
+  mosql-file serve [--addr ip:port] [--static dir]
 
 COMMANDS
   find [query] [select]        find documents
@@ -40,6 +42,11 @@ COMMANDS
   delete <query>               delete matching documents
   delete-one <query>           delete the first match
   aggregate <pipeline>         run an aggregation pipeline
+  schema                       describe the file: fields, types, ranges, nulls
+                               (one streaming pass; --sample <n> sets its depth)
+  serve                        HTTP server in-process: POST /query (one JSON
+                               body -> engine), GET/HEAD static files from
+                               --static; loopback by default
 
 FLAGS
   --db <dir>                database directory (collections are <name>.<ext>)
@@ -52,6 +59,7 @@ FLAGS
   --returning [*|f1,f2]     return affected documents (bare = all fields)
   --in <csv|tsv|txt|json|ndjson>   input format override
   --out <json|ndjson|csv|tsv>      output format for results
+  --write <path>            write results to <path> (format from its extension)
   -d <char>                 TXT split delimiter
   --no-header               CSV/TSV rows have no header (fields $1,$2,…)
                             TXT is always headerless: fields are $1,$2,…
@@ -60,8 +68,11 @@ FLAGS
   --no-id                   never inject an _id
   --format <ext>            format for newly created collections
   --dry-run                 compute the mutation without writing to disk
+  --sample <n>              rows schema reads before it stops (default 20000)
   --pretty                  pretty-print JSON output
   --stdio                   persistent newline-delimited JSON-RPC on stdin
+  --addr <ip:port>          serve listen address (default 127.0.0.1:8787)
+  --static <dir>            serve files from <dir> (GET / -> index.html)
 
 JSON arguments accept relaxed syntax (unquoted keys, single quotes, trailing
 commas) and `@file.json` to read the payload from a file.
@@ -101,9 +112,9 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
 }
 
 /// Commands accepted in the command slot.
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 15] = [
     "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
-    "delete", "delete-one", "aggregate", "collections",
+    "delete", "delete-one", "aggregate", "collections", "schema", "serve",
 ];
 
 /// A positional that is not a command is the file target (first one) or an
@@ -120,6 +131,10 @@ struct Parsed {
     opts: Options,
     pretty: bool,
     stdio: bool,
+    /// `serve`: listen address (`ip:port`).
+    addr: Option<String>,
+    /// `serve`: static-files directory.
+    static_dir: Option<String>,
     help: bool,
     version: bool,
 }
@@ -133,6 +148,8 @@ impl Parsed {
             opts: Options::default(),
             pretty: false,
             stdio: false,
+            addr: None,
+            static_dir: None,
             help: false,
             version: false,
         }
@@ -163,6 +180,14 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         let arg = args[i].clone();
         match arg.as_str() {
             "--stdio" => parsed.stdio = true,
+            "--addr" => {
+                let v = parsed.take_value("--addr", args, &mut i)?;
+                parsed.addr = Some(v);
+            }
+            "--static" => {
+                let v = parsed.take_value("--static", args, &mut i)?;
+                parsed.static_dir = Some(v);
+            }
             "--help" | "-h" => parsed.help = true,
             "--version" | "-V" => parsed.version = true,
             "--db" => {
@@ -233,6 +258,14 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--auto-id" => parsed.opts.auto_id = true,
             "--no-id" => parsed.opts.no_id = true,
             "--dry-run" => parsed.opts.dry_run = true,
+            "--sample" => {
+                let v = parsed.take_value("--sample", args, &mut i)?;
+                parsed.opts.sample = Some(parse_i64("--sample", &v)?);
+            }
+            "--write" => {
+                let v = parsed.take_value("--write", args, &mut i)?;
+                parsed.opts.write_to = Some(v);
+            }
             "--pretty" => parsed.pretty = true,
             other if other.starts_with("--") && other.len() > 2 => {
                 return Err(alloc::format!("unknown flag '{}' (try --help)", other));
@@ -355,6 +388,14 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             let p = pos.next().ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
             req.pipeline = Some(json::load_arg(&p)?);
         }
+        "schema" => {
+            // Takes no positional argument: it describes the target file.
+            if let Target::Db { dir, collection } = &target {
+                if collection.is_empty() {
+                    return Err(alloc::format!("'schema' needs a collection in '{}'", dir));
+                }
+            }
+        }
         "collections" => {
             if let Target::File { path } = &target {
                 return Err(alloc::format!("'collections' requires --db <directory> (got '{}')", path));
@@ -376,7 +417,11 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
 
 /// Entry point shared by the real `main` and tests. Always exits.
 pub fn run_and_exit(args: Vec<String>) -> ! {
+    // Render `…` correctly on Windows consoles; restored below so the
+    // window's code page is the caller's business again afterwards.
+    sys::enable_utf8_console();
     let code = run(args);
+    sys::restore_utf8_console();
     sys::exit(code)
 }
 
@@ -403,6 +448,17 @@ pub fn run(args: Vec<String>) -> i32 {
             Err(e) => fail(&e, 1),
         };
     }
+    if parsed.command.as_deref() == Some("serve") {
+        let addr = parsed
+            .addr
+            .clone()
+            .unwrap_or_else(|| String::from("127.0.0.1:8787"));
+        // The server owns the process from here: no request build, no store.
+        return match serve::run(&addr, parsed.static_dir.as_deref()) {
+            Ok(()) => 0,
+            Err(e) => fail(&e, 1),
+        };
+    }
 
     let req = match build_request(&mut parsed) {
         Ok(r) => r,
@@ -410,6 +466,20 @@ pub fn run(args: Vec<String>) -> i32 {
     };
 
     match store::execute_full(&req) {
+        Ok(outcome) if outcome.schema.is_some() => {
+            // A table by default, JSON when a machine asked (`--out json`).
+            // Choosing JSON for a human here would be technically correct and
+            // practically useless.
+            let wants_json = matches!(req.opts.out_format, Some(codec::Format::Json))
+                || matches!(req.opts.out_format, Some(codec::Format::Ndjson))
+                || req.opts.write_to.is_some();
+            if wants_json {
+                return emit(&outcome.data, &req.opts, parsed.pretty, None);
+            }
+            let summary = outcome.schema.as_ref().unwrap();
+            sys::stdout_write(summary.to_text().as_bytes());
+            0
+        }
         Ok(outcome) => {
             if req.opts.dry_run {
                 let mut payload = outcome.data.clone();
@@ -425,6 +495,78 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
+    let Some(dest) = opts.write_to.as_deref() else {
+        return emit_stdout(data, opts, pretty, order);
+    };
+    // `--write` takes its format from the destination's extension: asking for
+    // `out.csv` while `--out ndjson` was set would write NDJSON into a `.csv`
+    // silently, which is the kind of quiet mismatch this tool refuses to ship.
+    let ext = sys::extension(dest);
+    let format = match codec::Format::from_extension(&ext) {
+        Some(f) => f,
+        None => {
+            return fail(
+                &alloc::format!("--write needs a known extension, got '.{}'", ext),
+                2,
+            )
+        }
+    };
+    if let Some(explicit) = opts.out_format {
+        if explicit != format {
+            return fail(
+                &alloc::format!(
+                    "--write '{}' is {} but --out says {}: drop one of them",
+                    dest,
+                    format.name(),
+                    explicit.name()
+                ),
+                2,
+            );
+        }
+    }
+    // Re-render with the destination's own format. `render_output_ordered`
+    // emits the same bytes `mosql-file ... --out <fmt>` would print, including
+    // the CSV/TSV header, so the written file is byte-identical to the piped
+    // form of the same command.
+    let emit_opts = Options { out_format: Some(format), ..opts.clone() };
+    let text = match store::render_output_ordered(data, &emit_opts, order) {
+        Ok(t) => t,
+        Err(e) => return fail(&e, 1),
+    };
+    match write_dest(dest, text.as_bytes()) {
+        Ok(()) => 0,
+        Err(e) => fail(&e, 1),
+    }
+}
+
+/// Land `bytes` at `dest` atomically, creating parent directories as needed.
+fn write_dest(dest: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest_parent(dest) {
+        sys::create_dir_all(&parent)?;
+    }
+    let mut tmp = String::from(dest);
+    tmp.push_str(".tmp.");
+    sys::push_u64(&mut tmp, sys::pid() as u64);
+    sys::write_file(&tmp, bytes)?;
+    if sys::rename_file(&tmp, dest).is_err() {
+        let _ = sys::remove_file(dest);
+        if let Err(e) = sys::rename_file(&tmp, dest) {
+            let _ = sys::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn dest_parent(path: &str) -> Option<String> {
+    let at = path.rfind(['/', '\\'])?;
+    if at == 0 {
+        return None;
+    }
+    Some(String::from(&path[..at]))
+}
+
+fn emit_stdout(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
     let text = if pretty {
         let order = order.map(|o| o.to_vec()).unwrap_or_else(|| store::payload_order(data));
         let mut s = json::serialize_pretty_in_order(data, &order, 0);
@@ -472,6 +614,74 @@ mod tests {
         assert_eq!(run_ok(&["data.ndjson", "find", "--nope"]), 2);
         assert_eq!(run_ok(&["data.ndjson", "frobnicate"]), 2);
         assert_eq!(run_ok(&["data.ndjson"]), 2);
+    }
+
+    #[test]
+    fn write_flag_lands_results_in_the_destination() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let out = dir.join("out.csv");
+
+        let code = run_ok(&[
+            &src.to_string_lossy(),
+            "find",
+            r#"{"a":{"$gte":1}}"#,
+            "--write",
+            &out.to_string_lossy(),
+        ]);
+        assert_eq!(code, 0);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.starts_with("a\n"), "got {:?}", text);
+        assert_eq!(text.trim_end().lines().count(), 3, "header + 2 rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rejects_extensionless_and_conflicting_out() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n").unwrap();
+        let s = src.to_string_lossy().into_owned();
+
+        // Both cases are rejected before anything is opened, so the paths do
+        // not need to exist -- but they are built under `temp_dir` rather than
+        // hardcoded, so the test asserts the same thing on Windows.
+        let noext = dir.join("noext");
+        let csv = dir.join("x.csv");
+        assert_eq!(run_ok(&[&s, "find", "{}", "--write", &noext.to_string_lossy()]), 2);
+        // `--write x.csv` with `--out ndjson` is a contradiction.
+        assert_eq!(
+            run_ok(&[&s, "find", "{}", "--out", "ndjson", "--write", &csv.to_string_lossy()]),
+            2
+        );
+        // Neither refusal may leave a file behind.
+        assert!(!noext.exists());
+        assert!(!csv.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_describes_a_file_and_refuses_stdin() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let s = src.to_string_lossy().into_owned();
+
+        // Table by default: exit 0, and the pass happened (stdout is not
+        // capturable in-process, so the assertions live in tests/spec.rs).
+        assert_eq!(run_ok(&[&s, "schema"]), 0);
+        // `--sample 0` is a mistake, not an instruction to read nothing.
+        assert_eq!(run_ok(&[&s, "schema", "--sample", "0"]), 1);
+        // stdin has no file to describe.
+        assert_eq!(run_ok(&["-", "schema"]), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

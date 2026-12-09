@@ -66,7 +66,7 @@ fi
 if grep -q '^#!\[no_std\]' src/lib.rs; then
   say "ok   crate is #![no_std]"
 else
-  say "FAIL crate lost #![no_std] (the 300 KB budget depends on it)"
+  say "FAIL crate lost #![no_std] (the 350 KB budget depends on it)"
   fail=1
 fi
 

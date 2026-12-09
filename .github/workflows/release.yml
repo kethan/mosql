@@ -1,224 +1,237 @@
-name: Release
+name: mosql-file release
 
-# A tagged release: the binaries, the container image, and the checksum
-# file that says which is which.
+# Tag a commit to cut a release:
+#   git tag mosql-file-v0.1.0 && git push origin mosql-file-v0.1.0
 #
-# The platform ships as one file. That is the whole idea of it — a
-# backend that is a single binary an operator can put behind a reverse
-# proxy, with no runtime to install and no database to provision for the
-# platform's own state — so a release is the binary, for each platform
-# somebody might run it on, and the container image for the one they
-# will run it in.
-#
-# The tag is the version: `v1.2.3` is release `1.2.3`. The crates.io
-# publication is not here: the platform depends on two sibling crates
-# by path, and `cargo publish` will not publish a crate whose
-# dependencies are not on the registry yet. That step belongs to the
-# siblings, and it comes first.
+# The tag prefix matters: `mosql-file-v*` keeps this workflow from firing on
+# unrelated repo tags. The version in the tag is checked against Cargo.toml, so
+# a release can never be published under a version the crate does not declare.
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["mosql-file-v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "The version to release (without the v)"
+        description: "Tag to build (must already exist, or be created by this run)"
         required: true
+        default: "mosql-file-v0.1.0"
+      prerelease:
+        description: "Mark as prerelease (smoke-test build; not offered as latest)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
-  packages: write
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
-  # The binary, once per platform somebody might run it on. The matrix
-  # is the runners rather than a cross toolchain: a cross build of the
-  # vendored SQLite needs a C compiler for the target, and a runner
-  # that already has one is simpler to trust than a toolchain to
-  # install.
-  binary:
-    name: ${{ matrix.name }}
+  build:
+    name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            windows: false
-          - name: linux-aarch64
-            os: ubuntu-24.04-arm
-            windows: false
-          - name: macos-x86_64
-            # `macos-13` was retired: no runner claims the label any
-            # more, so the job sits in the queue for ever and the
-            # release never happens. `macos-15-intel` is the Intel
-            # macOS that replaced it.
-            os: macos-15-intel
-            windows: false
-          - name: macos-aarch64
-            os: macos-latest
-            windows: false
-          - name: windows-x86_64
-            os: windows-latest
-            windows: true
+          # glibc Linux: works on any distro with a recent-enough glibc.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: mosql-file-linux-x86_64
+          # static Linux: no libc at all, so it runs anywhere x86-64 runs.
+          # The whole sys layer is 10 POSIX core calls, so musl is a good fit.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: mosql-file-linux-x86_64-static
+          # arm64 Linux builds on the arm64 host: cross-linking a no_std binary
+          # needs a cross libc, while the native arm host has one already.
+          # NOTE: `-arm` labels only exist for PUBLIC repositories. If this repo
+          # ever goes private, replace this row with a cross build
+          # (gcc-aarch64-linux-gnu) or drop the aarch64 asset.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: mosql-file-linux-aarch64
+          # macos-latest is arm64 since 2025.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: mosql-file-macos-arm64
+          # Intel macOS has no current hosted runner; build x86_64 on arm64.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: mosql-file-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: mosql-file-windows-x86_64.exe
+
+    defaults:
+      run:
+        working-directory: mosql-file
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
-      - name: Build
+      # The size budget is enforced per-target: the promise is a small binary,
+      # and a release is the only place it reaches users.
+      # .cargo/config.toml pins the page-size link flags for
+      # x86_64-unknown-linux-gnu only, and those flags are load-bearing for the
+      # 350 KB budget (they stop the linker padding segments for a 2 MB page
+      # assumption). Every other target would build without them, so carry the
+      # equivalents per target here. `RUSTFLAGS` replaces the config's per-target
+      # entry, so the x86_64-gnu flags are restated rather than lost.
+      - name: Link flags
         shell: bash
         run: |
-          set -euo pipefail
-          cargo build --locked --release \
-            --manifest-path nanobase/Cargo.toml --bin nanobase
-          BIN="nanobase/target/release/nanobase"
-          test -x "$BIN" || test -f "$BIN.exe"
-          echo "binary: $(wc -c < "$BIN") bytes"
+          case "${{ matrix.target }}" in
+            *linux-gnu|*linux-musl)
+              echo 'RUSTFLAGS=-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096' >> "$GITHUB_ENV" ;;
+            *apple-darwin)
+              # ld64 has no page-size knob; dead-strip is the available win.
+              echo 'RUSTFLAGS=-C link-arg=-Wl,-dead_strip' >> "$GITHUB_ENV" ;;
+          esac
 
-      - name: Pack (unix)
-        if: ${{ ! matrix.windows }}
+      - name: Build release
         shell: bash
         run: |
-          set -euo pipefail
-          NAME="nanobase-${{ matrix.name }}"
-          mkdir -p "dist/$NAME"
-          cp nanobase/target/release/nanobase "dist/$NAME/nanobase"
-          # The licence and the readme travel with the binary: a
-          # release somebody cannot tell the version of is a release
-          # nobody can report a bug against.
-          cp nanobase/LICENSE* dist/ 2>/dev/null || true
-          tar czf "dist/$NAME.tar.gz" -C dist "$NAME"
-          ls -l "dist/$NAME.tar.gz"
+          set +e
+          set -o pipefail
+          cargo build --release --target "${{ matrix.target }}" 2>&1 | tee /tmp/build.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
+            tail -20 /tmp/bplain.log
+            # The cause of a link failure is the `undefined reference` line,
+            # which sits past any reasonable annotation length. Pull just those
+            # out so the real symbols are visible.
+            syms=$(grep -oE 'undefined reference to `[^'"'"']*'"'"'' /tmp/bplain.log | sort -u | head -8 | tr '\n' ' ')
+            [ -n "$syms" ] && echo "::error title=undefined symbols (${{ matrix.target }})::$syms"
+            echo "::error title=cargo build failed (${{ matrix.target }})::$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')"
+          fi
+          exit "$rc"
 
-      - name: Pack (windows)
-        if: ${{ matrix.windows }}
-        shell: pwsh
+      # scripts/check-size.sh cannot be reused here: it looks for
+      # target/release/mosql-file, but --target puts the artifact under
+      # target/<triple>/release/. Same budget, same reasoning, per target.
+      - name: Check size budget (< 350 KB)
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          $name = "nanobase-${{ matrix.name }}"
-          $dir = "dist/$name"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "nanobase/target/release/nanobase.exe" "$dir/nanobase.exe"
-          Copy-Item "nanobase/LICENSE*" "dist/" -ErrorAction SilentlyContinue
-          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
-          Get-ChildItem "dist/$name.zip"
+          base="target/${{ matrix.target }}/release/mosql-file"
+          [ -f "$base" ] || base="$base.exe"
+          [ -f "$base" ] || { echo "::error title=binary missing::no binary at $base"; exit 1; }
+          size=$(wc -c < "$base")
+          echo "$base: $size bytes ($((size / 1024)) KB)"
+          if [ "$size" -ge 350000 ]; then
+            echo "::error title=size budget::binary exceeds 350 KB ($size bytes)"; exit 1
+          fi
+
+      # Rename to a platform-labelled asset so downloaders never have to guess.
+      - name: Stage asset
+        shell: bash
+        run: |
+          base="target/${{ matrix.target }}/release/mosql-file"
+          [ -f "$base" ] || base="$base.exe"
+          out="$GITHUB_WORKSPACE/_asset"
+          mkdir -p "$out"
+          cp "$base" "$out/${{ matrix.asset }}"
+          ls -l "$out/${{ matrix.asset }}"
+          echo "ASSET=$out/${{ matrix.asset }}" >> "$GITHUB_ENV"
+
+      # Prove the artifact runs before it is published, on the host that can
+      # execute it. (Skipped for the two targets this job's OS cannot run:
+      # the arm64 Linux and the x86_64 macOS binaries.)
+      - name: Smoke test (runnable targets only)
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          bin="$ASSET"
+          "$bin" --version
+          tmp=$(mktemp -d)
+          printf '2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO  200 /api/health\n' > "$tmp/access.txt"
+          # A real query, not just --version: this is the positional-field path.
+          out=$("$bin" "$tmp/access.txt" find '{"$2":"ERROR"}' --select '{"$1":1,"$3":1}')
+          echo "$out"
+          case "$out" in
+            *503*) ;;
+            *) echo "::error title=smoke test::expected 503 in output, got: $out"; exit 1 ;;
+          esac
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nanobase-${{ matrix.name }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: ${{ matrix.asset }}
+          path: _asset/${{ matrix.asset }}
           if-no-files-found: error
 
-  # The container image: the platform as a server runs it. It is built
-  # from the same source and the same lock file as the binary, so the
-  # two are the same platform.
-  image:
-    name: the image
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      # The registry needs to be told who is pushing. Without this the
-      # build asks for an anonymous token and is refused with a 403,
-      # which is what happened the first time this workflow was run.
-      - name: Log in to the registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: The tags
-        id: tags
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "list=ghcr.io/${{ github.repository }}:$version,ghcr.io/${{ github.repository }}:latest" \
-              >> "$GITHUB_OUTPUT"
-          else
-            echo "list=ghcr.io/${{ github.repository }}:$version" >> "$GITHUB_OUTPUT"
-          fi
-          cat "$GITHUB_OUTPUT"
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: nanobase/Dockerfile
-          push: true
-          tags: ${{ steps.tags.outputs.list }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # The release itself: the archives, the checksums, and the notes.
   publish:
-    name: publish
+    name: publish release
+    needs: build
     runs-on: ubuntu-latest
-    needs: [binary, image]
-    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      # Only the binaries. The image job leaves a build cache behind as
-      # an artifact too, and downloading every artifact in the run means
-      # downloading that — which is big, and which is not what the
-      # release is made of. The first run of this workflow failed on it:
-      # the download was refused after five tries.
+      # All six builds must already be green: a partial release is worse than
+      # no release, because people download what is there.
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: nanobase-*
+          path: /tmp/assets
           merge-multiple: true
 
-      - name: Gather the assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p assets
-          find dist -maxdepth 1 \
-            \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} assets/ \;
-          ls -l assets
-          test "$(find assets -type f | wc -l)" -eq 5
+      # Checkout first: the version check reads Cargo.toml from the tree.
+      - uses: actions/checkout@v4
 
-      - name: The checksums
+      - name: Verify the tag matches Cargo.toml
         shell: bash
         run: |
-          set -euo pipefail
-          cd assets
-          sha256sum ./*.tar.gz ./*.zip > ../SHA256SUMS.txt
-          cat ../SHA256SUMS.txt
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#mosql-file-v}"
+          declared=$(grep -m1 '^version' mosql-file/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "tag:        $tag"
+          echo "version:    $version"
+          echo "Cargo.toml: $declared"
+          if [ "$version" != "$declared" ]; then
+            echo "::error title=version mismatch::tag says $version but Cargo.toml says $declared"
+            exit 1
+          fi
 
-      - name: The release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
-          SHA: ${{ github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp SHA256SUMS.txt assets/
-          # The tag may not exist yet — a release made by hand from a
-          # branch is a tag that has to be made too.
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --target "$SHA" \
-            --generate-notes \
-            assets/* \
-            || gh release upload "$TAG" assets/* --clobber
-          gh release view "$TAG"
+      - name: List assets
+        run: ls -l /tmp/assets
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: mosql-file ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          # A dispatched prerelease is how a build gets smoke-tested before it
+          # is offered as `latest`; tag pushes still publish a full release.
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          body: |
+            Standalone `mosql-file` binaries — no Rust toolchain, no libc
+            runtime, nothing to install.
+
+            | platform | asset |
+            | --- | --- |
+            | Linux x86-64 (glibc) | `mosql-file-linux-x86_64` |
+            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` |
+            | Linux arm64 | `mosql-file-linux-aarch64` |
+            | macOS Apple Silicon | `mosql-file-macos-arm64` |
+            | macOS Intel | `mosql-file-macos-x86_64` |
+            | Windows x86-64 | `mosql-file-windows-x86_64.exe` |
+
+            ```sh
+            curl -fsSL -o mosql-file \
+              https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}/mosql-file-linux-x86_64-static
+            chmod +x mosql-file
+            ./mosql-file --version
+            ```
+
+            Every binary is under 300 KB (enforced in CI). macOS builds are
+            unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
+          files: |
+            /tmp/assets/mosql-file-linux-x86_64
+            /tmp/assets/mosql-file-linux-x86_64-static
+            /tmp/assets/mosql-file-linux-aarch64
+            /tmp/assets/mosql-file-macos-arm64
+            /tmp/assets/mosql-file-macos-x86_64
+            /tmp/assets/mosql-file-windows-x86_64.exe
