@@ -91,5 +91,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fastmongo-linux
-          path: target/release/fastmongo
+          path: fastmongo/target/release/fastmongo
           retention-days: 7
