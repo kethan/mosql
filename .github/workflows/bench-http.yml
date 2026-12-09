@@ -78,6 +78,7 @@ jobs:
             {
               echo
               echo "binary: $(stat -c%s rust/bench/compare/http-market/target/release/http-market) bytes"
+              echo "base: $(stat -c%s rust/bench/compare/http/target/release/http-compare) bytes"
               echo
               echo '```'
               ./rust/bench/compare/http-market/target/release/http-market -n 300
