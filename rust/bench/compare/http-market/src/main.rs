@@ -132,9 +132,11 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
 
     #[cfg(feature = "nyquest")]
     clients.push(("nyquest 0.4 blocking (reqwest backend)", || {
-        // The facade keeps one backend for the whole process, and this
-        // is the one that is pure Rust.
-        nyquest_backend_reqwest::register();
+        // The facade keeps one backend for the whole process, and it
+        // panics if a second one is registered. Registering it once is
+        // the whole of the ceremony the facade asks for.
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(nyquest_backend_reqwest::register);
         let client = nyquest::ClientBuilder::default()
             .build_blocking()
             .map_err(|e| e.to_string())?;
