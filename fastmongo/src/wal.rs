@@ -372,8 +372,24 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Vec<Collection>, DbError> {
                 .map_err(|_| corrupt("utf-8 col name"))?
                 .to_string();
             i += cl;
+            let t_col = std::time::Instant::now();
             let (col, used) = crate::store::read_col(b.get(i..).unwrap_or_default())?;
             i += used;
+            if std::env::var_os("FM_PROFILE").is_some() {
+                let kind = match &col {
+                    crate::columns::Col::Int { .. } => "int",
+                    crate::columns::Col::Float { .. } => "float",
+                    crate::columns::Col::Bool { .. } => "bool",
+                    crate::columns::Col::Dict { .. } => "dict",
+                };
+                eprintln!(
+                    "  col {:<8} {:<6} rows {:>8} {:>7.1} ms",
+                    cname,
+                    kind,
+                    col.rows(),
+                    t_col.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             coll.order.push(cname.clone());
             coll.cols.insert(cname, col);
         }
