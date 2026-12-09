@@ -205,8 +205,10 @@ fn split_args(line: &str, n: usize) -> Vec<String> {
     out
 }
 
-const USAGE: &str = "\
-fastmongo -- embedded, crash-safe, single-file document database
+// Raw string: the help text contains dollar operators and double quotes in
+// its examples. Escaping both inside a normal literal is how an invalid
+// character escape got in here and failed to compile.
+const USAGE: &str = r#"fastmongo -- embedded, crash-safe, single-file document database
 
 USAGE:
   fastmongo --file <db.fdb> -e '<command>'     run one command
@@ -217,8 +219,8 @@ COMMANDS (shell and -e):
   insert <coll> <doc>              insert one document (JSON)
   find <coll> <filter>             print matching documents
   count <coll> <filter>            print the match count
-  aggregate <coll> <pipeline>      \$match / \$group / \$sort / \$limit
-  updateOne <coll> <filter> <upd>  \$set one document
+  aggregate <coll> <pipeline>      $match / $group / $sort / $limit
+  updateOne <coll> <filter> <upd>  $set one document
   deleteOne <coll> <filter>        delete one document
   createIndex <coll> <field>       build an equality index and persist it
   dropIndex <coll> <field>         remove an index
@@ -227,13 +229,13 @@ COMMANDS (shell and -e):
   stats                            collection and WAL counters
 
 EXAMPLES:
-  fastmongo --file app.fdb -e 'insert users {\"_id\":1,\"city\":\"Pune\"}'
+  fastmongo --file app.fdb -e 'insert users {"_id":1,"city":"Pune"}'
   fastmongo --file app.fdb -e 'createIndex users city'
-  fastmongo --file app.fdb -e 'find users {\"city\":\"Pune\"}'
+  fastmongo --file app.fdb -e 'find users {"city":"Pune"}'
 
 Indexes are equality indexes on one top-level field. The definition is stored
 in the file; the index itself is rebuilt from the columns on open.
-";
+"#;
 
 /// One command: `find <coll> <filter-json>`, `aggregate <coll> <pipeline>`,
 /// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `createIndex
