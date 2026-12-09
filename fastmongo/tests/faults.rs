@@ -458,16 +458,18 @@ fn nested_id_is_rejected() {
     let path = d.join("app.fdb");
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        // Staging is not validation: `insert` only records the op, so the
+        // shape error must surface at commit -- before the frame is written.
         let mut tx = db.begin();
-        let err = tx
-            .insert("t", doc(r#"{"_id":{"a":1},"v":1}"#))
-            .err()
-            .expect("nested _id must not stage");
+        tx.insert("t", doc(r#"{"_id":{"a":1},"v":1}"#)).expect("staged");
+        let err = tx.commit().err().expect("nested _id must be refused at commit");
         assert!(
             matches!(err, fastmongo::DbError::UnsupportedField(_)),
             "expected UnsupportedField, got {:?}",
             err
         );
+        // Nothing was written, so nothing replays on reopen.
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 0, "no row may survive");
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -483,10 +485,11 @@ fn two_different_nested_ids_do_not_collide() {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
         for body in [r#"{"_id":{"a":1},"v":1}"#, r#"{"_id":{"a":2},"v":2}"#] {
             let mut tx = db.begin();
-            let err = tx.insert("t", doc(body)).err().expect("must be refused");
+            tx.insert("t", doc(body)).expect("staged");
+            let err = tx.commit().err().expect("must be refused at commit");
             assert!(
                 matches!(err, fastmongo::DbError::UnsupportedField(_)),
-                "second nested _id reported {:?}, expected UnsupportedField",
+                "nested _id reported {:?}, expected UnsupportedField (not DuplicateId)",
                 err
             );
         }
@@ -504,7 +507,8 @@ fn null_id_is_rejected() {
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
         let mut tx = db.begin();
-        let err = tx.insert("t", doc(r#"{"_id":null,"v":1}"#)).err().expect("refused");
+        tx.insert("t", doc(r#"{"_id":null,"v":1}"#)).expect("staged");
+        let err = tx.commit().err().expect("refused at commit");
         assert!(matches!(err, fastmongo::DbError::UnsupportedField(_)));
     }
     let _ = std::fs::remove_dir_all(&d);
@@ -544,10 +548,9 @@ fn nested_set_value_is_rejected() {
         tx.commit().expect("commit");
 
         let mut tx = db.begin();
-        let err = tx
-            .update_one("t", doc("1"), &[("x".to_string(), doc(r#"{"a":1}"#))])
-            .err()
-            .expect("nested set must be refused");
+        tx.update_one("t", doc("1"), &[("x".to_string(), doc(r#"{"a":1}"#))])
+            .expect("staged");
+        let err = tx.commit().err().expect("nested set must be refused at commit");
         assert!(
             matches!(err, fastmongo::DbError::UnsupportedField(_)),
             "expected UnsupportedField, got {:?}",
@@ -579,10 +582,9 @@ fn set_of_id_is_rejected() {
         tx.insert("t", doc(r#"{"_id":1,"x":1}"#)).expect("stage");
         tx.commit().expect("commit");
         let mut tx = db.begin();
-        let err = tx
-            .update_one("t", doc("1"), &[("_id".to_string(), doc("2"))])
-            .err()
-            .expect("_id set must be refused");
+        tx.update_one("t", doc("1"), &[("_id".to_string(), doc("2"))])
+            .expect("staged");
+        let err = tx.commit().err().expect("_id set must be refused at commit");
         assert!(matches!(err, fastmongo::DbError::UnsupportedField(_)));
     }
     let _ = std::fs::remove_dir_all(&d);
@@ -596,12 +598,13 @@ fn ingest_refuses_nested_id() {
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
         let nd = b"{\"_id\":{\"a\":1},\"v\":1}\n";
-        let err = db.ingest("t", nd).expect_err("nested _id must be refused");
-        assert!(
-            matches!(err, fastmongo::DbError::UnsupportedField(_)),
-            "expected UnsupportedField, got {:?}",
-            err
-        );
+        // Ingest does not abort on a bad row: it skips it and counts it, so
+        // one poison document cannot fail a 10k-row batch. The row must not
+        // reach the frame.
+        let stats = db.ingest("t", nd).expect("ingest runs");
+        assert_eq!(stats.errors, 1, "nested _id must be counted as an error");
+        assert_eq!(stats.docs, 0, "nested _id must not be written");
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 0, "no row may survive");
     }
     let _ = std::fs::remove_dir_all(&d);
 }
