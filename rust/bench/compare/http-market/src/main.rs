@@ -1,0 +1,191 @@
+//! The HTTP clients from the market, measured on the same server as the
+//! ones this repository ships.
+//!
+//! Every client here is asked the same question in the same two modes —
+//! a new client for every request, and one client reused — so the
+//! numbers can be read against the ones the `http-compare` harness
+//! prints for the repository's own clients.
+
+use std::io::Read;
+
+use http_compare::{backends, backends::Backend, Options};
+
+/// The authority the clients are told about, when there is one.
+///
+/// The clients that carry their own root certificates are given the
+/// benchmark's authority here, so that a TLS measurement verifies the
+/// server rather than accepting it.
+fn authority() -> Option<Vec<u8>> {
+    let path = std::env::var("BENCH_CA_FILE").ok()?;
+    std::fs::read(path).ok()
+}
+
+/// A client from the market.
+struct Market {
+    label: &'static str,
+    kind: Kind,
+}
+
+enum Kind {
+    #[cfg(feature = "ureq")]
+    Ureq(ureq::Agent),
+    #[cfg(feature = "reqwest")]
+    Reqwest(reqwest::blocking::Client),
+    #[cfg(feature = "nyquest")]
+    Nyquest(nyquest::blocking::Client),
+    #[cfg(feature = "attohttpc")]
+    Atto(attohttpc::Session),
+    #[cfg(feature = "minreq")]
+    Minreq,
+}
+
+impl Backend for Market {
+    fn name(&self) -> &str {
+        self.label
+    }
+
+    fn has_tls(&self) -> bool {
+        true
+    }
+
+    fn get(&mut self, url: &str) -> Result<http_compare::backends::Reply, String> {
+        #[allow(unused_variables)]
+        let (status, body) = match &mut self.kind {
+            #[cfg(feature = "ureq")]
+            Kind::Ureq(agent) => {
+                let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let body = response
+                    .body_mut()
+                    .read_to_vec()
+                    .map_err(|e| e.to_string())?;
+                (status, body)
+            }
+            #[cfg(feature = "reqwest")]
+            Kind::Reqwest(client) => {
+                let mut response = client.get(url).send().map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let body = response.bytes().map_err(|e| e.to_string())?.to_vec();
+                (status, body)
+            }
+            #[cfg(feature = "nyquest")]
+            Kind::Nyquest(client) => {
+                let response = client
+                    .get(url)
+                    .send()
+                    .map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let body = response.text().map_err(|e| e.to_string())?.into_bytes();
+                (status, body)
+            }
+            #[cfg(feature = "attohttpc")]
+            Kind::Atto(session) => {
+                let response = session.get(url).send().map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let mut body = Vec::new();
+                response
+                    .into_reader()
+                    .read_to_end(&mut body)
+                    .map_err(|e| e.to_string())?;
+                (status, body)
+            }
+            #[cfg(feature = "minreq")]
+            Kind::Minreq => {
+                let response = minreq::get(url).map_err(|e| e.to_string())?;
+                let status = response.status_code;
+                let body = response.as_bytes().map_err(|e| e.to_string())?.to_vec();
+                (status, body)
+            }
+        };
+        Ok(http_compare::backends::Reply { status, body })
+    }
+}
+
+/// Every market client that is compiled in.
+fn all() -> Vec<(&'static str, backends::Factory)> {
+    let mut clients: Vec<(&'static str, backends::Factory)> = Vec::new();
+
+    #[cfg(feature = "ureq")]
+    clients.push(("ureq 3 (rustls)", || {
+        Ok(Box::new(Market {
+            label: "ureq 3 (rustls)",
+            kind: Kind::Ureq(ureq::Agent::new_with_defaults()),
+        }))
+    }));
+
+    #[cfg(feature = "reqwest")]
+    clients.push(("reqwest 0.12 blocking (rustls)", || {
+        let mut builder = reqwest::blocking::Client::builder();
+        if let Some(pem) = authority() {
+            let certificate = reqwest::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+            builder = builder.add_root_certificate(certificate);
+        }
+        Ok(Box::new(Market {
+            label: "reqwest 0.12 blocking (rustls)",
+            kind: Kind::Reqwest(builder.build().map_err(|e| e.to_string())?),
+        }))
+    }));
+
+    #[cfg(feature = "nyquest")]
+    clients.push(("nyquest 0.4 blocking (reqwest backend)", || {
+        // The facade keeps one backend for the whole process, and this
+        // is the one that is pure Rust.
+        nyquest_backend_reqwest::register();
+        Ok(Box::new(Market {
+            label: "nyquest 0.4 blocking (reqwest backend)",
+            kind: Kind::Nyquest(
+                nyquest::blocking::Client::builder()
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            ),
+        }))
+    }));
+
+    #[cfg(feature = "attohttpc")]
+    clients.push(("attohttpc 3 (rustls)", || {
+        Ok(Box::new(Market {
+            label: "attohttpc 3 (rustls)",
+            kind: Kind::Atto(attohttpc::Session::new()),
+        }))
+    }));
+
+    #[cfg(feature = "minreq")]
+    clients.push(("minreq 3 (rustls)", || {
+        Ok(Box::new(Market {
+            label: "minreq 3 (rustls)",
+            kind: Kind::Minreq,
+        }))
+    }));
+
+    clients
+}
+
+fn main() {
+    let mut options = Options {
+        url: String::new(),
+        requests: 300,
+        connection_log: None,
+    };
+
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--url" => options.url = arguments.next().unwrap_or_default(),
+            "-n" | "--requests" => {
+                options.requests = arguments
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(options.requests)
+            }
+            "--connection-log" => options.connection_log = arguments.next(),
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let mut clients = backends::all();
+    clients.extend(all());
+    http_compare::run(clients, options);
+}

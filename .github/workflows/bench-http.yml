@@ -1,0 +1,58 @@
+name: Bench HTTP
+
+# The HTTP clients, measured.
+#
+# The clients this repository ships are measured by a harness that needs
+# nothing from a registry, and the clients from the market are measured
+# by a second harness that needs crates.io. Both run here, on the same
+# server, in the same two modes, and print one table each.
+#
+# The numbers are the point, not the pass or the fail: this workflow
+# fails only when the harness itself will not build or run.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["arena/18598231-mosql"]
+    paths:
+      - "rust/bench/compare/http/**"
+      - "rust/bench/compare/http-market/**"
+      - ".github/workflows/bench-http.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the harness
+        run: cargo build --release --manifest-path rust/bench/compare/http/Cargo.toml
+
+      - name: Build the market harness
+        run: cargo build --release --manifest-path rust/bench/compare/http-market/Cargo.toml
+
+      - name: The clients this repository ships, over plain HTTP
+        run: ./rust/bench/compare/http/target/release/http-compare -n 300
+
+      - name: The clients this repository ships, over TLS
+        run: sh rust/bench/compare/http/tls/run.sh /tmp/http-bench-tls 300
+
+      - name: The clients from the market, over plain HTTP
+        run: ./rust/bench/compare/http-market/target/release/http-market -n 300
+
+      - name: The clients from the market, over TLS
+        run: |
+          sh rust/bench/compare/http/tls/run.sh /tmp/http-bench-tls 300 \
+            rust/bench/compare/http-market/target/release/http-market
+
+      - name: The size of each binary
+        run: |
+          ls -l rust/bench/compare/http/target/release/http-compare \
+                rust/bench/compare/http-market/target/release/http-market

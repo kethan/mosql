@@ -1,0 +1,39 @@
+# The HTTP clients that need a registry, measured on the same server as
+# the ones this repository ships.
+#
+# It is a separate crate because it cannot be built on a machine with no
+# route to crates.io, and the crate that can be built there measures the
+# clients that need none.
+[package]
+name = "http-market"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+http-compare = { path = "../http" }
+
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "rustls-tls",
+], optional = true }
+nyquest = { version = "0.4", features = ["blocking"], optional = true }
+nyquest-backend-reqwest = { version = "0.2", optional = true }
+attohttpc = { version = "3", default-features = false, features = [
+  "tls-rustls-webpki-roots",
+], optional = true }
+minreq = { version = "3", features = ["https"], optional = true }
+
+[features]
+default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq"]
+ureq = ["dep:ureq"]
+reqwest = ["dep:reqwest"]
+nyquest = ["dep:nyquest", "dep:nyquest-backend-reqwest"]
+attohttpc = ["dep:attohttpc"]
+minreq = ["dep:minreq"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
