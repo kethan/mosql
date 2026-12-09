@@ -1,0 +1,74 @@
+{
+  "meta": {
+    "nanobaseVersion": "1.0.0",
+    "configVersion": 1,
+    "includesData": false,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "team-tasks",
+    "type": "remote",
+    "description": "Tasks for a team: everybody may read them, everybody may write their own, and an admin may write anybody's."
+  },
+  "config": {
+    "auth": {
+      "features": { "emailPassword": true },
+      "providers": {
+        "google": { "enabled": true },
+        "github": { "enabled": true }
+      }
+    },
+    "database": {
+      "type": "postgres",
+      "provider": "neon",
+      "url": "postgresql://host/database"
+    },
+    "storage": {
+      "type": "s3",
+      "s3": {
+        "endpoint": "https://s3.example.com",
+        "bucket": "your-bucket",
+        "region": "auto",
+        "forcePathStyle": true
+      }
+    },
+    "acl": {
+      "enabled": true,
+      "rules": [
+        {
+          "id": "read-all",
+          "name": "Everybody may read a task",
+          "permissions": ["*:tasks:list", "*:tasks:view"]
+        },
+        {
+          "id": "write-own",
+          "name": "A person may write their own tasks",
+          "permissions": ["user:tasks:create", "user:tasks:update", "user:tasks:delete"],
+          "check": { "owner": "{{user}}" }
+        },
+        {
+          "id": "write-any",
+          "name": "An admin may write anybody's",
+          "permissions": ["admin:tasks:*"]
+        }
+      ]
+    },
+    "cors": {
+      "enabled": true,
+      "origins": ["https://your-site.example.com"],
+      "allowCredentials": true,
+      "maxAge": 600
+    }
+  },
+  "schema": {
+    "tasks": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "detail": { "type": "text" },
+        "owner": { "type": "text", "notNull": true },
+        "done": { "type": "boolean", "default": false },
+        "labels": { "type": "json" }
+      }
+    }
+  }
+}

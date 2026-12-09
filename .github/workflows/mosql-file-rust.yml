@@ -1,0 +1,223 @@
+name: mosql-file (rust)
+
+on:
+  push:
+    branches: ["main"]
+    paths: ["mosql-file/**", ".github/workflows/mosql-file-rust.yml"]
+  pull_request:
+    branches: ["main"]
+    paths: ["mosql-file/**", ".github/workflows/mosql-file-rust.yml"]
+  # Opt-in run on a working branch without opening a PR. Runner minutes are
+  # finite and the crate only compiles here, so the loop is meant to be:
+  # `mosql-file/scripts/check.sh` locally, then one dispatch when it is clean.
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # All three run. Trimming the matrix is tempting, but `matrix` is not
+        # readable from a job-level `if`, and a dynamic `exclude` expression is
+        # the kind of cleverness that fails at parse time (it did once already).
+        # The budget is saved by *when* this runs instead: branch pushes are the
+        # only trigger that fires without anyone asking, so keep it cheap and
+        # use workflow_dispatch for anything else.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        working-directory: mosql-file
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Zero dependencies
+        shell: bash
+        run: |
+          deps=$(awk '/^\[dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
+          if [ -n "$deps" ]; then echo "unexpected dependencies: $deps"; exit 1; fi
+
+      - name: Toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: Test
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Surface the real compiler/cargo error as a step annotation: the job
+        # log is not reachable from every environment, but annotations are.
+        run: |
+          # `shell: bash` runs with `-e`, which would abort at the pipeline and
+          # skip the reporting below. Disable it so the failure is captured.
+          set +e
+          set -o pipefail
+          # Bounded: an infinite loop in a scan hung this step for 32 minutes
+          # once. A timeout turns that into a fast, obvious failure. The
+          # per-test default is 60 s of *silence*, which a hung test cannot
+          # trip, so the wall clock has to be enforced here.
+          # `--nocapture` + `--test-threads=1` so a hang names its test in the
+          # log before the timeout fires, instead of dying silently.
+          # Read `$?` from `wait "$pid"` -- the test's own status. Going through
+          # a pipe would give `tee`'s (always 0), which is exactly why the hang
+          # was first reported as a generic failure with no test named.
+          # macOS has no `timeout` (it is GNU coreutils, only `gtimeout` via
+          # brew), and the runner image does not install it -- exit 127. Use a
+          # background watchdog instead, which is portable to all three.
+          (
+            cargo test --features std-panic -- --test-threads=1 --nocapture
+          ) > /tmp/test.log 2>&1 &
+          pid=$!
+          ( sleep 300; kill -9 "$pid" 2>/dev/null ) &
+          watchdog=$!
+          wait "$pid"
+          rc=$?
+          kill "$watchdog" 2>/dev/null || true
+          cat /tmp/test.log
+          echo "cargo test exit=$rc"
+          if [ "$rc" -eq 137 ] || [ "$rc" -eq 124 ]; then
+            # 137 is SIGKILL from the watchdog (124 if `timeout` existed): the
+            # suite was killed, it did not fail. With --test-threads=1 the last
+            # "test <name> ..." line names the test that never returned.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            # The test harness prints "test <name> ..." and only appends "ok"
+            # when it returns, so the last line without "ok" is the one that
+            # never came back.
+            hung=$(grep -oE 'test [a-zA-Z0-9_:]+ \.\.\.' /tmp/plain.log | tail -1 | sed 's/ \.\.\.$//')
+            echo "last started: ${hung:-unknown}"
+            echo "::error title=cargo test HUNG (timed out)::last started: ${hung:-unknown} -- tail: $(tail -6 /tmp/plain.log | tr '\n' ' ')"
+            # A commit status carries a short description through the API, which
+            # is readable where the job log is not.
+            gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+              -f state=failure \
+              -f context="rust/hung-test" \
+              -f description="${hung:-unknown test hung}" >/dev/null 2>&1 || true
+          fi
+          if [ "$rc" -ne 0 ]; then
+            # Strip ANSI colour codes first: the runner emits them even when
+            # stdout is not a tty, and they make the annotation unreadable.
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+            # Raw tail too: `ld` reports its cause after the command echo and
+            # does not prefix it with "error", so the annotation can miss it.
+            echo "--- last 15 lines ---"
+            tail -15 /tmp/plain.log
+            # Linker and harness failures put the cause after the summary, so
+            # include the tail in the annotation itself (the job log is not
+            # readable everywhere).
+            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
+            echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
+            # Assertion detail lives in the panic block, not in the summary.
+            # `assert_eq!` prints its own "left/right" block a few lines below
+            # the "panicked at" header, and the harness puts the test's stdout
+            # under a "---- <test> stdout ----" header, so match that too.
+            # Step summary is readable through the API even when the job log
+            # is not, so put the whole failure region there.
+            {
+              echo '### failing-test region'
+              echo '```'
+              sed -n '/^failures:/,$p' /tmp/plain.log | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            {
+              grep -A10 'panicked at' /tmp/plain.log
+              grep -A14 -- '---- .* stdout ----' /tmp/plain.log
+              # `assert_eq!` on a struct/Vec prints its diff further down than
+              # ten lines, and the harness may not emit a stdout block at all
+              # for a plain assert. Fall back to everything around the failure.
+              sed -n '/failures:/,$p' /tmp/plain.log | head -20
+              grep -B2 -A20 'assertion' /tmp/plain.log
+            } | head -60 | tr '\n' ' ' | fold -w 900 | while IFS= read -r line; do
+              echo "::warning title=assertion::$line"
+            done || true
+          fi
+          exit "$rc"
+
+      - name: Test (std-linked, enforces the size gate)
+        run: cargo test
+
+      - name: Build release
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release 2>&1 | tee /tmp/build.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
+            tail -20 /tmp/bplain.log
+            msg=$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')
+            echo "::error title=cargo build --release failed::$msg"
+          fi
+          exit "$rc"
+
+      # Timings, on a fixed corpus, printed as annotations so they are readable
+      # from outside CI. Only Linux: the numbers are only comparable to
+      # themselves, and the other runners are slower and noisier.
+      - name: Benchmark (2M rows)
+        # Dispatch-only: it generates a 235 MB corpus and runs nine timed
+        # repetitions. Correctness does not depend on it, so it must not run on
+        # every push.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set +e
+          python3 bench/gen.py /tmp/bench 2000000 >/dev/null
+          BIN=target/release/mosql-file
+          MB_ND=$(( $(wc -c < /tmp/bench/users.ndjson) / 1048576 ))
+          MB_CSV=$(( $(wc -c < /tmp/bench/big.csv) / 1048576 ))
+          echo "corpus: ndjson ${MB_ND} MB, csv ${MB_CSV} MB, 2,000,000 rows each"
+
+          # Best of 3, so a noisy neighbour does not set the headline number.
+          t() {
+            local label="$1"; shift
+            local best=999999
+            for _ in 1 2 3; do
+              local a b ms
+              a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N)
+              ms=$(( (b - a) / 1000000 ))
+              [ "$ms" -lt "$best" ] && best=$ms
+            done
+            echo "::notice title=bench::$label ${best} ms"
+          }
+
+          t "csv   count {city:Pune}"        "$BIN" /tmp/bench/big.csv count '{"city":"Pune"}'
+          t "csv   count {}"                 "$BIN" /tmp/bench/big.csv count '{}'
+          t "csv   find-one {id:500}"        "$BIN" /tmp/bench/big.csv find-one '{"id":500}'
+          t "csv   find-one {amount:{\$gt:899.99}}" "$BIN" /tmp/bench/big.csv find-one '{"amount":{"$gt":899.99}}'
+          t "csv   group by city"            "$BIN" /tmp/bench/big.csv aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          t "csv   count no-bom"             "$BIN" /tmp/bench/big.csv count '{"id":{"$lt":1000}}'
+          t "ndjson count {city:Pune}"       "$BIN" /tmp/bench/users.ndjson count '{"city":"Pune"}'
+          t "ndjson count {}"                "$BIN" /tmp/bench/users.ndjson count '{}'
+          t "ndjson group by city"           "$BIN" /tmp/bench/users.ndjson aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          exit 0
+
+      # Hand the artifact out of CI: the runner images are the only place this
+      # crate is ever compiled, so this is how a release build gets benchmarked
+      # or smoke-tested without a local Rust toolchain.
+      - name: Upload binary
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mosql-file-linux-x64
+          path: mosql-file/target/release/mosql-file
+          if-no-files-found: error
+
+      - name: Binary size (< 300 KB)
+        shell: bash
+        run: |
+          bin=target/release/mosql-file
+          [ -f "$bin" ] || bin="$bin.exe"
+          size=$(wc -c < "$bin")
+          echo "$bin: $size bytes ($((size / 1024)) KB)"
+          # Job logs are not reachable from every environment; annotations are.
+          # The exact byte count is what the README quotes, so surface it.
+          echo "::notice title=binary size::${{ runner.os }} ${{ runner.arch }}: $size bytes ($((size / 1024)) KB)"
+          if [ "$size" -ge 307200 ]; then echo "binary exceeds the 300 KB budget"; exit 1; fi

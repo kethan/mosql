@@ -1,0 +1,43 @@
+# The HTTP clients, measured: what nanobase ships today beside what it
+# could ship instead.
+#
+# The harness runs every client against the same server, with the same
+# request, and reports the *distribution* of the latency rather than the
+# average. A client that is usually fast and occasionally very slow is
+# worse than one that is uniformly slow, because the slow tail is what a
+# user waits on.
+#
+# `nanobase` is a path dependency, so the harness measures the crate in
+# this repository rather than a copy of it.
+[package]
+name = "http-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The repository root is four levels up: `rust/bench/compare/http`.
+nanobase = { path = "../../../../nanobase", default-features = false, features = [
+  "native",
+  "transport-curl",
+] }
+
+[features]
+default = ["libcurl"]
+# The in-process libcurl backend. This is the shape `nyquest-backend-curl`
+# has, measured here without the facade: the facade is a process-global
+# registration, and this harness is a library.
+libcurl = []
+
+[lib]
+name = "http_compare"
+path = "src/lib.rs"
+
+[[bin]]
+name = "http-compare"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
