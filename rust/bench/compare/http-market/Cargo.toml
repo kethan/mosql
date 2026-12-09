@@ -19,11 +19,13 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ], optional = true }
 nyquest = { version = "0.4", features = ["blocking"], optional = true }
-nyquest-backend-reqwest = { version = "0.2", optional = true }
+# The backend has to be told that the blocking interface is wanted: it
+# implements the interface, and the interface is what is registered.
+nyquest-backend-reqwest = { version = "0.2", features = ["blocking"], optional = true }
 attohttpc = { version = "0.30", default-features = false, features = [
   "tls-rustls-webpki-roots",
 ], optional = true }
-minreq = { version = "2", features = ["https"], optional = true }
+minreq = { version = "3", features = ["https"], optional = true }
 
 [features]
 default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq"]

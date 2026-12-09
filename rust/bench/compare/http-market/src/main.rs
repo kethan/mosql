@@ -6,8 +6,6 @@
 //! numbers can be read against the ones the `http-compare` harness
 //! prints for the repository's own clients.
 
-use std::io::Read;
-
 use http_compare::{backends, backends::Backend, Options};
 
 /// The authority the clients are told about, when there is one.
@@ -31,8 +29,10 @@ enum Kind {
     Ureq(ureq::Agent),
     #[cfg(feature = "reqwest")]
     Reqwest(reqwest::blocking::Client),
+    /// nyquest does not publish the type of its blocking client, so the
+    /// client is held in a closure and the type is left to inference.
     #[cfg(feature = "nyquest")]
-    Nyquest(nyquest::blocking::Client),
+    Nyquest(Box<dyn Fn(&str) -> Result<(u16, Vec<u8>), String)>),
     #[cfg(feature = "attohttpc")]
     Atto(attohttpc::Session),
     #[cfg(feature = "minreq")]
@@ -69,30 +69,19 @@ impl Backend for Market {
                 (status, body)
             }
             #[cfg(feature = "nyquest")]
-            Kind::Nyquest(client) => {
-                let response = client
-                    .request(nyquest::blocking::Request::get(url))
-                    .map_err(|e| e.to_string())?;
-                let status = response.status().as_u16();
-                let body = response.text().map_err(|e| e.to_string())?.into_bytes();
-                (status, body)
-            }
+            Kind::Nyquest(call) => call(url)?,
             #[cfg(feature = "attohttpc")]
             Kind::Atto(session) => {
                 let response = session.get(url).send().map_err(|e| e.to_string())?;
                 let status = response.status().as_u16();
-                let mut body = Vec::new();
-                response
-                    .into_reader()
-                    .read_to_end(&mut body)
-                    .map_err(|e| e.to_string())?;
+                let body = response.bytes().map_err(|e| e.to_string())?;
                 (status, body)
             }
             #[cfg(feature = "minreq")]
             Kind::Minreq => {
-                let response = minreq::get(url).map_err(|e| e.to_string())?;
+                let response = minreq::get(url).send().map_err(|e| e.to_string())?;
                 let status = response.status_code;
-                let body = response.as_bytes().map_err(|e| e.to_string())?.to_vec();
+                let body = response.as_bytes().to_vec();
                 (status, body)
             }
         };
@@ -106,9 +95,19 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
 
     #[cfg(feature = "ureq")]
     clients.push(("ureq 3 (rustls)", || {
+        let mut builder = ureq::Agent::config_builder();
+        if let Some(pem) = authority() {
+            let certificate =
+                ureq::tls::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+            let tls = ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
+                .build();
+            builder = builder.tls_config(tls);
+        }
+        let agent = ureq::Agent::new_with_config(builder.build());
         Ok(Box::new(Market {
             label: "ureq 3 (rustls)",
-            kind: Kind::Ureq(ureq::Agent::new_with_defaults()),
+            kind: Kind::Ureq(agent),
         }))
     }));
 
@@ -130,20 +129,27 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
         // The facade keeps one backend for the whole process, and this
         // is the one that is pure Rust.
         nyquest_backend_reqwest::register();
+        let client = nyquest::ClientBuilder::default()
+            .build_blocking()
+            .map_err(|e| e.to_string())?;
+        let call = move |url: &str| -> Result<(u16, Vec<u8>), String> {
+            let response = client
+                .request(nyquest::blocking::Request::get(url.to_string()))
+                .map_err(|e| e.to_string())?;
+            let status = response.status().as_u16();
+            let body = response.text().map_err(|e| e.to_string())?.into_bytes();
+            Ok((status, body))
+        };
         Ok(Box::new(Market {
             label: "nyquest 0.4 blocking (reqwest backend)",
-            kind: Kind::Nyquest(
-                nyquest::blocking::ClientBuilder::default()
-                    .build()
-                    .map_err(|e| e.to_string())?,
-            ),
+            kind: Kind::Nyquest(Box::new(call)),
         }))
     }));
 
     #[cfg(feature = "attohttpc")]
-    clients.push(("attohttpc 3 (rustls)", || {
+    clients.push(("attohttpc 0.30 (rustls)", || {
         Ok(Box::new(Market {
-            label: "attohttpc 3 (rustls)",
+            label: "attohttpc 0.30 (rustls)",
             kind: Kind::Atto(attohttpc::Session::new()),
         }))
     }));
