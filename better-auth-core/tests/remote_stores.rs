@@ -49,7 +49,7 @@ fn engine(store: Arc<dyn AuthStore>) -> Arc<Auth> {
 #[test]
 fn the_http_store_round_trips_a_record() {
     let (store, base) = http_store();
-    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient);
+    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient::new());
     let remote = HttpAuthStore::new(base, client);
 
     let mut data = better_auth_core::models::RecordMap::new();
@@ -92,7 +92,7 @@ fn the_tcp_store_round_trips_a_record() {
 #[test]
 fn the_engine_signs_up_through_a_remote_store() {
     let (store, base) = http_store();
-    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient);
+    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient::new());
     let remote = Arc::new(HttpAuthStore::new(base, client));
     let auth = engine(remote as Arc<dyn AuthStore>);
     let rig = common::Rig::over(Arc::clone(&auth));

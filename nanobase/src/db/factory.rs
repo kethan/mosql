@@ -180,11 +180,15 @@ fn default_client(url: &str, provider: Option<DbProvider>) -> Arc<dyn HttpClient
     // A provider's endpoint is always HTTPS, whatever the URL that
     // named it said: the request goes to the database, not to the URL.
     if provider.is_some() || needs_tls(url) {
-        Arc::new(crate::httpclient::CurlHttpClient)
+        // The library in this process, where it was built in. It keeps
+        // its connection between requests; the child process does not,
+        // and the measurement in `http-benchmark.md` puts them at 82 µs
+        // and 8.3 ms over TLS.
+        crate::httpclient::default_curl_client()
     } else {
         #[cfg(feature = "native")]
         {
-            Arc::new(crate::httpclient::PlainHttpClient)
+            Arc::new(crate::httpclient::PlainHttpClient::new())
         }
         #[cfg(not(feature = "native"))]
         {

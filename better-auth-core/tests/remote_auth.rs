@@ -157,7 +157,7 @@ fn a_request_after_the_header_still_works() {
 #[test]
 fn the_http_store_wants_a_token_too() {
     let base = guarded_http_store();
-    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient);
+    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient::new());
     let store = HttpAuthStore::new(base.clone(), client.clone());
     let error = uflite::db::block_on(store.count("user", &[])).expect_err("refused");
     assert!(error.to_string().contains("token"), "{error}");

@@ -25,6 +25,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    // The in-process libcurl transport links the system's libcurl.
+    //
+    // The declarations are written by hand rather than generated, so the
+    // development headers are not needed. Only the runtime library is
+    // required, and that is what the `curl` package already depends on.
+    // `curl-config` is asked first, because a machine that has the
+    // development package knows better than the guess below.
+    if env::var_os("CARGO_FEATURE_TRANSPORT_CURL").is_some() {
+        println!("cargo:rerun-if-changed=build.rs");
+        link_libcurl();
+    }
+
     // The Worker build has no SQLite: the platform provides the database, and
     // compiling the amalgamation for it would drag a C toolchain into a
     // target that cannot link it anyway.
@@ -377,3 +389,65 @@ fn run(command: &mut Command, what: &str) {
         panic!("{what} failed with {status}");
     }
 }
+
+/// Links the system's libcurl.
+///
+/// The development image carries the runtime library but not the
+/// development symlink the linker looks for. A link *argument* would
+/// name the file exactly, but a link argument reaches only this
+/// package's own binaries, and this is a library: the crates that
+/// depend on it must link too.
+///
+/// So the exact file is given a name the linker does look for, in a
+/// directory it is told to look in. A search path and a library both
+/// reach every crate that depends on this one.
+fn link_libcurl() {
+    // `curl-config` knows best: a machine with the development package
+    // says exactly which library to use.
+    if let Ok(out) = Command::new("curl-config").arg("--libs").output() {
+        if out.status.success() {
+            for flag in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(lib) = flag.strip_prefix("-l") {
+                    println!("cargo:rustc-link-lib=dylib={lib}");
+                    return;
+                }
+            }
+        }
+    }
+
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    for (name, exact) in RUNTIME_LIBRARIES {
+        for dir in LIBRARY_DIRECTORIES {
+            let path = Path::new(dir).join(exact);
+            if !path.exists() {
+                continue;
+            }
+            let link = out.join(name);
+            let _ = std::os::unix::fs::symlink(&path, &link);
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=dylib=curl");
+            return;
+        }
+    }
+    // Nothing was found: the linker is left to look for itself.
+    println!("cargo:rustc-link-lib=dylib=curl");
+}
+
+/// The names the linker looks for, and the exact files they stand for.
+const RUNTIME_LIBRARIES: &[(&str, &str)] = &[
+    ("libcurl.so", "libcurl.so.4"),
+    ("libcurl.dylib", "libcurl.4.dylib"),
+];
+
+/// Where the runtime libraries are kept.
+const LIBRARY_DIRECTORIES: &[&str] = &[
+    "/lib/x86_64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib64",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib",
+    "/usr/local/lib",
+];

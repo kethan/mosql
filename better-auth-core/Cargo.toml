@@ -51,6 +51,13 @@ worker = []
 # It is on by default because the server is the half of the crate that
 # sends mail: a Worker has no way to reach a mail provider from inside.
 mail = ["nanobase/curl"]
+# The in-process libcurl transport: the same library the child process
+# would run, called from this process, so the connection is kept between
+# requests. The measurement in `http-benchmark.md` puts the child process
+# at 8.3 ms over TLS where this is 82 µs. It is off by default because it
+# needs `libcurl.so.4` on the machine, and the engine must still build
+# where that is not so.
+transport-curl = ["nanobase/transport-curl"]
 # Reserved for a future `reqwest`-backed HTTP client. Off by default because it
 # is the one dependency that needs a registry; to use it, add
 # `reqwest = { version = "0.12", default-features = false, features =

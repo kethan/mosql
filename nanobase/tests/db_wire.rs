@@ -164,11 +164,11 @@ fn a_request_after_the_header_still_works() {
 #[test]
 fn the_http_database_wants_a_token_too() {
     let base = guarded_http_server();
-    let db = HttpDb::new(base.clone(), Arc::new(PlainHttpClient));
+    let db = HttpDb::new(base.clone(), Arc::new(PlainHttpClient::new()));
     let error = db.collections().expect_err("refused");
     assert!(error.to_string().contains("token"), "{error}");
 
-    let db = HttpDb::new(base, Arc::new(PlainHttpClient)).with_token(TOKEN);
+    let db = HttpDb::new(base, Arc::new(PlainHttpClient::new())).with_token(TOKEN);
     assert!(db.collections().is_ok());
 }
 
@@ -228,7 +228,7 @@ fn a_replacement_goes_through_the_guarded_socket() {
 #[test]
 fn a_replacement_goes_through_the_http_database() {
     let base = guarded_http_server();
-    let db = HttpDb::new(base, Arc::new(PlainHttpClient)).with_token(TOKEN);
+    let db = HttpDb::new(base, Arc::new(PlainHttpClient::new())).with_token(TOKEN);
     let inserted = db
         .insert(
             "todos",

@@ -19,6 +19,7 @@ publish = false
 # The repository root is four levels up: `rust/bench/compare/http`.
 nanobase = { path = "../../../../nanobase", default-features = false, features = [
   "native",
+  "transport-curl",
 ] }
 
 [features]

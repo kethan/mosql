@@ -12,10 +12,6 @@
 
 #[cfg(feature = "curl")]
 use std::io::Write;
-#[cfg(feature = "native")]
-use std::io::{BufRead, BufReader, Read as IoRead};
-#[cfg(feature = "native")]
-use std::net::TcpStream;
 #[cfg(feature = "curl")]
 use std::process::{Command, Stdio};
 
@@ -136,103 +132,37 @@ impl<C: HttpClient> AsyncHttpClient for SyncHttpClient<C> {
 /// TLS in this build, and pretending otherwise would be worse than an
 /// error the operator can act on.
 #[cfg(feature = "native")]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PlainHttpClient;
+pub use pool::PlainHttpClient;
+
+/// The client that speaks through libcurl, in this process.
+#[cfg(feature = "transport-curl")]
+pub use ffi::CurlFfiHttpClient;
 
 #[cfg(feature = "native")]
-impl HttpClient for PlainHttpClient {
-    fn request(&self, request: &HttpRequest) -> ApiResult<HttpResponse> {
-        let (host, port, path) = split_url(&request.url)?;
-        if request.url.starts_with("https://") {
-            return Err(ApiError::internal(
-                "https:// needs a TLS-capable HttpClient; configure the host's client or use CurlHttpClient",
-            ));
-        }
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .map_err(|e| ApiError::internal(format!("cannot reach {host}:{port}: {e}")))?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
-            .map_err(ApiError::from)?;
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nhost: {authority}\r\nconnection: close\r\naccept-encoding: identity\r\n",
-            request.method,
-            path,
-            authority = host_authority(&request.url),
-        );
-        for (name, value) in &request.headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        if !request
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        {
-            head.push_str(&format!("content-length: {}\r\n", request.body.len()));
-        }
-        head.push_str("\r\n");
-        stream.write_all(head.as_bytes()).map_err(ApiError::from)?;
-        stream.write_all(&request.body).map_err(ApiError::from)?;
-        read_http_reply(&stream)
-    }
-}
+mod pool;
 
-/// Reads an HTTP/1.1 reply: status line, headers, body by length or chunked.
-#[cfg(feature = "native")]
-fn read_http_reply(stream: &TcpStream) -> ApiResult<HttpResponse> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(ApiError::from)?);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(ApiError::from)?;
-    let status = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| ApiError::internal("upstream sent a malformed status line"))?;
-    let mut length: Option<usize> = None;
-    let mut chunked = false;
-    let mut headers: Vec<(String, String)> = Vec::new();
-    loop {
-        line.clear();
-        reader.read_line(&mut line).map_err(ApiError::from)?;
-        if line == "\r\n" || line.is_empty() {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            length = v.trim().parse().ok();
-        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
+#[cfg(feature = "transport-curl")]
+mod ffi;
+
+/// The client the host uses when it needs TLS.
+///
+/// The library in this process, where it was built in: it keeps its
+/// connection between requests, and the child process does not. The
+/// measurement in `http-benchmark.md` puts them at 82 µs and 8.3 ms
+/// over TLS.
+///
+/// Where the library was not built in, the child process is the answer,
+/// because it needs nothing on the machine but the `curl` binary.
+#[cfg(feature = "curl")]
+pub fn default_curl_client() -> std::sync::Arc<dyn HttpClient> {
+    #[cfg(feature = "transport-curl")]
+    {
+        std::sync::Arc::new(CurlFfiHttpClient::new())
     }
-    let body = if chunked {
-        let mut body = Vec::new();
-        loop {
-            line.clear();
-            reader.read_line(&mut line).map_err(ApiError::from)?;
-            let size =
-                usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16)
-                    .map_err(|_| ApiError::internal("bad chunk size"))?;
-            let mut chunk = vec![0u8; size];
-            reader.read_exact(&mut chunk).map_err(ApiError::from)?;
-            body.extend_from_slice(&chunk);
-            line.clear();
-            reader.read_line(&mut line).map_err(ApiError::from)?;
-            if size == 0 {
-                break body;
-            }
-        }
-    } else {
-        let mut body = vec![0u8; length.unwrap_or(0)];
-        reader.read_exact(&mut body).map_err(ApiError::from)?;
-        body
-    };
-    Ok(HttpResponse {
-        status,
-        body,
-        headers,
-    })
+    #[cfg(not(feature = "transport-curl"))]
+    {
+        std::sync::Arc::new(CurlHttpClient)
+    }
 }
 
 /// Splits a URL into its host, port and path.

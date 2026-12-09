@@ -30,6 +30,8 @@ use crate::store::{AuthStore, AuthStoreExt, WhereClause};
 pub use nanobase::httpclient::{split_url, AsyncHttpClient, HttpRequest, HttpResponse};
 #[cfg(any(feature = "native", feature = "mail"))]
 pub use nanobase::httpclient::{CurlHttpClient, HttpClient};
+#[cfg(feature = "transport-curl")]
+pub use nanobase::httpclient::CurlFfiHttpClient;
 #[cfg(feature = "native")]
 pub use nanobase::httpclient::{PlainHttpClient, SyncHttpClient};
 
@@ -974,7 +976,7 @@ mod tests {
             })
             .unwrap();
         });
-        let reply = PlainHttpClient
+        let reply = PlainHttpClient::new()
             .request(&HttpRequest {
                 method: "POST".into(),
                 url: format!("http://{addr}/oauth/token"),
@@ -989,7 +991,7 @@ mod tests {
             json.get("echo").and_then(|v| v.get("a")),
             Some(&Value::Int(1))
         );
-        let err = PlainHttpClient
+        let err = PlainHttpClient::new()
             .request(&HttpRequest {
                 method: "GET".into(),
                 url: "https://accounts.google.com/x".into(),

@@ -137,7 +137,7 @@ fn transport(url: &str) -> Box<dyn HttpClient> {
     if url.starts_with("https://") {
         Box::new(CurlHttpClient)
     } else {
-        Box::new(PlainHttpClient)
+        Box::new(PlainHttpClient::new())
     }
 }
 

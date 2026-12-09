@@ -50,11 +50,20 @@ pub fn all() -> Vec<(&'static str, Factory)> {
     ));
 
     clients.push((
-        "nanobase PlainHttpClient (socket, close)",
+        "nanobase PlainHttpClient (socket, pooled)",
         || Ok(Box::new(Nanobase {
-            inner: nanobase::httpclient::PlainHttpClient,
-            label: "nanobase PlainHttpClient (socket, close)",
+            inner: nanobase::httpclient::PlainHttpClient::new(),
+            label: "nanobase PlainHttpClient (socket, pooled)",
             tls: false,
+        })),
+    ));
+
+    clients.push((
+        "nanobase CurlFfiHttpClient (in-process libcurl)",
+        || Ok(Box::new(Nanobase {
+            inner: nanobase::httpclient::CurlFfiHttpClient::new(),
+            label: "nanobase CurlFfiHttpClient (in-process libcurl)",
+            tls: true,
         })),
     ));
 

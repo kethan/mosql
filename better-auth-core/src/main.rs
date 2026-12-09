@@ -30,6 +30,8 @@ use better_auth_core::auth::{
     AsyncHttpClient, Auth, AuthConfig, ConsoleMailer, CurlHttpClient, HttpClient, PlainHttpClient,
     SyncHttpClient,
 };
+#[cfg(feature = "transport-curl")]
+use better_auth_core::auth::CurlFfiHttpClient;
 use better_auth_core::http::{self, Request, Response};
 use better_auth_core::oauth_presets::PRESETS;
 use better_auth_core::routes;
@@ -130,6 +132,9 @@ fn usage() -> String {
 enum Transport {
     Plain,
     Curl,
+    /// The in-process libcurl: the same library, called from this
+    /// process, so the connection is kept between requests.
+    CurlFfi,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -190,25 +195,48 @@ fn run(args: Args) -> Result<(), String> {
         Some("none") => None,
         Some("plain") => Some(Transport::Plain),
         Some("curl") => Some(Transport::Curl),
+        Some("curl-ffi") => Some(Transport::CurlFfi),
         _ => {
             if oauth.is_empty() {
                 None
-            } else if which_curl() {
-                Some(Transport::Curl)
             } else {
-                eprintln!("warning: curl not found; OAuth over https:// will not work (set BETTER_AUTH_HTTP=plain for http:// providers)");
-                Some(Transport::Plain)
+                // The in-process library is the fastest way out and it
+                // keeps its connection, so it is preferred where it was
+                // built in. The child process is the answer where it
+                // was not, because it needs nothing on the machine but
+                // the `curl` binary.
+                #[cfg(feature = "transport-curl")]
+                {
+                    Some(Transport::CurlFfi)
+                }
+                #[cfg(not(feature = "transport-curl"))]
+                {
+                    if which_curl() {
+                        Some(Transport::Curl)
+                    } else {
+                        eprintln!("warning: curl not found; OAuth over https:// will not work (set BETTER_AUTH_HTTP=plain for http:// providers)");
+                        Some(Transport::Plain)
+                    }
+                }
             }
         }
     };
     let http: Option<Arc<dyn HttpClient>> = match transport {
-        Some(Transport::Plain) => Some(Arc::new(PlainHttpClient)),
+        Some(Transport::Plain) => Some(Arc::new(PlainHttpClient::new())),
         Some(Transport::Curl) => Some(Arc::new(CurlHttpClient)),
+        #[cfg(feature = "transport-curl")]
+        Some(Transport::CurlFfi) => Some(Arc::new(CurlFfiHttpClient::new())),
+        #[cfg(not(feature = "transport-curl"))]
+        Some(Transport::CurlFfi) => unreachable!("the transport is not built in"),
         None => None,
     };
     let http_async: Option<Arc<dyn AsyncHttpClient>> = match transport {
-        Some(Transport::Plain) => Some(Arc::new(SyncHttpClient(PlainHttpClient))),
+        Some(Transport::Plain) => Some(Arc::new(SyncHttpClient(PlainHttpClient::new()))),
         Some(Transport::Curl) => Some(Arc::new(SyncHttpClient(CurlHttpClient))),
+        #[cfg(feature = "transport-curl")]
+        Some(Transport::CurlFfi) => Some(Arc::new(SyncHttpClient(CurlFfiHttpClient::new()))),
+        #[cfg(not(feature = "transport-curl"))]
+        Some(Transport::CurlFfi) => unreachable!("the transport is not built in"),
         None => None,
     };
 
@@ -358,6 +386,7 @@ fn open_store(
     }
 }
 
+#[cfg(not(feature = "transport-curl"))]
 fn which_curl() -> bool {
     let Ok(path) = std::env::var("PATH") else {
         return false;

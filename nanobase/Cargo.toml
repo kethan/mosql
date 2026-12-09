@@ -57,6 +57,13 @@ curl = []
 # Everything that needs an operating system: the TCP server, the `std::net`
 # transport, and the file-backed platform store.
 native = ["curl"]
+# The in-process libcurl transport: the same library the child process
+# would run, called from this process, so the connection is kept between
+# requests. The measurement in `http-benchmark.md` puts the child
+# process at 8.3 ms over TLS where this is 82 µs. It is a feature
+# because it needs `libcurl.so.4` on the machine, and the Worker build
+# must not have it.
+transport-curl = ["curl"]
 # The client-only build: no listener, no local file, and the platform's
 # state in a serverless database.
 serverless = ["curl"]

@@ -123,7 +123,7 @@ fn serve(stream: &mut TcpStream, port: u16) {
 #[test]
 fn a_discovery_document_says_where_everything_is() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let discovery = uflite::db::block_on(Discovery::fetch(&provider.discovery_url(), &[], &client))
         .expect("discovery");
     assert_eq!(discovery.issuer, provider.issuer());
@@ -138,7 +138,7 @@ fn a_discovery_document_says_where_everything_is() {
 #[test]
 fn the_key_set_is_read() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let jwks = uflite::db::block_on(Jwks::fetch(&provider.jwks_url(), &[], &client)).expect("jwks");
     assert_eq!(jwks.keys.len(), 1);
     assert_eq!(jwks.keys[0].kid.as_deref(), Some("test-key"));
@@ -149,7 +149,7 @@ fn the_key_set_is_read() {
 #[test]
 fn an_id_token_signed_by_the_provider_checks_out() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let issuer = provider.issuer();
     let discovery = uflite::db::block_on(Discovery::fetch(&provider.discovery_url(), &[], &client))
         .expect("discovery");
@@ -168,7 +168,7 @@ fn an_id_token_signed_by_the_provider_checks_out() {
 #[test]
 fn a_token_from_somewhere_else_is_refused() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let jwks = uflite::db::block_on(Jwks::fetch(&provider.jwks_url(), &[], &client)).expect("jwks");
     // The right key, but a token made for another issuer.
     let error = verify_id_token(
@@ -185,7 +185,7 @@ fn a_token_from_somewhere_else_is_refused() {
 #[test]
 fn a_token_for_another_application_is_refused() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let issuer = provider.issuer();
     let jwks = uflite::db::block_on(Jwks::fetch(&provider.jwks_url(), &[], &client)).expect("jwks");
     let error = verify_id_token(&token(), &jwks, &issuer, "another-client", 1_800_000_000)
@@ -198,7 +198,7 @@ fn a_token_for_another_application_is_refused() {
 #[test]
 fn an_expired_token_is_refused() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let issuer = provider.issuer();
     let jwks = uflite::db::block_on(Jwks::fetch(&provider.jwks_url(), &[], &client)).expect("jwks");
     // The token expires in 2100; a time far past that is refused.
@@ -211,7 +211,7 @@ fn an_expired_token_is_refused() {
 #[test]
 fn a_tampered_token_is_refused() {
     let provider = Provider::start();
-    let client = SyncHttpClient(PlainHttpClient);
+    let client = SyncHttpClient(PlainHttpClient::new());
     let issuer = provider.issuer();
     let jwks = uflite::db::block_on(Jwks::fetch(&provider.jwks_url(), &[], &client)).expect("jwks");
     // One character of the signature changed.

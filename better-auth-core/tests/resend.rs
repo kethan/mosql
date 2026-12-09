@@ -77,7 +77,7 @@ impl Mock {
 /// The mailer, pointed at the mock.
 fn mailer(url: &str) -> ResendMailer {
     ResendMailer::with_client(
-        Arc::new(PlainHttpClient),
+        Arc::new(PlainHttpClient::new()),
         "re_test_key",
         "auth@example.com",
         url,
@@ -138,7 +138,7 @@ fn the_client_is_the_one_the_platform_carries() {
     // so a deployment does not need a second HTTP stack.
     let mock = Mock::start();
     let mailer = ResendMailer::with_client(
-        Arc::new(PlainHttpClient),
+        Arc::new(PlainHttpClient::new()),
         "re_test_key",
         "auth@example.com",
         &mock.url,
@@ -150,7 +150,7 @@ fn the_client_is_the_one_the_platform_carries() {
         .request
         .recv_timeout(std::time::Duration::from_secs(10))
         .is_ok());
-    let _: &dyn HttpClient = &PlainHttpClient;
+    let _: &dyn HttpClient = &PlainHttpClient::new();
 }
 
 #[test]

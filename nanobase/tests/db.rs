@@ -146,7 +146,7 @@ fn the_sqlite_engine_behaves() {
 #[test]
 fn the_http_engine_behaves() {
     let (address, server) = http_server();
-    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient);
+    let client: Arc<dyn HttpClient> = Arc::new(PlainHttpClient::new());
     let db = HttpDb::new(format!("http://{address}"), client);
     behaves_like_a_database(&db);
     drop(server);
