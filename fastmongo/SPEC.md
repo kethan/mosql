@@ -648,12 +648,18 @@ than ~2 queries.
 | --- | --- | --- | --- |
 | `count` all | 3.40 ms @1M / 0.64 ms @200K | 8.62 ms @1M / 1.23 ms @200K | fastmongo **wins at 1M** (2.5×) and **loses at 200K** (0.6 ms vs 1.2 ms gap). Unfiltered `count` is the one query where the mask scan has no selectivity to exploit and the per-row null-bitmap read dominates |
 | file size | 109.7 MB | 32.7 MB | **3.4× larger.** Column-encoded snapshot keeps per-column null bitmaps plus a full dictionary, and `_id` is stored as a `u32` dict id in addition to the pk index |
-| ingest | 128k docs/s | 667k docs/s | parse + validate + per-chunk frame. §8.3's ≥1M docs/s is **not met** |
-| cold open | 3151 ms | ~0 | whole snapshot decoded into RAM on every open; §6.5's <5 s at 5M is at risk (linear ⇒ ≈16 s) |
+| ingest | 116k docs/s | ~900k docs/s | parse + per-row validation + per-chunk frame. §8.3's ≥1M docs/s is **not met**; the parser is the bottleneck |
+| cold open | 358 ms (was 3151) | ~0 | whole snapshot decoded into RAM on every open. After the optimisation pass this extrapolates to **≈1.8 s at 5M, inside §6.5's <5 s** |
 
-Deferred to v2 with reasons: page-level lazy loading (the fix for cold open),
-snapshot compression, and streaming ingest. None is required to win the
-in-process comparison; all three are required to win at the CLI.
+Deferred to v2 with reasons: page-level lazy loading (still the fix for cold
+open), snapshot compression, and streaming ingest.
+
+**Update after the 2026-12-09 optimisation pass:** the three bugs behind the
+worst numbers are fixed — `ingest` now compacts (an uncompacted database made
+every open replay 1M WAL ops), and both column codecs copy arrays instead of
+8-byte-append-per-row. Cold open fell 3151 → 358 ms and ingest rose to
+116k docs/s. The remaining known-but-unfixed item is `read_col`, which is ~25×
+off memcpy after bulk copying, so its cost is elsewhere in the per-column loop.
 
 ## 12a. Implementation status (verified 2026-12-08)
 

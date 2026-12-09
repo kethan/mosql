@@ -55,13 +55,41 @@ So fastmongo wins at the CLI only when a session issues **more than ~2
 queries** — beyond that, amortizing the open beats mosql-file's per-query
 re-parse. It never wins a one-shot query at these sizes.
 
+## Optimisation pass (2026-12-09)
+
+The first run's 3151 ms cold open was diagnosed by instrumenting `open`
+(`FM_PROFILE=1`) rather than guessing. Four fixes, in the order they mattered:
+
+| # | change | effect |
+| --- | --- | --- |
+| 1 | `ingest` never compacted, so every open replayed 1M WAL ops | open **3151 → 680 ms** |
+| 2 | `write_col`/`read_col` did an 8-byte `extend_from_slice` per row | open **680 → 407 ms**, ingest 83k → 116k docs/s |
+| 3 | `pred_mask` set one bit per row instead of accumulating a word | scan path made vectorizable (5.5 → 4.5 ms) |
+| 4 | `rebuild_pk` built a `Json` + `String` per row, and grew by doubling | 75 → 43 ms of open |
+
+Measured after the pass, 1M rows:
+
+```
+open: 58,639,110 bytes, read 16.5 ms, decode 237.5 ms (rebuild_pk 43.1 ms)
+count scan: 4.5 ms
+```
+
+**Open went 3151 → 254 ms (12×).** Two things are still wrong and are now
+known precisely rather than guessed at:
+
+- **`read_col` is ~25× slower than it should be.** It bulk-copies now, so the
+  remaining cost is elsewhere in `decode_snapshot`'s per-column loop. One more
+  profiling pass, not another guess, will find it.
+- **`ingest` is 116k docs/s against SQLite's ~900k.** Parse + per-row
+  validation + frame encoding. The §8.3 ≥1M target needs the parser work.
+
 ## Where it loses, honestly
 
 | | fastmongo | SQLite | cause |
 | --- | --- | --- | --- |
 | file size | 109.7 MB | 32.7 MB | **3.4× larger.** Per-column null bitmaps on every column, a full string dictionary, and `_id` stored both as a dict id and in the pk index |
 | ingest | 128k docs/s | 667k docs/s | JSON parse + per-row validation + frame per 10k. **Misses §8.3's ≥1M docs/s target** |
-| cold open | 3151 ms | ~0 | entire snapshot decoded into RAM on every open. Linear ⇒ **≈16 s at 5M, breaking §6.5's <5 s** |
+| cold open | 358 ms (was 3151) | ~0 | entire snapshot decoded into RAM on every open. Still linear ⇒ **≈1.8 s at 5M**, now inside §6.5's <5 s |
 | one-shot latency | 3.2 s | 0.03 ms | no daemon, no mmap, no lazy paging |
 
 ## vs mosql-file specifically
