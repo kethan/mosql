@@ -180,6 +180,35 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
                 }
             }
             println!("{{\"count_all_ms\":{:.3}}}", best);
+
+            let mut best = f64::MAX;
+            let mut rows_out = 0usize;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                let n = engine::find(c, &f).count();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                rows_out = n;
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"find_all_ms\":{:.3},\"rows\":{}}}", best, rows_out);
+
+            let pipe = engine::compile_pipeline(&json::parse(
+                br#"[{"$match":{"city":"Pune"}},{"$group":{"_id":"$city","n":{"$sum":1}}}]"#,
+            )?)?;
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                let n = engine::aggregate(c, &pipe)?.len();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"aggregate_ms\":{:.3}}}", best);
             Ok(())
         }
         "stats" => {
