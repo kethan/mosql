@@ -318,3 +318,126 @@ fn duplicate_insert_does_not_grow_the_table() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// CLI end-to-end (SPEC §7). These run the real binary so the coverage matches
+// what a user actually types, not just the library API.
+// ---------------------------------------------------------------------------
+
+/// Run the CLI and return (exit_code, stdout, stderr).
+fn cli(args: &[&str]) -> (i32, String, String) {
+    let exe = env!("CARGO_BIN_EXE_fastmongo");
+    let out = std::process::Command::new(exe)
+        .args(args)
+        .output()
+        .expect("spawn fastmongo");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `insert` must accept a document containing spaces.
+///
+/// The old dispatcher split on the first three spaces, so
+/// `{"name":"Ann Lee"}` was truncated to `{"name":"Ann` and failed with a
+/// confusing JSON error.
+#[test]
+fn cli_insert_accepts_documents_with_spaces() {
+    let d = tmpdir("cli-spaces");
+    let path = d.join("app.fdb");
+    let p = path.to_str().unwrap();
+
+    let (code, _, err) = cli(&["--file", p, "-e", r#"insert users {"_id":1,"name":"Ann Lee"}"#]);
+    assert_eq!(code, 0, "insert failed: {}", err);
+
+    let (code, out, err) = cli(&["--file", p, "-e", r#"find users {"_id":1}"#]);
+    assert_eq!(code, 0, "find failed: {}", err);
+    assert!(out.contains("Ann Lee"), "name was mangled: {}", out);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `updateOne` from the CLI: changes the field, survives reopen.
+#[test]
+fn cli_update_one_persists() {
+    let d = tmpdir("cli-update");
+    let path = d.join("app.fdb");
+    let p = path.to_str().unwrap();
+
+    cli(&["--file", p, "-e", r#"insert t {"_id":1,"city":"Pune","n":1}"#]);
+    cli(&["--file", p, "-e", r#"insert t {"_id":2,"city":"Delhi","n":2}"#]);
+
+    let (code, out, err) = cli(&["--file", p, "-e", r#"updateOne t {"_id":1} {"$set":{"city":"Mumbai"}}"#]);
+    assert_eq!(code, 0, "updateOne failed: {}", err);
+    assert!(out.contains(r#""modified":1"#), "unexpected output: {}", out);
+
+    // Reopened: the change must be in the WAL, not just memory.
+    let (_, out, _) = cli(&["--file", p, "-e", r#"find t {"_id":1}"#]);
+    assert!(out.contains("Mumbai"), "update lost on reopen: {}", out);
+    assert!(!out.contains("Pune"), "old value survived: {}", out);
+    // The other document is untouched.
+    let (_, out2, _) = cli(&["--file", p, "-e", r#"find t {"_id":2}"#]);
+    assert!(out2.contains("Delhi"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `deleteOne` from the CLI removes exactly one row, durably.
+#[test]
+fn cli_delete_one_persists() {
+    let d = tmpdir("cli-delete");
+    let path = d.join("app.fdb");
+    let p = path.to_str().unwrap();
+
+    cli(&["--file", p, "-e", r#"insert t {"_id":1,"v":"a"}"#]);
+    cli(&["--file", p, "-e", r#"insert t {"_id":2,"v":"b"}"#]);
+
+    let (code, out, err) = cli(&["--file", p, "-e", r#"deleteOne t {"_id":1}"#]);
+    assert_eq!(code, 0, "deleteOne failed: {}", err);
+    assert!(out.contains(r#""deleted":1"#), "unexpected output: {}", out);
+
+    let (_, count_all, _) = cli(&["--file", p, "-e", "count t {}"]);
+    assert_eq!(count_all.trim(), "1", "exactly one row should remain");
+    let (_, gone, _) = cli(&["--file", p, "-e", r#"count t {"_id":1}"#]);
+    assert_eq!(gone.trim(), "0", "deleted row still visible");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A filter matching several rows must be refused, not silently truncated.
+///
+/// MongoDB's `updateOne` picks one arbitrarily. Silently modifying an
+/// arbitrary document is worse than an error, so v1 refuses.
+#[test]
+fn cli_update_refuses_ambiguous_filter() {
+    let d = tmpdir("cli-ambiguous");
+    let path = d.join("app.fdb");
+    let p = path.to_str().unwrap();
+
+    cli(&["--file", p, "-e", r#"insert t {"_id":1,"city":"Pune"}"#]);
+    cli(&["--file", p, "-e", r#"insert t {"_id":2,"city":"Pune"}"#]);
+
+    let (code, _, err) = cli(&["--file", p, "-e", r#"updateOne t {"city":"Pune"} {"$set":{"city":"X"}}"#]);
+    assert_ne!(code, 0, "ambiguous filter must fail");
+    assert!(
+        err.contains("more than one"),
+        "error should explain why: {}",
+        err
+    );
+    // Nothing changed.
+    let (_, out, _) = cli(&["--file", p, "-e", r#"count t {"city":"Pune"}"#]);
+    assert_eq!(out.trim(), "2");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Updating a missing row reports 0 rather than failing.
+#[test]
+fn cli_update_missing_reports_zero() {
+    let d = tmpdir("cli-update-miss");
+    let path = d.join("app.fdb");
+    let p = path.to_str().unwrap();
+    cli(&["--file", p, "-e", r#"insert t {"_id":1}"#]);
+    let (code, out, _) = cli(&["--file", p, "-e", r#"updateOne t {"_id":999} {"$set":{"a":1}}"#]);
+    assert_eq!(code, 0);
+    assert!(out.contains(r#""matched":0"#), "got {}", out);
+    let _ = std::fs::remove_dir_all(&d);
+}

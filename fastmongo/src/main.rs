@@ -138,14 +138,71 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// Split a command line into at most `n` fields, ignoring spaces that are
+/// inside JSON strings or nested braces/brackets.
+///
+/// A plain `splitn(4, ' ')` truncates any argument containing a space, so
+/// `insert users {"name":"Ann Lee"}` used to parse the argument as
+/// `{"name":"Ann` and fail with a confusing JSON error. The shell has already
+/// done its own quoting by the time a line arrives here, so this only needs to
+/// respect JSON's own quoting.
+fn split_args(line: &str, n: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_str {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cur.push(ch);
+            }
+            '{' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' | ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            // Spaces inside the final field are content: that field holds the
+            // whole rest of the line, so `insert t {"a": 1}` keeps its space.
+            ' ' if depth == 0 && out.len() + 1 >= n => cur.push(ch),
+            ' ' if depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let trimmed = cur.trim_matches(' ').to_string();
+    if !trimmed.is_empty() {
+        out.push(trimmed);
+    }
+    out
+}
+
 /// One command: `find <coll> <filter-json>`, `aggregate <coll> <pipeline>`,
 /// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `compact`, `stats`.
 fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
-    let mut it = line.splitn(4, ' ');
-    let cmd = it.next().unwrap_or("").trim();
-    let coll = it.next().unwrap_or("").trim();
-    let arg = it.next().unwrap_or("").trim();
-    let rest = it.next().unwrap_or("").trim();
+    let parts = split_args(line, 4);
+    let cmd = parts.first().map(String::as_str).unwrap_or("");
+    let coll = parts.get(1).map(String::as_str).unwrap_or("");
+    let arg = parts.get(2).map(String::as_str).unwrap_or("");
+    let rest = parts.get(3).map(String::as_str).unwrap_or("");
     match cmd {
         "" => Ok(()),
         // In-process timings: open once, then query N times. This is the
@@ -296,10 +353,113 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             }
             Ok(())
         }
-        "updateOne" | "deleteOne" => Err(DbError::InvalidFilter(format!(
-            "{} needs the shell form; use the library API for now",
-            cmd
-        ))),
+        // `updateOne <coll> <filter> <update>` — Mongo's `{$set: {...}}` form,
+        // `$unset` via a null value (SPEC §4.1). The filter selects the row; a
+        // filter matching more than one row is refused rather than silently
+        // updating an arbitrary one (MongoDB picks one, which v1 declines).
+        "updateOne" => {
+            let filter_json = if arg.is_empty() { "{}" } else { arg };
+            let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
+            let update = json::parse(rest.as_bytes())?;
+            // Accept both `{"$set":{...}}` and a bare field map.
+            let Json::Obj(kv) = update else {
+                return Err(DbError::InvalidFilter(
+                    "updateOne wants {\"$set\": {...}} or a plain field map".into(),
+                ));
+            };
+            let mut fields = if kv.iter().any(|(k, _)| k == "$set") {
+                // Mixing `$set` with plain fields is ambiguous; MongoDB
+                // rejects it too.
+                if kv.len() != 1 {
+                    return Err(DbError::InvalidFilter(
+                        "$set must be the only key in an update".into(),
+                    ));
+                }
+                match kv.into_iter().next() {
+                    Some((_, Json::Obj(pairs))) => pairs,
+                    _ => {
+                        return Err(DbError::InvalidFilter("$set wants an object".into()));
+                    }
+                }
+            } else if kv.iter().any(|(k, _)| k.starts_with('$')) {
+                return Err(DbError::InvalidFilter(
+                    "updateOne supports $set only in v1".into(),
+                ));
+            } else {
+                kv
+            };
+            // Scope the read borrow: `begin()` needs &mut db, so the id and the
+            // ambiguity verdict must be owned before the immutable borrow ends.
+            let (doc, more) = {
+                let Some(c) = db.coll(coll) else {
+                    return Err(DbError::NotFound(format!("no collection {}", coll)));
+                };
+                let mut it = engine::find(c, &f);
+                // Left to right: first row, then "is there a second?".
+                (it.next(), it.next().is_some())
+            };
+            let Some(doc) = doc else {
+                println!("{{\"matched\":0,\"modified\":0}}");
+                return Ok(());
+            };
+            let Some(id) = doc.get("_id").cloned() else {
+                return Err(DbError::NotFound("document has no _id".into()));
+            };
+            if more {
+                return Err(DbError::InvalidFilter(
+                    "filter matches more than one document; updateMany is not in v1".into(),
+                ));
+            }
+            // `_id` is the primary key: setting it to its current value is a
+            // no-op, but re-pointing it would orphan the WAL update payload
+            // (which addresses the row by _id). `set_field` refuses either way,
+            // so drop a same-value `_id` instead of forwarding it.
+            // Re-pointing `_id` would orphan the WAL update payload, which
+            // addresses the row by `_id`. Setting it to its current value is a
+            // no-op, and `set_field` rejects any write to it, so drop it.
+            if let Some(pos) = fields.iter().position(|(k, _)| k == "_id") {
+                let same = matches!(fields.get(pos), Some((_, v)) if *v == id);
+                if !same {
+                    return Err(DbError::InvalidFilter("_id is immutable".into()));
+                }
+                fields.remove(pos);
+            }
+            let mut tx = db.begin();
+            tx.update_one(coll, id, &fields)?;
+            tx.commit()?;
+            println!("{{\"matched\":1,\"modified\":1}}");
+            Ok(())
+        }
+        // `deleteOne <coll> <filter>` — same single-row contract.
+        "deleteOne" => {
+            let filter_json = if arg.is_empty() { "{}" } else { arg };
+            let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
+            let (doc, more) = {
+                let Some(c) = db.coll(coll) else {
+                    println!("{{\"deleted\":0}}");
+                    return Ok(());
+                };
+                let mut it = engine::find(c, &f);
+                (it.next(), it.next().is_some())
+            };
+            let Some(doc) = doc else {
+                println!("{{\"deleted\":0}}");
+                return Ok(());
+            };
+            let Some(id) = doc.get("_id").cloned() else {
+                return Err(DbError::NotFound("document has no _id".into()));
+            };
+            if more {
+                return Err(DbError::InvalidFilter(
+                    "filter matches more than one document; deleteMany is not in v1".into(),
+                ));
+            }
+            let mut tx = db.begin();
+            tx.delete_one(coll, id)?;
+            tx.commit()?;
+            println!("{{\"deleted\":1}}");
+            Ok(())
+        }
         other => Err(DbError::InvalidFilter(format!("unknown command {}", other))),
     }
 }

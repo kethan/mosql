@@ -9,6 +9,8 @@ cargo test --release          # 10 tests incl. the fault-injection suite
 cargo build --release         # 444 KB stripped (target < 450 KB, gate < 750 KB)
 ./target/release/fastmongo --file app.fdb -e 'insert clicks {"_id":1,"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'find clicks {"city":"Pune"}'
+./target/release/fastmongo --file app.fdb -e 'updateOne clicks {"_id":1} {"$set":{"city":"Mumbai"}}'
+./target/release/fastmongo --file app.fdb -e 'deleteOne clicks {"_id":1}'
 ./target/release/fastmongo --file app.fdb -e 'aggregate clicks [{"$group":{"_id":"$city","n":{"$sum":1}}}]'
 ./target/release/fastmongo --file app.fdb ingest data.ndjson --coll clicks
 ./target/release/fastmongo --file app.fdb compact

@@ -479,8 +479,22 @@ fastmongo --file app.fdb compact
 fastmongo --file app.fdb bench --docs 500000  # the §8.4 benchmark, in-binary
 ```
 
-Commands inside shell/`-e`: `insert`, `find`, `aggregate`, `updateOne`,
-`deleteOne`, `begin`, `commit`, `rollback`, `compact`, `stats`. Output is
+Commands inside shell/`-e`: `insert`, `find`, `count`, `aggregate`,
+`updateOne`, `deleteOne`, `compact`, `stats`. (`ingest` is the fourth top-level
+mode above, not a shell command.)
+
+`updateOne <coll> <filter> <update>` and `deleteOne <coll> <filter>` stage the
+mutation through the same WAL path as `insert`: one frame, one `sync_data`,
+then visible. The filter selects the row by `_id`. A filter matching more than
+one row is **refused** rather than updating an arbitrary row — MongoDB picks
+one, which v1 declines because silently modifying the wrong document is worse
+than an error. `update` takes Mongo's `{"$set": {...}}` form or a bare field
+map; a `null` value unsets the field (SPEC §4.1); `_id` is immutable.
+
+Explicit multi-statement transactions (`begin`/`commit`/`rollback`) are
+library-only in v1: every CLI command commits its own frame.
+
+Output is
 **NDJSON** (one JSON doc per line) on stdout; errors go to stderr as
 `{"error":{"kind":"...","message":"..."}}` with exit code 2. Structured output
 is a compatibility surface: the probe's JSON writer already escapes correctly
