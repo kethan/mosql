@@ -59,36 +59,49 @@ jobs:
             echo '```'
           } 2>&1 | tee "$RESULTS"
 
-      - name: Each client from the market, on its own
+      - name: The clients from the market, together
         continue-on-error: true
         run: |
           set -o pipefail
+          {
+            echo
+            echo "## The clients from the market, over plain HTTP"
+            echo
+            echo '```'
+            cargo build --release \
+              --manifest-path rust/bench/compare/http-market/Cargo.toml || {
+              echo "the build failed"
+              exit 0
+            }
+            ./rust/bench/compare/http-market/target/release/http-market -n 300
+            echo '```'
+            echo
+            echo "## The clients from the market, over TLS"
+            echo
+            echo '```'
+            sh rust/bench/compare/http/tls/run.sh /tmp/http-bench-tls 300 \
+              rust/bench/compare/http-market/target/release/http-market
+            echo '```'
+          } 2>&1 | tee -a "$RESULTS"
+
+      - name: The size of each client on its own
+        continue-on-error: true
+        run: |
+          {
+            echo
+            echo "## The size of each client on its own"
+            echo
+            echo "base: $(stat -c%s rust/bench/compare/http/target/release/http-compare) bytes"
+          } >>"$RESULTS"
           for client in ureq reqwest nyquest attohttpc minreq; do
-            {
-              echo
-              echo "## $client"
-              echo
-            } >>"$RESULTS"
             cargo build --release \
               --manifest-path rust/bench/compare/http-market/Cargo.toml \
               --no-default-features --features "$client" >>"$RESULTS" 2>&1 || {
-              echo "the build failed" >>"$RESULTS"
+              echo "$client: the build failed" >>"$RESULTS"
               continue
             }
-            {
-              echo
-              echo "binary: $(stat -c%s rust/bench/compare/http-market/target/release/http-market) bytes"
-              echo "base: $(stat -c%s rust/bench/compare/http/target/release/http-compare) bytes"
-              echo
-              echo '```'
-              ./rust/bench/compare/http-market/target/release/http-market -n 300
-              echo '```'
-              echo
-              echo '```'
-              sh rust/bench/compare/http/tls/run.sh /tmp/http-bench-tls 300 \
-                rust/bench/compare/http-market/target/release/http-market
-              echo '```'
-            } >>"$RESULTS" 2>&1 || true
+            echo "$client: $(stat -c%s rust/bench/compare/http-market/target/release/http-market) bytes" \
+              >>"$RESULTS"
           done
           cat "$RESULTS"
 
