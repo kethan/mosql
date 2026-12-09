@@ -31,16 +31,29 @@ so here are both.
 
 ## Cold, one process per query, 1M rows — the CLI
 
+Final numbers after the optimisation pass:
+
 | query | fastmongo | mosql-file | SQLite |
 | --- | --- | --- | --- |
-| `count` filtered | 3205.71 ms | **198.02 ms** | 47.98 ms |
-| `find` limit 20 | 3187.00 ms | **50.26 ms** | 0.03 ms |
-| `$group` | 3191.22 ms | 916.46 ms | **279.85 ms** |
-| bulk load | 7805 ms (128k docs/s) | none | 1500 ms (667k docs/s) |
+| `count` filtered | **186.57 ms** | 249.69 ms | 57.98 ms* |
+| `count` all | 186.71 ms | **100.21 ms** | 8.70 ms* |
+| `find` limit 20 | 183.65 ms | **50.46 ms** | 0.03 ms* |
+| `find` all (125k docs) | **423.69 ms** | 475.07 ms | 161.11 ms* |
+| `$group` | **190.08 ms** | 1212.72 ms | 356.54 ms* |
+| bulk load | 10948 ms (91k docs/s) | none | 1801 ms (555k docs/s) |
 
-The `find limit 20` row is the most damning: fastmongo has the fastest
-predicate evaluation of the three and still takes 3.2 s, because it decodes
-the whole database before it can answer a 20-row question.
+\* SQLite runs **in-process** here through the Python binding, so it pays no
+process start. fastmongo and mosql-file spawn a binary per query. The SQLite
+column is a lower bound for what a daemon-backed store would cost.
+
+**fastmongo now beats mosql-file on the aggregate queries that the mask engine
+exists for**, and loses where mosql-file's design is simply better suited:
+`find limit 20` and `count all`, both of which fastmongo answers by decoding
+and scanning everything.
+
+The one number that has not moved is bulk load: 91k docs/s against SQLite's
+555k. Ingest is a one-time cost per database, but it is 6× off and it is
+honestly the weakest part of the system.
 
 ## The crossover
 
@@ -65,23 +78,33 @@ The first run's 3151 ms cold open was diagnosed by instrumenting `open`
 | 1 | `ingest` never compacted, so every open replayed 1M WAL ops | open **3151 → 680 ms** |
 | 2 | `write_col`/`read_col` did an 8-byte `extend_from_slice` per row | open **680 → 407 ms**, ingest 83k → 116k docs/s |
 | 3 | `pred_mask` set one bit per row instead of accumulating a word | scan path made vectorizable (5.5 → 4.5 ms) |
-| 4 | `rebuild_pk` built a `Json` + `String` per row, and grew by doubling | 75 → 43 ms of open |
+| 4 | `rebuild_pk` built a `Json` + `String` per row, and grew by doubling | 75 → 61 ms of open |
+| 5 | **bool columns reported 64× their row count** (capacity vs length) | file 55.9 → 40.9 MB, open −15 ms |
+| 6 | `read_col` rebuilt a `HashMap` per dict column (1M entries for `name`) | dict decode 269 → 59 ms |
 
 Measured after the pass, 1M rows:
 
 ```
-open: 58,639,110 bytes, read 16.5 ms, decode 237.5 ms (rebuild_pk 43.1 ms)
-count scan: 4.5 ms
+open: 42,888,114 bytes, read 21.4 ms, decode 133.0 ms (rebuild_pk 61.1 ms)
+col _id     int    rows 1000000    3.9 ms
+col name    dict   rows 1000000   58.6 ms
+col age     int    rows 1000000    3.9 ms
+col city    dict   rows 1000000    2.0 ms
+col role    dict   rows 1000000    2.0 ms
+col active  bool   rows 1000000    0.2 ms
+count scan: 5.2 ms
 ```
 
-**Open went 3151 → 254 ms (12×).** Two things are still wrong and are now
-known precisely rather than guessed at:
+**Open went 3151 → 186 ms (17×) and the file 55.9 → 40.9 MB.**
 
-- **`read_col` is ~25× slower than it should be.** It bulk-copies now, so the
-  remaining cost is elsewhere in `decode_snapshot`'s per-column loop. One more
-  profiling pass, not another guess, will find it.
-- **`ingest` is 116k docs/s against SQLite's ~900k.** Parse + per-row
-  validation + frame encoding. The §8.3 ≥1M target needs the parser work.
+The per-column breakdown was what finally cracked it: timing the *total*
+decode hid the fact that one column (`name`, 1M distinct strings) was 76% of
+it, and that `active` was claiming 64,000,000 rows. Guessing at memcpy
+bandwidth had sent the previous two attempts in the wrong direction.
+
+Still short: `ingest` at 91k docs/s against SQLite's ~550k. Parse + per-row
+validation + frame encoding; the §8.3 ≥1M target needs parser work, not the
+codec.
 
 ## Where it loses, honestly
 

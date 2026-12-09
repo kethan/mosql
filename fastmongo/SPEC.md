@@ -648,18 +648,24 @@ than ~2 queries.
 | --- | --- | --- | --- |
 | `count` all | 3.40 ms @1M / 0.64 ms @200K | 8.62 ms @1M / 1.23 ms @200K | fastmongo **wins at 1M** (2.5×) and **loses at 200K** (0.6 ms vs 1.2 ms gap). Unfiltered `count` is the one query where the mask scan has no selectivity to exploit and the per-row null-bitmap read dominates |
 | file size | 109.7 MB | 32.7 MB | **3.4× larger.** Column-encoded snapshot keeps per-column null bitmaps plus a full dictionary, and `_id` is stored as a `u32` dict id in addition to the pk index |
-| ingest | 116k docs/s | ~900k docs/s | parse + per-row validation + per-chunk frame. §8.3's ≥1M docs/s is **not met**; the parser is the bottleneck |
-| cold open | 358 ms (was 3151) | ~0 | whole snapshot decoded into RAM on every open. After the optimisation pass this extrapolates to **≈1.8 s at 5M, inside §6.5's <5 s** |
+| ingest | 91k docs/s | ~555k docs/s | parse + per-row validation + per-chunk frame. §8.3's ≥1M docs/s is **not met**; the parser is the bottleneck. This is the weakest subsystem |
+| cold open | **186 ms** (was 3151) | ~0 | whole snapshot decoded into RAM on every open. Extrapolates to **≈0.9 s at 5M**: §6.5's <5 s is now met with room |
 
 Deferred to v2 with reasons: page-level lazy loading (still the fix for cold
 open), snapshot compression, and streaming ingest.
 
-**Update after the 2026-12-09 optimisation pass:** the three bugs behind the
-worst numbers are fixed — `ingest` now compacts (an uncompacted database made
-every open replay 1M WAL ops), and both column codecs copy arrays instead of
-8-byte-append-per-row. Cold open fell 3151 → 358 ms and ingest rose to
-116k docs/s. The remaining known-but-unfixed item is `read_col`, which is ~25×
-off memcpy after bulk copying, so its cost is elsewhere in the per-column loop.
+**Update after the 2026-12-09 optimisation pass:** six defects fixed, all found
+by profiling rather than by guessing. In impact order: `ingest` never
+compacted (so every open replayed 1M WAL ops); both column codecs appended 8
+bytes at a time; `pred_mask` set one bit per row; `rebuild_pk` built a `Json`
+and a `String` per row; **bool columns reported 64× their true row count**;
+and `read_col` rebuilt a million-entry `HashMap` per dict column.
+
+Cold open fell **3151 → 186 ms (17×)** and the snapshot **55.9 → 40.9 MB**.
+fastmongo now beats mosql-file cold on filtered `count` (187 vs 250 ms),
+`find all` (424 vs 475 ms) and `$group` (190 vs 1213 ms), and loses on
+`find limit 20` and unfiltered `count`. Ingest remains the weakest subsystem
+at 91k docs/s and is the one target (§8.3) that is still clearly missed.
 
 ## 12a. Implementation status (verified 2026-12-08)
 
