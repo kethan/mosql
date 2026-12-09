@@ -1166,7 +1166,8 @@ fn ids_matching(path: &std::path::Path, filter: &str) -> Vec<i64> {
     let f = fastmongo::engine::compile_filter(&doc(filter)).expect("filter");
     let mut out: Vec<i64> = Vec::new();
     for row in fastmongo::engine::rows(c, &f) {
-        if let Some(id) = c.col("_id").and_then(|k| k.value_json(row)).and_then(|v| v.as_i64()) {
+        // `row_json` is the public reader; `Col::value_json` is crate-private.
+        if let Some(id) = c.row_json(row).get("_id").and_then(|v| v.as_i64()) {
             out.push(id);
         }
     }
