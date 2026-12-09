@@ -606,6 +606,55 @@ gates are reachable; M4's 450 KB includes the CLI surface the probe lacked.
 
 ---
 
+## 12b. Measured comparison vs mosql-file and SQLite
+
+Runner: 4 vCPU / 16 GB, ubuntu-latest, best-of-3, output to `/dev/null`.
+Corpus: the `mosql-file/bench/gen.py` generator (5 fields, 8 cities).
+Reproduce: `gh workflow run fastmongo-bench.yml`; results land on the
+`bench-results` branch (`out/BENCH.md`).
+
+### In-process, 1M rows (the engine, no process start)
+
+| query | fastmongo | mosql-file | SQLite | winner |
+| --- | --- | --- | --- | --- |
+| `count` filtered | **3.23 ms** | 198.02 ms | 47.98 ms | fastmongo, 15× vs SQLite |
+| `count` all | **3.40 ms** | 90.13 ms | **8.62 ms** | SQLite (2.5×) |
+| `find` materialize 125k docs | **63.33 ms** | 385.24 ms | **136.87 ms** | fastmongo, 2.2× |
+| `$match+$group` | **3.42 ms** | 916.46 ms | 279.85 ms | fastmongo, **82×** |
+
+### Cold, one binary invocation per query, 1M rows
+
+| query | fastmongo | mosql-file | SQLite |
+| --- | --- | --- | --- |
+| `count` filtered | 3205.71 ms | **198.02 ms** | 47.98 ms |
+| `find` limit 20 | 3187.00 ms | **50.26 ms** | 0.03 ms |
+| `$group` | 3191.22 ms | 916.46 ms | **279.85 ms** |
+| load/ingest | 7805 ms (128k docs/s) | none | 1500 ms |
+
+**The engine wins. The CLI loses.** fastmongo's mask scan is 15–82× faster
+than SQLite for any query that reads more than a few rows, but every CLI
+invocation pays a **≈3.2 s cold open** that re-reads and re-parses the whole
+109.7 MB snapshot, so at the command line mosql-file (which streams the
+16–82 MB text file) is 16× faster and even beats it on `$group`.
+
+The crossover is the size of the working set, and it is measurable: at
+200K rows cold open is 505 ms, at 1M rows it is 3151 ms — **linear in
+snapshot bytes, ~29 µs/KB**. Cold-open dominates until a session asks more
+than ~2 queries.
+
+### Where fastmongo is worse, and why
+
+| | fastmongo | SQLite | cause |
+| --- | --- | --- | --- |
+| `count` all | 3.40 ms @1M / 0.64 ms @200K | 8.62 ms @1M / 1.23 ms @200K | fastmongo **wins at 1M** (2.5×) and **loses at 200K** (0.6 ms vs 1.2 ms gap). Unfiltered `count` is the one query where the mask scan has no selectivity to exploit and the per-row null-bitmap read dominates |
+| file size | 109.7 MB | 32.7 MB | **3.4× larger.** Column-encoded snapshot keeps per-column null bitmaps plus a full dictionary, and `_id` is stored as a `u32` dict id in addition to the pk index |
+| ingest | 128k docs/s | 667k docs/s | parse + validate + per-chunk frame. §8.3's ≥1M docs/s is **not met** |
+| cold open | 3151 ms | ~0 | whole snapshot decoded into RAM on every open; §6.5's <5 s at 5M is at risk (linear ⇒ ≈16 s) |
+
+Deferred to v2 with reasons: page-level lazy loading (the fix for cold open),
+snapshot compression, and streaming ingest. None is required to win the
+in-process comparison; all three are required to win at the CLI.
+
 ## 12a. Implementation status (verified 2026-12-08)
 
 | spec item | state | evidence |
