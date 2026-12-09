@@ -183,6 +183,13 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
 }
 
 fn main() {
+    // `ureq` asks for rustls with aws-lc-rs and `reqwest` asks for it
+    // with ring. Rustls will not choose between two providers on its
+    // own, and refuses to do a handshake until one is chosen, so it is
+    // chosen here — before anything asks for a handshake.
+    #[cfg(feature = "tls")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let mut options = Options {
         url: String::new(),
         requests: 300,

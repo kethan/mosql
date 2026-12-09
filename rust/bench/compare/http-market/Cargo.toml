@@ -28,14 +28,25 @@ attohttpc = { version = "0.30", default-features = false, features = [
 # attohttpc does not publish the type its `add_root_certificate` takes,
 # so the certificate is named here and handed over.
 rustls-pki-types = { version = "1", optional = true }
+# `ureq` asks for rustls with aws-lc-rs and `reqwest` asks for it with
+# ring, and rustls will not choose between two providers on its own.
+# One is chosen here, before anything asks for a handshake.
+rustls = { version = "0.23", default-features = false, features = [
+  "aws-lc-rs",
+  "std",
+  "tls12",
+], optional = true }
 minreq = { version = "3", features = ["https"], optional = true }
 
 [features]
-default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq"]
+default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq", "tls"]
 ureq = ["dep:ureq"]
 reqwest = ["dep:reqwest"]
 nyquest = ["dep:nyquest", "dep:nyquest-backend-reqwest"]
 attohttpc = ["dep:attohttpc", "dep:rustls-pki-types"]
+# The provider is chosen whenever any client that speaks TLS is in the
+# binary, because two of them ask for different ones.
+tls = ["dep:rustls"]
 minreq = ["dep:minreq"]
 
 [profile.release]
