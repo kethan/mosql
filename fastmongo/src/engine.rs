@@ -93,10 +93,6 @@ pub enum Pred {
     /// query. Keeping it a real `Filter` means `$elemMatch` supports the same
     /// operators as everything else instead of a second, weaker syntax.
     ElemMatch(Box<Filter>),
-    /// A scalar compared against an array means "some element equals this"
-    /// (Mongo semantics for `{tags: "rust"}`). Carried explicitly so the
-    /// array arm of `pred_mask` can find it without re-parsing.
-    AnyElemEq(Val),
 }
 
 #[derive(Debug, Clone)]
@@ -357,7 +353,10 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
-                Col::Arr { start, child, null } => {
+                // `start` is already bound to the chunk's row offset; the
+                // offset table is destructured as `offsets` so it does not
+                // shadow it (`base + start + b` below needs the usize).
+                Col::Arr { start: offsets, child, null } => {
                     // Array content predicates, Mongo semantics:
                     //   {tags: "rust"}            -> some element equals "rust"
                     //   {tags: {$size: 3}}        -> exactly 3 elements
@@ -371,7 +370,7 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         if get_bit(null, row) {
                             continue;
                         }
-                        let Some((lo, hi)) = arr_range(start, row) else { continue };
+                        let Some((lo, hi)) = arr_range(offsets, row) else { continue };
                         let yes = match p {
                             // Non-`$exists` predicates are rewritten by
                             // `field_cond` into the array-shaped variants, so
@@ -379,10 +378,9 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                             Pred::Exists(true) => true,
                             Pred::Exists(false) => false,
                             Pred::Size(n) => (hi - lo) as i64 == *n,
-                            Pred::AnyElemEq(v) => elem_any(child, lo..hi, v),
                             Pred::All(vs) => vs.iter().all(|v| elem_any(child, lo..hi, v)),
                             Pred::ElemMatch(f) => elem_match(child, lo, hi, f),
-                            Pred::Eq(v) => elem_any(child, lo, hi, v),
+                            Pred::Eq(v) => elem_any(child, lo..hi, v),
                             Pred::In(vs) => vs.iter().any(|v| elem_any(child, lo..hi, v)),
                             // $ne against an array means "no element equals",
                             // matching Mongo: {tags: {$ne: "x"}} is true when
@@ -496,7 +494,6 @@ fn pred_matches_json(p: &Pred, v: &Json) -> bool {
         Pred::Eq(w) => val_eq(v, w),
         Pred::Ne(w) => !val_eq(v, w),
         Pred::In(vs) => vs.iter().any(|w| val_eq(v, w)),
-        Pred::AnyElemEq(w) => val_eq(v, w),
         Pred::Cmp(op, w) => match (v.as_i64(), w.as_i64()) {
             (Some(a), Some(b)) => match op {
                 CmpOp::Eq => a == b,
@@ -551,7 +548,7 @@ impl Pred {
             Pred::Exists(false) => Some(false),
             // Array-content predicates have no meaning against a scalar cell;
             // the `Col::Arr` arm of `pred_mask` evaluates them.
-            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) | Pred::AnyElemEq(_) => None,
+            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) => None,
         }
     }
     fn match_f64(&self, x: f64) -> Option<bool> {
@@ -568,7 +565,7 @@ impl Pred {
             Pred::In(vs) => Some(vs.iter().any(|v| v.as_f64() == Some(x))),
             Pred::Exists(true) => Some(true),
             Pred::Exists(false) => Some(false),
-            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) | Pred::AnyElemEq(_) => None,
+            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) => None,
         }
     }
     fn match_bool(&self, x: bool) -> Option<bool> {
