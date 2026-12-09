@@ -166,20 +166,40 @@ impl Db {
         if ops.is_empty() {
             return Ok(0);
         }
+        let t0 = std::time::Instant::now();
         let frame = wal::encode_frame(self.wal_frames as u64 + 1, ops);
+        let t_encode = t0.elapsed();
         if !wal::frame_is_valid(&frame) {
             return Err(DbError::Corrupt("commit: frame failed its own checksum".into()));
         }
+        let t_valid = t0.elapsed();
         // Structural validation (SPEC §4.1 R3): every op must be applicable
         // against the current state *and* earlier ops in this same frame. This
         // is the cheap equivalent of a dry-run replay; a full replay needs a
         // column copy per commit, which the benchmark would notice.
         validate_ops(&self.colls, ops)?;
+        let t_validate = t0.elapsed();
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&frame)?;
+        let t_write = t0.elapsed();
         self.file.sync_data()?;
+        let t_sync = t0.elapsed();
         // Durable. Only now does it become visible.
         let rep = wal::replay(&frame, &mut self.colls);
+        let t_replay = t0.elapsed();
+        if std::env::var_os("FM_PROFILE").is_some() {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            eprintln!(
+                "  commit[{} ops] encode {:.1} valid {:.1} validate {:.1} write {:.1} sync {:.1} replay {:.1} ms",
+                ops.len(),
+                ms(t_encode),
+                ms(t_valid - t_encode),
+                ms(t_validate - t_valid),
+                ms(t_write - t_validate),
+                ms(t_sync - t_write),
+                ms(t_replay - t_sync),
+            );
+        }
         if rep.frames != 1 {
             return Err(DbError::Corrupt("commit: durable frame failed to apply".into()));
         }
