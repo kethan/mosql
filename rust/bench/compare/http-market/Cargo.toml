@@ -20,10 +20,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 ], optional = true }
 nyquest = { version = "0.4", features = ["blocking"], optional = true }
 nyquest-backend-reqwest = { version = "0.2", optional = true }
-attohttpc = { version = "3", default-features = false, features = [
+attohttpc = { version = "0.30", default-features = false, features = [
   "tls-rustls-webpki-roots",
 ], optional = true }
-minreq = { version = "3", features = ["https"], optional = true }
+minreq = { version = "2", features = ["https"], optional = true }
 
 [features]
 default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq"]

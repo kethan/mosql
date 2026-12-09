@@ -71,8 +71,7 @@ impl Backend for Market {
             #[cfg(feature = "nyquest")]
             Kind::Nyquest(client) => {
                 let response = client
-                    .get(url)
-                    .send()
+                    .request(nyquest::blocking::Request::get(url))
                     .map_err(|e| e.to_string())?;
                 let status = response.status().as_u16();
                 let body = response.text().map_err(|e| e.to_string())?.into_bytes();
@@ -134,7 +133,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
         Ok(Box::new(Market {
             label: "nyquest 0.4 blocking (reqwest backend)",
             kind: Kind::Nyquest(
-                nyquest::blocking::Client::builder()
+                nyquest::blocking::ClientBuilder::default()
                     .build()
                     .map_err(|e| e.to_string())?,
             ),
