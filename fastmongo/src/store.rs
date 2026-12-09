@@ -574,6 +574,10 @@ fn push_u64_slice(out: &mut Vec<u8>, v: &[u64]) {
     }
 }
 
+/// Accumulated `rebuild_pk` nanoseconds, reported when `FM_PROFILE=1`.
+/// Not a hot path: one relaxed add per collection per open.
+pub static PK_BENCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn rebuild_pk(coll: &mut Collection) {
     let t = std::time::Instant::now();
     // Hash straight out of the column. The old version built a `Json` per row
