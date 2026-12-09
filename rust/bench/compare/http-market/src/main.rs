@@ -18,6 +18,9 @@ fn authority() -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// What a client answers: the status and the body.
+type Answer = Result<(u16, Vec<u8>), String>;
+
 /// A client from the market.
 struct Market {
     label: &'static str,
@@ -31,8 +34,11 @@ enum Kind {
     Reqwest(reqwest::blocking::Client),
     /// nyquest does not publish the type of its blocking client, so the
     /// client is held in a closure and the type is left to inference.
+    ///
+    /// The answer is named, because a comma inside `Result<A, B>` ends
+    /// the argument list of the `Box` it is written in.
     #[cfg(feature = "nyquest")]
-    Nyquest(Box<dyn Fn(&str) -> Result<(u16, Vec<u8>), String)>),
+    Nyquest(Box<dyn Fn(&str) -> Answer>),
     #[cfg(feature = "attohttpc")]
     Atto(attohttpc::Session),
     #[cfg(feature = "minreq")]
@@ -132,7 +138,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
         let client = nyquest::ClientBuilder::default()
             .build_blocking()
             .map_err(|e| e.to_string())?;
-        let call = move |url: &str| -> Result<(u16, Vec<u8>), String> {
+        let call = move |url: &str| -> Answer {
             let response = client
                 .request(nyquest::blocking::Request::get(url.to_string()))
                 .map_err(|e| e.to_string())?;
