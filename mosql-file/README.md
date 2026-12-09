@@ -805,6 +805,13 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
 * `delete` / `delete-one` with an empty `{}` query exit non-zero unless
   `--allow-delete-all` is given (verified in `cli::tests` and `store::tests`).
 * Mutations are atomic per file; concurrent writers are not coordinated.
+* Writes are **fsynced** before they report success, and the directory entry
+  is flushed after a rename, so a power cut cannot leave a half-written file:
+  you get the old version or the new one, never a truncated one.
+* A **torn final record** (a crash while appending) is skipped on read and
+  rewritten away by the next insert; a bad line anywhere *else* still fails
+  loudly with its line number. This applies to NDJSON — a CSV row cut in half
+  is indistinguishable from a short row, so keep append targets NDJSON.
 * `insert` appends rather than rewrites for `ndjson`, `csv` and `tsv`, so adding
   one row to a large file costs one `write` instead of a full read + rewrite.
   `.json` (an array) and `.txt` (positional) still rewrite, and `--dry-run`

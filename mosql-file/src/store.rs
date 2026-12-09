@@ -939,10 +939,38 @@ fn try_append(state: &Request, docs: &[Val]) -> Result<bool, String> {
     // the old one: `{"a":1}` + `{"a":2}` is one corrupt line, not two rows.
     // Only for the append case -- the full encode starts at offset 0.
     if exists && sys::file_size(&path) > 0 && sys::tail_byte(&path) != Some(b'\n') {
+        // A final record with no newline is either hand-edited (valid JSON —
+        // keep it and terminate it) or a crash mid-append (half a record —
+        // fall through to the read-modify-write path, which rewrites the file
+        // without the torn tail, atomically).
+        if format == codec::Format::Ndjson && !last_record_parses(&path) {
+            return Ok(false);
+        }
         payload.insert(0, b'\n');
     }
     sys::append_file(&path, &payload)?;
     Ok(true)
+}
+
+/// Does the unterminated final record of an NDJSON file parse?
+///
+/// `false` means a torn tail: invalid UTF-8 cut mid-character, or JSON that
+/// stops halfway — damage from a crash while appending. Only reached when the
+/// file does not end in a newline, so a healthy append path never pays for it.
+fn last_record_parses(path: &str) -> bool {
+    let Ok(data) = sys::read_file(path) else { return true; };
+    let seg = match data.iter().rposition(|b| *b == b'\n') {
+        Some(i) => &data[i + 1..],
+        None => &data[..],
+    };
+    let text = match core::str::from_utf8(seg) {
+        Ok(t) => t.trim_matches(|c: char| c == '\r' || c == '\n'),
+        Err(_) => return false,
+    };
+    if text.is_empty() {
+        return true;
+    }
+    json::parse(text).is_ok()
 }
 
 fn insert_op(state: &Request) -> Result<Outcome, String> {
@@ -1223,6 +1251,29 @@ mod tests {
 
     fn db_req(dir: &str, collection: &str, op: &str) -> Request {
         Request::new(Target::Db { dir: String::from(dir), collection: String::from(collection) }, op)
+    }
+
+    #[test]
+    fn insert_after_a_torn_tail_rewrites_cleanly() {
+        // Crash mid-append: the final record is half-written. The next insert
+        // must take the atomic-rewrite fallback, dropping the torn tail rather
+        // than welding onto it — the file ends up whole and parses cleanly.
+        let dir = tmpdir("torn-tail");
+        let p = std::path::Path::new(&dir).join("t.ndjson");
+        std::fs::write(&p, "{\"_id\":\"a\",\"v\":1}\n{\"_id\":\"b\",\"v\":").unwrap();
+        let p = p.to_string_lossy().into_owned();
+
+        let mut insert = Request::new(Target::File { path: p.clone() }, "insert");
+        insert.doc = Some(json::parse(r#"{"_id":"c","v":3}"#).unwrap());
+        execute(&insert).unwrap();
+
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("\"b\""), "torn tail survived: {}", raw);
+        let mut find = Request::new(Target::File { path: p.clone() }, "find");
+        find.query = json::parse("{}").unwrap();
+        let rows = execute(&find).unwrap();
+        assert_eq!(rows.as_arr().unwrap().len(), 2, "rows: {}", raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
