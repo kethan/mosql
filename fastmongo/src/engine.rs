@@ -730,26 +730,6 @@ fn num_at(col: &Col, row: usize) -> Option<f64> {
     }
 }
 
-fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (Some(Json::Int(x)), Some(Json::Int(y))) => x.cmp(y),
-        (Some(Json::Float(x)), Some(Json::Float(y))) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (Some(Json::Str(x)), Some(Json::Str(y))) => x.cmp(y),
-        (Some(_), Some(_)) => Ordering::Equal,
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-fn num_of(v: &Json) -> Option<f64> {
-    match v {
-        Json::Int(i) => Some(*i as f64),
-        Json::Float(f) => Some(*f),
-        _ => None,
-    }
-}
 
 
 #[cfg(test)]
