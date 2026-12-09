@@ -26,12 +26,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(feature = "transport-curl")]
+use better_auth_core::auth::CurlFfiHttpClient;
 use better_auth_core::auth::{
     AsyncHttpClient, Auth, AuthConfig, ConsoleMailer, CurlHttpClient, HttpClient, PlainHttpClient,
     SyncHttpClient,
 };
-#[cfg(feature = "transport-curl")]
-use better_auth_core::auth::CurlFfiHttpClient;
 use better_auth_core::http::{self, Request, Response};
 use better_auth_core::oauth_presets::PRESETS;
 use better_auth_core::routes;

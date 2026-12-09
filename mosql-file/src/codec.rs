@@ -81,7 +81,13 @@ pub struct ReadOpts {
 
 impl Default for ReadOpts {
     fn default() -> Self {
-        ReadOpts { delimiter: None, no_header: false, raw: false, raw_input_only: true, max_rows: None }
+        ReadOpts {
+            delimiter: None,
+            no_header: false,
+            raw: false,
+            raw_input_only: true,
+            max_rows: None,
+        }
     }
 }
 
@@ -94,7 +100,10 @@ pub struct WriteOpts {
 
 impl Default for WriteOpts {
     fn default() -> Self {
-        WriteOpts { delimiter: None, header: true }
+        WriteOpts {
+            delimiter: None,
+            header: true,
+        }
     }
 }
 
@@ -107,7 +116,11 @@ pub struct Table {
 
 impl Table {
     fn docs_only(docs: Vec<Val>, format: Format) -> Table {
-        Table { docs, header: None, format }
+        Table {
+            docs,
+            header: None,
+            format,
+        }
     }
 
     /// Document formats have no explicit header, but the discovered key order
@@ -129,11 +142,16 @@ pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, St
     match format {
         Format::Ndjson => {
             let mut docs: Vec<Val> = Vec::new();
-            let (header, _, _) =
-                scan_source(crate::sys::FileSource::Memory(text.as_bytes().to_vec()), format, opts, None, &mut |doc: &Val| {
+            let (header, _, _) = scan_source(
+                crate::sys::FileSource::Memory(text.as_bytes().to_vec()),
+                format,
+                opts,
+                None,
+                &mut |doc: &Val| {
                     docs.push(doc.clone());
                     Ok(Flow::Continue)
-                })?;
+                },
+            )?;
             Ok(Table { docs, header, format })
         }
         Format::Json => decode_json(text),
@@ -165,7 +183,8 @@ pub fn header_of(path: &str, format: Format, opts: &ReadOpts) -> Result<Option<V
             }
             if header.is_none() {
                 let bytes = sys::read_file_prefix(path, 64 * 1024)?;
-                header = ctx_header(format, &bytes, opts)?.or_else(|| decode(&bytes, format, opts).ok().and_then(|t| t.header));
+                header = ctx_header(format, &bytes, opts)?
+                    .or_else(|| decode(&bytes, format, opts).ok().and_then(|t| t.header));
             }
             Ok(header)
         }
@@ -177,7 +196,11 @@ fn ctx_header(format: Format, bytes: &[u8], opts: &ReadOpts) -> Result<Option<Ve
     match format {
         Format::Csv | Format::Tsv => {
             let text = String::from_utf8_lossy(bytes);
-            let delimiter = if format == Format::Tsv { '\t' } else { opts.delimiter.unwrap_or(',') };
+            let delimiter = if format == Format::Tsv {
+                '\t'
+            } else {
+                opts.delimiter.unwrap_or(',')
+            };
             let mut rows = parse_delimited(&text, delimiter).into_iter();
             let header = if opts.no_header { None } else { rows.next() };
             Ok(match header {
@@ -249,8 +272,7 @@ pub fn scan_source_filtered(
     max_rows: Option<usize>,
     plan: Option<&crate::prefilter::Plan>,
     on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
-) -> Result<(Option<Vec<String>>, usize, bool), String>
-{
+) -> Result<(Option<Vec<String>>, usize, bool), String> {
     // `.json` is a single value: decode it whole (only reachable from a file).
     if format == Format::Json {
         if let sys::FileSource::Memory(bytes) = source {
@@ -519,7 +541,10 @@ pub fn scan_source_filtered(
             }
             Format::Txt => {
                 let mut m = Obj::new();
-                m.insert(alloc::string::String::from("$0"), Val::Str(alloc::string::String::from(line)));
+                m.insert(
+                    alloc::string::String::from("$0"),
+                    Val::Str(alloc::string::String::from(line)),
+                );
                 let fields: Vec<&str> = match opts.delimiter {
                     Some(d) => line.split(d).collect(),
                     None => line.split_whitespace().collect(),
@@ -527,7 +552,11 @@ pub fn scan_source_filtered(
                 for (i, cell) in fields.iter().enumerate() {
                     let mut key = alloc::string::String::from("$");
                     sys::push_u64(&mut key, (i + 1) as u64);
-                    let val = if opts.raw { Val::Str(alloc::string::String::from(*cell)) } else { coerce_cell(cell) };
+                    let val = if opts.raw {
+                        Val::Str(alloc::string::String::from(*cell))
+                    } else {
+                        coerce_cell(cell)
+                    };
                     m.insert(key, val);
                 }
                 let doc = Val::Obj(m);
@@ -642,7 +671,6 @@ pub fn coerce_cell(cell: &str) -> Val {
     }
     Val::Str(String::from(t))
 }
-
 
 /// True when `bytes` holds a CR that is not part of a CRLF pair.
 pub(crate) fn has_lone_cr(bytes: &[u8]) -> bool {
@@ -871,10 +899,7 @@ pub fn cell_text(v: Option<&Val>) -> String {
 }
 
 fn quote_cell(text: &str, delimiter: char) -> String {
-    let needs_quotes = text.contains(delimiter)
-        || text.contains('"')
-        || text.contains('\n')
-        || text.contains('\r');
+    let needs_quotes = text.contains(delimiter) || text.contains('"') || text.contains('\n') || text.contains('\r');
     if !needs_quotes {
         return String::from(text);
     }
@@ -1032,7 +1057,10 @@ impl HasRows for Flow {
 pub fn load_file(path: &str, opts: &ReadOpts) -> Result<Table, String> {
     let ext = sys::extension(path);
     let format = Format::from_extension(&ext).ok_or_else(|| {
-        alloc::format!("unsupported file extension '.{}' (expected ndjson, jsonl, json, csv, tsv or txt)", ext)
+        alloc::format!(
+            "unsupported file extension '.{}' (expected ndjson, jsonl, json, csv, tsv or txt)",
+            ext
+        )
     })?;
     let bytes = sys::read_file(path)?;
     decode(&bytes, format, opts)
@@ -1075,7 +1103,10 @@ pub fn can_append(format: Format) -> bool {
 /// the append point and corrupt every subsequent read. A brand-new file must
 /// therefore be written with [`encode`] instead, which emits header + rows.
 pub fn encode_append(docs: &[Val], format: Format, header: Option<&[String]>, opts: &WriteOpts) -> Vec<u8> {
-    let rows_only = WriteOpts { delimiter: opts.delimiter, header: false };
+    let rows_only = WriteOpts {
+        delimiter: opts.delimiter,
+        header: false,
+    };
     match format {
         Format::Ndjson => encode_ndjson(docs).into_bytes(),
         Format::Csv => encode_delimited(docs, header, ',', &rows_only).into_bytes(),
@@ -1130,7 +1161,10 @@ mod tests {
         let csv = "id,body\n1,\"line one\nline two\"\n2,ok\n";
         let table = decode(csv.as_bytes(), Format::Csv, &ReadOpts::default()).unwrap();
         assert_eq!(table.docs.len(), 2);
-        assert_eq!(table.docs[0].as_obj().unwrap()["body"].as_str(), Some("line one\nline two"));
+        assert_eq!(
+            table.docs[0].as_obj().unwrap()["body"].as_str(),
+            Some("line one\nline two")
+        );
     }
 
     #[test]
@@ -1144,7 +1178,10 @@ mod tests {
         assert_eq!(row["d"], Val::Num(3.5));
         assert_eq!(row["e"], Val::str("text"));
 
-        let raw = ReadOpts { raw: true, ..ReadOpts::default() };
+        let raw = ReadOpts {
+            raw: true,
+            ..ReadOpts::default()
+        };
         let table = decode(csv.as_bytes(), Format::Csv, &raw).unwrap();
         let row = table.docs[0].as_obj().unwrap();
         assert_eq!(row["a"], Val::str("1"));
@@ -1154,7 +1191,10 @@ mod tests {
     #[test]
     fn csv_no_header_uses_numbered_fields() {
         let csv = "Ann,42\nBob,7\n";
-        let opts = ReadOpts { no_header: true, ..ReadOpts::default() };
+        let opts = ReadOpts {
+            no_header: true,
+            ..ReadOpts::default()
+        };
         let table = decode(csv.as_bytes(), Format::Csv, &opts).unwrap();
         assert_eq!(table.docs.len(), 2);
         assert_eq!(table.docs[0].as_obj().unwrap()["$1"].as_str(), Some("Ann"));
@@ -1167,7 +1207,11 @@ mod tests {
             Val::object(alloc::vec![("a", Val::int(1)), ("b", Val::str("x"))]),
             Val::object(alloc::vec![("a", Val::int(2)), ("c", Val::Bool(true))]),
         ];
-        let table = Table { docs, header: Some(alloc::vec![String::from("a"), String::from("b")]), format: Format::Csv };
+        let table = Table {
+            docs,
+            header: Some(alloc::vec![String::from("a"), String::from("b")]),
+            format: Format::Csv,
+        };
         let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
         assert_eq!(out.lines().next().unwrap(), "a,b,c");
         assert_eq!(out.lines().nth(1).unwrap(), "1,x,");
@@ -1188,7 +1232,11 @@ mod tests {
     #[test]
     fn txt_write_refuses_named_fields() {
         let docs = alloc::vec![Val::object(alloc::vec![("name", Val::str("Ann"))])];
-        let table = Table { docs, header: None, format: Format::Txt };
+        let table = Table {
+            docs,
+            header: None,
+            format: Format::Txt,
+        };
         let dir = std::env::temp_dir().join(alloc::format!("mosql-txt-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1198,7 +1246,10 @@ mod tests {
             .expect_err("named fields must not be written to .txt");
         assert!(err.contains("positional"), "error should say why: {err}");
         // Nothing was written, not even a truncated file.
-        assert!(!std::path::Path::new(&path_str).exists(), "a refused write must not create the file");
+        assert!(
+            !std::path::Path::new(&path_str).exists(),
+            "a refused write must not create the file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1222,15 +1273,24 @@ mod tests {
     /// from `$0`, so the untouched cells keep their original spelling.
     #[test]
     fn txt_edit_keeps_other_cells_verbatim() {
-        let mut table = decode(b"TXN902|2026-12-02|UPI|250.00|FAILED\n", Format::Txt,
-                               &ReadOpts { delimiter: Some('|'), ..ReadOpts::default() }).unwrap();
+        let mut table = decode(
+            b"TXN902|2026-12-02|UPI|250.00|FAILED\n",
+            Format::Txt,
+            &ReadOpts {
+                delimiter: Some('|'),
+                ..ReadOpts::default()
+            },
+        )
+        .unwrap();
         if let Val::Obj(map) = &mut table.docs[0] {
             map.insert(String::from("$5"), Val::str("RETRY"));
         }
         sync_txt_row(&mut table.docs[0], Some('|'));
         let out = String::from_utf8(encode(&table, &WriteOpts::default())).unwrap();
-        assert_eq!(out, "TXN902|2026-12-02|UPI|250.00|RETRY\n",
-                   "250.00 must not be rewritten as 250");
+        assert_eq!(
+            out, "TXN902|2026-12-02|UPI|250.00|RETRY\n",
+            "250.00 must not be rewritten as 250"
+        );
 
         // Same for a leading-zero code someone changed a *different* cell on.
         let mut table = decode(b"a 007 b\n", Format::Txt, &ReadOpts::default()).unwrap();
@@ -1262,7 +1322,10 @@ mod tests {
         assert_eq!(row["$1"].as_str(), Some("alice"));
         assert_eq!(row["$2"], Val::Num(30.0));
 
-        let opts = ReadOpts { delimiter: Some('|'), ..ReadOpts::default() };
+        let opts = ReadOpts {
+            delimiter: Some('|'),
+            ..ReadOpts::default()
+        };
         let table = decode(b"a|b|c\n", Format::Txt, &opts).unwrap();
         assert_eq!(table.docs[0].as_obj().unwrap()["$3"].as_str(), Some("c"));
     }
@@ -1332,7 +1395,12 @@ mod tests {
                 Ok(Flow::Continue)
             })
             .unwrap();
-            assert_eq!(count_records(p, format).unwrap(), decoded, "count_records disagrees for {}", name);
+            assert_eq!(
+                count_records(p, format).unwrap(),
+                decoded,
+                "count_records disagrees for {}",
+                name
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1390,10 +1458,7 @@ pub fn stream_aggregate(
         if op == "$match" {
             let combined = match match_stage.take() {
                 None => arg.clone(),
-                Some(prev) => Val::object(vec![(
-                    "$and",
-                    Val::Arr(vec![prev, arg.clone()]),
-                )]),
+                Some(prev) => Val::object(vec![("$and", Val::Arr(vec![prev, arg.clone()]))]),
             };
             match_stage = Some(combined);
             idx += 1;
@@ -1422,7 +1487,11 @@ pub fn stream_aggregate(
                     n.set(n.get() + 1);
                     Ok(Flow::Continue)
                 })?;
-                let field = obj.get("$count").and_then(|v| v.as_str()).unwrap_or("count").to_string();
+                let field = obj
+                    .get("$count")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("count")
+                    .to_string();
                 let out = if n.get() == 0 {
                     Vec::new()
                 } else {
@@ -1506,9 +1575,6 @@ pub fn stream_aggregate(
     }
     Ok(Some(current))
 }
-
-
-
 
 /// Number of records in a file, without decoding any of them.
 ///

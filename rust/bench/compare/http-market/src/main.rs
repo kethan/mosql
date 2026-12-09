@@ -112,8 +112,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
     clients.push(("ureq 3 (rustls)", || {
         let mut builder = ureq::Agent::config_builder();
         if let Some(pem) = authority() {
-            let certificate =
-                ureq::tls::Certificate::from_pem(pem).map_err(|e| e.to_string())?;
+            let certificate = ureq::tls::Certificate::from_pem(pem).map_err(|e| e.to_string())?;
             let tls = ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
                 .build();
@@ -170,8 +169,8 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
             // attohttpc keeps the type of its certificate behind a
             // private module, so it is named here and handed over.
             use rustls_pki_types::pem::PemObject;
-            let certificate = rustls_pki_types::CertificateDer::from_pem_slice(pem)
-                .map_err(|e| e.to_string())?;
+            let certificate =
+                rustls_pki_types::CertificateDer::from_pem_slice(pem).map_err(|e| e.to_string())?;
             session.add_root_certificate(certificate);
         }
         Ok(Box::new(Market {

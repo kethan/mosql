@@ -93,7 +93,10 @@ impl Options {
     }
 
     fn write_opts(&self) -> WriteOpts {
-        WriteOpts { delimiter: self.delimiter, header: !self.no_header }
+        WriteOpts {
+            delimiter: self.delimiter,
+            header: !self.no_header,
+        }
     }
 }
 
@@ -231,7 +234,14 @@ fn load(state: &Request) -> Result<Loaded, String> {
     let (path, format, exists) = resolve(state)?;
     let read_opts = state.opts.read_opts();
     if !exists {
-        return Ok(Loaded { path, table: Table { docs: Vec::new(), header: None, format } });
+        return Ok(Loaded {
+            path,
+            table: Table {
+                docs: Vec::new(),
+                header: None,
+                format,
+            },
+        });
     }
     let table = match &path {
         None => {
@@ -259,7 +269,11 @@ fn persist(state: &Request, loaded: &Loaded, docs: Vec<Val>, header: Option<Vec<
     if let Target::Db { dir, .. } = &state.target {
         sys::create_dir_all(dir)?;
     }
-    let table = Table { docs, header, format: loaded.table.format };
+    let table = Table {
+        docs,
+        header,
+        format: loaded.table.format,
+    };
     codec::save_atomic(&path, &table, &state.opts.write_opts())
 }
 
@@ -451,18 +465,30 @@ pub struct Outcome {
 
 impl Outcome {
     fn plain(data: Val) -> Outcome {
-        Outcome { data, order: None, schema: None }
+        Outcome {
+            data,
+            order: None,
+            schema: None,
+        }
     }
 
     /// `schema` carries the summary itself so the printer can render a table;
     /// `data` stays a plain object for `--out json` / `--stdio` consumers.
     fn schema(summary: crate::schema::Schema) -> Outcome {
         let data = summary.to_val();
-        Outcome { data, order: None, schema: Some(summary) }
+        Outcome {
+            data,
+            order: None,
+            schema: Some(summary),
+        }
     }
 
     fn ordered(data: Val, order: Option<Vec<String>>) -> Outcome {
-        Outcome { data, order, schema: None }
+        Outcome {
+            data,
+            order,
+            schema: None,
+        }
     }
 }
 
@@ -583,7 +609,13 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
                 matched.push(doc.clone());
             }
         }
-        finish_windowed(state, matched, order.clone(), loaded.table.header.as_deref(), header_hint.clone())
+        finish_windowed(
+            state,
+            matched,
+            order.clone(),
+            loaded.table.header.as_deref(),
+            header_hint.clone(),
+        )
     };
     if needs_all_docs(state) {
         return full_load();
@@ -637,9 +669,7 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
     // Bounded top-K: sorting with a limit never needs more than skip+limit rows
     // in RAM (the common `--sort … --limit N` shape on large files).
     let heap_keep = match (&sort_keys, state.opts.limit) {
-        (Some(_), Some(l)) if l >= 0 => {
-            Some(state.opts.skip.unwrap_or(0).max(0) as usize + l as usize)
-        }
+        (Some(_), Some(l)) if l >= 0 => Some(state.opts.skip.unwrap_or(0).max(0) as usize + l as usize),
         _ => None,
     };
 
@@ -747,9 +777,8 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
 fn needs_all_docs(state: &Request) -> bool {
     // A sort with a finite limit keeps only skip+limit rows (bounded top-K),
     // so it does not need the whole table in memory.
-    let sort_with_limit = state.opts.sort.is_some()
-        && !state.opts.distinct
-        && state.opts.limit.filter(|l| *l >= 0).is_some();
+    let sort_with_limit =
+        state.opts.sort.is_some() && !state.opts.distinct && state.opts.limit.filter(|l| *l >= 0).is_some();
     !sort_with_limit && (state.opts.sort.is_some() || state.opts.distinct)
 }
 
@@ -769,7 +798,10 @@ fn finish_windowed(
             Ok(Outcome::plain(Val::int(window.len() as i64)))
         }
         "distinct" => {
-            let field = state.field.clone().ok_or_else(|| String::from("distinct requires a field name"))?;
+            let field = state
+                .field
+                .clone()
+                .ok_or_else(|| String::from("distinct requires a field name"))?;
             let window = apply_window(state, matched)?;
             let vals = engine::distinct(&window, &field);
             Ok(Outcome::plain(Val::Arr(vals)))
@@ -781,7 +813,10 @@ fn finish_windowed(
             }
             window.truncate(1);
             let projected = apply_select(state, window, header)?;
-            Ok(Outcome::ordered(projected.into_iter().next().unwrap_or(Val::Null), order.or(header_owned)))
+            Ok(Outcome::ordered(
+                projected.into_iter().next().unwrap_or(Val::Null),
+                order.or(header_owned),
+            ))
         }
         _ => {
             let window = apply_window(state, matched)?;
@@ -931,7 +966,11 @@ fn try_append(state: &Request, docs: &[Val]) -> Result<bool, String> {
     let mut payload = if exists && sys::file_size(&path) > 0 {
         codec::encode_append(docs, format, existing_header.as_deref(), &write_opts)
     } else {
-        let table = Table { docs: docs.to_vec(), header: existing_header, format };
+        let table = Table {
+            docs: docs.to_vec(),
+            header: existing_header,
+            format,
+        };
         codec::encode(&table, &write_opts)
     };
     // A file whose last record is not newline-terminated (hand-edited, or
@@ -959,7 +998,11 @@ fn insert_op(state: &Request) -> Result<Outcome, String> {
     };
     let probe = Loaded {
         path: None,
-        table: Table { docs: Vec::new(), header: probe_header, format },
+        table: Table {
+            docs: Vec::new(),
+            header: probe_header,
+            format,
+        },
     };
     for doc in docs.iter_mut() {
         ensure_id(state, &probe, doc);
@@ -1199,7 +1242,11 @@ pub fn render_output_ordered(data: &Val, opts: &Options, order: Option<&[String]
             let table = Table {
                 docs,
                 header: Some(order.clone()),
-                format: if format == Format::Csv { Format::Csv } else { Format::Tsv },
+                format: if format == Format::Csv {
+                    Format::Csv
+                } else {
+                    Format::Tsv
+                },
             };
             let bytes = codec::encode(&table, &opts.write_opts());
             text.push_str(&String::from_utf8_lossy(&bytes));
@@ -1222,7 +1269,13 @@ mod tests {
     }
 
     fn db_req(dir: &str, collection: &str, op: &str) -> Request {
-        Request::new(Target::Db { dir: String::from(dir), collection: String::from(collection) }, op)
+        Request::new(
+            Target::Db {
+                dir: String::from(dir),
+                collection: String::from(collection),
+            },
+            op,
+        )
     }
 
     #[test]
@@ -1345,12 +1398,24 @@ mod tests {
     fn render_output_supports_ndjson_csv() {
         let data = parse(r#"[{"a":1,"b":"x"},{"a":2,"b":"y"}]"#).unwrap();
         let opts = Options::default();
-        assert_eq!(render_output(&data, &opts).unwrap(), "[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]\n");
+        assert_eq!(
+            render_output(&data, &opts).unwrap(),
+            "[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]\n"
+        );
 
-        let nd = Options { out_format: Some(Format::Ndjson), ..Options::default() };
-        assert_eq!(render_output(&data, &nd).unwrap(), "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n");
+        let nd = Options {
+            out_format: Some(Format::Ndjson),
+            ..Options::default()
+        };
+        assert_eq!(
+            render_output(&data, &nd).unwrap(),
+            "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n"
+        );
 
-        let csv = Options { out_format: Some(Format::Csv), ..Options::default() };
+        let csv = Options {
+            out_format: Some(Format::Csv),
+            ..Options::default()
+        };
         assert_eq!(render_output(&data, &csv).unwrap(), "a,b\n1,x\n2,y\n");
     }
 
@@ -1360,7 +1425,11 @@ mod tests {
         let path = std::path::Path::new(&dir).join("rows.ndjson");
         let mut body = String::new();
         for i in 0..5000 {
-            body.push_str(&alloc::format!("{{\"city\":\"{}\",\"n\":{}}}\n", if i % 7 == 0 { "Pune" } else { "Other" }, i));
+            body.push_str(&alloc::format!(
+                "{{\"city\":\"{}\",\"n\":{}}}\n",
+                if i % 7 == 0 { "Pune" } else { "Other" },
+                i
+            ));
         }
         std::fs::write(&path, body).unwrap();
         let p = path.to_string_lossy().into_owned();
@@ -1390,7 +1459,12 @@ mod tests {
         sorted.opts.limit = Some(4);
         sorted.opts.select = Some(json::parse(r#"["n"]"#).unwrap());
         let got = execute(&sorted).unwrap();
-        let ns: Vec<i64> = got.as_arr().unwrap().iter().map(|d| d.as_obj().unwrap()["n"].as_i64().unwrap()).collect();
+        let ns: Vec<i64> = got
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_obj().unwrap()["n"].as_i64().unwrap())
+            .collect();
         assert_eq!(ns, vec![4999, 4998, 4997, 4996]);
 
         // sort without a limit still returns every row
@@ -1406,10 +1480,19 @@ mod tests {
         let path = std::path::Path::new(&dir).join("sales.ndjson");
         let mut body = String::new();
         for i in 0..1000 {
-            body.push_str(&alloc::format!("{{\"r\":\"{}\",\"amt\":{}}}\n", ["east", "west", "north"][i % 3], i));
+            body.push_str(&alloc::format!(
+                "{{\"r\":\"{}\",\"amt\":{}}}\n",
+                ["east", "west", "north"][i % 3],
+                i
+            ));
         }
         std::fs::write(&path, body).unwrap();
-        let mut agg = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "aggregate");
+        let mut agg = Request::new(
+            Target::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            "aggregate",
+        );
         agg.pipeline = Some(json::parse(
             r#"[{"$match":{"amt":{"$gte":0}}},{"$group":{"_id":"$r","n":{"$sum":1},"sum":{"$sum":"$amt"},"avg":{"$avg":"$amt"}}},{"$sort":{"_id":1}}]"#,
         ).unwrap());
@@ -1503,7 +1586,11 @@ mod tests {
         execute(&ins).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("name,age\n") || text.starts_with("_id,"), "got {:?}", text);
+        assert!(
+            text.starts_with("name,age\n") || text.starts_with("_id,"),
+            "got {:?}",
+            text
+        );
         assert!(text.trim_end().lines().count() >= 2, "header plus one row");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1549,8 +1636,16 @@ mod tests {
     #[test]
     fn lookup_joins_two_collections_from_a_db_directory() {
         let dir = tmpdir("lookup");
-        std::fs::write(std::path::Path::new(&dir).join("users.ndjson"), "{\"_id\":\"u1\",\"name\":\"Ann\"}\n{\"_id\":\"u2\",\"name\":\"Bob\"}\n").unwrap();
-        std::fs::write(std::path::Path::new(&dir).join("orders.ndjson"), "{\"user\":\"u1\",\"amt\":10}\n{\"user\":\"u1\",\"amt\":20}\n{\"user\":\"u2\",\"amt\":5}\n").unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("users.ndjson"),
+            "{\"_id\":\"u1\",\"name\":\"Ann\"}\n{\"_id\":\"u2\",\"name\":\"Bob\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("orders.ndjson"),
+            "{\"user\":\"u1\",\"amt\":10}\n{\"user\":\"u1\",\"amt\":20}\n{\"user\":\"u2\",\"amt\":5}\n",
+        )
+        .unwrap();
 
         let mut agg = db_req(&dir, "orders", "aggregate");
         agg.pipeline = Some(json::parse(
@@ -1575,10 +1670,16 @@ mod tests {
         let dir = tmpdir("lookup-nodb");
         let path = std::path::Path::new(&dir).join("o.ndjson");
         std::fs::write(&path, "{\"user\":\"u1\"}\n").unwrap();
-        let mut agg = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "aggregate");
-        agg.pipeline = Some(json::parse(
-            r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}}]"#,
-        ).unwrap());
+        let mut agg = Request::new(
+            Target::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            "aggregate",
+        );
+        agg.pipeline = Some(
+            json::parse(r#"[{"$lookup":{"from":"users","localField":"user","foreignField":"_id","as":"who"}}]"#)
+                .unwrap(),
+        );
         let err = execute(&agg).unwrap_err();
         assert!(err.contains("--db"), "got {:?}", err);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1591,8 +1692,16 @@ mod tests {
         // `$buyer.0.name` is the joined field. The README documents this, so
         // it is pinned here.
         let dir = tmpdir("lookup-idx");
-        std::fs::write(std::path::Path::new(&dir).join("users.ndjson"), "{\"_id\":\"u1\",\"name\":\"Ann\"}\n").unwrap();
-        std::fs::write(std::path::Path::new(&dir).join("orders.ndjson"), "{\"user\":\"u1\",\"amt\":10}\n").unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("users.ndjson"),
+            "{\"_id\":\"u1\",\"name\":\"Ann\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("orders.ndjson"),
+            "{\"user\":\"u1\",\"amt\":10}\n",
+        )
+        .unwrap();
 
         let mut agg = db_req(&dir, "orders", "aggregate");
         agg.pipeline = Some(json::parse(
@@ -1618,9 +1727,10 @@ mod tests {
         let dir = tmpdir("lookup-missing");
         std::fs::write(std::path::Path::new(&dir).join("o.ndjson"), "{\"user\":\"u1\"}\n").unwrap();
         let mut agg = db_req(&dir, "o", "aggregate");
-        agg.pipeline = Some(json::parse(
-            r#"[{"$lookup":{"from":"nope","localField":"user","foreignField":"_id","as":"who"}}]"#,
-        ).unwrap());
+        agg.pipeline = Some(
+            json::parse(r#"[{"$lookup":{"from":"nope","localField":"user","foreignField":"_id","as":"who"}}]"#)
+                .unwrap(),
+        );
         let err = execute(&agg).unwrap_err();
         assert!(err.contains("nope"), "got {:?}", err);
         let _ = std::fs::remove_dir_all(&dir);

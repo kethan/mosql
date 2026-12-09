@@ -184,10 +184,9 @@ impl Session {
 
     /// Makes one request, and reads the reply.
     fn perform(&mut self, request: &HttpRequest) -> ApiResult<HttpResponse> {
-        let url =
-            CString::new(request.url.as_str()).map_err(|_| ApiError::internal("bad url"))?;
-        let method = CString::new(request.method.as_str())
-            .map_err(|_| ApiError::internal("bad method"))?;
+        let url = CString::new(request.url.as_str()).map_err(|_| ApiError::internal("bad url"))?;
+        let method =
+            CString::new(request.method.as_str()).map_err(|_| ApiError::internal("bad method"))?;
         self.body.clear();
         self.head.clear();
 
@@ -251,7 +250,11 @@ impl Session {
         }
         let mut status: c_long = 0;
         unsafe {
-            curl_easy_getinfo(self.handle.0, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
+            curl_easy_getinfo(
+                self.handle.0,
+                CURLINFO_RESPONSE_CODE,
+                &mut status as *mut c_long,
+            );
         }
         let headers = parse_head(&self.head);
         Ok(HttpResponse {

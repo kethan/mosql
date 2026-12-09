@@ -210,7 +210,9 @@ fn match_here(pat: &[char], p: usize, hay: &[char], h: usize, ic: bool, must_end
     let (quant, next) = quant_after(pat, next, atom_was_meta);
 
     match quant {
-        Quant::One => h < hay.len() && atom_matches(&atom, hay[h], ic) && match_here(pat, next, hay, h + 1, ic, must_end),
+        Quant::One => {
+            h < hay.len() && atom_matches(&atom, hay[h], ic) && match_here(pat, next, hay, h + 1, ic, must_end)
+        }
         Quant::ZeroOrOne => {
             if h < hay.len() && atom_matches(&atom, hay[h], ic) && match_here(pat, next, hay, h + 1, ic, must_end) {
                 return true;

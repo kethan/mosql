@@ -728,7 +728,8 @@ impl Catalog {
         };
         let db: Arc<dyn crate::db::AppDb> =
             if provider.is_some() || crate::db::provider::is_provider_url(url) {
-                let client: Arc<dyn crate::httpclient::HttpClient> = crate::httpclient::default_curl_client();
+                let client: Arc<dyn crate::httpclient::HttpClient> =
+                    crate::httpclient::default_curl_client();
                 let url = catalog_url(url, token.as_deref(), provider);
                 Arc::new(
                     crate::db::provider::ProviderDb::new_with_provider(&url, provider, client)

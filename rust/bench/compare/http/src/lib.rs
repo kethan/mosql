@@ -13,7 +13,6 @@ pub mod stats;
 
 use std::time::{Duration, Instant};
 
-
 /// How the measurement is to be run.
 pub struct Options {
     /// The URL every client is asked for. Empty means the harness

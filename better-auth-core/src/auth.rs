@@ -27,11 +27,11 @@ use crate::store::{AuthStore, AuthStoreExt, WhereClause};
 // The engine talks to the asynchronous face of it. A Worker cannot block on
 // a socket, so its transport is a promise; the blocking transports answer
 // through the same interface.
+#[cfg(feature = "transport-curl")]
+pub use nanobase::httpclient::CurlFfiHttpClient;
 pub use nanobase::httpclient::{split_url, AsyncHttpClient, HttpRequest, HttpResponse};
 #[cfg(any(feature = "native", feature = "mail"))]
 pub use nanobase::httpclient::{CurlHttpClient, HttpClient};
-#[cfg(feature = "transport-curl")]
-pub use nanobase::httpclient::CurlFfiHttpClient;
 #[cfg(feature = "native")]
 pub use nanobase::httpclient::{PlainHttpClient, SyncHttpClient};
 
