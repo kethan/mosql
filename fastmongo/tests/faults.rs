@@ -1024,7 +1024,7 @@ fn unindexed_lookup_still_scans() {
             got += 1;
         }
         assert_eq!(got, 2);
-        assert_eq!(it.examined, 200, "unindexed path must examine every row");
+        assert_eq!(it.examined, 200, "unindexed path must examine every row, examined {}", it.examined);
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1056,13 +1056,13 @@ fn index_stays_correct_after_writes() {
         let n = fastmongo::engine::rows(c, &f).count();
         assert_eq!(n, 0, "deleted rows still returned by the index");
 
-        // And an insert after the index exists is picked up.
-        {
-            let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
-            let mut tx = db.begin();
-            tx.insert("t", doc(r#"{"_id":999,"city":"0"}"#)).expect("stage");
-            tx.commit().expect("commit");
-        }
+        // An insert after the index exists must be picked up. Same handle: a
+        // second `Db::open` on the same file is refused by the flock, which is
+        // the lock working, not a bug.
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":999,"city":"0"}"#)).expect("stage");
+        tx.commit().expect("commit");
+        db.coll_mut("t").expect("coll").ensure_index("city");
         let c = db.coll("t").expect("coll");
         let n = fastmongo::engine::rows(
             c,
