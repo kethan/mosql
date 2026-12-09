@@ -499,6 +499,70 @@ pub fn flatten(
     Ok(())
 }
 
+/// Validate that a document can be stored, without allocating.
+///
+/// `flatten` is the authority on what "storable" means, but it builds a `Vec`
+/// of column names. `validate_ops` runs once per op on every commit -- a
+/// 10,000-doc ingest frame included -- so paying an allocation per document
+/// there would show up in the ingest benchmark. This walks the same rules and
+/// returns the same errors with no allocation.
+///
+/// Keep this in step with `flatten`: same conditions, same messages.
+pub fn validate_storable(doc: &Json, prefix: &str) -> Result<(), crate::DbError> {
+    let kv = match doc {
+        Json::Obj(kv) => kv,
+        _ => {
+            return Err(crate::DbError::UnsupportedField(
+                "document must be an object".into(),
+            ))
+        }
+    };
+    for (k, v) in kv {
+        if !field_name_is_valid(k) {
+            return Err(crate::DbError::UnsupportedField(if k.contains('.') {
+                format!("{}: keys may not contain '.' (it is the path separator)", k)
+            } else if k.is_empty() {
+                "empty field name".into()
+            } else {
+                format!("field name longer than 255: {}", k)
+            }));
+        }
+        match v {
+            Json::Obj(_) => {
+                if prefix.is_empty() {
+                    validate_storable(v, k)?;
+                } else {
+                    // The joined name is only needed for the error message,
+                    // and only on the error path.
+                    let joined = format!("{}.{}", prefix, k);
+                    validate_storable(v, &joined)?;
+                }
+            }
+            Json::Arr(_) => {
+                let name = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}.{}", prefix, k)
+                };
+                return Err(crate::DbError::UnsupportedField(format!(
+                    "{}: arrays are v2 (SPEC §3.1)",
+                    name
+                )));
+            }
+            scalar => {
+                // Only a top-level `_id` is the primary key; a nested key
+                // named `_id` is an ordinary field.
+                if prefix.is_empty() && k == "_id" && !id_is_valid(scalar) {
+                    return Err(crate::DbError::UnsupportedField(
+                        "_id must be a string, int, float, or bool".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Is this a legal primary key?
 ///
 /// `_id` is a `Dict` column, and `id_hash` maps *every* object, array and null

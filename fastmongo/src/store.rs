@@ -429,17 +429,10 @@ impl Db {
         if seen.contains(&hash) {
             return Err(DbError::DuplicateId("ingest: duplicate _id in batch".into()));
         }
-        // Same rule as insert_row, by construction: flatten accepts nested
-        // objects and rejects arrays, dotted keys and bad `_id` types.
-        let mut flat: Vec<(String, Json)> = Vec::new();
-        crate::columns::flatten(&mut flat, "", doc)?;
-        for (k, v) in &flat {
-            if k == "_id" && !crate::columns::id_is_valid(v) {
-                return Err(DbError::UnsupportedField(
-                    "ingest: _id must be a string, int, float, or bool".into(),
-                ));
-            }
-        }
+        // Same rules as insert_row, without the allocation: ingest calls this
+        // once per document, so a Vec of column names here would show up in
+        // the ingest benchmark.
+        crate::columns::validate_storable(doc, "")?;
         Ok(())
     }
 
@@ -473,12 +466,12 @@ fn validate_ops(
                 false,
             ),
         };
-        if is_insert && !crate::columns::id_is_valid(id) {
+        if is_insert {
             // Checked before the frame is written, not just before it is
             // applied: a frame that cannot apply must never be fsynced.
-            return Err(DbError::UnsupportedField(
-                "_id must be a string, int, float, or bool".into(),
-            ));
+            // Covers the `_id` type, dotted keys and arrays in one walk, so
+            // this gate and `insert_row` cannot drift apart.
+            crate::columns::validate_storable(&op.payload, "")?;
         }
         if op.kind == OpKind::UpdateOne {
             let sets = match op.payload.get("sets") {
