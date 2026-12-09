@@ -371,12 +371,15 @@ pub fn encode_snapshot(colls: &[Collection]) -> Vec<u8> {
                 crate::store::write_col(&mut out, col);
             }
         }
-        // v3: the set of indexed field names. Written last in each collection
-        // so a v2 reader never sees it (it stops after the columns), and a v3
-        // reader knows to look for it. Only the *definitions* are stored --
-        // the hash maps are rebuilt on open, so nothing here can go stale or
-        // disagree with the columns.
-        let mut idx: Vec<&String> = c.indexes.keys().collect();
+        // v3: the indexed field names. Written last in each collection so a
+        // v2 reader never sees it (it stops after the columns).
+        //
+        // `index_names` is the authority, NOT `indexes.keys()`. The map is
+        // derived state, and `vacuum` produces a fresh Collection whose map is
+        // empty by construction -- so encoding the map wrote an empty index
+        // block for every compaction, and createIndex silently persisted
+        // nothing. Only names are stored; the maps are rebuilt on open.
+        let mut idx: Vec<&String> = c.index_names.iter().collect();
         idx.sort();
         out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
         for name in idx {
