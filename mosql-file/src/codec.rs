@@ -1158,8 +1158,10 @@ mod tests {
         // Only the *final* record is treated as a torn tail; garbage with
         // more data after it is real corruption and keeps its line number.
         // `.err()` instead of `.unwrap_err()`: Table does not implement Debug.
+        // The relaxed parser accepts bare words (`nope` -> "nope"), so the
+        // corrupt line must be structurally broken: `{"x"` never terminates.
         let err = decode(
-            b"{\"a\":1}\nnope\n{\"b\":2}\n",
+            b"{\"a\":1}\n{\"x\"\n{\"b\":2}\n",
             Format::Ndjson,
             &ReadOpts::default(),
         )
