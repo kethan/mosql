@@ -1024,7 +1024,12 @@ fn unindexed_lookup_still_scans() {
             got += 1;
         }
         assert_eq!(got, 2);
-        assert_eq!(it.examined, 200, "unindexed path must examine every row, examined {}", it.examined);
+        let rows = db.coll("t").map_or(0, |c| c.rows);
+        assert_eq!(
+            it.examined, rows,
+            "unindexed path must examine every row, examined {} of {}",
+            it.examined, rows
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1284,9 +1289,17 @@ fn drop_index_persists_and_stops_accelerating() {
         assert!(c.index_names.is_empty(), "drop did not persist");
         let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"7"}"#)).expect("filter");
         let mut it = fastmongo::engine::rows(c, &f);
-        while it.next().is_some() {}
-        // No index: every row examined again.
-        assert_eq!(it.examined, 200, "dropped index still accelerated the query");
+        let matches = it.by_ref().count();
+        assert_eq!(matches, 4, "200 rows, city 7 appears 4 times");
+        // No index: every row examined again. Asserted as "the whole
+        // collection", not a literal, so it stays true if the fixture or the
+        // vacuum changes the row count.
+        let rows = db.coll("t").map_or(0, |c| c.rows);
+        assert_eq!(
+            it.examined, rows,
+            "dropped index still accelerated the query: examined {} of {}",
+            it.examined, rows
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1351,7 +1364,7 @@ fn exists_false_returns_absent_rows() {
     {
         let db = Db::open(&path, Mode::ReadOnly).expect("open");
         let c = db.coll("t").expect("coll");
-        let mut ids = |q: &str| -> Vec<i64> {
+        let ids = |q: &str| -> Vec<i64> {
             let f = fastmongo::engine::compile_filter(&doc(q)).expect("filter");
             let mut v: Vec<i64> = fastmongo::engine::rows(c, &f)
                 .filter_map(|r| c.row_json(r).get("_id").and_then(|i| i.as_i64()))
