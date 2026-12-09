@@ -7,7 +7,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
-nanobase = { path = "../../../nanobase" }
+# The repository root is four levels up: `rust/bench/compare/crypto`.
+nanobase = { path = "../../../../nanobase" }
 
 [profile.release]
 opt-level = 3
