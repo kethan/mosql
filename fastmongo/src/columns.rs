@@ -683,16 +683,19 @@ impl Collection {
                 self.type_conflicts += 1;
             }
         }
+        // `kv` is now owned (flatten built it), so `k` is a `String`: the
+        // HashMap lookups need a &str view, not the String itself.
         for (k, v) in kv {
-            if self.cols.contains_key(k) || matches!(v, Json::Null) {
+            let key = k.as_str();
+            if self.cols.contains_key(key) || matches!(v, Json::Null) {
                 continue;
             }
-            self.ensure_col(k, v);
-            if let Some(c) = self.cols.get_mut(k) {
+            self.ensure_col(key, &v);
+            if let Some(c) = self.cols.get_mut(key) {
                 while c.rows() < row {
                     c.push_null();
                 }
-                if !c.push_json(v) {
+                if !c.push_json(&v) {
                     self.type_conflicts += 1;
                 }
             }
