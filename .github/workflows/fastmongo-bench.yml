@@ -48,3 +48,35 @@ jobs:
             cat /tmp/bench.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The sandbox that reviews this cannot read Actions logs, so publish the
+      # numbers as an artifact AND as a committed file on the bench-results
+      # branch. Nothing lands on the working branch.
+      - name: Publish results
+        run: |
+          mkdir -p out
+          {
+            echo "# fastmongo bench, ${{ matrix.rows }} rows"
+            echo
+            echo "runner: $(nproc) cpus, $(free -m | awk '/^Mem:/{print $2}') MB"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } > out/BENCH.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.rows }}
+          path: out/BENCH.md
+
+      - name: Commit to bench-results
+        run: |
+          git config user.name "bench bot"
+          git config user.email "bench@users.noreply.github.com"
+          git fetch origin bench-results || true
+          git checkout -B bench-results
+          git add -f out/BENCH.md
+          git commit -m "bench: ${{ matrix.rows }} rows"
+          git push -f origin bench-results
