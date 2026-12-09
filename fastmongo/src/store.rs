@@ -467,6 +467,74 @@ pub(crate) fn apply_delete(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
 // payload length is unambiguous; encoders pad short columns with nulls.
 // ---------------------------------------------------------------------------
 
+pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
+    let corrupt = |m: &str| DbError::Corrupt(format!("col: {}", m));
+    let tag = *b.first().ok_or_else(|| corrupt("empty"))?;
+    let mut i = 1usize;
+    let u32_at = |i: &mut usize| -> Result<u32, DbError> {
+        let s = b.get(*i..*i + 4).ok_or_else(|| corrupt("u32"))?;
+        *i += 4;
+        Ok(u32::from_le_bytes(s.try_into().map_err(|_| corrupt("u32"))?))
+    };
+    let u64_at = |i: &mut usize| -> Result<u64, DbError> {
+        let s = b.get(*i..*i + 8).ok_or_else(|| corrupt("u64"))?;
+        *i += 8;
+        Ok(u64::from_le_bytes(s.try_into().map_err(|_| corrupt("u64"))?))
+    };
+    let nw = u32_at(&mut i)? as usize;
+    if nw > (1 << 26) {
+        return Err(corrupt("absurd mask length"));
+    }
+    let mut null = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        null.push(u64_at(&mut i)?);
+    }
+    let slots = nw * 64;
+    let col = match tag {
+        0 => {
+            // Bulk copy: an i64 column is `slots * 8` raw little-endian bytes,
+            // and on every platform this runs on the in-memory layout is the
+            // same, so one memcpy replaces a per-element bounds-checked decode.
+            // (The unchecked path is guarded by a length check first.)
+            let bytes = b.get(i..i + slots * 8).ok_or_else(|| corrupt("i64 bulk"))?;
+            i += slots * 8;
+            Col::Int { v: decode_i64(bytes), null }
+        }
+        1 => {
+            let bytes = b.get(i..i + slots * 8).ok_or_else(|| corrupt("f64 bulk"))?;
+            i += slots * 8;
+            Col::Float { v: decode_f64(bytes), null }
+        }
+        2 => {
+            let nb = u32_at(&mut i)? as usize;
+            let mut bits = Vec::with_capacity(nb);
+            for _ in 0..nb {
+                bits.push(u64_at(&mut i)?);
+            }
+            Col::Bool { bits, null }
+        }
+        3 => {
+            let nd = u32_at(&mut i)? as usize;
+            let mut dict = Vec::with_capacity(nd);
+            let mut lookup = HashMap::with_capacity(nd);
+            for _ in 0..nd {
+                let sl = u32_at(&mut i)? as usize;
+                let s = std::str::from_utf8(b.get(i..i + sl).ok_or_else(|| corrupt("str"))?)
+                    .map_err(|_| corrupt("utf-8 str"))?
+                    .to_string();
+                i += sl;
+                lookup.insert(s.clone(), dict.len() as u32);
+                dict.push(s);
+            }
+            let bytes = b.get(i..i + slots * 4).ok_or_else(|| corrupt("ids bulk"))?;
+            i += slots * 4;
+            Col::Dict { ids: decode_u32(bytes), dict, lookup, null }
+        }
+        _ => return Err(corrupt("unknown tag")),
+    };
+    Ok((col, i))
+}
+
 pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
     out.reserve(32);
     out.push(match col {
