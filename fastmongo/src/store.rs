@@ -214,8 +214,17 @@ impl Db {
         lock::sync_dir(&dir)?;
 
         // 4. Re-read and re-validate what we wrote; never trust our own write.
+        //
+        // The OLD handle is dropped first. It still refers to the same inode
+        // (rename does not touch inodes) but its write offset is wherever the
+        // last WAL append left it — before the snapshot we just wrote. A later
+        // commit seeking to End(0) would then land at a stale offset and its
+        // frame would be silently overwritten. Never reuse it.
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         let size = file.metadata()?.len();
+        // Swap in the fresh handle; the old one is dropped here, closing a
+        // descriptor that still points at the pre-compaction file offset.
+        self.file = file;
         let mut colls = HashMap::new();
         let mut live_after: u64 = 0;
         for c in wal::decode_snapshot(&blob)? {
@@ -235,7 +244,6 @@ impl Db {
         };
         self.colls = colls;
         self.snapshot_end = snapshot_end;
-        self.file = file;
         self.wal_frames = 0;
         self.wal_valid_bytes = 0;
         self.torn_bytes = 0;
@@ -243,21 +251,81 @@ impl Db {
     }
 
     /// Bulk NDJSON ingest in batched transactions (SPEC §4.2).
+    ///
+    /// Documents without `_id` get one derived from their position, which is
+    /// what makes ingesting a plain NDJSON export possible at all. A document
+    /// that still cannot be applied (duplicate `_id`, nested value) would
+    /// poison its whole frame, so it is counted as an error and skipped
+    /// *before* the frame is built: one bad row must not roll back 10,000
+    /// good ones.
     pub fn ingest(&mut self, coll: &str, ndjson: &[u8]) -> Result<IngestStats, DbError> {
         let docs = crate::json::parse_ndjson(ndjson)?;
         let mut stats = IngestStats::default();
+        let mut next_id: i64 = 0;
         for chunk in docs.chunks(10_000) {
-            let mut tx = self.begin();
+            let mut good = Vec::with_capacity(chunk.len());
             for doc in chunk {
-                match tx.insert(coll, doc.clone()) {
-                    Ok(()) => stats.docs += 1,
+                let doc = with_id(doc, &mut next_id);
+                match self.would_apply(coll, &good, &doc) {
+                    Ok(()) => good.push(doc),
                     Err(_) => stats.errors += 1,
                 }
+            }
+            if good.is_empty() {
+                continue;
+            }
+            let mut tx = self.begin();
+            for doc in good {
+                tx.insert(coll, doc)?;
+                stats.docs += 1;
             }
             tx.commit()?;
             stats.frames += 1;
         }
         Ok(stats)
+    }
+
+/// Give a document an `_id` if it lacks one (SPEC §4.2 ingest).
+///
+/// An NDJSON export of a real collection usually has `_id`; a CSV conversion
+/// or a hand-written fixture usually does not. Deriving a stable, collision-free
+/// integer id from the line position makes both ingestible, which is the only
+/// reason ingest exists as a separate verb.
+fn with_id(doc: &Json, next_id: &mut i64) -> Json {
+    if doc.get("_id").is_some() {
+        *next_id += 1;
+        return doc.clone();
+    }
+    let mut kv = vec![("_id".to_string(), Json::Int(*next_id))];
+    *next_id += 1;
+    kv.extend(doc.fields().iter().cloned());
+    Json::Obj(kv)
+}
+
+/// Would `doc` apply cleanly against the collection plus the ops queued
+    /// for this frame? Mirrors `validate_ops` so ingest cannot build a frame
+    /// that is doomed to fail its own commit.
+    fn would_apply(&self, coll: &str, queued: &[Json], doc: &Json) -> Result<(), DbError> {
+        let id = doc.get("_id").ok_or_else(|| DbError::NotFound("ingest: missing _id".into()))?;
+        let hash = crate::columns::id_hash(id);
+        if self.colls.get(coll).and_then(|c| c.pk.get(hash)).is_some() {
+            return Err(DbError::DuplicateId("ingest: duplicate _id".into()));
+        }
+        for other in queued {
+            if let (Some(a), Some(b)) = (other.get("_id"), Some(id)) {
+                if crate::columns::id_hash(a) == crate::columns::id_hash(b) && a == b {
+                    return Err(DbError::DuplicateId("ingest: duplicate _id in batch".into()));
+                }
+            }
+        }
+        // Nested objects/arrays are rejected at insert (SPEC §4.3); catch it
+        // here so the frame is never built with a row that cannot apply.
+        for (_, v) in doc.fields() {
+            if matches!(v, Json::Obj(_) | Json::Arr(_)) {
+                return Err(DbError::UnsupportedField("ingest: nested value".into()));
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot_end(&self) -> u64 {
@@ -334,9 +402,16 @@ pub(crate) fn apply_insert(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
     if coll.pk.get(hash).is_some() {
         return Err(DbError::DuplicateId(format!("{:?}", id)));
     }
-    let row = coll.insert_row(doc)?;
+    // Insert into the columns only after the index has accepted the key: the
+    // other order leaves a phantom row in every column when the index rejects
+    // it, which is how an aborted insert used to corrupt the row count.
+    let row = coll.rows;
     if !coll.pk.insert(hash, row as u32) {
         return Err(DbError::DuplicateId(format!("{:?}", id)));
+    }
+    if let Err(e) = coll.insert_row(doc) {
+        coll.pk.remove(hash);
+        return Err(e);
     }
     coll.live += 1;
     Ok(())

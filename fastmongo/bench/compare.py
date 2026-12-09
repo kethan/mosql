@@ -123,10 +123,24 @@ def main():
     # ---------------------------------------------------------- fastmongo --
     print("\n=== fastmongo ===")
     db = os.path.join(tmp, "fm.fdb")
-    t_ingest = timed(lambda: (
-        os.path.exists(db) and os.remove(db),
-        run_quiet([fm, "--file", db, "ingest", ndjson, "--coll", "users"]),
-    ), reps=1)
+    if os.path.exists(db):
+        os.remove(db)
+    t0 = time.perf_counter()
+    r = subprocess.run([fm, "--file", db, "ingest", ndjson, "--coll", "users"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    t_ingest = (time.perf_counter() - t0) * 1000
+    if r.returncode != 0:
+        sys.exit(f"fastmongo ingest failed: {r.stderr.decode()[:400]}")
+    # The summary line is the only place ingest reports what it did; read it
+    # rather than assuming success, or a corpus of rejected rows benchmarks
+    # as suspiciously fast.
+    try:
+        summary = json.loads(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        sys.exit(f"cannot parse ingest summary: {r.stdout[:300]!r}")
+    if summary.get("ingested") != n or summary.get("errors"):
+        sys.exit(f"fastmongo ingested {summary.get('ingested')} of {n} "
+                 f"with {summary.get('errors')} errors")
     say("ingest (once)", t_ingest, f"{n / (t_ingest / 1000):,.0f} docs/s")
 
     def fm_query(cmd):

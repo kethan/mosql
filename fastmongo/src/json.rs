@@ -25,6 +25,13 @@ impl Json {
             _ => None,
         }
     }
+    /// The object's key/value pairs; empty for non-objects.
+    pub fn fields(&self) -> &[(String, Json)] {
+        match self {
+            Json::Obj(kv) => kv,
+            _ => &[],
+        }
+    }
     pub fn as_i64(&self) -> Option<i64> {
         match *self {
             Json::Int(i) => Some(i),

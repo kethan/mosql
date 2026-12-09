@@ -225,3 +225,96 @@ fn compaction_vacuums_tombstones() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// §4.2 — ingest must actually persist the rows, and count them.
+///
+/// This is the test that would have caught the silent-loss bug: `ingest`
+/// reported `errors` per row but the CLI printed only a JSON summary, so a
+/// corpus with no `_id` was discarded one row at a time and every later query
+/// returned nothing.
+#[test]
+fn ingest_persists_every_row_without_ids() {
+    let d = tmpdir("ingest");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let mut ndjson = String::new();
+    for i in 0..2500 {
+        ndjson.push_str(&format!("{{\"v\":{},\"city\":\"Pune\"}}\n", i));
+    }
+    let stats = db.ingest("t", ndjson.as_bytes()).expect("ingest");
+    assert_eq!(stats.docs, 2500, "every row must be accepted");
+    assert_eq!(stats.errors, 0, "no row may be silently dropped");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(2500));
+    drop(db);
+
+    // And it must survive a reopen: the WAL frame, not just the in-memory tree.
+    let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(2500), "rows must be durable");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A duplicate `_id` inside one ingest batch must not roll back its neighbours.
+#[test]
+fn ingest_duplicate_is_counted_not_fatal() {
+    let d = tmpdir("ingest-dup");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let ndjson = "{\"_id\":1,\"v\":1}\n{\"_id\":1,\"v\":2}\n{\"_id\":2,\"v\":3}\n";
+    let stats = db.ingest("t", ndjson.as_bytes()).expect("ingest");
+    assert_eq!(stats.docs, 2, "two distinct ids");
+    assert_eq!(stats.errors, 1, "the repeat is an error, not a rollback");
+    assert_eq!(db.coll("t").map(|c| c.live), Some(2));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// §6.3 — a commit after compaction must land at the END of the new file.
+///
+/// The old `File` handle kept its pre-compaction write offset, so the first
+/// commit after a compact was appended at a stale position and lost.
+#[test]
+fn commit_after_compact_is_durable() {
+    let d = tmpdir("compact-then-commit");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let mut tx = db.begin();
+    for i in 0..100 {
+        tx.insert("t", doc(&format!(r#"{{"_id":{}}}"#, i))).expect("stage");
+    }
+    tx.commit().expect("commit");
+    db.compact().expect("compact");
+    let mut tx = db.begin();
+    tx.insert("t", doc(r#"{"_id":999}"#)).expect("stage after compact");
+    tx.commit().expect("commit after compact");
+    drop(db);
+
+    let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+    let c = db.coll("t").expect("collection");
+    assert_eq!(c.live, 101, "the post-compaction insert must survive reopen");
+    assert!(c.invariant_holds());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A rejected insert must not leave a phantom row in the columns.
+#[test]
+fn duplicate_insert_does_not_grow_the_table() {
+    let d = tmpdir("dup-insert");
+    let path = d.join("app.fdb");
+    let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+    let mut tx = db.begin();
+    tx.insert("t", doc(r#"{"_id":1,"v":1}"#)).expect("stage");
+    tx.commit().expect("commit");
+    let rows_before = db.coll("t").map(|c| c.rows).unwrap_or(0);
+
+    let mut tx = db.begin();
+    tx.insert("t", doc(r#"{"_id":1,"v":2}"#)).expect("stage");
+    assert!(tx.commit().is_err(), "duplicate _id must be rejected");
+
+    let c = db.coll("t").expect("collection");
+    assert_eq!(c.rows, rows_before, "no phantom column row");
+    assert_eq!(c.live, 1);
+    assert!(c.invariant_holds());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

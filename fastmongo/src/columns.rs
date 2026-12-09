@@ -296,6 +296,57 @@ impl PkIndex {
             }
         }
     }
+    /// Remove a key. Used only to roll back a rejected insert, so the
+    /// tombstone left behind is an empty slot marker, not a live key.
+    pub fn remove(&mut self, hash: u64) {
+        let cap = self.keys.len();
+        if cap == 0 {
+            return;
+        }
+        let k = Self::mix(hash);
+        let mut slot = (k as usize) & (cap - 1);
+        loop {
+            match self.keys.get(slot).copied() {
+                None | Some(0) => return,
+                Some(cur) if cur == k => {
+                    // Backward-shift the following cluster so lookups that
+                    // probed past this slot still find their keys.
+                    let mut hole = slot;
+                    let mut probe = (slot + 1) & (cap - 1);
+                    loop {
+                        let key = match self.keys.get(probe).copied() {
+                            None | Some(0) => break,
+                            Some(key) => key,
+                        };
+                        let ideal = (key as usize) & (cap - 1);
+                        let fits = if hole <= probe {
+                            ideal <= hole || ideal > probe
+                        } else {
+                            ideal <= hole && ideal > probe
+                        };
+                        if fits {
+                            if let (Some(k), Some(r)) = (
+                                self.keys.get_mut(hole),
+                                self.rows.get(probe).copied(),
+                            ) {
+                                *k = key;
+                                self.rows[hole] = r;
+                            }
+                            hole = probe;
+                        }
+                        probe = (probe + 1) & (cap - 1);
+                    }
+                    if let Some(k) = self.keys.get_mut(hole) {
+                        *k = 0;
+                    }
+                    self.len = self.len.saturating_sub(1);
+                    return;
+                }
+                Some(_) => slot = (slot + 1) & (cap - 1),
+            }
+        }
+    }
+
     pub fn get(&self, hash: u64) -> Option<u32> {
         let cap = self.keys.len();
         if cap == 0 {
