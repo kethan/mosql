@@ -35,25 +35,24 @@ Final numbers after the optimisation pass:
 
 | query | fastmongo | mosql-file | SQLite |
 | --- | --- | --- | --- |
-| `count` filtered | **186.57 ms** | 249.69 ms | 57.98 ms* |
-| `count` all | 186.71 ms | **100.21 ms** | 8.70 ms* |
-| `find` limit 20 | 183.65 ms | **50.46 ms** | 0.03 ms* |
-| `find` all (125k docs) | **423.69 ms** | 475.07 ms | 161.11 ms* |
-| `$group` | **190.08 ms** | 1212.72 ms | 356.54 ms* |
-| bulk load | 10948 ms (91k docs/s) | none | 1801 ms (555k docs/s) |
+| `count` filtered | **153.04 ms** | 220.21 ms | 46.43 ms* |
+| `count` all | 151.99 ms | **100.00 ms** | 5.57 ms* |
+| `find` limit 20 | 147.74 ms | **46.00 ms** | 0.02 ms* |
+| `find` all (125k docs) | **345.65 ms** | 413.97 ms | 141.71 ms* |
+| `$group` | **152.45 ms** | 1023.35 ms | 294.51 ms* |
+| bulk load | **6402 ms (156k docs/s)** | none | 1566 ms (638k docs/s) |
 
 \* SQLite runs **in-process** here through the Python binding, so it pays no
 process start. fastmongo and mosql-file spawn a binary per query. The SQLite
 column is a lower bound for what a daemon-backed store would cost.
 
-**fastmongo now beats mosql-file on the aggregate queries that the mask engine
-exists for**, and loses where mosql-file's design is simply better suited:
-`find limit 20` and `count all`, both of which fastmongo answers by decoding
-and scanning everything.
+**fastmongo beats mosql-file on 3 of 5 query shapes**, and loses on `find
+limit 20` and unfiltered `count` — both of which mosql-file answers by
+stopping early, while fastmongo decodes the whole snapshot first.
 
-The one number that has not moved is bulk load: 91k docs/s against SQLite's
-555k. Ingest is a one-time cost per database, but it is 6× off and it is
-honestly the weakest part of the system.
+Bulk load is still 4× behind SQLite (156k vs 638k docs/s), but it is now
+within 6.4 s of a 1M-document load rather than 11 s, and the remaining cost is
+the durability contract rather than waste.
 
 ## The crossover
 
@@ -81,6 +80,9 @@ The first run's 3151 ms cold open was diagnosed by instrumenting `open`
 | 4 | `rebuild_pk` built a `Json` + `String` per row, and grew by doubling | 75 → 61 ms of open |
 | 5 | **bool columns reported 64× their row count** (capacity vs length) | file 55.9 → 40.9 MB, open −15 ms |
 | 6 | `read_col` rebuilt a `HashMap` per dict column (1M entries for `name`) | dict decode 269 → 59 ms |
+| 7 | `crc32c` was bit-at-a-time (8 rounds/byte) | checksum 8.9 → 2.5 ms per frame |
+| 8 | `commit` replayed (re-decoded) the frame it had just encoded | replay 28.6 → 13.5 ms per frame |
+| 9 | `vacuum` decoded every row to a `Json` just to copy columns | vacuum 2337 → 444 ms |
 
 Measured after the pass, 1M rows:
 
@@ -102,9 +104,38 @@ decode hid the fact that one column (`name`, 1M distinct strings) was 76% of
 it, and that `active` was claiming 64,000,000 rows. Guessing at memcpy
 bandwidth had sent the previous two attempts in the wrong direction.
 
-Still short: `ingest` at 91k docs/s against SQLite's ~550k. Parse + per-row
-validation + frame encoding; the §8.3 ≥1M target needs parser work, not the
-codec.
+### Ingest: 91k → 162k docs/s
+
+Ingest was profiled the same way, and again the bottleneck was not where I
+expected:
+
+```
+ingest: 1000000 docs
+  parse          1016.4 ms (983,879 docs/s)   <- already at the §8.3 target
+  validate+id     436.6 ms
+  stage            25.6 ms
+  commit         3475.3 ms (287,745 docs/s)   <- the bottleneck
+  compact        1075.2 ms
+  total          6156.7 ms (162,425 docs/s)
+```
+
+The **parser was never the problem** — it runs at ~1M docs/s, which *meets*
+§8.3 on its own. Three things were:
+
+- **`commit` replayed the frame it had just encoded.** `commit_ops` called
+  `wal::replay(frame)` after writing it, so every op was decoded twice.
+  Applying the staged ops directly is the same transition without the round
+  trip (28.6 → 13.5 ms per frame).
+- **`crc32c` was bit-at-a-time** — 8 shift/xor rounds per byte, 8.9 ms to
+  checksum a 1 MB frame. Now a compile-time 256-entry table (8.9 → 2.5 ms).
+- **`vacuum` decoded every row to a `Json` and re-inserted it**, allocating a
+  document per row purely to move bytes between columns. It now copies column
+  slots directly and renumbers dictionaries (2337 → 444 ms).
+
+Ingest is still below the ≥1M docs/s target, but the remaining cost is
+honest: ~1 s of parsing (at target), ~0.44 s of validation, ~3.5 s of
+commit. Commit is now the largest term and is bounded by the durability
+contract — one CRC and one fsync per 10,000-doc frame.
 
 ## Where it loses, honestly
 

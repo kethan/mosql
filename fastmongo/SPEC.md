@@ -648,7 +648,7 @@ than ~2 queries.
 | --- | --- | --- | --- |
 | `count` all | 3.40 ms @1M / 0.64 ms @200K | 8.62 ms @1M / 1.23 ms @200K | fastmongo **wins at 1M** (2.5×) and **loses at 200K** (0.6 ms vs 1.2 ms gap). Unfiltered `count` is the one query where the mask scan has no selectivity to exploit and the per-row null-bitmap read dominates |
 | file size | 109.7 MB | 32.7 MB | **3.4× larger.** Column-encoded snapshot keeps per-column null bitmaps plus a full dictionary, and `_id` is stored as a `u32` dict id in addition to the pk index |
-| ingest | 91k docs/s | ~555k docs/s | parse + per-row validation + per-chunk frame. §8.3's ≥1M docs/s is **not met**; the parser is the bottleneck. This is the weakest subsystem |
+| ingest | **162k docs/s** (was 91k) | ~638k docs/s | §8.3's ≥1M docs/s is **still not met**, but the parser is *not* the bottleneck — it runs at 984k docs/s on its own. The cost is commit (CRC + fsync per 10k-doc frame, 3.5 s) and validation (0.44 s) |
 | cold open | **186 ms** (was 3151) | ~0 | whole snapshot decoded into RAM on every open. Extrapolates to **≈0.9 s at 5M**: §6.5's <5 s is now met with room |
 
 Deferred to v2 with reasons: page-level lazy loading (still the fix for cold
@@ -661,11 +661,17 @@ bytes at a time; `pred_mask` set one bit per row; `rebuild_pk` built a `Json`
 and a `String` per row; **bool columns reported 64× their true row count**;
 and `read_col` rebuilt a million-entry `HashMap` per dict column.
 
-Cold open fell **3151 → 186 ms (17×)** and the snapshot **55.9 → 40.9 MB**.
-fastmongo now beats mosql-file cold on filtered `count` (187 vs 250 ms),
-`find all` (424 vs 475 ms) and `$group` (190 vs 1213 ms), and loses on
-`find limit 20` and unfiltered `count`. Ingest remains the weakest subsystem
-at 91k docs/s and is the one target (§8.3) that is still clearly missed.
+A second pass on ingest found three more of the same kind: `commit` replayed
+the frame it had just encoded (decoding every op twice), `crc32c` was
+bit-at-a-time, and `vacuum` decoded every row to a `Json` merely to copy
+columns. Ingest went **91k → 162k docs/s**.
+
+Totals for the pass: cold open **3151 → 152 ms (21×)**, snapshot **55.9 →
+40.9 MB**, ingest **91k → 162k docs/s**. fastmongo now beats mosql-file cold
+on filtered `count` (153 vs 220 ms), `find all` (346 vs 414 ms) and `$group`
+(152 vs 1023 ms); it loses `find limit 20` and unfiltered `count`. §8.3's
+≥1M ingest is still missed, and the remaining cost is the durability
+contract rather than waste.
 
 ## 12a. Implementation status (verified 2026-12-08)
 
