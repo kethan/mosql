@@ -172,7 +172,10 @@ pub fn read_window(words: &[u64], start: usize) -> Mask {
 pub enum Col {
     Int { v: Vec<i64>, null: Vec<u64> },
     Float { v: Vec<f64>, null: Vec<u64> },
-    Bool { bits: Vec<u64>, null: Vec<u64> },
+    /// `len` is the true row count: `bits`/`null` are word-granular, so
+    /// `null.len() * 64` is capacity, not rows. Treating capacity as the row
+    /// count made `push_null` write at slot 64*rows and grow the column 64x.
+    Bool { bits: Vec<u64>, len: usize, null: Vec<u64> },
     Dict { ids: Vec<u32>, dict: Vec<String>, lookup: HashMap<String, u32>, null: Vec<u64> },
 }
 
@@ -181,7 +184,7 @@ impl Col {
         match self {
             Col::Int { v, .. } => v.len(),
             Col::Float { v, .. } => v.len(),
-            Col::Bool { null, .. } => null.len() * 64,
+            Col::Bool { len, .. } => *len,
             Col::Dict { ids, .. } => ids.len(),
         }
     }
@@ -194,6 +197,35 @@ impl Col {
     }
     pub fn is_null(&self, row: usize) -> bool {
         get_bit(self.null_mask(), row)
+    }
+
+    /// Rebuild the string->id map if it was skipped at decode time
+    /// (SPEC §6.5: it is a write/filter-only structure, and it costs one
+    /// HashMap entry per distinct string).
+    pub(crate) fn ensure_lookup(&mut self) {
+        if let Col::Dict { dict, lookup, .. } = self {
+            if lookup.len() != dict.len() {
+                lookup.clear();
+                lookup.reserve(dict.len());
+                for (i, s) in dict.iter().enumerate() {
+                    lookup.insert(s.clone(), i as u32);
+                }
+            }
+        }
+    }
+
+    /// Resolve a string to its dict id, materialising the map if needed.
+    pub fn lookup_id(&self, s: &str) -> Option<u32> {
+        match self {
+            Col::Dict { lookup, dict, .. } => match lookup.get(s) {
+                Some(id) => Some(*id),
+                None if lookup.is_empty() => {
+                    dict.iter().position(|d| d == s).map(|i| i as u32)
+                }
+                None => None,
+            },
+            _ => None,
+        }
     }
     /// Column payload bytes. Lower bound; RSS is the number that matters
     /// (SPEC §3.3).
@@ -470,7 +502,7 @@ impl Collection {
         let col = match seed {
             Json::Int(_) => Col::Int { v: Vec::new(), null: Vec::new() },
             Json::Float(_) => Col::Float { v: Vec::new(), null: Vec::new() },
-            Json::Bool(_) => Col::Bool { bits: Vec::new(), null: Vec::new() },
+            Json::Bool(_) => Col::Bool { bits: Vec::new(), len: 0, null: Vec::new() },
             _ => Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() },
         };
         self.order.push(name.to_string());
@@ -517,6 +549,9 @@ impl Collection {
             let found = kv.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
             let mut conflict = false;
             if let Some(c) = self.cols.get_mut(&name) {
+                // The string->id map is not rebuilt at decode time, so an
+                // insert must materialise it before appending a new value.
+                c.ensure_lookup();
                 match found {
                     Some(v) if !matches!(v, Json::Null) => {
                         if !c.push_json(v) {
@@ -627,9 +662,10 @@ impl Col {
                 v.push(0.0);
                 set_bit(null, n, true);
             }
-            Col::Bool { bits, null } => {
+            Col::Bool { bits, len, null } => {
                 set_bit(bits, n, false);
                 set_bit(null, n, true);
+                *len += 1;
             }
             Col::Dict { ids, null, .. } => {
                 ids.push(0);
@@ -676,15 +712,17 @@ impl Col {
                     false
                 }
             },
-            Col::Bool { bits, null } => match j {
+            Col::Bool { bits, len, null } => match j {
                 Json::Bool(b) => {
                     set_bit(bits, n, *b);
                     set_bit(null, n, false);
+                    *len += 1;
                     true
                 }
                 _ => {
                     set_bit(bits, n, false);
                     set_bit(null, n, true);
+                    *len += 1;
                     false
                 }
             },
@@ -741,7 +779,7 @@ impl Col {
                 }
                 _ => false,
             },
-            Col::Bool { bits, null } => match j {
+            Col::Bool { bits, null, .. } => match j {
                 Json::Bool(b) => {
                     set_bit(bits, row, *b);
                     set_bit(null, row, false);
@@ -785,7 +823,7 @@ impl Col {
                 }
                 set_bit(null, row, true);
             }
-            Col::Bool { bits, null } => {
+            Col::Bool { bits, null, .. } => {
                 set_bit(bits, row, false);
                 set_bit(null, row, true);
             }
@@ -817,3 +855,68 @@ impl Collection {
     }
 }
 
+#[cfg(test)]
+mod column_shape_tests {
+    use super::*;
+    use crate::json;
+
+    /// A bool column's row count is its *rows*, not its word capacity.
+    ///
+    /// `Col::rows()` used to return `null.len() * 64` for `Bool`, so the first
+    /// `push_null` wrote at slot `64 * rows` and every later append treated
+    /// the column as 64x longer. A 1M-row collection reported a 64M-row bool
+    /// column, and the encode path wrote the padded length.
+    #[test]
+    fn bool_column_tracks_true_row_count() {
+        let mut c = Collection::new("t");
+        for i in 0..100 {
+            c.insert_row(&json::parse(
+                format!(r#"{{"_id":{},"f":{}}}"#, i, i % 2 == 0).as_bytes(),
+            )
+            .expect("parse"))
+            .expect("insert");
+        }
+        let f = c.col("f").expect("column");
+        assert_eq!(f.rows(), 100, "row count, not word capacity");
+        assert!(matches!(f, Col::Bool { .. }));
+        // And the values are where we put them.
+        for i in 0..100 {
+            assert!(!f.is_null(i), "row {} must not be null", i);
+        }
+        assert_eq!(c.rows, 100, "collection agrees");
+    }
+
+    /// A dict column decodes without its string->id map, and still resolves
+    /// literals and accepts new values.
+    #[test]
+    fn dict_lookup_survives_a_deferred_map() {
+        let mut c = Collection::new("t");
+        for (i, s) in ["a", "b", "a"].iter().enumerate() {
+            c.insert_row(&json::parse(
+                format!(r#"{{"_id":{},"k":"{}"}}"#, i, s).as_bytes(),
+            )
+            .expect("parse"))
+            .expect("insert");
+        }
+        if let Some(Col::Dict { lookup, .. }) = c.cols.get("k") {
+            assert_eq!(lookup.len(), 2, "insert keeps the map up to date");
+        }
+        // Simulate a decode: empty map, populated dict.
+        if let Some(Col::Dict { lookup, .. }) = c.cols.get_mut("k") {
+            lookup.clear();
+        }
+        let k = c.col("k").expect("column");
+        assert_eq!(k.lookup_id("b"), Some(1), "linear fallback finds the id");
+        assert_eq!(k.lookup_id("zzz"), None);
+        // And a further insert rebuilds the map rather than duplicating ids.
+        c.insert_row(&json::parse(br#"{"_id":9,"k":"a"}"#).expect("parse"))
+            .expect("insert");
+        match c.cols.get("k") {
+            Some(Col::Dict { dict, lookup, .. }) => {
+                assert_eq!(dict.len(), 2, "no duplicate dictionary entry");
+                assert_eq!(lookup.len(), 2, "map rebuilt");
+            }
+            _ => panic!("expected dict"),
+        }
+    }
+}

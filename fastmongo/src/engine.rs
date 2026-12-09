@@ -259,7 +259,7 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
-                Col::Bool { bits: bv, null } => {
+                Col::Bool { bits: bv, null, .. } => {
                     for b in 0..len {
                         let row = base + start + b;
                         if get_bit(null, row) {
@@ -270,15 +270,18 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
-                Col::Dict { ids, lookup, null, .. } => {
+                Col::Dict { ids, null, .. } => {
                     // Resolve literals to ids once per chunk, not once per row.
+                    // `lookup_id` falls back to a linear scan when the map was
+                    // not built at decode time (one scan per query, not per
+                    // row).
                     let wanted: Vec<u32> = match p {
                         Pred::Eq(v) | Pred::Ne(v) => {
-                            v.as_str().and_then(|s| lookup.get(s).copied()).into_iter().collect()
+                            v.as_str().and_then(|s| col.lookup_id(s)).into_iter().collect()
                         }
                         Pred::In(vs) => vs
                             .iter()
-                            .filter_map(|v| v.as_str().and_then(|s| lookup.get(s).copied()))
+                            .filter_map(|v| v.as_str().and_then(|s| col.lookup_id(s)))
                             .collect(),
                         _ => Vec::new(),
                     };

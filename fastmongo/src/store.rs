@@ -5,6 +5,11 @@
 //! directory, then re-reads and re-validates what it wrote.
 
 use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
+
+/// On-disk snapshot format. 1 added an explicit length to bool columns.
+/// Bumped whenever the column codec changes shape; readers reject anything
+/// they were not built for rather than misinterpreting it.
+pub const SNAPSHOT_FORMAT: u32 = 1;
 use crate::json::Json;
 use crate::lock::{self, FileLock};
 use crate::tx::{OpKind, StagedOp, Transaction};
@@ -64,7 +69,7 @@ impl Db {
             if !write {
                 return Err(DbError::Corrupt("cannot create a database read-only".into()));
             }
-            let header = wal::encode_header(wal::HEADER_LEN as u64, 0);
+            let header = wal::encode_header(wal::HEADER_LEN as u64, SNAPSHOT_FORMAT);
             f.write_all(&header)?;
             f.sync_all()?;
             sync_parent(path)?;
@@ -75,8 +80,14 @@ impl Db {
         f.read_exact(&mut header)
             .map_err(|_| DbError::Corrupt("short header".into()))?;
         let (snapshot_end, format) = wal::decode_header(&header)?;
-        if format != 0 {
-            return Err(DbError::Corrupt(format!("unsupported format {}", format)));
+        if format != SNAPSHOT_FORMAT {
+            // Format 0 encoded bool columns without their true length, so a
+            // 1M-row bool column read back as 64M rows. Refusing is the only
+            // honest option: the rows are not recoverable from the bytes.
+            return Err(DbError::Corrupt(format!(
+                "unsupported snapshot format {} (this build writes {});                  the file predates the bool-length fix and must be rebuilt",
+                format, SNAPSHOT_FORMAT
+            )));
         }
         if snapshot_end < wal::HEADER_LEN as u64 || snapshot_end > len {
             return Err(DbError::Corrupt(format!(
@@ -213,7 +224,7 @@ impl Db {
         //    the file it is part of (SPEC §6.3).
         let blob = wal::encode_snapshot(&vacuumed);
         let snapshot_end = wal::HEADER_LEN as u64 + blob.len() as u64;
-        let header = wal::encode_header(snapshot_end, 0);
+        let header = wal::encode_header(snapshot_end, SNAPSHOT_FORMAT);
         let mut tmp = OpenOptions::new()
             .read(true)
             .write(true)
@@ -506,29 +517,34 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
             Col::Float { v: decode_f64(bytes), null }
         }
         2 => {
+            // `len` is the true row count; `bits`/`null` are word-granular.
+            let len = u32_at(&mut i)? as usize;
             let nb = u32_at(&mut i)? as usize;
             let mut bits = Vec::with_capacity(nb);
             for _ in 0..nb {
                 bits.push(u64_at(&mut i)?);
             }
-            Col::Bool { bits, null }
+            Col::Bool { bits, len, null }
         }
         3 => {
+            // The string->id `lookup` is NOT rebuilt here. It is only needed to
+            // resolve a filter literal or to append a new value, and building
+            // it means one HashMap entry per distinct string: on the 1M corpus
+            // (`name` has 1M distinct values) that alone was 269 ms of a 354 ms
+            // open, and its memory. It is rebuilt on first use instead.
             let nd = u32_at(&mut i)? as usize;
             let mut dict = Vec::with_capacity(nd);
-            let mut lookup = HashMap::with_capacity(nd);
             for _ in 0..nd {
                 let sl = u32_at(&mut i)? as usize;
                 let s = std::str::from_utf8(b.get(i..i + sl).ok_or_else(|| corrupt("str"))?)
                     .map_err(|_| corrupt("utf-8 str"))?
                     .to_string();
                 i += sl;
-                lookup.insert(s.clone(), dict.len() as u32);
                 dict.push(s);
             }
             let bytes = b.get(i..i + slots * 4).ok_or_else(|| corrupt("ids bulk"))?;
             i += slots * 4;
-            Col::Dict { ids: decode_u32(bytes), dict, lookup, null }
+            Col::Dict { ids: decode_u32(bytes), dict, lookup: HashMap::new(), null }
         }
         _ => return Err(corrupt("unknown tag")),
     };
@@ -551,7 +567,8 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
     match col {
         Col::Int { v, .. } => push_i64_slice(out, v, slots),
         Col::Float { v, .. } => push_f64_slice(out, v, slots),
-        Col::Bool { bits, .. } => {
+        Col::Bool { bits, len, .. } => {
+            out.extend_from_slice(&(*len as u32).to_le_bytes());
             out.extend_from_slice(&(bits.len() as u32).to_le_bytes());
             push_u64_slice(out, bits);
         }
@@ -700,7 +717,9 @@ impl Col {
         match self {
             Col::Int { v, null } => Col::Int { v: v.clone(), null: null.clone() },
             Col::Float { v, null } => Col::Float { v: v.clone(), null: null.clone() },
-            Col::Bool { bits, null } => Col::Bool { bits: bits.clone(), null: null.clone() },
+            Col::Bool { bits, len, null } => {
+                Col::Bool { bits: bits.clone(), len: *len, null: null.clone() }
+            }
             Col::Dict { ids, dict, lookup, null } => Col::Dict {
                 ids: ids.clone(),
                 dict: dict.clone(),
