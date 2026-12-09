@@ -234,13 +234,25 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             Ok(())
         }
         "count" => {
+            let t0 = std::time::Instant::now();
             let filter_json = if arg.is_empty() { "{}" } else { arg };
             let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;
+            let t_compile = t0.elapsed();
             let Some(c) = db.coll(coll) else {
                 println!("0");
                 return Ok(());
             };
+            let t1 = std::time::Instant::now();
             let n = engine::rows(c, &f).count();
+            let t_scan = t1.elapsed();
+            if std::env::var_os("FM_PROFILE").is_some() {
+                eprintln!(
+                    "count: compile {:.1} ms, scan {:.1} ms, rows {}",
+                    t_compile.as_secs_f64() * 1000.0,
+                    t_scan.as_secs_f64() * 1000.0,
+                    n
+                );
+            }
             println!("{}", n);
             Ok(())
         }

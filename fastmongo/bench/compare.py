@@ -165,7 +165,7 @@ def main():
     r = subprocess.run([fm, "--file", db, "-e", f"count users {filt}"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False)
     for line in r.stderr.decode().splitlines():
-        if line.startswith("open:"):
+        if line.startswith(("open:", "count:")):
             print(f"    {line}")
     say("count Pune", timed(lambda: fm_query(f"count users {filt}"), args.reps))
     say("count all", timed(lambda: fm_query("count users {}"), args.reps))
