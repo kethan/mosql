@@ -97,12 +97,20 @@ pub fn run(clients: Vec<(&'static str, backends::Factory)>, options: Options) {
         }
 
         // Cold: a new client every time.
+        //
+        // The sample covers the client as well as the request. A
+        // client that has to be built for every request — a transport
+        // that spawns a process, a client that configures its own
+        // trust store — is paying that cost on every request, and
+        // leaving it out of the sample would make it look cheaper than
+        // it is. The throughput figure has always counted it.
         let before = connections_now(&server, &options.connection_log);
         let mut samples: Vec<Duration> = Vec::with_capacity(requests);
-        let mut failures = 0u64;
+        let mut failures = 0_u64;
         let mut first_error: Option<String> = None;
         let started = Instant::now();
         for _ in 0..requests {
+            let moment = Instant::now();
             let mut client = match factory() {
                 Ok(client) => client,
                 Err(error) => {
@@ -110,7 +118,6 @@ pub fn run(clients: Vec<(&'static str, backends::Factory)>, options: Options) {
                     break;
                 }
             };
-            let moment = Instant::now();
             match client.get(&target) {
                 Ok(_) => samples.push(moment.elapsed()),
                 Err(error) => {

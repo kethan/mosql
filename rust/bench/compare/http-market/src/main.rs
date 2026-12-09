@@ -13,9 +13,18 @@ use http_compare::{backends, backends::Backend, Options};
 /// The clients that carry their own root certificates are given the
 /// benchmark's authority here, so that a TLS measurement verifies the
 /// server rather than accepting it.
-fn authority() -> Option<Vec<u8>> {
-    let path = std::env::var("BENCH_CA_FILE").ok()?;
-    std::fs::read(path).ok()
+///
+/// The file is read once. Reading it is the harness's doing, not the
+/// client's, and it should not be counted against a client that is
+/// built once and reused.
+fn authority() -> Option<&'static [u8]> {
+    static AUTHORITY: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    AUTHORITY
+        .get_or_init(|| {
+            let path = std::env::var("BENCH_CA_FILE").ok()?;
+            std::fs::read(path).ok()
+        })
+        .as_deref()
 }
 
 /// What a client answers: the status and the body.
@@ -104,7 +113,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
         let mut builder = ureq::Agent::config_builder();
         if let Some(pem) = authority() {
             let certificate =
-                ureq::tls::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+                ureq::tls::Certificate::from_pem(pem).map_err(|e| e.to_string())?;
             let tls = ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
                 .build();
@@ -121,7 +130,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
     clients.push(("reqwest 0.12 blocking (rustls)", || {
         let mut builder = reqwest::blocking::Client::builder();
         if let Some(pem) = authority() {
-            let certificate = reqwest::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+            let certificate = reqwest::Certificate::from_pem(pem).map_err(|e| e.to_string())?;
             builder = builder.add_root_certificate(certificate);
         }
         Ok(Box::new(Market {
@@ -161,7 +170,7 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
             // attohttpc keeps the type of its certificate behind a
             // private module, so it is named here and handed over.
             use rustls_pki_types::pem::PemObject;
-            let certificate = rustls_pki_types::CertificateDer::from_pem_slice(&pem)
+            let certificate = rustls_pki_types::CertificateDer::from_pem_slice(pem)
                 .map_err(|e| e.to_string())?;
             session.add_root_certificate(certificate);
         }
