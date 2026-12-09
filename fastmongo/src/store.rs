@@ -84,9 +84,12 @@ impl Db {
                 snapshot_end, len
             )));
         }
+        let t_open = std::time::Instant::now();
+        let profile = std::env::var_os("FM_PROFILE").is_some();
         let mut blob = vec![0u8; (snapshot_end - wal::HEADER_LEN as u64) as usize];
         f.read_exact(&mut blob)
             .map_err(|_| DbError::Corrupt("short snapshot".into()))?;
+        let t_read = t_open.elapsed();
         let mut colls = HashMap::new();
         if !blob.is_empty() {
             // A corrupt snapshot is fatal: frame checksums cannot repair it
@@ -94,6 +97,17 @@ impl Db {
             for c in wal::decode_snapshot(&blob)? {
                 colls.insert(c.name.clone(), c);
             }
+        }
+        if profile {
+            let total = t_open.elapsed();
+            eprintln!(
+                "open: {} bytes, read {:.1} ms, decode {:.1} ms, total {:.1} ms ({:.0} MB/s)",
+                blob.len(),
+                t_read.as_secs_f64() * 1000.0,
+                (total - t_read).as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0,
+                blob.len() as f64 / 1048576.0 / total.as_secs_f64().max(1e-9)
+            );
         }
         let mut tail = Vec::new();
         f.seek(SeekFrom::Start(snapshot_end))?;

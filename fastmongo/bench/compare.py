@@ -159,6 +159,14 @@ def main():
 
     # Process start + WAL replay + snapshot decode, every query.
     say("cold open + count", timed(lambda: fm_query(f"count users {filt}"), args.reps))
+
+    # One profiled invocation so the report says where open time goes.
+    env = dict(os.environ, FM_PROFILE="1")
+    r = subprocess.run([fm, "--file", db, "-e", f"count users {filt}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False)
+    for line in r.stderr.decode().splitlines():
+        if line.startswith("open:"):
+            print(f"    {line}")
     say("count Pune", timed(lambda: fm_query(f"count users {filt}"), args.reps))
     say("count all", timed(lambda: fm_query("count users {}"), args.reps))
     say("find limit 20", timed(lambda: run_quiet([fm, "--file", db, "-e",
