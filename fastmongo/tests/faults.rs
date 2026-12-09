@@ -608,3 +608,165 @@ fn ingest_refuses_nested_id() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Nested objects, flattened to dotted column names (NESTED.md option A).
+//
+// Nesting is a *naming* problem: {"user":{"name":"Ann"}} is column
+// "user.name". No new column type, no format change, and the scan path is
+// untouched -- which is why this costs no performance.
+// ---------------------------------------------------------------------------
+
+/// The core round-trip: nested in, nested out, values intact.
+#[test]
+fn nested_document_round_trips() {
+    let d = tmpdir("nested-rt");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"user":{"name":"Ann Lee","age":30}}"#))
+            .expect("stage");
+        tx.commit().expect("commit");
+    }
+    {
+        // Reopen: the shape must survive the WAL, not just exist in memory.
+        let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let first = out.first().expect("row survives");
+        let mut s = String::new();
+        json::write_json(first, &mut s);
+        assert!(s.contains("Ann Lee"), "value lost: {}", s);
+        // Nested shape preserved, not flattened into a literal dotted key.
+        assert!(s.contains(r#""user":{"name":"Ann Lee""#), "not re-nested: {}", s);
+        assert!(!s.contains(r#""user.name""#), "dotted key leaked: {}", s);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Deep nesting collapses to one path and comes back.
+#[test]
+fn deep_nesting_round_trips() {
+    let d = tmpdir("nested-deep");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"a":{"b":{"c":{"d":42}}}}"#)).expect("stage");
+        tx.commit().expect("commit");
+
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"a.b.c.d":42}"#)).expect("filter"),
+        );
+        assert_eq!(out.len(), 1, "dotted path must resolve like a column");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A filter on a dotted path works exactly like a filter on a flat column.
+#[test]
+fn dotted_path_is_queryable() {
+    let d = tmpdir("nested-query");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for (i, city) in ["Pune", "Delhi", "Pune"].iter().enumerate() {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"loc":{{"city":"{}"}}}}"#, i, city)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll("t").expect("coll");
+        let n = fastmongo::engine::rows(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"loc.city":"Pune"}"#)).expect("filter"),
+        )
+        .count();
+        assert_eq!(n, 2, "dotted filter selected the wrong rows");
+        // And $group can use it too.
+        let pipe = fastmongo::engine::compile_pipeline(
+            &doc(r#"[{"$group":{"_id":"$loc.city","n":{"$sum":1}}}]"#),
+        )
+        .expect("pipeline");
+        let out = fastmongo::engine::aggregate(c, &pipe).expect("aggregate");
+        assert_eq!(out.len(), 2, "expected two groups, got {}", out.len());
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A key containing '.' is ambiguous with a path and must be refused.
+#[test]
+fn dotted_key_is_rejected() {
+    let d = tmpdir("nested-dotkey");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"a.b":1}"#)).expect("staged");
+        let err = tx.commit().err().expect("dotted key must be refused");
+        assert!(
+            matches!(err, fastmongo::DbError::UnsupportedField(_)),
+            "expected UnsupportedField, got {:?}",
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Arrays are still v2: the cost is a new column type and a format version.
+#[test]
+fn arrays_are_still_rejected() {
+    let d = tmpdir("nested-array");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [r#"{"_id":1,"tags":["a","b"]}"#, r#"{"_id":1,"a":{"b":[1,2]}}"#] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(body)).expect("staged");
+            let err = tx.commit().err().expect("array must be refused");
+            assert!(
+                matches!(err, fastmongo::DbError::UnsupportedField(_)),
+                "expected UnsupportedField, got {:?}",
+                err
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$set` with a nested object writes dotted columns, and read-back re-nests.
+#[test]
+fn nested_set_is_flattened() {
+    let d = tmpdir("nested-set");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"user":{"name":"Ann"}}"#)).expect("stage");
+        tx.commit().expect("commit");
+
+        let mut tx = db.begin();
+        tx.update_one("t", doc("1"), &[("user".to_string(), doc(r#"{"name":"Bob","age":7}"#))])
+            .expect("stage");
+        tx.commit().expect("commit");
+
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let first = out.first().expect("row survives");
+        let mut s = String::new();
+        json::write_json(first, &mut s);
+        assert!(s.contains("Bob"), "$set did not apply: {}", s);
+        assert!(!s.contains("Ann"), "old value survived: {}", s);
+        assert!(s.contains("\"age\":7"), "new nested field missing: {}", s);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -432,6 +432,73 @@ fn id_hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
 
 /// Same digest as `id_hash(&Json::Int(i))`, without constructing the `Json`.
 /// Snapshot open hashes one `_id` per row and this is on that path.
+/// Can this field name be stored?
+///
+/// Flattening makes `.` the path separator, so a key that *contains* a dot is
+/// ambiguous: `{"a.b": 1}` and `{"a": {"b": 1}}` would both become column
+/// `a.b` and could never be told apart on read. Reject rather than guess.
+pub fn field_name_is_valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains('.')
+}
+
+/// Flatten a document into `(column name, scalar)` pairs.
+///
+/// This is the whole nested-object feature: `{"user": {"name": "Ann"}}` becomes
+/// `("user.name", Str("Ann"))`. The column store is untouched -- nesting is a
+/// *naming* problem, not a layout one, which is why it costs no format change.
+///
+/// Arrays are still rejected: they are variable-length, the codec pads every
+/// column to a fixed slot count, and that needs a new column type and format
+/// version (see NESTED.md).
+///
+/// An empty object contributes no columns, so `{"a": {}}` is indistinguishable
+/// from `{}` after a round trip. That is a documented lossy case.
+pub fn flatten(
+    out: &mut Vec<(String, Json)>,
+    prefix: &str,
+    doc: &Json,
+) -> Result<(), crate::DbError> {
+    let kv = match doc {
+        Json::Obj(kv) => kv,
+        _ => {
+            return Err(crate::DbError::UnsupportedField(
+                "document must be an object".into(),
+            ))
+        }
+    };
+    for (k, v) in kv {
+        if !field_name_is_valid(k) {
+            return Err(crate::DbError::UnsupportedField(if k.contains('.') {
+                format!("{}: keys may not contain '.' (it is the path separator)", k)
+            } else if k.is_empty() {
+                "empty field name".into()
+            } else {
+                format!("field name longer than 255: {}", k)
+            }));
+        }
+        let name = if prefix.is_empty() {
+            k.clone()
+        } else {
+            let mut n = String::with_capacity(prefix.len() + 1 + k.len());
+            n.push_str(prefix);
+            n.push('.');
+            n.push_str(k);
+            n
+        };
+        match v {
+            Json::Obj(_) => flatten(out, &name, v)?,
+            Json::Arr(_) => {
+                return Err(crate::DbError::UnsupportedField(format!(
+                    "{}: arrays are v2 (SPEC §3.1)",
+                    name
+                )))
+            }
+            scalar => out.push((name, scalar.clone())),
+        }
+    }
+    Ok(())
+}
+
 /// Is this a legal primary key?
 ///
 /// `_id` is a `Dict` column, and `id_hash` maps *every* object, array and null
@@ -452,6 +519,47 @@ pub fn id_hash_int(i: i64) -> u64 {
 #[inline]
 pub fn id_hash_str(s: &str) -> u64 {
     id_hash_bytes(2, s.as_bytes())
+}
+
+/// Reassemble dotted column names into nested objects.
+///
+/// The inverse of `flatten`: `("user.name", "Ann")` becomes
+/// `{"user": {"name": "Ann"}}`. Order is preserved, so a document round-trips
+/// deterministically.
+///
+/// Deliberately dumb: it rebuilds the tree per row rather than caching a
+/// static schema. A cached plan would be faster, but it would be a second
+/// source of truth about which paths exist, and the columns *are* that truth.
+fn unflatten(flat: &[(&str, Json)]) -> Json {
+    fn insert(node: &mut Vec<(String, Json)>, path: &[&str], value: Json) {
+        let (head, rest) = match path.split_first() {
+            Some(x) => x,
+            None => return,
+        };
+        if rest.is_empty() {
+            node.push(((*head).to_string(), value));
+            return;
+        }
+        // Find or create the child object for this segment.
+        let child = match node.iter_mut().find(|(k, v)| k == head && matches!(v, Json::Obj(_))) {
+            Some((_, Json::Obj(kv))) => kv,
+            _ => {
+                node.push(((*head).to_string(), Json::Obj(Vec::new())));
+                match node.last_mut() {
+                    Some((_, Json::Obj(kv))) => kv,
+                    _ => return,
+                }
+            }
+        };
+        insert(child, rest, value);
+    }
+
+    let mut root: Vec<(String, Json)> = Vec::with_capacity(flat.len());
+    for (name, value) in flat {
+        let path: Vec<&str> = name.split('.').collect();
+        insert(&mut root, &path, value.clone());
+    }
+    Json::Obj(root)
 }
 
 /// A collection: schema-ordered columns, tombstones, pk.
@@ -534,36 +642,24 @@ impl Collection {
     /// Append a row's columns; the pk and `live` are the caller's job
     /// (`store::apply_insert`), because they need duplicate detection first.
     pub(crate) fn insert_row(&mut self, doc: &Json) -> Result<usize, crate::DbError> {
-        let kv = match doc {
-            Json::Obj(kv) => kv,
-            _ => {
-                return Err(crate::DbError::UnsupportedField("document must be an object".into()))
-            }
-        };
-        if kv.len() > 255 {
-            return Err(crate::DbError::UnsupportedField("more than 255 fields".into()));
-        }
-        for (k, v) in kv {
-            if k.len() > 255 {
-                return Err(crate::DbError::UnsupportedField("field name longer than 255".into()));
-            }
+        // Flatten first: nested objects become dotted column names. Every
+        // validation rule (field-name shape, `_id` type, array rejection)
+        // lives in `flatten`, so there is one definition, not four.
+        let mut kv: Vec<(String, Json)> = Vec::new();
+        crate::columns::flatten(&mut kv, "", doc)?;
+        for (k, v) in &kv {
             if k == "_id" {
-                // Not just nesting: any non-scalar key collides in the pk
-                // index and cannot round-trip, so reject it here rather than
-                // store a row that no `_id` lookup can reach.
+                // Any non-scalar key collides in the pk index and cannot
+                // round-trip, so reject it rather than store an unreachable row.
                 if !id_is_valid(v) {
                     return Err(crate::DbError::UnsupportedField(
                         "_id must be a string, int, float, or bool".into(),
                     ));
                 }
-                continue;
             }
-            if matches!(v, Json::Arr(_) | Json::Obj(_)) {
-                return Err(crate::DbError::UnsupportedField(format!(
-                    "{}: nested values are v2 (SPEC §3.1)",
-                    k
-                )));
-            }
+        }
+        if kv.len() > 255 {
+            return Err(crate::DbError::UnsupportedField("more than 255 fields".into()));
         }
         self.backfill();
         let row = self.rows;
@@ -612,6 +708,23 @@ impl Collection {
         if field == "_id" {
             return Err(crate::DbError::UnsupportedField("_id is immutable".into()));
         }
+        // `$set: {"a": {"b": 1}}` writes column `a.b`, exactly as an insert of
+        // the same document would. Without this the object reached set_json,
+        // which cannot represent it and stored a silent null.
+        if matches!(value, Json::Obj(_)) {
+            // No trailing '.': flatten joins with exactly one separator, so
+            // `format!("{}.", field)` would produce "a..b".
+            let mut flat: Vec<(String, Json)> = Vec::new();
+            flatten(&mut flat, field, value)?;
+            if flat.is_empty() {
+                // `{"a": {}}` sets nothing; it is not an error.
+                return Ok(());
+            }
+            for (name, v) in flat {
+                self.set_field(row, &name, &v)?;
+            }
+            return Ok(());
+        }
         if !self.cols.contains_key(field) {
             if matches!(value, Json::Null) {
                 return Ok(());
@@ -640,17 +753,17 @@ impl Collection {
     }
 
     pub fn row_json(&self, row: usize) -> Json {
-        let mut kv = Vec::with_capacity(self.order.len());
+        let mut flat: Vec<(&str, Json)> = Vec::with_capacity(self.order.len());
         for name in &self.order {
             let Some(c) = self.cols.get(name) else { continue };
             if c.is_null(row) {
                 continue;
             }
             if let Some(v) = c.value_json(row) {
-                kv.push((name.clone(), v));
+                flat.push((name.as_str(), v));
             }
         }
-        Json::Obj(kv)
+        unflatten(&flat)
     }
 
     /// Drop tombstones, rebuild densely, forget dead dictionary entries.

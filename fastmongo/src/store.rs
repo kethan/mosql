@@ -429,11 +429,15 @@ impl Db {
         if seen.contains(&hash) {
             return Err(DbError::DuplicateId("ingest: duplicate _id in batch".into()));
         }
-        // Nested objects/arrays are rejected at insert (SPEC §4.3); catch it
-        // here so the frame is never built with a row that cannot apply.
-        for (k, v) in doc.fields() {
-            if k != "_id" && matches!(v, Json::Obj(_) | Json::Arr(_)) {
-                return Err(DbError::UnsupportedField("ingest: nested value".into()));
+        // Same rule as insert_row, by construction: flatten accepts nested
+        // objects and rejects arrays, dotted keys and bad `_id` types.
+        let mut flat: Vec<(String, Json)> = Vec::new();
+        crate::columns::flatten(&mut flat, "", doc)?;
+        for (k, v) in &flat {
+            if k == "_id" && !crate::columns::id_is_valid(v) {
+                return Err(DbError::UnsupportedField(
+                    "ingest: _id must be a string, int, float, or bool".into(),
+                ));
             }
         }
         Ok(())
@@ -557,9 +561,17 @@ pub(crate) fn validate_sets(sets: &[Json]) -> Result<(), DbError> {
         if field == "_id" {
             return Err(DbError::UnsupportedField("_id is immutable".into()));
         }
-        if matches!(value, Json::Obj(_) | Json::Arr(_)) {
+        // A `$set` field name is a path, so it obeys the column-name rule,
+        // and a nested object is flattened the same way an insert is.
+        if !crate::columns::field_name_is_valid(field) {
             return Err(DbError::UnsupportedField(format!(
-                "{}: nested values are v2 (SPEC §3.1)",
+                "{}: keys may not contain '.' (it is the path separator)",
+                field
+            )));
+        }
+        if matches!(value, Json::Arr(_)) {
+            return Err(DbError::UnsupportedField(format!(
+                "{}: arrays are v2 (SPEC §3.1)",
                 field
             )));
         }
