@@ -7,7 +7,7 @@ name: fastmongo bench
 on:
   push:
     paths:
-      - "fastmongo/bench/**"
+      - "fastmongo/**"
       - ".github/workflows/fastmongo-bench.yml"
   workflow_dispatch:
     inputs:
