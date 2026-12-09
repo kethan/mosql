@@ -1000,7 +1000,9 @@ mod column_shape_tests {
                     i,
                     i * 10,
                     i % 3,
-                    i as f64 / 2.0,
+                    // Always print a fractional part so the parser produces
+                    // Json::Float, not Json::Int.
+                    format!("{:.1}", i as f64 / 2.0 + 0.5),
                     i % 2 == 0
                 )
                 .as_bytes(),
@@ -1020,14 +1022,25 @@ mod column_shape_tests {
                     i as i64,
                     i as i64 * 10,
                     format!("v{}", i % 3),
-                    i as f64 / 2.0,
+                    i as f64 / 2.0 + 0.5,
                     i % 2 == 0,
                 ));
             }
         }
         c.live = expect.len();
         assert_eq!(c.live, expect.len());
+        // Diagnostic: every field must exist as a column before vacuuming.
+        let mut before = c.order.clone();
+        before.sort();
+        assert_eq!(
+            before,
+            vec!["_id".to_string(), "b".to_string(), "f".to_string(), "n".to_string(), "s".to_string()],
+            "columns created by insert_row"
+        );
         let v = c.vacuum();
+        let mut after = v.order.clone();
+        after.sort();
+        assert_eq!(after, before, "vacuum must keep every column");
         assert_eq!(v.live, expect.len(), "live preserved");
         assert_eq!(v.rows, expect.len(), "tombstones dropped");
         assert!(v.invariant_holds());
