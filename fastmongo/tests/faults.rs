@@ -711,23 +711,24 @@ fn dotted_key_is_rejected() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Arrays are still v2: the cost is a new column type and a format version.
+/// Arrays inside a *nested object* are stored as dotted array columns.
 #[test]
-fn arrays_are_still_rejected() {
+fn nested_array_is_stored() {
     let d = tmpdir("nested-array");
     let path = d.join("app.fdb");
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
-        for body in [r#"{"_id":1,"tags":["a","b"]}"#, r#"{"_id":1,"a":{"b":[1,2]}}"#] {
-            let mut tx = db.begin();
-            tx.insert("t", doc(body)).expect("staged");
-            let err = tx.commit().err().expect("array must be refused");
-            assert!(
-                matches!(err, fastmongo::DbError::UnsupportedField(_)),
-                "expected UnsupportedField, got {:?}",
-                err
-            );
-        }
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"a":{"b":[1,2]}}"#)).expect("staged");
+        tx.commit().expect("commit");
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let mut s = String::new();
+        json::write_json(out.first().expect("row"), &mut s);
+        assert!(s.contains(r#"{"b":[1,2]}"#), "nested array lost: {}", s);
     }
     let _ = std::fs::remove_dir_all(&d);
 }

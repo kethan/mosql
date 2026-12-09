@@ -562,11 +562,16 @@ pub(crate) fn validate_sets(sets: &[Json]) -> Result<(), DbError> {
                 field
             )));
         }
-        if matches!(value, Json::Arr(_)) {
-            return Err(DbError::UnsupportedField(format!(
-                "{}: arrays are v2 (SPEC §3.1)",
-                field
-            )));
+        // Arrays are storable now, but only as flat lists of scalars: an
+        // object or nested array inside one has no child column type and
+        // would be silently dropped.
+        if let Json::Arr(items) = value {
+            if items.iter().any(|i| matches!(i, Json::Obj(_) | Json::Arr(_))) {
+                return Err(DbError::UnsupportedField(format!(
+                    "{}: arrays of objects/nested arrays are not supported",
+                    field
+                )));
+            }
         }
     }
     Ok(())
