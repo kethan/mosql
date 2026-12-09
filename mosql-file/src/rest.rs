@@ -463,7 +463,9 @@ fn parse_qs(raw: &str) -> Result<Qs, String> {
                 }
                 qs.select = Some(Val::Arr(names));
             }
-            _ => qs.query.insert(k, v),
+            _ => {
+                qs.query.insert(k, v);
+            }
         }
     }
     Ok(qs)
