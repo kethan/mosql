@@ -15,6 +15,10 @@ pub const FRAME_MAGIC: u32 = 0x314d_4654; // "TFM1" LE
 pub const TX_BEGIN: u8 = 0x01;
 pub const TX_COMMIT: u8 = 0xFF;
 pub const HEADER_LEN: usize = 32;
+/// Current on-disk format. v2 adds column tag 4 (`Col::Arr`).
+/// Readers accept 1..=this; writers always emit this.
+pub const FORMAT_VERSION: u32 = 2;
+
 pub const MAGIC: &[u8; 4] = b"FDB1";
 
 // ---------------------------------------------------------------------------
@@ -307,7 +311,7 @@ pub fn read_json_le(b: &[u8]) -> Result<(Json, usize), DbError> {
 pub fn encode_header(snapshot_end: u64, format: u32) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[0..4].copy_from_slice(MAGIC);
-    h[4..8].copy_from_slice(&1u32.to_le_bytes());
+    h[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     h[8..16].copy_from_slice(&snapshot_end.to_le_bytes());
     h[16..20].copy_from_slice(&format.to_le_bytes());
     let crc = crc32c(&h[0..28]);
@@ -322,7 +326,11 @@ pub fn decode_header(h: &[u8; HEADER_LEN]) -> Result<(u64, u32), DbError> {
         return Err(corrupt("bad magic"));
     }
     let version = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
-    if version != 1 {
+    // Dual-read: v1 files still open. The only thing v2 adds is column tag 4
+    // (arrays), and a v1 file cannot contain one, so reading it as v2 is
+    // safe. Writing always produces v2, so a file upgrades on its first
+    // compaction -- no migration step, no user action.
+    if !(1..=FORMAT_VERSION).contains(&version) {
         return Err(corrupt("unsupported version"));
     }
     if crc32c(&h[0..28]) != u32::from_le_bytes([h[28], h[29], h[30], h[31]]) {
@@ -427,6 +435,7 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Vec<Collection>, DbError> {
                     crate::columns::Col::Float { .. } => "float",
                     crate::columns::Col::Bool { .. } => "bool",
                     crate::columns::Col::Dict { .. } => "dict",
+                    crate::columns::Col::Arr { .. } => "arr",
                 };
                 eprintln!(
                     "  col {:<8} {:<6} rows {:>8} {:>7.1} ms",

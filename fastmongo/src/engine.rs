@@ -307,6 +307,24 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
+                Col::Arr { null, .. } => {
+                    // Array *content* predicates ($size, $elemMatch, membership
+                    // against elements) are not implemented yet. What is
+                    // implemented is the honest answer to "does this row have
+                    // the field": an array cell is non-null, so $exists is
+                    // correct and every value comparison matches nothing.
+                    //
+                    // Matching nothing is deliberate. Silently comparing the
+                    // array to a scalar would be a wrong answer, not a gap.
+                    let exists_only = matches!(p, Pred::Exists(true));
+                    if exists_only {
+                        for b in 0..len {
+                            if !get_bit(null, base + start + b) {
+                                word |= 1u64 << b;
+                            }
+                        }
+                    }
+                }
             }
         }
         *slot = word;
@@ -739,7 +757,9 @@ fn num_at(col: &Col, row: usize) -> Option<f64> {
         Col::Int { v, .. } => v.get(row).map(|x| *x as f64),
         Col::Float { v, .. } => v.get(row).copied(),
         Col::Bool { bits, .. } => Some(u64::from(get_bit(bits, row)) as f64),
-        Col::Dict { .. } => None,
+        // Not a number, and neither is a string: accumulators and sorts treat
+        // an array cell the same way they treat a non-numeric scalar.
+        Col::Dict { .. } | Col::Arr { .. } => None,
     }
 }
 

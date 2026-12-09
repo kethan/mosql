@@ -762,3 +762,204 @@ fn nested_set_is_flattened() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Arrays of scalars (format v2): "SQLite for documents", tag 4.
+//
+// Stored as offsets + a typed child column, so `tags[0]` is a slice rather
+// than a per-row allocation. Query operators on array *content* are not
+// implemented yet; these tests pin storage and round-trip only.
+// ---------------------------------------------------------------------------
+
+/// Arrays survive a write, a reopen and a compaction.
+#[test]
+fn arrays_round_trip_through_reopen_and_compact() {
+    let d = tmpdir("arr-rt");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for (id, tags) in [
+            (1, r#"["a","b"]"#),
+            (2, r#"[]"#),
+            (3, r#"["c"]"#),
+        ] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"tags":{}}}"#, id, tags)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        db.compact().expect("compact");
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":3}"#)).expect("filter"),
+        );
+        let mut s = String::new();
+        json::write_json(out.first().expect("row"), &mut s);
+        assert!(s.contains(r#""tags":["c"]"#), "array lost: {}", s);
+
+        // An empty array is a value, not a missing field.
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":2}"#)).expect("filter"),
+        );
+        let mut s = String::new();
+        json::write_json(out.first().expect("row"), &mut s);
+        assert!(s.contains(r#""tags":[]"#), "empty array became null: {}", s);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Arrays of each scalar type store and read back.
+#[test]
+fn arrays_of_each_scalar_type() {
+    let d = tmpdir("arr-types");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"i":[1,2,3],"f":[1.5,2.5],"b":[true,false],"s":["x","y"]}"#))
+            .expect("stage");
+        tx.commit().expect("commit");
+
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let mut s = String::new();
+        json::write_json(out.first().expect("row"), &mut s);
+        for want in [r#""i":[1,2,3]"#, r#""f":[1.5,2.5]"#, r#""b":[true,false]"#, r#""s":["x","y"]"#] {
+            assert!(s.contains(want), "missing {}\nfull: {}", want, s);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Rows without the field, next to rows with arrays, do not shift offsets.
+#[test]
+fn missing_field_does_not_corrupt_neighbouring_arrays() {
+    let d = tmpdir("arr-sparse");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"tags":["a","b","c"]}"#)).expect("stage");
+        tx.commit().expect("commit");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":2,"other":1}"#)).expect("stage");
+        tx.commit().expect("commit");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":3,"tags":["z"]}"#)).expect("stage");
+        tx.commit().expect("commit");
+
+        let c = db.coll("t").expect("coll");
+        for (id, want) in [(1, r#"["a","b","c"]"#), (3, r#"["z"]"#)] {
+            let out = fastmongo::engine::find_all(
+                c,
+                &fastmongo::engine::compile_filter(&doc(&format!(r#"{{"_id":{}}}"#, id)))
+                    .expect("filter"),
+            );
+            let mut s = String::new();
+            json::write_json(out.first().expect("row"), &mut s);
+            assert!(s.contains(want), "row {} has {}", id, s);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An array of objects or a nested array is still refused.
+#[test]
+fn arrays_of_objects_are_still_refused() {
+    let d = tmpdir("arr-obj");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [r#"{"_id":1,"a":[{"b":1}]}"#, r#"{"_id":1,"a":[[1,2]]}"#] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(body)).expect("staged");
+            let err = tx.commit().err().expect("must be refused before the write");
+            assert!(
+                matches!(err, fastmongo::DbError::UnsupportedField(_)),
+                "expected UnsupportedField, got {:?}",
+                err
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$set` of an array replaces the whole cell.
+#[test]
+fn array_set_replaces_the_cell() {
+    let d = tmpdir("arr-set");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"tags":["a"]}"#)).expect("stage");
+        tx.commit().expect("commit");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":2,"tags":["b","c"]}"#)).expect("stage");
+        tx.commit().expect("commit");
+
+        let mut tx = db.begin();
+        tx.update_one("t", doc("1"), &[("tags".to_string(), doc(r#"["x","y","z"]"#))])
+            .expect("stage");
+        tx.commit().expect("commit");
+
+        let c = db.coll("t").expect("coll");
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter"),
+        );
+        let mut s = String::new();
+        json::write_json(out.first().expect("row"), &mut s);
+        assert!(s.contains(r#"["x","y","z"]"#), "set failed: {}", s);
+
+        // The *other* row's array must be untouched: the rebuild re-encodes
+        // the whole column, so this is the check that it did not clobber.
+        let out = fastmongo::engine::find_all(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"_id":2}"#)).expect("filter"),
+        );
+        let mut s2 = String::new();
+        json::write_json(out.first().expect("row"), &mut s2);
+        assert!(s2.contains(r#"["b","c"]"#), "neighbour clobbered: {}", s2);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A v1 file (no arrays) still opens and is rewritten as v2.
+#[test]
+fn v1_file_still_opens() {
+    let d = tmpdir("arr-v1compat");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"x":1}"#)).expect("stage");
+        tx.commit().expect("commit");
+    }
+    // Rewrite the header version to 1, as a pre-array build would have written.
+    {
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).expect("open file");
+        let mut h = [0u8; 32];
+        use std::io::{Read, Seek, SeekFrom, Write as _};
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f.read_exact(&mut h).expect("read header");
+        h[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let crc = fastmongo::wal::crc32c(&h[0..28]);
+        h[28..32].copy_from_slice(&crc.to_le_bytes());
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f.write_all(&h).expect("write header");
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("v1 must still open");
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 1);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

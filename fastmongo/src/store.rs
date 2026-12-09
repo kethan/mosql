@@ -678,6 +678,35 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
             i += slots * 4;
             Col::Dict { ids: decode_u32(bytes), dict, lookup: HashMap::new(), null }
         }
+        4 => {
+            // Arr is variable width: `rows + 1` offsets, then the child column
+            // as its own self-describing record. No `slots` padding here.
+            let n_start = u32_at(&mut i)? as usize;
+            if n_start > (1 << 26) || n_start < 2 {
+                return Err(corrupt("arr offsets"));
+            }
+            let bytes = b.get(i..i + n_start * 4).ok_or_else(|| corrupt("arr bulk"))?;
+            i += n_start * 4;
+            let start = decode_u32(bytes);
+            // The offsets must be a non-decreasing table: if they are not, a
+            // later `value_json` would slice nonsense out of the child. This is
+            // cheap (it is already in memory) and it is the check that makes a
+            // corrupt file an error instead of a wrong answer.
+            let mut prev = 0u32;
+            for v in &start {
+                if *v < prev {
+                    return Err(corrupt("arr offsets not monotonic"));
+                }
+                prev = *v;
+            }
+            let rest = b.get(i..).ok_or_else(|| corrupt("arr child"))?;
+            let (child, used) = read_col(rest)?;
+            i += used;
+            if prev as usize != child.rows() {
+                return Err(corrupt("arr offsets disagree with child length"));
+            }
+            Col::Arr { start, child: Box::new(child), null }
+        }
         _ => return Err(corrupt("unknown tag")),
     };
     Ok((col, i))
@@ -690,6 +719,9 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
         Col::Float { .. } => 1,
         Col::Bool { .. } => 2,
         Col::Dict { .. } => 3,
+        // Tag 4 is new in format v2. A v1 reader rejects it, which is why the
+        // header version moves when any array column is present.
+        Col::Arr { .. } => 4,
     });
     let nulls = col.null_mask();
     out.extend_from_slice(&(nulls.len() as u32).to_le_bytes());
@@ -711,6 +743,17 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
                 out.extend_from_slice(s.as_bytes());
             }
             push_u32_slice(out, ids, slots);
+        }
+        Col::Arr { start, child, .. } => {
+            // Variable width, so this column does NOT pad to `slots`: the
+            // offset table is exactly rows+1 entries and the child is written
+            // as its own self-describing column. A reader must not assume
+            // `slots * width` here.
+            out.extend_from_slice(&(start.len() as u32).to_le_bytes());
+            for v in start {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            write_col(out, child);
         }
     }
 }
@@ -856,6 +899,11 @@ impl Col {
                 ids: ids.clone(),
                 dict: dict.clone(),
                 lookup: lookup.clone(),
+                null: null.clone(),
+            },
+            Col::Arr { start, child, null } => Col::Arr {
+                start: start.clone(),
+                child: Box::new(child.clone_col()),
                 null: null.clone(),
             },
         }
