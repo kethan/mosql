@@ -25,6 +25,9 @@ nyquest-backend-reqwest = { version = "0.2", features = ["blocking"], optional =
 attohttpc = { version = "0.30", default-features = false, features = [
   "tls-rustls-webpki-roots",
 ], optional = true }
+# attohttpc does not publish the type its `add_root_certificate` takes,
+# so the certificate is named here and handed over.
+rustls-pki-types = { version = "1", optional = true }
 minreq = { version = "3", features = ["https"], optional = true }
 
 [features]
@@ -32,7 +35,7 @@ default = ["ureq", "reqwest", "nyquest", "attohttpc", "minreq"]
 ureq = ["dep:ureq"]
 reqwest = ["dep:reqwest"]
 nyquest = ["dep:nyquest", "dep:nyquest-backend-reqwest"]
-attohttpc = ["dep:attohttpc"]
+attohttpc = ["dep:attohttpc", "dep:rustls-pki-types"]
 minreq = ["dep:minreq"]
 
 [profile.release]

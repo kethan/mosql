@@ -156,9 +156,18 @@ fn all() -> Vec<(&'static str, backends::Factory)> {
 
     #[cfg(feature = "attohttpc")]
     clients.push(("attohttpc 0.30 (rustls)", || {
+        let mut session = attohttpc::Session::new();
+        if let Some(pem) = authority() {
+            // attohttpc keeps the type of its certificate behind a
+            // private module, so it is named here and handed over.
+            use rustls_pki_types::pem::PemObject;
+            let certificate = rustls_pki_types::CertificateDer::from_pem_slice(&pem)
+                .map_err(|e| e.to_string())?;
+            session.add_root_certificate(certificate);
+        }
         Ok(Box::new(Market {
             label: "attohttpc 0.30 (rustls)",
-            kind: Kind::Atto(attohttpc::Session::new()),
+            kind: Kind::Atto(session),
         }))
     }));
 
