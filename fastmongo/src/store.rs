@@ -9,7 +9,10 @@ use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
 /// On-disk snapshot format. 1 added an explicit length to bool columns.
 /// Bumped whenever the column codec changes shape; readers reject anything
 /// they were not built for rather than misinterpreting it.
-pub const SNAPSHOT_FORMAT: u32 = 1;
+/// Snapshot format. 1: columns only. 2: columns + persisted index names.
+/// The codec version (`wal::FORMAT_VERSION`) is a separate axis: it covers
+/// column tags (v2 = arrays), this covers the snapshot envelope.
+pub const SNAPSHOT_FORMAT: u32 = 2;
 use crate::json::Json;
 use crate::lock::{self, FileLock};
 use crate::tx::{OpKind, StagedOp, Transaction};
@@ -80,10 +83,11 @@ impl Db {
         f.read_exact(&mut header)
             .map_err(|_| DbError::Corrupt("short header".into()))?;
         let (snapshot_end, format) = wal::decode_header(&header)?;
-        if format != SNAPSHOT_FORMAT {
-            // Format 0 encoded bool columns without their true length, so a
-            // 1M-row bool column read back as 64M rows. Refusing is the only
-            // honest option: the rows are not recoverable from the bytes.
+        // Dual-read: 1 is a pre-index snapshot, 2 adds the index-name block.
+        // 0 stays refused: it encoded bool columns without their true length,
+        // so a 1M-row bool column read back as 64M rows and the rows are not
+        // recoverable from the bytes. Refusing is the only honest option.
+        if !(1..=SNAPSHOT_FORMAT).contains(&format) {
             return Err(DbError::Corrupt(format!(
                 "unsupported snapshot format {} (this build writes {});                  the file predates the bool-length fix and must be rebuilt",
                 format, SNAPSHOT_FORMAT
@@ -105,7 +109,10 @@ impl Db {
         if !blob.is_empty() {
             // A corrupt snapshot is fatal: frame checksums cannot repair it
             // (SPEC §6.4).
-            for c in wal::decode_snapshot(&blob)? {
+            for mut c in wal::decode_snapshot(&blob, format)? {
+                // Definitions were read from the snapshot; the hash maps are
+                // derived, so build them before the Db is handed out.
+                c.rebuild_declared_indexes();
                 colls.insert(c.name.clone(), c);
             }
         }
@@ -153,6 +160,42 @@ impl Db {
 
     pub fn coll(&self, name: &str) -> Option<&Collection> {
         self.colls.get(name)
+    }
+
+    /// Build and persist an index on one field.
+    ///
+    /// The definition lives in the snapshot, so this compacts immediately.
+    /// That is honest rather than clever: a createIndex that only touched
+    /// memory would vanish on the next process, and a CLI user invokes this
+    /// once, not in a hot loop.
+    pub fn create_index(&mut self, coll: &str, field: &str) -> Result<(), DbError> {
+        let c = self
+            .colls
+            .get_mut(coll)
+            .ok_or_else(|| DbError::NotFound(format!("no collection {}", coll)))?;
+        if !c.ensure_index(field) {
+            return Err(DbError::NotFound(format!(
+                "no field {} in {} (indexable columns: {})",
+                field,
+                coll,
+                c.order.join(", ")
+            )));
+        }
+        self.compact()?;
+        Ok(())
+    }
+
+    /// Remove an index definition and persist the removal.
+    pub fn drop_index(&mut self, coll: &str, field: &str) -> Result<bool, DbError> {
+        let c = self
+            .colls
+            .get_mut(coll)
+            .ok_or_else(|| DbError::NotFound(format!("no collection {}", coll)))?;
+        let had = c.drop_index(field);
+        if had {
+            self.compact()?;
+        }
+        Ok(had)
     }
 
     /// Mutable handle, for building an index (which is a read-side structure
@@ -297,7 +340,7 @@ impl Db {
         self.file = file;
         let mut colls = HashMap::new();
         let mut live_after: u64 = 0;
-        for c in wal::decode_snapshot(&blob)? {
+        for c in wal::decode_snapshot(&blob, SNAPSHOT_FORMAT)? {
             live_after += c.live as u64;
             colls.insert(c.name.clone(), c);
         }

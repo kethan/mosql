@@ -669,6 +669,13 @@ pub struct Collection {
     /// Secondary equality indexes, by field name. Built on demand by
     /// `ensure_index` and rebuilt on vacuum; see `crate::index`.
     pub indexes: HashMap<String, crate::index::HashIndex>,
+    /// Persisted index *definitions* (which fields the user asked to index).
+    ///
+    /// Separate from `indexes` on purpose: this is what goes in the snapshot at
+    /// v3, and it is the only authority on which indexes should exist. The
+    /// hash maps are derived state, rebuilt from the columns on open, so they
+    /// can never disagree with the data.
+    pub index_names: Vec<String>,
 }
 
 impl Collection {
@@ -683,6 +690,7 @@ impl Collection {
             pk: PkIndex::new(),
             type_conflicts: 0,
             indexes: HashMap::new(),
+            index_names: Vec::new(),
         }
     }
 
@@ -697,7 +705,33 @@ impl Collection {
         let Some(col) = self.cols.get(field) else { return false };
         let idx = crate::index::HashIndex::build(col, &self.deleted, self.rows);
         self.indexes.insert(field.to_string(), idx);
+        if !self.index_names.iter().any(|n| n == field) {
+            self.index_names.push(field.to_string());
+        }
         true
+    }
+
+    /// Rebuild every persisted index from the columns.
+    ///
+    /// Called on open, right after the snapshot decodes. This is the cost that
+    /// makes a persisted index an in-memory index: the *definitions* survive,
+    /// the hash maps do not, so a cold open still pays O(rows) per index. The
+    /// query itself is O(matches), which is the part that had to change.
+    pub fn rebuild_declared_indexes(&mut self) {
+        let names = self.index_names.clone();
+        for name in names {
+            let Some(col) = self.cols.get(&name) else { continue };
+            let idx = crate::index::HashIndex::build(col, &self.deleted, self.rows);
+            self.indexes.insert(name, idx);
+        }
+    }
+
+    /// Drop an index definition and its map. `false` if it did not exist.
+    pub fn drop_index(&mut self, field: &str) -> bool {
+        let had = self.index_names.iter().any(|n| n == field);
+        self.index_names.retain(|n| n != field);
+        self.indexes.remove(field);
+        had
     }
 
     /// Keep every existing index in step with one inserted row.

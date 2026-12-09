@@ -41,17 +41,40 @@ fn library_has_no_panic_prone_calls() {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
         // main.rs is the CLI: it may print, but still no unwrap on input.
         let text = std::fs::read_to_string(&path).expect("read source");
+        // Track brace depth so only the *body* of a `#[cfg(test)]` item is
+        // skipped, then resume. The previous version set a flag on the first
+        // `#[cfg(test)]` and never cleared it, so everything after the first
+        // test module went uninspected -- 1,335 lines of `columns.rs`,
+        // including all the column mutation code. It passed only because no
+        // panic happened to live there. A gate that can silently stop looking
+        // is worse than no gate, because it is believed.
         let mut in_tests = false;
+        let mut depth: i32 = 0;
+        let mut skip_until_depth: Option<i32> = None;
         for (n, line) in text.lines().enumerate() {
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
             if line.trim_start().starts_with("#[cfg(test)]") {
                 in_tests = true;
+                skip_until_depth = None;
             }
-            if in_tests {
-                continue;
+            if in_tests && skip_until_depth.is_none() && line.contains('{') {
+                // The item's opening brace on this line: we leave when depth
+                // returns to the level just before it.
+                skip_until_depth = Some(depth);
             }
-            for pat in [".unwrap()", ".expect(", "panic!("] {
-                if line.contains(pat) && !line.contains("//") {
-                    offenders.push(format!("{}:{}: {}", name, n + 1, line.trim()));
+            if !in_tests {
+                for pat in [".unwrap()", ".expect(", "panic!("] {
+                    if line.contains(pat) && !line.contains("//") {
+                        offenders.push(format!("{}:{}: {}", name, n + 1, line.trim()));
+                    }
+                }
+            }
+            depth += opens - closes;
+            if let Some(d0) = skip_until_depth {
+                if closes > 0 && depth <= d0 {
+                    in_tests = false;
+                    skip_until_depth = None;
                 }
             }
         }

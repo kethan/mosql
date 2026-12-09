@@ -87,6 +87,16 @@ fn parse_args(args: &[String]) -> Result<Args, DbError> {
 }
 
 fn run(args: &[String]) -> Result<(), DbError> {
+    // `--version` / `--help` must work without `--file`: a user asking what
+    // this binary is should not have to name a database first.
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fastmongo {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", USAGE);
+        return Ok(());
+    }
     let a = parse_args(args)?;
     let path = match a.file.as_ref() {
         Some(p) => p.clone(),
@@ -195,8 +205,39 @@ fn split_args(line: &str, n: usize) -> Vec<String> {
     out
 }
 
+const USAGE: &str = "\
+fastmongo -- embedded, crash-safe, single-file document database
+
+USAGE:
+  fastmongo --file <db.fdb> -e '<command>'     run one command
+  fastmongo --file <db.fdb>                    interactive shell
+  fastmongo --file <db.fdb> <command> ...      compact | ingest | stats
+
+COMMANDS (shell and -e):
+  insert <coll> <doc>              insert one document (JSON)
+  find <coll> <filter>             print matching documents
+  count <coll> <filter>            print the match count
+  aggregate <coll> <pipeline>      \$match / \$group / \$sort / \$limit
+  updateOne <coll> <filter> <upd>  \$set one document
+  deleteOne <coll> <filter>        delete one document
+  createIndex <coll> <field>       build an equality index and persist it
+  dropIndex <coll> <field>         remove an index
+  indexes <coll>                   list indexed fields
+  compact                          rewrite the snapshot, drop tombstones
+  stats                            collection and WAL counters
+
+EXAMPLES:
+  fastmongo --file app.fdb -e 'insert users {\"_id\":1,\"city\":\"Pune\"}'
+  fastmongo --file app.fdb -e 'createIndex users city'
+  fastmongo --file app.fdb -e 'find users {\"city\":\"Pune\"}'
+
+Indexes are equality indexes on one top-level field. The definition is stored
+in the file; the index itself is rebuilt from the columns on open.
+";
+
 /// One command: `find <coll> <filter-json>`, `aggregate <coll> <pipeline>`,
-/// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `compact`, `stats`.
+/// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `createIndex
+/// <coll> <field>`, `dropIndex`, `indexes`, `compact`, `stats`.
 fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
     let parts = split_args(line, 4);
     let cmd = parts.first().map(String::as_str).unwrap_or("");
@@ -431,6 +472,40 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             Ok(())
         }
         // `deleteOne <coll> <filter>` — same single-row contract.
+        "createIndex" => {
+            if coll.is_empty() || arg.is_empty() {
+                return Err(DbError::InvalidFilter(
+                    "createIndex needs <coll> <field>".into(),
+                ));
+            }
+            db.create_index(coll, arg)?;
+            println!(
+                "{{\"created\":\"{}\",\"collection\":\"{}\",\"field\":\"{}\"}}",
+                "index", coll, arg
+            );
+            Ok(())
+        }
+        "dropIndex" => {
+            if coll.is_empty() || arg.is_empty() {
+                return Err(DbError::InvalidFilter("dropIndex needs <coll> <field>".into()));
+            }
+            let had = db.drop_index(coll, arg)?;
+            println!(
+                "{{\"dropped\":{},\"collection\":\"{}\",\"field\":\"{}\"}}",
+                had, coll, arg
+            );
+            Ok(())
+        }
+        "indexes" => {
+            let Some(c) = db.coll(coll) else {
+                return Err(DbError::NotFound(format!("no collection {}", coll)));
+            };
+            let mut names = c.index_names.clone();
+            names.sort();
+            let list: Vec<String> = names.iter().map(|n| format!("\"{}\"", n)).collect();
+            println!("{{\"indexes\":[{}]}}", list.join(","));
+            Ok(())
+        }
         "deleteOne" => {
             let filter_json = if arg.is_empty() { "{}" } else { arg };
             let f = engine::compile_filter(&json::parse(filter_json.as_bytes())?)?;

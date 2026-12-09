@@ -1132,3 +1132,194 @@ fn index_answers_in_predicate() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Array content operators ($size, $all, membership, $elemMatch).
+//
+// These were the biggest functional hole: arrays stored and round-tripped but
+// no query could see inside them. `{tags: "rust"}` was a silent no-match.
+// ---------------------------------------------------------------------------
+
+fn arr_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = tmpdir(tag);
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let docs = [
+            r#"{"_id":1,"tags":["rust","db"],"n":[1,2,3]}"#,
+            r#"{"_id":2,"tags":["rust"],"n":[4,5]}"#,
+            r#"{"_id":3,"tags":[],"n":[]}"#,
+            r#"{"_id":4,"tags":["go","web"],"n":[10]}"#,
+        ];
+        for s in docs {
+            let mut tx = db.begin();
+            tx.insert("t", doc(s)).expect("stage");
+            tx.commit().expect("commit");
+        }
+    }
+    (d, path)
+}
+
+fn ids_matching(path: &std::path::Path, filter: &str) -> Vec<i64> {
+    let db = Db::open(path, Mode::ReadOnly).expect("open");
+    let c = db.coll("t").expect("coll");
+    let f = fastmongo::engine::compile_filter(&doc(filter)).expect("filter");
+    let mut out: Vec<i64> = Vec::new();
+    for row in fastmongo::engine::rows(c, &f) {
+        if let Some(id) = c.col("_id").and_then(|k| k.value_json(row)).and_then(|v| v.as_i64()) {
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A bare scalar against an array field means "some element equals it".
+#[test]
+fn array_membership_matches_an_element() {
+    let (d, p) = arr_db("op-member");
+    assert_eq!(ids_matching(&p, r#"{"tags":"rust"}"#), vec![1, 2]);
+    assert_eq!(ids_matching(&p, r#"{"tags":"go"}"#), vec![4]);
+    assert_eq!(ids_matching(&p, r#"{"tags":"nope"}"#), Vec::<i64>::new());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn array_size_counts_elements() {
+    let (d, p) = arr_db("op-size");
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":2}}"#), vec![1]);
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":1}}"#), vec![2, 4]);
+    // An empty array is present and has size 0 -- distinct from null.
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$size":0}}"#), vec![3]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn array_all_requires_every_value() {
+    let (d, p) = arr_db("op-all");
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$all":["rust","db"]}}"#), vec![1]);
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$all":["rust"]}}"#), vec![1, 2]);
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$all":["rust","go"]}}"#), Vec::<i64>::new());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn array_elem_match_applies_the_operator() {
+    let (d, p) = arr_db("op-elem");
+    // n has an element > 3: ids 2 (4,5) and 4 (10).
+    assert_eq!(ids_matching(&p, r#"{"n":{"$elemMatch":{"$gt":3}}}"#), vec![2, 4]);
+    assert_eq!(ids_matching(&p, r#"{"n":{"$elemMatch":{"$lt":2}}}"#), vec![1]);
+    // Empty arrays never elemMatch.
+    assert_eq!(ids_matching(&p, r#"{"n":{"$elemMatch":{"$gt":0}}}"#), vec![1, 2, 4]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$ne` on an array means "no element equals", matching Mongo.
+#[test]
+fn array_ne_is_absence() {
+    let (d, p) = arr_db("op-ne");
+    assert_eq!(ids_matching(&p, r#"{"tags":{"$ne":"rust"}}"#), vec![3, 4]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---------------------------------------------------------------------------
+// Persisted index definitions.
+// ---------------------------------------------------------------------------
+
+/// createIndex survives a close/reopen, and still accelerates the query.
+#[test]
+fn index_definition_persists_across_reopen() {
+    let d = tmpdir("idx-persist");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..300 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 100)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        db.create_index("t", "city").expect("createIndex");
+        assert_eq!(db.coll("t").map_or(0, |c| c.index_names.len()), 1);
+    }
+    // Fresh process: the definition must come back from the snapshot.
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+        let c = db.coll("t").expect("coll");
+        assert_eq!(c.index_names, vec!["city".to_string()], "definition lost");
+        assert!(!c.indexes.is_empty(), "index map not rebuilt on open");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"7"}"#)).expect("filter");
+        let mut it = fastmongo::engine::rows(c, &f);
+        let mut n = 0;
+        while it.next().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 3);
+        assert_eq!(it.examined, 3, "persisted index did not accelerate the query");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn drop_index_persists_and_stops_accelerating() {
+    let d = tmpdir("idx-drop");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..200 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 50)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        db.create_index("t", "city").expect("createIndex");
+        assert!(db.drop_index("t", "city").expect("drop"));
+        assert!(!db.drop_index("t", "city").expect("drop again"));
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+        let c = db.coll("t").expect("coll");
+        assert!(c.index_names.is_empty(), "drop did not persist");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"7"}"#)).expect("filter");
+        let mut it = fastmongo::engine::rows(c, &f);
+        while it.next().is_some() {}
+        // No index: every row examined again.
+        assert_eq!(it.examined, 200, "dropped index still accelerated the query");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A v1 snapshot (no index block) still opens: the dual-read contract.
+#[test]
+fn v1_snapshot_without_index_block_still_opens() {
+    let d = tmpdir("idx-v1");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"city":"Pune"}"#)).expect("stage");
+        tx.commit().expect("commit");
+    }
+    // Force snapshot format 1: the header field at h[16..20].
+    {
+        use std::io::{Read, Seek, SeekFrom, Write as _};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open file");
+        let mut h = [0u8; 32];
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f.read_exact(&mut h).expect("read header");
+        h[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let crc = fastmongo::wal::crc32c(&h[0..28]);
+        h[28..32].copy_from_slice(&crc.to_le_bytes());
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f.write_all(&h).expect("write header");
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("format 1 must still open");
+        assert_eq!(db.coll("t").map_or(0, |c| c.live), 1);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

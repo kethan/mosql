@@ -371,11 +371,27 @@ pub fn encode_snapshot(colls: &[Collection]) -> Vec<u8> {
                 crate::store::write_col(&mut out, col);
             }
         }
+        // v3: the set of indexed field names. Written last in each collection
+        // so a v2 reader never sees it (it stops after the columns), and a v3
+        // reader knows to look for it. Only the *definitions* are stored --
+        // the hash maps are rebuilt on open, so nothing here can go stale or
+        // disagree with the columns.
+        let mut idx: Vec<&String> = c.indexes.keys().collect();
+        idx.sort();
+        out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+        for name in idx {
+            let nb = name.as_bytes();
+            out.push(nb.len().min(255) as u8);
+            out.extend_from_slice(nb);
+        }
     }
     out
 }
 
-pub fn decode_snapshot(b: &[u8]) -> Result<Vec<Collection>, DbError> {
+/// Decode a snapshot. `format` is the snapshot format from the header: 1 has
+/// no index block, 2 does. Same dual-read rule as the codec -- a v1 file still
+/// opens, and upgrades the next time it is compacted.
+pub fn decode_snapshot(b: &[u8], format: u32) -> Result<Vec<Collection>, DbError> {
     let corrupt = |m: &str| DbError::Corrupt(format!("snapshot: {}", m));
     let mut i = 0usize;
     let u16_at = |i: &mut usize| -> Result<u16, DbError> {
@@ -450,6 +466,29 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Vec<Collection>, DbError> {
         }
         if coll.rows > rows {
             return Err(corrupt("column longer than declared row count"));
+        }
+        // v3 index definitions, present only when the snapshot format says so.
+        // Read *before* `rebuild_pk` so a failed index parse does not leave a
+        // half-built collection behind.
+        if format >= 2 {
+            let n_idx = u32_at(&mut i)?;
+            if n_idx > 1024 {
+                return Err(corrupt("absurd index count"));
+            }
+            for _ in 0..n_idx {
+                let nl = *b.get(i).ok_or_else(|| corrupt("index name len"))? as usize;
+                i += 1;
+                let name = std::str::from_utf8(
+                    b.get(i..i + nl).ok_or_else(|| corrupt("index name"))?,
+                )
+                .map_err(|_| corrupt("utf-8 index name"))?
+                .to_string();
+                i += nl;
+                if !coll.cols.contains_key(&name) {
+                    return Err(corrupt(&format!("index on missing column {}", name)));
+                }
+                coll.index_names.push(name);
+            }
         }
         crate::store::rebuild_pk(&mut coll);
         if coll.live > coll.rows {

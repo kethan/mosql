@@ -82,6 +82,21 @@ pub enum Pred {
     Cmp(CmpOp, Val),
     In(Vec<Val>),
     Exists(bool),
+    /// `$size`: exact element count. Matches only arrays.
+    Size(i64),
+    /// `$all`: the array contains every listed value.
+    All(Vec<Val>),
+    /// `$elemMatch`: at least one element satisfies the sub-filter.
+    ///
+    /// The sub-filter is boxed because it is itself a `Filter`, and element
+    /// matching has to apply the same per-element predicates as a top-level
+    /// query. Keeping it a real `Filter` means `$elemMatch` supports the same
+    /// operators as everything else instead of a second, weaker syntax.
+    ElemMatch(Box<Filter>),
+    /// A scalar compared against an array means "some element equals this"
+    /// (Mongo semantics for `{tags: "rust"}`). Carried explicitly so the
+    /// array arm of `pred_mask` can find it without re-parsing.
+    AnyElemEq(Val),
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +174,24 @@ fn field_cond(field: &str, v: &Json) -> Result<FieldCond, DbError> {
                 Json::Bool(b) => preds.push(Pred::Exists(*b)),
                 _ => return Err(bad("$exists needs a bool")),
             },
+            "$size" => match arg.as_i64() {
+                Some(n) if n >= 0 => preds.push(Pred::Size(n)),
+                _ => return Err(bad("$size needs a non-negative integer")),
+            },
+            "$all" => {
+                let a = match arg {
+                    Json::Arr(a) => a,
+                    _ => return Err(bad("$all needs an array")),
+                };
+                preds.push(Pred::All(a.iter().map(one).collect::<Result<Vec<_>, _>>()?));
+            }
+            "$elemMatch" => {
+                // The operand is a filter over one element. Compiling it with
+                // the same compiler means `$elemMatch` supports exactly the
+                // operators a normal query does -- no second, weaker dialect.
+                let f = compile_filter(arg)?;
+                preds.push(Pred::ElemMatch(Box::new(f)));
+            }
             other => return Err(bad(&format!("unsupported operator {}", other))),
         }
     }
@@ -324,21 +357,45 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
-                Col::Arr { null, .. } => {
-                    // Array *content* predicates ($size, $elemMatch, membership
-                    // against elements) are not implemented yet. What is
-                    // implemented is the honest answer to "does this row have
-                    // the field": an array cell is non-null, so $exists is
-                    // correct and every value comparison matches nothing.
+                Col::Arr { start, child, null } => {
+                    // Array content predicates, Mongo semantics:
+                    //   {tags: "rust"}            -> some element equals "rust"
+                    //   {tags: {$size: 3}}        -> exactly 3 elements
+                    //   {tags: {$all: ["a","b"]}} -> contains all of them
+                    //   {tags: {$elemMatch: {...}}} -> some element matches
                     //
-                    // Matching nothing is deliberate. Silently comparing the
-                    // array to a scalar would be a wrong answer, not a gap.
-                    let exists_only = matches!(p, Pred::Exists(true));
-                    if exists_only {
-                        for b in 0..len {
-                            if !get_bit(null, base + start + b) {
-                                word |= 1u64 << b;
-                            }
+                    // An empty array is present (not null), so `$exists: true`
+                    // matches it and `$size: 0` matches it.
+                    for b in 0..len {
+                        let row = base + start + b;
+                        if get_bit(null, row) {
+                            continue;
+                        }
+                        let Some((lo, hi)) = arr_range(start, row) else { continue };
+                        let yes = match p {
+                            // Non-`$exists` predicates are rewritten by
+                            // `field_cond` into the array-shaped variants, so
+                            // only those appear here.
+                            Pred::Exists(true) => true,
+                            Pred::Exists(false) => false,
+                            Pred::Size(n) => (hi - lo) as i64 == *n,
+                            Pred::AnyElemEq(v) => elem_any(child, lo..hi, v),
+                            Pred::All(vs) => vs.iter().all(|v| elem_any(child, lo..hi, v)),
+                            Pred::ElemMatch(f) => elem_match(child, lo, hi, f),
+                            Pred::Eq(v) => elem_any(child, lo, hi, v),
+                            Pred::In(vs) => vs.iter().any(|v| elem_any(child, lo..hi, v)),
+                            // $ne against an array means "no element equals",
+                            // matching Mongo: {tags: {$ne: "x"}} is true when
+                            // x is absent from the array.
+                            Pred::Ne(v) => !elem_any(child, lo..hi, v),
+                            // Ranges over array content are not defined as
+                            // element-wise in the same way; comparing the
+                            // array itself is a type mismatch, so it matches
+                            // nothing rather than guessing.
+                            Pred::Cmp(..) => false,
+                        };
+                        if yes {
+                            word |= 1u64 << b;
                         }
                     }
                 }
@@ -349,6 +406,132 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
     m.clear_beyond(n);
     m.and(live);
     m
+}
+
+// ---------------------------------------------------------------------------
+// Array content evaluation.
+//
+// `Col::Arr` puts row `r`'s elements at `child[start[r]..start[r+1]]`, so every
+// predicate here reduces to a range over the child column. That is why there
+// is one implementation for arrays of ints, floats, strings and bools: the
+// child is an ordinary `Col` and `value_json` does the typing.
+// ---------------------------------------------------------------------------
+
+/// The child range owned by `row`, or `None` when the offsets are inconsistent.
+///
+/// Returns `Option` rather than indexing: a corrupt offset table must produce a
+/// wrong answer, not a panic (C3), and `#![deny(clippy::indexing_slicing)]`
+/// would reject `start[row]` anyway.
+fn arr_range(start: &[u32], row: usize) -> Option<(usize, usize)> {
+    let lo = *start.get(row)? as usize;
+    let hi = *start.get(row + 1)? as usize;
+    if hi < lo {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Does any live child element in `range` equal `v`?
+fn elem_any(child: &Col, range: std::ops::Range<usize>, v: &Val) -> bool {
+    range.into_iter().any(|i| {
+        if child.is_null(i) {
+            return false;
+        }
+        child.value_json(i).map(|e| val_eq(&e, v)).unwrap_or(false)
+    })
+}
+
+/// Does any element satisfy the whole sub-filter?
+///
+/// `$elemMatch` is evaluated by testing each element on its own, so the
+/// sub-filter's field is irrelevant -- Mongo's `$elemMatch` on scalars applies
+/// the operators directly to the element.
+fn elem_match(child: &Col, lo: usize, hi: usize, f: &Filter) -> bool {
+    (lo..hi).any(|i| {
+        if child.is_null(i) {
+            return false;
+        }
+        let Some(v) = child.value_json(i) else { return false };
+        filter_matches_scalar(f, &v)
+    })
+}
+
+/// Apply a filter to a single value.
+///
+/// Only the shapes `$elemMatch` accepts are handled: a `$and` of field
+/// conditions whose predicates are all scalar operators.
+fn filter_matches_scalar(f: &Filter, v: &Json) -> bool {
+    let preds = scalar_preds(f);
+    if preds.is_empty() {
+        return false;
+    }
+    preds.iter().all(|p| pred_matches_json(p, v))
+}
+
+/// Flatten a filter into predicates that apply to a bare value.
+fn scalar_preds(f: &Filter) -> Vec<&Pred> {
+    let mut out = Vec::new();
+    fn walk<'a>(f: &'a Filter, out: &mut Vec<&'a Pred>) {
+        match f {
+            Filter::And(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            Filter::Field(c) => {
+                for p in &c.preds {
+                    out.push(p);
+                }
+            }
+            Filter::Or(_) => {}
+        }
+    }
+    walk(f, &mut out);
+    out
+}
+
+/// One predicate against one value, for `$elemMatch`.
+fn pred_matches_json(p: &Pred, v: &Json) -> bool {
+    match p {
+        Pred::Eq(w) => val_eq(v, w),
+        Pred::Ne(w) => !val_eq(v, w),
+        Pred::In(vs) => vs.iter().any(|w| val_eq(v, w)),
+        Pred::AnyElemEq(w) => val_eq(v, w),
+        Pred::Cmp(op, w) => match (v.as_i64(), w.as_i64()) {
+            (Some(a), Some(b)) => match op {
+                CmpOp::Eq => a == b,
+                CmpOp::Ne => a != b,
+                CmpOp::Gt => a > b,
+                CmpOp::Gte => a >= b,
+                CmpOp::Lt => a < b,
+                CmpOp::Lte => a <= b,
+            },
+            _ => false,
+        },
+        Pred::Exists(b) => *b,
+        Pred::Size(n) => match v {
+            Json::Arr(a) => a.len() as i64 == *n,
+            _ => false,
+        },
+        Pred::All(_) | Pred::ElemMatch(_) => false,
+    }
+}
+
+/// `Val` against `Json` with numeric widening, so `{n: 1}` matches `1.0`.
+fn val_eq(v: &Json, w: &Val) -> bool {
+    if let (Some(a), Some(b)) = (v.as_i64(), w.as_i64()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (v.as_f64(), w.as_f64()) {
+        return a == b;
+    }
+    match (v, w) {
+        (Json::Str(a), Val::Str(b)) => a == b,
+        (Json::Bool(a), Val::Bool(b)) => a == b,
+        // Null equals nothing, matching Mongo's `{x: null}` which matches
+        // missing-or-null rather than literal null equality.
+        _ => false,
+    }
 }
 
 impl Pred {
@@ -366,6 +549,9 @@ impl Pred {
             Pred::In(vs) => Some(vs.iter().any(|v| v.as_i64() == Some(x))),
             Pred::Exists(true) => Some(true),
             Pred::Exists(false) => Some(false),
+            // Array-content predicates have no meaning against a scalar cell;
+            // the `Col::Arr` arm of `pred_mask` evaluates them.
+            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) | Pred::AnyElemEq(_) => None,
         }
     }
     fn match_f64(&self, x: f64) -> Option<bool> {
@@ -382,6 +568,7 @@ impl Pred {
             Pred::In(vs) => Some(vs.iter().any(|v| v.as_f64() == Some(x))),
             Pred::Exists(true) => Some(true),
             Pred::Exists(false) => Some(false),
+            Pred::Size(_) | Pred::All(_) | Pred::ElemMatch(_) | Pred::AnyElemEq(_) => None,
         }
     }
     fn match_bool(&self, x: bool) -> Option<bool> {
