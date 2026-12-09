@@ -536,7 +536,7 @@ fn scalar_ids_still_accepted() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A nested `$set` value must be refused rather than quietly stored as null.
+/// A nested `$set` value becomes dotted columns, not a silent null.
 #[test]
 fn nested_set_value_is_flattened() {
     let d = tmpdir("nested-set");
@@ -735,7 +735,7 @@ fn arrays_are_still_rejected() {
 /// `$set` with a nested object writes dotted columns, and read-back re-nests.
 #[test]
 fn nested_set_is_flattened() {
-    let d = tmpdir("nested-set");
+    let d = tmpdir("nested-set-write");
     let path = d.join("app.fdb");
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
