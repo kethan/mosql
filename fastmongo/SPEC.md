@@ -64,6 +64,7 @@ them. Each is falsifiable and has a named test.
 | # | Constraint | Gate |
 | --- | --- | --- |
 | C1 | **Dependencies:** exactly one, `libc = "0.2"`. No `serde`, `serde_json`, `bson`, `arrow`, `tokio`, `rayon`, `regex`, `memmap`, or any other crate — dev-dependencies included. | `tests/deps.rs` parses `Cargo.toml` + `Cargo.lock` |
+| C2a | **Size floor (measured 2026-12-09):** an *empty* `std` `main` under this profile is **279,280 B**; `std` + `HashMap` + `Vec` + `print!` is **294,544 B**. The C2 target of `< 450 KB` is therefore real headroom above the floor, not slack. A `< 300 KB` total is **not reachable with `std`** and is not a goal — see §12c. | CI "Size floor (diagnostic)" step |
 | C2 | **Binary size:** stripped `cargo build --release` binary `< 750 KB`. Target `< 450 KB`. `std` floor is 272 KB, so the budget accounting is explicit. | `tests/size_gate.rs` (invokes `cargo build --release`, stats the file) |
 | C3 | **No panics on external input.** No `unwrap`/`expect`/`panic!`/slice-index/slice-range in parsing, WAL, or snapshot paths. `#![deny(...)]`-style lint in `lib.rs` plus a grep gate. | `tests/lints.rs` + `cargo clippy -- -D warnings` |
 | C4 | **Zero compiler warnings** in `cargo build` and `cargo clippy` (default + `-W clippy::pedantic` where sane). | CI step |
@@ -700,6 +701,73 @@ reason the gates exist:
 4. `update_one` staged `{doc}` while replay expected `{id, sets}`.
 5. Dry-run replay against pk-less shallow copies rejected every update/delete;
    replaced with structural op validation (`store::validate_ops`).
+
+## 12c. On a 300 KB binary and mosql-file compatibility
+
+Two requests, both worth answering with measurements rather than opinion.
+
+### Can it be ~300 KB?
+
+**Not with `std`, and not close.** The ladder, measured on ubuntu-latest with
+this crate's release profile (`opt-level="z"`, fat LTO, `codegen-units=1`,
+`panic="abort"`, `strip`):
+
+| binary | bytes | delta |
+| --- | --- | --- |
+| empty `std` `fn main` | 279,280 | — |
+| `+ HashMap + Vec + print!` | 294,544 | +15,264 |
+| **fastmongo** | **474,312** | +179,768 |
+
+`std` costs 279 KB before a single line of fastmongo exists. The engine —
+JSON parser, column store, 1,024-bit masks, WAL with CRC-32C, atomic
+compaction — is the 180 KB on top, which is already lean.
+
+Reaching ~300 KB means dropping `std` entirely, as `mosql-file` does with its
+own `#[panic_handler]` and `extern "C"` shims. That means porting, from
+scratch:
+
+- `File` / `OpenOptions` / `set_len` / `sync_all` / `sync_data` → raw `open`,
+  `ftruncate`, `fsync`, `close` (`mosql-file` already does this; ~200 lines)
+- directory `fsync` for the atomic-rename contract → `open(dir, O_RDONLY)`
+- `HashMap` → a custom hash table (the pk index already is one; the dict
+  lookups are not)
+- **`f64` parsing and formatting** — `std` provides these and `core` does not.
+  A correct `strtod`/`dtoa` is 500–900 lines, and the shortest round-trip
+  algorithm (Grisu/Ryū) is more.
+- every `format!`, `to_string`, `String` → fixed buffers or a custom writer
+- every `?` over `io::Error` → a custom error enum (`io::Error` is `std`)
+
+That is a 4,480-line crate re-platformed, in exchange for ~180 KB. It is a
+different project, not a task. §9 defers it for that reason.
+
+**What is achievable instead:** the `< 450 KB` target is currently missed by
+24 KB (474,312 vs 460,800). Replacing `format!`/`{:?}` error strings with
+static messages and shrinking the CRC table would plausibly recover 10–20 KB
+without leaving `std`.
+
+### Can it be a drop-in replacement for mosql-file?
+
+**No, and it should not try.** The incompatibility is not effort, it is
+design:
+
+| | mosql-file | fastmongo |
+| --- | --- | --- |
+| Input | CSV, TSV, NDJSON, JSON, TXT | NDJSON only |
+| Addressing | `mosql-file users.ndjson find ...` (a path) | `fastmongo --file app.fdb -e "find users ..."` (a database) |
+| Data model | the file is the store | a binary snapshot + WAL |
+| Concurrency | none; every call re-reads | `flock`, one writer |
+| `--stdio` protocol | line-per-query over one file | not implemented |
+
+A drop-in replacement would have to accept a *format* (`CSV` in, `CSV` out)
+and a *stateless* invocation model, which contradicts the entire premise of a
+database with a WAL and a pk index. Worse, being silently compatible would
+mean silently *not* giving you the durability and uniqueness guarantees that
+are the whole reason to choose fastmongo.
+
+The honest framing: these are two tools for two problems. `mosql-file`
+queries files; fastmongo stores data. The overlap is the Mongo *query
+syntax*, which is shared on purpose so the mental model transfers — not so
+one can be swapped for the other.
 
 ## 12. Acceptance checklist (release 1.0)
 
