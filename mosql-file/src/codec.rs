@@ -1157,12 +1157,14 @@ mod tests {
     fn ndjson_middle_corruption_still_fails_loudly() {
         // Only the *final* record is treated as a torn tail; garbage with
         // more data after it is real corruption and keeps its line number.
+        // `.err()` instead of `.unwrap_err()`: Table does not implement Debug.
         let err = decode(
             b"{\"a\":1}\nnope\n{\"b\":2}\n",
             Format::Ndjson,
             &ReadOpts::default(),
         )
-        .unwrap_err();
+        .err()
+        .expect("middle corruption must not decode");
         assert!(err.contains("line 2"), "unexpected error: {}", err);
     }
 
