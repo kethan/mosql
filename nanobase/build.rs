@@ -415,31 +415,48 @@ fn link_libcurl() {
         }
     }
 
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    for (name, exact) in RUNTIME_LIBRARIES {
-        for dir in LIBRARY_DIRECTORIES {
-            let path = Path::new(dir).join(exact);
-            if !path.exists() {
-                continue;
-            }
-            let link = out.join(name);
-            let _ = std::os::unix::fs::symlink(&path, &link);
-            println!("cargo:rustc-link-search=native={}", out.display());
-            println!("cargo:rustc-link-lib=dylib=curl");
-            return;
-        }
+    // Windows names the import library `libcurl.lib` and the library
+    // itself `libcurl.dll`, so the name the linker looks for is
+    // `libcurl` and not `curl`. There is no runtime file to point at:
+    // the import library is a separate file, made by the development
+    // package, and it is found where the toolchain keeps its libraries.
+    #[cfg(windows)]
+    {
+        println!("cargo:rustc-link-lib=dylib=libcurl");
     }
-    // Nothing was found: the linker is left to look for itself.
-    println!("cargo:rustc-link-lib=dylib=curl");
+
+    // Everywhere else the linker looks for `libcurl.so` or
+    // `libcurl.dylib`.
+    #[cfg(unix)]
+    {
+        let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+        for (name, exact) in RUNTIME_LIBRARIES {
+            for dir in LIBRARY_DIRECTORIES {
+                let path = Path::new(dir).join(exact);
+                if !path.exists() {
+                    continue;
+                }
+                let link = out.join(name);
+                let _ = std::os::unix::fs::symlink(&path, &link);
+                println!("cargo:rustc-link-search=native={}", out.display());
+                println!("cargo:rustc-link-lib=dylib=curl");
+                return;
+            }
+        }
+        // Nothing was found: the linker is left to look for itself.
+        println!("cargo:rustc-link-lib=dylib=curl");
+    }
 }
 
 /// The names the linker looks for, and the exact files they stand for.
+#[cfg(unix)]
 const RUNTIME_LIBRARIES: &[(&str, &str)] = &[
     ("libcurl.so", "libcurl.so.4"),
     ("libcurl.dylib", "libcurl.4.dylib"),
 ];
 
 /// Where the runtime libraries are kept.
+#[cfg(unix)]
 const LIBRARY_DIRECTORIES: &[&str] = &[
     "/lib/x86_64-linux-gnu",
     "/lib/aarch64-linux-gnu",
