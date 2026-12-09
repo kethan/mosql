@@ -964,3 +964,171 @@ fn v1_file_still_opens() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Secondary equality indexes: the fix for "every query is a full scan".
+//
+// These tests assert on `Rows::examined`, not on a wall-clock time, so they
+// cannot pass while the engine secretly scans.
+// ---------------------------------------------------------------------------
+
+
+/// An indexed equality looks at the matching rows, not the whole collection.
+#[test]
+fn indexed_lookup_examines_only_matches() {
+    let n = 500;
+    let d = tmpdir("idx-examined");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..n {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 100)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll_mut("t").expect("coll");
+        c.ensure_index("city");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"7"}"#)).expect("filter");
+        let mut it = fastmongo::engine::rows(c, &f);
+        let mut got = 0;
+        while it.next().is_some() {
+            got += 1;
+        }
+        assert_eq!(got, 5, "500 rows, 5 with city 7");
+        // The whole point: 5 rows examined, not 500.
+        assert_eq!(it.examined, 5, "index not used: examined {}", it.examined);
+        assert!(it.examined < n, "examined {} of {} rows", it.examined, n);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Without an index the same query examines everything: the fallback is real.
+#[test]
+fn unindexed_lookup_still_scans() {
+    let d = tmpdir("idx-nofallback");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..200 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 100)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll("t").expect("coll");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"7"}"#)).expect("filter");
+        let mut it = fastmongo::engine::rows(c, &f);
+        let mut got = 0;
+        while it.next().is_some() {
+            got += 1;
+        }
+        assert_eq!(got, 2);
+        assert_eq!(it.examined, 200, "unindexed path must examine every row");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The index must agree with the scan, including after inserts and deletes.
+#[test]
+fn index_stays_correct_after_writes() {
+    let d = tmpdir("idx-maint");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..50 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 5)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        db.coll_mut("t").expect("coll").ensure_index("city");
+
+        // Delete every row with city 0, then confirm the index no longer
+        // offers them.
+        for i in (0..50).step_by(5) {
+            let mut tx = db.begin();
+            tx.delete_one("t", doc(&i.to_string())).expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll("t").expect("coll");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"0"}"#)).expect("filter");
+        let n = fastmongo::engine::rows(c, &f).count();
+        assert_eq!(n, 0, "deleted rows still returned by the index");
+
+        // And an insert after the index exists is picked up.
+        {
+            let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+            let mut tx = db.begin();
+            tx.insert("t", doc(r#"{"_id":999,"city":"0"}"#)).expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll("t").expect("coll");
+        let n = fastmongo::engine::rows(
+            c,
+            &fastmongo::engine::compile_filter(&doc(r#"{"city":"0"}"#)).expect("filter"),
+        )
+        .count();
+        assert_eq!(n, 1, "new row not indexed");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An indexed query and a full scan must return exactly the same rows.
+#[test]
+fn index_matches_full_scan() {
+    let d = tmpdir("idx-agree");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..300 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}","n":{}}}"#, i, i % 7, i)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":"3"}"#)).expect("filter");
+        let scan: Vec<usize> = {
+            let c = db.coll("t").expect("coll");
+            fastmongo::engine::rows(c, &f).collect()
+        };
+        db.coll_mut("t").expect("coll").ensure_index("city");
+        let indexed: Vec<usize> = {
+            let c = db.coll("t").expect("coll");
+            fastmongo::engine::rows(c, &f).collect()
+        };
+        assert_eq!(scan, indexed, "index and scan disagree");
+        assert!(!indexed.is_empty());
+        // Ascending order is part of the contract (deterministic output).
+        assert!(indexed.windows(2).all(|w| w[0] < w[1]), "rows not ascending");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$in` is answered from the index too.
+#[test]
+fn index_answers_in_predicate() {
+    let d = tmpdir("idx-in");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for i in 0..400 {
+            let mut tx = db.begin();
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"city":"{}"}}"#, i, i % 100)))
+                .expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll_mut("t").expect("coll");
+        c.ensure_index("city");
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"city":{"$in":["1","2"]}}"#))
+            .expect("filter");
+        let mut it = fastmongo::engine::rows(c, &f);
+        let mut got = 0;
+        while it.next().is_some() {
+            got += 1;
+        }
+        assert_eq!(got, 8, "400 rows, 4 each of 2 values");
+        assert_eq!(it.examined, 8, "index not used for $in");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

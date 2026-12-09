@@ -666,6 +666,9 @@ pub struct Collection {
     pub deleted: Vec<u64>,
     pub pk: PkIndex,
     pub type_conflicts: u64,
+    /// Secondary equality indexes, by field name. Built on demand by
+    /// `ensure_index` and rebuilt on vacuum; see `crate::index`.
+    pub indexes: HashMap<String, crate::index::HashIndex>,
 }
 
 impl Collection {
@@ -679,6 +682,65 @@ impl Collection {
             deleted: Vec::new(),
             pk: PkIndex::new(),
             type_conflicts: 0,
+            indexes: HashMap::new(),
+        }
+    }
+
+    /// Build the equality index for `field` if it is not already built.
+    ///
+    /// Public so a caller can create it explicitly (CREATE INDEX semantics),
+    /// and also used lazily by the query planner.
+    pub fn ensure_index(&mut self, field: &str) -> bool {
+        if self.indexes.contains_key(field) {
+            return true;
+        }
+        let Some(col) = self.cols.get(field) else { return false };
+        let idx = crate::index::HashIndex::build(col, &self.deleted, self.rows);
+        self.indexes.insert(field.to_string(), idx);
+        true
+    }
+
+    /// Keep every existing index in step with one inserted row.
+    ///
+    /// Called from the insert path only for fields that already have an index,
+    /// so an unindexed collection pays nothing.
+    pub fn index_row_inserted(&mut self, row: usize) {
+        if self.indexes.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.indexes.keys().cloned().collect();
+        for name in names {
+            let (Some(col), Some(idx)) = (self.cols.get(&name), self.indexes.get_mut(&name))
+            else {
+                continue;
+            };
+            if col.is_null(row) {
+                continue;
+            }
+            if let Some(v) = col.value_json(row) {
+                idx.add(&v, row as u32);
+            }
+        }
+    }
+
+    /// Drop and rebuild one field's index from the current column state.
+    ///
+    /// Simpler than an incremental remove for updates and deletes: the old
+    /// value has to be known, and after a `$set` it no longer is. A rebuild is
+    /// O(rows) but deletes are rare relative to reads.
+    pub fn refresh_index(&mut self, field: &str) {
+        if !self.indexes.contains_key(field) {
+            return;
+        }
+        let Some(col) = self.cols.get(field) else { return };
+        let fresh = crate::index::HashIndex::build(col, &self.deleted, self.rows);
+        self.indexes.insert(field.to_string(), fresh);
+    }
+
+    pub fn refresh_all_indexes(&mut self) {
+        let names: Vec<String> = self.indexes.keys().cloned().collect();
+        for n in names {
+            self.refresh_index(&n);
         }
     }
 

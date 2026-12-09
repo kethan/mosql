@@ -155,6 +155,12 @@ impl Db {
         self.colls.get(name)
     }
 
+    /// Mutable handle, for building an index (which is a read-side structure
+    /// the caller owns deliberately, not a write to the data).
+    pub fn coll_mut(&mut self, name: &str) -> Option<&mut Collection> {
+        self.colls.get_mut(name)
+    }
+
     /// Commit staged ops as one frame: validate, append, fsync, apply (§4.1).
     pub(crate) fn commit_ops(&mut self, ops: &[StagedOp]) -> Result<usize, DbError> {
         if !self.write {
@@ -532,11 +538,18 @@ pub(crate) fn apply_insert(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
     if !coll.pk.insert(hash, row as u32) {
         return Err(DbError::DuplicateId(format!("{:?}", id)));
     }
-    if let Err(e) = coll.insert_row(doc) {
-        coll.pk.remove(hash);
-        return Err(e);
-    }
+    let inserted = match coll.insert_row(doc) {
+        Ok(r) => r,
+        Err(e) => {
+            coll.pk.remove(hash);
+            return Err(e);
+        }
+    };
     coll.live += 1;
+    // Later indexed fields are now in the columns; index this row. This is a
+    // no-op unless the collection has indexes, so unindexed writes pay one
+    // `is_empty` test.
+    coll.index_row_inserted(inserted);
     Ok(())
 }
 
@@ -597,6 +610,9 @@ pub(crate) fn apply_update(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
         let value = pair.get(1).ok_or_else(|| DbError::Corrupt("update: field value".into()))?;
         coll.set_field(row, field, value)?;
     }
+    // Any indexed field may have changed (including via a dotted path), and
+    // the previous value is gone. Rebuild.
+    coll.refresh_all_indexes();
     Ok(())
 }
 
@@ -607,6 +623,10 @@ pub(crate) fn apply_delete(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
         .ok_or_else(|| DbError::NotFound(format!("delete: {:?}", id)))?;
     set_bit(&mut coll.deleted, row, true);
     coll.live = coll.live.saturating_sub(1);
+    // The old value is not readable after the tombstone, so rebuild rather
+    // than remove. Deletes are rare relative to reads; a stale index row is a
+    // wrong answer, which is much worse than an O(rows) repair.
+    coll.refresh_all_indexes();
     Ok(())
 }
 

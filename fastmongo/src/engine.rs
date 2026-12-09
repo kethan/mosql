@@ -21,6 +21,23 @@ pub enum Val {
 }
 
 impl Val {
+    /// The `Json` this literal denotes.
+    ///
+    /// The index hashes values with `columns::id_hash`, which distinguishes
+    /// Int(1) from Float(1.0). Converting the literal the same way means the
+    /// probe hash and the stored hash come from one function rather than two
+    /// that could drift.
+    pub fn to_json(&self) -> Json {
+        match self {
+            Val::Int(i) => Json::Int(*i),
+            Val::Float(f) => Json::Float(*f),
+            Val::Str(s) => Json::Str(s.clone()),
+            Val::Bool(b) => Json::Bool(*b),
+        }
+    }
+}
+
+impl Val {
     fn from_json(j: &Json) -> Option<Val> {
         match j {
             Json::Int(i) => Some(Val::Int(*i)),
@@ -387,6 +404,14 @@ pub struct Rows<'a> {
     base: usize,
     chunk: Vec<usize>,
     next: usize,
+    /// When the planner found a usable equality index, the candidate rows are
+    /// pre-collected here and `base` is set past the end so the scan is
+    /// skipped entirely.
+    indexed: Option<Vec<usize>>,
+    /// Rows this query looked at. Tests assert on it; a claim that "the index
+    /// was used" that cannot be checked is exactly the sort of thing that has
+    /// been wrong before in this project.
+    pub examined: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -400,6 +425,8 @@ impl<'a> Rows<'a> {
             // and shifting a chunk-relative mask is subtly wrong. §5.1's
             // streaming scan is the measured path; leave it honest.
             let m = eval(self.coll, self.filter, &live, self.base, n);
+            // Every row in the chunk was looked at, whether it matched or not.
+            self.examined += n;
 
             self.chunk.clear();
             for w in 0..(n + 63) / 64 {
@@ -426,10 +453,20 @@ impl<'a> Rows<'a> {
 impl<'a> Iterator for Rows<'a> {
     type Item = usize;
     fn next(&mut self) -> Option<usize> {
+        // Indexed plan: the row list is already filtered and sorted.
+        if let Some(rows) = &self.indexed {
+            let row = rows.get(self.next).copied();
+            if row.is_some() {
+                self.next += 1;
+                self.examined += 1;
+            }
+            return row;
+        }
         loop {
             if self.next < self.chunk.len() {
                 let row = self.chunk.get(self.next).copied()?;
                 self.next += 1;
+                self.examined += 1;
                 return Some(row);
             }
             if !self.fill_chunk() {
@@ -441,13 +478,106 @@ impl<'a> Iterator for Rows<'a> {
 
 /// Stream the row indices matching `filter`.
 pub fn rows<'a>(coll: &'a Collection, filter: &'a Filter) -> Rows<'a> {
-    Rows {
+    let mut r = Rows {
         coll,
         filter,
         base: 0,
         chunk: Vec::new(),
         next: 0,
+        indexed: None,
+        examined: 0,
+    };
+    // Plan: an equality on an indexed field answers the query from the index.
+    // Everything else falls through to the mask scan, unchanged.
+    if let Some(rows) = plan_indexed(coll, filter) {
+        r.indexed = Some(rows);
+        r.base = coll.rows;
     }
+    r
+}
+
+/// Try to answer `filter` from a secondary index.
+///
+/// Only a top-level `And` containing a single-field `Eq` (or `$in`) is
+/// planned. Anything else — `$or`, ranges, multiple fields — returns `None`
+/// and the caller falls back to the full scan. Deliberate: a partial plan that
+/// is wrong is far worse than no plan, and this keeps the fallback obvious.
+fn plan_indexed(coll: &Collection, filter: &Filter) -> Option<Vec<usize>> {
+    if coll.indexes.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, Vec<usize>)> = None;
+    for part in conjunctions(filter) {
+        let Filter::Field(cond) = part else { continue };
+        // `continue`, not `?`: the first conjunct being unindexed must not
+        // stop the planner from using a later one. `?` here silently disabled
+        // indexing for any filter whose first clause was not indexed.
+        let Some(idx) = coll.indexes.get(&cond.field) else { continue };
+        // Only a lone Eq/In predicate can be answered from the index; the
+        // remaining predicates are re-checked against the column below.
+        let mut rows: Vec<usize> = Vec::new();
+        let mut found_any = false;
+        for p in &cond.preds {
+            let vals: Vec<&Val> = match p {
+                Pred::Eq(v) => {
+                    found_any = true;
+                    vec![v]
+                }
+                Pred::In(vs) => {
+                    found_any = true;
+                    vs.iter().collect()
+                }
+                _ => continue,
+            };
+            let Some(col) = coll.col(&cond.field) else { return None };
+            for v in vals {
+                let want = v.to_json();
+                for row in idx.probe(&want) {
+                    let row = *row as usize;
+                    // A hash match is not an equality match: re-check the real
+                    // value, and never return a tombstone or a null.
+                    if get_bit(&coll.deleted, row) || col.is_null(row) {
+                        continue;
+                    }
+                    if col.value_json(row).as_ref() == Some(&want) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        if !found_any {
+            continue;
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        // `is_none_or` is Rust 1.82; the crate's MSRV is 1.75.
+        let better = match best.as_ref() {
+            Some((n, _)) => rows.len() < *n,
+            None => true,
+        };
+        if better {
+            best = Some((rows.len(), rows));
+        }
+    }
+    best.map(|(_, rows)| rows)
+}
+
+/// Flatten a top-level `And` into its conjuncts. A nested `And` is folded in;
+/// an `Or` is returned as-is so the planner declines it.
+fn conjunctions(f: &Filter) -> Vec<&Filter> {
+    let mut out = Vec::new();
+    fn walk<'a>(f: &'a Filter, out: &mut Vec<&'a Filter>) {
+        match f {
+            Filter::And(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    walk(f, &mut out);
+    out
 }
 
 /// Stream the documents matching `filter` (SPEC §5.1). Decoding happens here,

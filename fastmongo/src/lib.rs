@@ -10,6 +10,7 @@
 
 pub mod columns;
 pub mod engine;
+pub mod index;
 pub mod json;
 pub mod lock;
 pub mod store;
