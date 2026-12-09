@@ -1387,53 +1387,46 @@ fn exists_false_returns_absent_rows() {
 // spawn the real binary and use the real argument syntax.
 // ---------------------------------------------------------------------------
 
-/// Run one `-e` command; return (stdout, success).
-fn cli(path: &std::path::Path, cmd: &str) -> (String, bool) {
-    let exe = env!("CARGO_BIN_EXE_fastmongo");
-    let out = std::process::Command::new(exe)
-        .arg("--file")
-        .arg(path)
-        .arg("-e")
-        .arg(cmd)
-        .output()
-        .expect("spawn fastmongo");
-    (
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        out.status.success(),
-    )
-}
-
 /// The full CLI path: insert, createIndex, find, list, drop, reopen.
+///
+/// Uses the shared `cli(args)` helper: a second helper with the same name was
+/// a compile error, which is the sort of thing a test that never ran cannot
+/// tell you.
 #[test]
 fn cli_create_index_and_query() {
     let d = tmpdir("cli-index");
     let path = d.join("app.fdb");
+    let file = path.to_str().expect("path");
+    let run = |cmd: &str| -> (i32, String, String) {
+        cli(&["--file", file, "-e", cmd])
+    };
     for i in 0..40 {
-        let (_, ok) = cli(
-            &path,
-            &format!(r#"insert t {{"_id":{},"city":"{}"}}"#, i, i % 4),
-        );
-        assert!(ok, "insert failed");
+        let (code, out, err) = run(&format!(
+            r#"insert t {{"_id":{},"city":"{}"}}"#,
+            i,
+            i % 4
+        ));
+        assert_eq!(code, 0, "insert failed: {}{}", out, err);
     }
-    let (out, ok) = cli(&path, "createIndex t city");
-    assert!(ok, "createIndex failed: {}", out);
+    let (code, out, err) = run("createIndex t city");
+    assert_eq!(code, 0, "createIndex failed: {}{}", out, err);
     assert!(out.contains("\"created\""), "unexpected output: {}", out);
 
-    let (out, ok) = cli(&path, "indexes t");
-    assert!(ok);
+    let (code, out, _) = run("indexes t");
+    assert_eq!(code, 0);
     assert!(out.contains("\"city\""), "index not listed: {}", out);
 
-    let (out, ok) = cli(&path, r#"count t {"city":"2"}"#);
-    assert!(ok);
+    let (code, out, err) = run(r#"count t {"city":"2"}"#);
+    assert_eq!(code, 0, "count failed: {}", err);
     // `count` prints a bare integer, so compare exactly: "10" is a substring
     // of "100" and a contains() assertion would pass on the wrong answer.
     assert_eq!(out.trim(), "10", "40 rows / 4 cities = 10");
 
-    let (out, ok) = cli(&path, "dropIndex t city");
-    assert!(ok, "dropIndex failed: {}", out);
+    let (code, out, err) = run("dropIndex t city");
+    assert_eq!(code, 0, "dropIndex failed: {}", err);
     assert!(out.contains("\"dropped\":true"), "output: {}", out);
 
-    let (out, _) = cli(&path, "indexes t");
+    let (_, out, _) = run("indexes t");
     assert!(!out.contains("city"), "index still listed: {}", out);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1441,22 +1434,13 @@ fn cli_create_index_and_query() {
 /// `--version` and `--help` work with no `--file`.
 #[test]
 fn cli_version_and_help_need_no_file() {
-    let exe = env!("CARGO_BIN_EXE_fastmongo");
-    for flag in ["--version", "--help"] {
-        let out = std::process::Command::new(exe)
-            .arg(flag)
-            .output()
-            .expect("spawn");
-        assert!(out.status.success(), "{} must exit 0", flag);
-        assert!(!out.stdout.is_empty(), "{} printed nothing", flag);
-    }
-    let help = std::process::Command::new(exe)
-        .arg("--help")
-        .output()
-        .expect("spawn");
-    let text = String::from_utf8_lossy(&help.stdout);
+    let (code, out, _) = cli(&["--version"]);
+    assert_eq!(code, 0, "--version must exit 0");
+    assert!(!out.is_empty(), "--version printed nothing");
+    let (code, help, _) = cli(&["--help"]);
+    assert_eq!(code, 0, "--help must exit 0");
     for cmd in ["createIndex", "dropIndex", "indexes", "aggregate", "$set"] {
-        assert!(text.contains(cmd), "help omits {}", cmd);
+        assert!(help.contains(cmd), "help omits {}", cmd);
     }
 }
 
@@ -1465,6 +1449,10 @@ fn cli_version_and_help_need_no_file() {
 fn cli_array_operators() {
     let d = tmpdir("cli-array");
     let path = d.join("app.fdb");
+    let file = path.to_str().expect("path");
+    let run = |cmd: &str| -> (i32, String, String) {
+        cli(&["--file", file, "-e", cmd])
+    };
     for (i, tags) in [
         r#"["rust","db"]"#,
         r#"["rust"]"#,
@@ -1474,17 +1462,18 @@ fn cli_array_operators() {
     .iter()
     .enumerate()
     {
-        let (out, ok) = cli(&path, &format!(r#"insert t {{"_id":{},"tags":{}}}"#, i, tags));
-        assert!(ok, "insert failed: {}", out);
+        let (code, out, err) = run(&format!(
+            r#"insert t {{"_id":{},"tags":{}}}"#,
+            i,
+            tags
+        ));
+        assert_eq!(code, 0, "insert failed: {}{}", out, err);
     }
-    let (out, ok) = cli(&path, r#"count t {"tags":"rust"}"#);
-    assert!(ok);
+    let (_, out, _) = run(r#"count t {"tags":"rust"}"#);
     assert_eq!(out.trim(), "2", "membership");
-    let (out, ok) = cli(&path, r#"count t {"tags":{"$size":0}}"#);
-    assert!(ok);
+    let (_, out, _) = run(r#"count t {"tags":{"$size":0}}"#);
     assert_eq!(out.trim(), "1", "$size 0");
-    let (out, ok) = cli(&path, r#"count t {"tags":{"$elemMatch":{"$eq":"go"}}}"#);
-    assert!(ok);
+    let (_, out, _) = run(r#"count t {"tags":{"$elemMatch":{"$eq":"go"}}}"#);
     assert_eq!(out.trim(), "1", "$elemMatch");
     let _ = std::fs::remove_dir_all(&d);
 }
