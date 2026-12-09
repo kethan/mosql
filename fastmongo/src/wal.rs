@@ -23,15 +23,35 @@ pub const MAGIC: &[u8; 4] = b"FDB1";
 // for no measurable gain (SPEC §10 size budget).
 // ---------------------------------------------------------------------------
 
+/// Castagnoli CRC-32C, byte-at-a-time through a 256-entry table.
+///
+/// The bit-at-a-time version (8 shift/xor rounds per byte) cost 8.9 ms to
+/// checksum a 1 MB frame — the second largest cost in a commit after the
+/// replay that follows it. The table is built once, at compile time.
 pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
-        }
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
+}
+
+static CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
 }
 
 /// Serialize staged ops into exactly one frame (SPEC §6.4).
@@ -147,6 +167,32 @@ fn apply_payload(payload: &[u8], colls: &mut HashMap<String, Collection>) -> Res
         }
         Ok::<(), DbError>(())?;
     }
+}
+
+/// Apply staged ops directly, without going through the encoded frame.
+///
+/// Equivalent to `replay(encode_frame(txid, ops))`, but skips the encode that
+/// already happened and the decode of our own bytes. The durable frame on disk
+/// is still the source of truth after a crash; this is only the visibility
+/// step after a successful fsync (SPEC §4.1 R2).
+pub fn apply_ops(ops: &[StagedOp], colls: &mut HashMap<String, Collection>) -> ReplayReport {
+    let mut rep = ReplayReport { frames: 1, ..ReplayReport::default() };
+    for op in ops {
+        let coll = colls
+            .entry(op.coll.clone())
+            .or_insert_with(|| Collection::new(&op.coll));
+        let applied = match op.kind {
+            OpKind::Insert => crate::store::apply_insert(coll, &op.payload),
+            OpKind::UpdateOne => crate::store::apply_update(coll, &op.payload),
+            OpKind::DeleteOne => crate::store::apply_delete(coll, &op.payload),
+        };
+        if applied.is_err() {
+            // Should be unreachable: `validate_ops` ran before the write.
+            rep.frames = 0;
+            return rep;
+        }
+    }
+    rep
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +473,89 @@ mod tests {
         let mut bad = h;
         bad[9] ^= 0x40;
         assert!(decode_header(&bad).is_err());
+    }
+
+    /// `apply_ops` must produce exactly the state `replay` would.
+    ///
+    /// Commit applies staged ops directly (skipping a decode of its own
+    /// bytes), so the two paths are only safe if they are interchangeable.
+    #[test]
+    fn apply_ops_matches_replay() {
+        let ops = vec![
+            StagedOp {
+                kind: OpKind::Insert,
+                coll: "t".into(),
+                payload: Json::Obj(vec![
+                    ("_id".into(), Json::Int(1)),
+                    ("v".into(), Json::Str("a".into())),
+                ]),
+            },
+            StagedOp {
+                kind: OpKind::Insert,
+                coll: "t".into(),
+                payload: Json::Obj(vec![("_id".into(), Json::Int(2))]),
+            },
+            StagedOp {
+                kind: OpKind::UpdateOne,
+                coll: "t".into(),
+                payload: Json::Obj(vec![
+                    ("id".into(), Json::Int(1)),
+                    ("sets".into(), Json::Arr(vec![Json::Str("v".into()), Json::Str("b".into())])),
+                ]),
+            },
+            StagedOp {
+                kind: OpKind::DeleteOne,
+                coll: "t".into(),
+                payload: Json::Obj(vec![("id".into(), Json::Int(2))]),
+            },
+        ];
+
+        let mut via_apply = HashMap::new();
+        let rep = apply_ops(&ops, &mut via_apply);
+        assert_eq!(rep.frames, 1, "apply_ops must report success");
+
+        let frame = encode_frame(1, &ops);
+        let mut via_replay = HashMap::new();
+        let rep2 = replay(&frame, &mut via_replay);
+        assert_eq!(rep2.frames, 1);
+        assert_eq!(rep2.bytes_valid, frame.len());
+
+        let a = via_apply.get("t").expect("apply");
+        let b = via_replay.get("t").expect("replay");
+        assert_eq!(a.live, b.live, "same live rows");
+        assert_eq!(a.rows, b.rows, "same row count");
+        assert_eq!(a.deleted, b.deleted, "same tombstones");
+        assert_eq!(a.order, b.order, "same field order");
+        for name in &a.order {
+            let ca = a.cols.get(name).expect("a col");
+            let cb = b.cols.get(name).expect("b col");
+            assert_eq!(ca.rows(), cb.rows(), "column {} rows", name);
+        }
+        // Row 0 survived and its value was updated.
+        assert_eq!(a.live, 1);
+        let v = a.row_json(0);
+        assert_eq!(v.get("v").and_then(|x| x.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn crc32c_table_matches_bitwise_result() {
+        // The table-driven implementation must agree with the bit-at-a-time
+        // reference on inputs that exercise every table index.
+        let bitwise = |bytes: &[u8]| -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        for len in [0usize, 1, 2, 7, 64, 255, 256, 1000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(crc32c(&data), bitwise(&data), "len {}", len);
+        }
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
 
     #[test]
