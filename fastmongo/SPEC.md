@@ -1,11 +1,24 @@
-# fastmongo — implementation spec (rev. 2)
+# fastmongo — implementation spec (rev. 3)
 
-> **Status (2026-12-08):** the skeleton described below is **built and green** —
-> all tests pass on ubuntu-latest and macos-latest, `clippy -D warnings` is
-> clean, and the stripped release binary is **454,672 bytes (444 KB)**, inside
-> the 450 KB target and well inside the 750 KB hard gate. What is *not* done:
-> §4.2 streaming ingest, §8.4's benchmark harness, and the 5M-doc gates (all
-> marked PROVISIONAL). **§12a is the per-item verified/pending table.**
+> **Status (2026-12-08):** built and green on ubuntu-latest and macos-latest:
+> **49 tests**, `clippy -D warnings` clean, stripped release binary
+> **523,928 bytes (512 KB)** — inside the 750 KB hard gate, **over** the 450 KB
+> target by 62 KB. That overshoot is not free: it is the cost of arrays, array
+> query operators, and secondary indexes (14 KB arrays, 21 KB indexes, the
+> rest operator parsing). The target moved once, deliberately; §12a records it.
+>
+> **What this revision adds** (rev. 2 described a flat-scalar engine):
+> - **Nested documents** — flattened to dotted column names (`NESTED.md`).
+> - **Arrays** of scalars — `Col::Arr`, snapshot codec tag 4 (`v2`).
+> - **Array query operators** — membership, `$size`, `$all`, `$elemMatch`,
+>   `$ne`, all resolved against the child column.
+> - **Secondary equality indexes** — `createIndex` / `dropIndex` / `indexes`,
+>   definitions persisted in the snapshot (`format 2`), hash maps rebuilt on
+>   open. This is what removes the full scan for point lookups.
+>
+> **Format compatibility:** dual-read. Readers accept codec v1 and v2 and
+> snapshot format 1 and 2; writers always emit the newest. A v1 file opens,
+> answers queries, and upgrades on its next compaction — no migration step.
 >
 > Every number below is either
 > **MEASURED** on a real stable-Rust build (probe crate, ubuntu-latest, 4 vCPU,
@@ -792,6 +805,27 @@ The honest framing: these are two tools for two problems. `mosql-file`
 queries files; fastmongo stores data. The overlap is the Mongo *query
 syntax*, which is shared on purpose so the mental model transfers — not so
 one can be swapped for the other.
+
+## 11b. Known limits (read before trusting a query)
+
+Everything here is a *known, tested* limitation, not an untested edge. The
+distinction matters: a query that returns nothing because the engine cannot
+express it is a gap; a query that returns the wrong rows is a bug.
+
+| Limit | Effect | Why it stands |
+| --- | --- | --- |
+| Indexes are **equality only** | `$gt`/`$lt`/`$or` on an indexed field still scan | a B-tree covers ranges; a hash index cannot. The equality case is where the orders of magnitude are |
+| Index **maps are in memory**, rebuilt on open | a one-lookup session still pays full decode | persisting the index itself means a second on-disk structure to keep correct through crash and compaction. Definitions persist; the structure does not |
+| **One index per query** | multi-field filters use at most one index | a partial plan that is wrong is worse than no plan |
+| Array **content ranges** (`{n:{$gt:3}}` where `n` is an array) match **nothing** | use `$elemMatch` instead | element-wise ordering against a whole array is not defined; guessing would be a wrong answer |
+| `$elemMatch` supports **scalar operators only** | no `$elemMatch` over objects | arrays of objects are not storable at all |
+| **Mixed-type arrays** are typed by the **first element** | `["a", 1]` stores `1` as a child null | one child column, one type. A variant column is a format change |
+| Arrays of **objects / nested arrays** are **refused** | `UnsupportedField` at insert | no column type for them |
+| `$set` of an array rebuilds the **whole column** | O(column) per such update | offsets for later rows all shift |
+| `vacuum` rebuilds array columns **O(children)** | slow compaction on array-heavy data | inherent to repacking offsets |
+| Keys may not contain `.` | nested paths use it | one separator, no escaping |
+| `{"a": {}}` is **lossy** | the empty object leaves no column | documented in `NESTED.md` |
+| **No `$not`/`$nor`** | rejected with a message pointing at `$ne`/`$in` | needs document materialization |
 
 ## 12. Acceptance checklist (release 1.0)
 

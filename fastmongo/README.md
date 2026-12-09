@@ -5,14 +5,16 @@ MongoDB-style query engine. **The contract is [`SPEC.md`](SPEC.md); read that
 first.**
 
 ```bash
-cargo test --release          # 10 tests incl. the fault-injection suite
-cargo build --release         # 444 KB stripped (target < 450 KB, gate < 750 KB)
+cargo test --release          # 49 tests incl. the fault-injection suite
+cargo build --release         # 512 KB stripped (gate < 750 KB, target < 450 KB)
 ./target/release/fastmongo --file app.fdb -e 'insert clicks {"_id":1,"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'find clicks {"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'updateOne clicks {"_id":1} {"$set":{"city":"Mumbai"}}'
 ./target/release/fastmongo --file app.fdb -e 'deleteOne clicks {"_id":1}'
 ./target/release/fastmongo --file app.fdb -e 'aggregate clicks [{"$group":{"_id":"$city","n":{"$sum":1}}}]'
 ./target/release/fastmongo --file app.fdb ingest data.ndjson --coll clicks
+./target/release/fastmongo --file app.fdb -e 'createIndex clicks city'
+./target/release/fastmongo --file app.fdb -e 'find clicks {"tags":{"$elemMatch":{"$gt":1}}}'
 ./target/release/fastmongo --file app.fdb compact
 ```
 
@@ -33,7 +35,7 @@ They differ in what happens after the first write.
 | --- | --- | --- |
 | Storage | your text file, in place | its own binary snapshot + WAL |
 | `fsync` | **none anywhere** (`grep fsync src/sys.rs` = 0) | per commit, per compaction step |
-| Crash safety | atomic rename only; asserted by inspection, *"no crash-safety tests"* (its README) | WAL frames with CRC-32C, torn-tail truncation, 8 fault-injection tests |
+| Crash safety | atomic rename only; asserted by inspection, *"no crash-safety tests"* (its README) | WAL frames with CRC-32C, torn-tail truncation, 10 fault-injection tests |
 | `_id` uniqueness | **not enforced** on the append path (its README) | pk index, `DuplicateId` |
 | Concurrent writers | *"not coordinated"* (its README) | cross-process `flock`, tested with a real child process |
 | Repeated queries | re-parses the file every time | decode once, then ~5 ms per filter |
