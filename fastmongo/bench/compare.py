@@ -170,6 +170,20 @@ def main():
     fm_snapshot = os.path.getsize(db) if os.path.exists(db) else 0
     print(f"  snapshot: {fm_snapshot / 1048576:.1f} MB")
 
+    # The same queries again, timed *inside* one process. The difference
+    # between this block and the one above is exactly the cold-open cost, so
+    # it separates engine speed from "how long until I can ask a question".
+    print("\n  in-process (open once, then query):")
+    r = subprocess.run([fm, "--file", db, "-e", f"bench users {args.reps}"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if r.returncode != 0:
+        sys.exit(f"fastmongo bench failed: {r.stderr.decode()[:300]}")
+    for line in r.stdout.decode().strip().splitlines():
+        d = json.loads(line)
+        for k, v in d.items():
+            if k.endswith("_ms"):
+                print(f"    {k:<30} {v:>9.2f} ms")
+
     # --------------------------------------------------------- mosql-file --
     print("\n=== mosql-file (no load step; re-reads the file per query) ===")
     got = subprocess.run([mf, ndjson, "count", filt], stdout=subprocess.PIPE,

@@ -264,10 +264,16 @@ impl Db {
         let mut next_id: i64 = 0;
         for chunk in docs.chunks(10_000) {
             let mut good = Vec::with_capacity(chunk.len());
+            let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
             for doc in chunk {
                 let doc = with_id(doc, &mut next_id);
-                match self.would_apply(coll, &good, &doc) {
-                    Ok(()) => good.push(doc),
+                match self.would_apply(coll, &seen, &doc) {
+                    Ok(()) => {
+                        if let Some(id) = doc.get("_id") {
+                            seen.insert(crate::columns::id_hash(id));
+                        }
+                        good.push(doc);
+                    }
                     Err(_) => stats.errors += 1,
                 }
             }
@@ -288,18 +294,19 @@ impl Db {
 /// Would `doc` apply cleanly against the collection plus the ops queued
     /// for this frame? Mirrors `validate_ops` so ingest cannot build a frame
     /// that is doomed to fail its own commit.
-    fn would_apply(&self, coll: &str, queued: &[Json], doc: &Json) -> Result<(), DbError> {
+    fn would_apply(
+        &self,
+        coll: &str,
+        seen: &std::collections::HashSet<u64>,
+        doc: &Json,
+    ) -> Result<(), DbError> {
         let id = doc.get("_id").ok_or_else(|| DbError::NotFound("ingest: missing _id".into()))?;
         let hash = crate::columns::id_hash(id);
         if self.colls.get(coll).and_then(|c| c.pk.get(hash)).is_some() {
             return Err(DbError::DuplicateId("ingest: duplicate _id".into()));
         }
-        for other in queued {
-            if let (Some(a), Some(b)) = (other.get("_id"), Some(id)) {
-                if crate::columns::id_hash(a) == crate::columns::id_hash(b) && a == b {
-                    return Err(DbError::DuplicateId("ingest: duplicate _id in batch".into()));
-                }
-            }
+        if seen.contains(&hash) {
+            return Err(DbError::DuplicateId("ingest: duplicate _id in batch".into()));
         }
         // Nested objects/arrays are rejected at insert (SPEC §4.3); catch it
         // here so the frame is never built with a row that cannot apply.
@@ -322,43 +329,44 @@ fn validate_ops(
     colls: &HashMap<String, Collection>,
     ops: &[StagedOp],
 ) -> Result<(), DbError> {
-    // Ids created or removed by earlier ops in this frame.
-    let mut inserted: Vec<(String, u64)> = Vec::new();
-    let mut removed: Vec<(String, u64)> = Vec::new();
+    // Ids created or removed by earlier ops in this frame. A set, not a scan:
+    // a 10,000-doc frame is quadratic otherwise, and the benchmark notices
+    // (it turned a 40 ms ingest into 40 s).
+    let mut touched: std::collections::HashSet<(&str, u64)> = std::collections::HashSet::new();
     for op in ops {
-        match op.kind {
-            OpKind::Insert => {
-                let id = op
-                    .payload
+        let (id, is_insert) = match op.kind {
+            OpKind::Insert => (
+                op.payload
                     .get("_id")
-                    .ok_or_else(|| DbError::NotFound("insert: missing _id".into()))?;
-                let h = crate::columns::id_hash(id);
-                if inserted.iter().any(|(c, x)| *c == op.coll && *x == h) {
-                    return Err(DbError::DuplicateId(format!("{:?} twice in one frame", id)));
-                }
-                let live_exists = colls
-                    .get(&op.coll)
-                    .and_then(|c| c.pk.get(h))
-                    .is_some();
-                if live_exists && !removed.iter().any(|(c, x)| *c == op.coll && *x == h) {
-                    return Err(DbError::DuplicateId(format!("{:?}", id)));
-                }
-                inserted.push((op.coll.clone(), h));
-            }
-            OpKind::UpdateOne | OpKind::DeleteOne => {
-                let id = op
-                    .payload
+                    .ok_or_else(|| DbError::NotFound("insert: missing _id".into()))?,
+                true,
+            ),
+            _ => (
+                op.payload
                     .get("id")
-                    .ok_or_else(|| DbError::Corrupt("op: missing id".into()))?;
-                let h = crate::columns::id_hash(id);
-                let live_exists = colls.get(&op.coll).and_then(|c| c.find_row(id)).is_some();
-                let staged_exists = inserted.iter().any(|(c, x)| *c == op.coll && *x == h);
-                if !live_exists && !staged_exists {
-                    return Err(DbError::NotFound(format!("{:?}", id)));
-                }
-                if op.kind == OpKind::DeleteOne {
-                    removed.push((op.coll.clone(), h));
-                }
+                    .ok_or_else(|| DbError::Corrupt("op: missing id".into()))?,
+                false,
+            ),
+        };
+        let h = crate::columns::id_hash(id);
+        let key = (op.coll.as_str(), h);
+        let live_exists = if is_insert {
+            colls.get(&op.coll).and_then(|c| c.pk.get(h)).is_some()
+        } else {
+            colls.get(&op.coll).and_then(|c| c.find_row(id)).is_some()
+        };
+        let staged_exists = touched.contains(&key);
+        if is_insert {
+            if live_exists || staged_exists {
+                return Err(DbError::DuplicateId(format!("{:?}", id)));
+            }
+            touched.insert(key);
+        } else {
+            if !live_exists && !staged_exists {
+                return Err(DbError::NotFound(format!("{:?}", id)));
+            }
+            if op.kind == OpKind::DeleteOne {
+                touched.insert(key);
             }
         }
     }

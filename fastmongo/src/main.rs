@@ -148,6 +148,40 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
     let rest = it.next().unwrap_or("").trim();
     match cmd {
         "" => Ok(()),
+        // In-process timings: open once, then query N times. This is the
+        // number that describes the engine; the per-query CLI figures include
+        // process start plus full snapshot decode every time.
+        "bench" => {
+            let reps = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(5usize);
+            let f = engine::compile_filter(&json::parse(br#"{"city":"Pune"}"#)?)?;
+            let all = engine::compile_filter(&json::parse(b"{}")?)?;
+            let Some(c) = db.coll(coll) else {
+                return Ok(());
+            };
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                let n = engine::rows(c, &f).count();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"count_pune_ms\":{:.3},\"rows\":{}}}", best, c.live);
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                let n = engine::rows(c, &all).count();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"count_all_ms\":{:.3}}}", best);
+            Ok(())
+        }
         "stats" => {
             let cols = db.colls.len();
             let rows: usize = db.colls.values().map(|c| c.live).sum();
