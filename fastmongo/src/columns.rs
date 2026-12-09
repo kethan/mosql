@@ -228,6 +228,16 @@ impl PkIndex {
     pub fn new() -> PkIndex {
         Self::default()
     }
+
+    /// Pre-sized table for a known number of keys: grows to the next power of
+    /// two that keeps load under 70%, so bulk fills never rehash.
+    pub fn with_capacity(n: usize) -> PkIndex {
+        let mut cap = 1024usize;
+        while (n + 1) * 10 > cap * 7 {
+            cap *= 2;
+        }
+        PkIndex { keys: vec![0u64; cap], rows: vec![0u32; cap], len: 0 }
+    }
     pub fn len(&self) -> usize {
         self.len
     }
@@ -367,34 +377,38 @@ impl PkIndex {
 /// FNV-1a over a typed `_id`, the pk key (u64 space; collisions are handled by
 /// the full-value check in the caller, SPEC §3.5).
 pub fn id_hash(v: &Json) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |b: u8| {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100_0000_01b3);
-    };
     match v {
-        Json::Int(i) => {
-            feed(1);
-            for b in i.to_le_bytes() {
-                feed(b);
-            }
-        }
-        Json::Str(s) => {
-            feed(2);
-            for b in s.as_bytes() {
-                feed(*b);
-            }
-        }
-        Json::Float(f) => {
-            feed(3);
-            for b in f.to_bits().to_le_bytes() {
-                feed(b);
-            }
-        }
-        Json::Bool(b) => feed(4 + u8::from(*b)),
-        _ => feed(9),
+        Json::Int(i) => id_hash_int(*i),
+        Json::Str(s) => id_hash_str(s),
+        Json::Float(f) => id_hash_bytes(3, &f.to_bits().to_le_bytes()),
+        Json::Bool(b) => id_hash_bytes(4 + u8::from(*b), &[]),
+        _ => id_hash_bytes(9, &[]),
+    }
+}
+
+#[inline]
+fn id_hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= tag as u64;
+    h = h.wrapping_mul(0x100_0000_01b3);
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
+}
+
+/// Same digest as `id_hash(&Json::Int(i))`, without constructing the `Json`.
+/// Snapshot open hashes one `_id` per row and this is on that path.
+#[inline]
+pub fn id_hash_int(i: i64) -> u64 {
+    id_hash_bytes(1, &i.to_le_bytes())
+}
+
+/// Same digest as `id_hash(&Json::Str(s))`, without the allocation.
+#[inline]
+pub fn id_hash_str(s: &str) -> u64 {
+    id_hash_bytes(2, s.as_bytes())
 }
 
 /// A collection: schema-ordered columns, tombstones, pk.

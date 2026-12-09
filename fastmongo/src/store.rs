@@ -288,6 +288,14 @@ impl Db {
             tx.commit()?;
             stats.frames += 1;
         }
+        // Leave a compacted snapshot behind. Without this the "database" is
+        // just 1M WAL ops, and every subsequent open re-applies all of them
+        // (~3 us/doc ⇒ 3.2 s per open at 1M docs) instead of decoding
+        // columns. Ingest is the bulk-load verb; folding it in is the whole
+        // point. A crash before this point is still safe: the frames replay.
+        if stats.docs > 0 {
+            self.compact()?;
+        }
         Ok(stats)
     }
 
@@ -564,23 +572,45 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
 }
 
 pub(crate) fn rebuild_pk(coll: &mut Collection) {
-    let mut pk = PkIndex::new();
-    if let Some(col) = coll.cols.get("_id").map(Col::clone_col) {
-        for row in 0..coll.rows {
-            if get_bit(&coll.deleted, row) {
-                continue;
+    // Hash straight out of the column. The old version built a `Json` per row
+    // (and a `String` clone for dict ids) just to feed `id_hash`, which on a
+    // 1M-row open is a million throwaway allocations.
+    //
+    // The table is pre-sized from a live-row count of zero (the done set), so
+    // it never rehashes while filling: `PkIndex::insert` grows at 70% load and
+    // each grow rehashes everything.
+    // (hash, row) pairs, keeping the *original* row index: compaction
+    // renumbers rows, but a decode must preserve the index the other columns
+    // use.
+    let mut hashes: Vec<(u64, u32)> = Vec::with_capacity(coll.live);
+    if let Some(col) = coll.cols.get("_id") {
+        match col {
+            Col::Int { v, null } => {
+                for row in 0..coll.rows {
+                    if get_bit(&coll.deleted, row) || get_bit(null, row) {
+                        continue;
+                    }
+                    if let Some(id) = v.get(row) {
+                        hashes.push((crate::columns::id_hash_int(*id), row as u32));
+                    }
+                }
             }
-            let v = match &col {
-                Col::Int { v, null } if !get_bit(null, row) => Json::Int(v.get(row).copied().unwrap_or(0)),
-                Col::Dict { ids, dict, null, .. } if !get_bit(null, row) => Json::Str(
-                    dict.get(ids.get(row).copied().unwrap_or(0) as usize)
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                _ => continue,
-            };
-            pk.insert(crate::columns::id_hash(&v), row as u32);
+            Col::Dict { ids, dict, null, .. } => {
+                for row in 0..coll.rows {
+                    if get_bit(&coll.deleted, row) || get_bit(null, row) {
+                        continue;
+                    }
+                    if let Some(s) = ids.get(row).and_then(|id| dict.get(*id as usize)) {
+                        hashes.push((crate::columns::id_hash_str(s), row as u32));
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    let mut pk = PkIndex::with_capacity(hashes.len());
+    for (h, row) in hashes {
+        pk.insert(h, row);
     }
     coll.pk = pk;
 }
