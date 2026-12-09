@@ -64,10 +64,14 @@ jobs:
           for ex in floor floor_alloc; do
             cargo build --release --example "$ex" >/dev/null 2>&1
             if [ -f "target/release/examples/$ex" ]; then
-              printf '  %-16s %8d bytes\n' "$ex" "$(stat -c%s "target/release/examples/$ex")"
+              n=$(stat -c%s "target/release/examples/$ex")
+              printf '  %-16s %8d bytes\n' "$ex" "$n"
+              echo "::notice::size $ex = $n bytes"
             fi
           done
-          printf '  %-16s %8d bytes\n' "fastmongo" "$(stat -c%s target/release/fastmongo)"
+          n=$(stat -c%s target/release/fastmongo)
+          printf '  %-16s %8d bytes\n' "fastmongo" "$n"
+          echo "::notice::size fastmongo = $n bytes"
 
       - name: Size gate (750 KB hard, 450 KB target)
         if: runner.os == 'Linux'
