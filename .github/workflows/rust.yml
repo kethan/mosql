@@ -399,6 +399,72 @@ jobs:
           echo "REST_OK" > /tmp/rest.ok
           say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
 
+          # ---- the built-in serve, over real HTTP -----------------------
+          # Everything above is stdio or Node; this is the server that
+          # ships. Two instances of the release binary: plain (the array
+          # contract) and --paginate (the Feathers page object), each with
+          # its own temp CWD so their collections land in /tmp.
+          svcd=$(mktemp -d)
+          ( cd "$svcd" && exec "$bin_abs" serve --addr 127.0.0.1:8792 ) >/tmp/serve1.log 2>&1 &
+          srv1=$!
+          ( cd "$svcd" && exec "$bin_abs" serve --addr 127.0.0.1:8793 --paginate 2 --paginate-max 3 ) >/tmp/serve2.log 2>&1 &
+          srv2=$!
+          trap 'kill $srv1 $srv2 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -sf 127.0.0.1:8792/health >/dev/null 2>&1 \
+              && curl -sf 127.0.0.1:8793/health >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          curl -sf 127.0.0.1:8792/health | grep -q '"ok":true' \
+            || { echo "::error title=smoke FAILED::serve /health"; cat /tmp/serve1.log; exit 1; }
+          curl -sf 127.0.0.1:8792/dashboard | grep -q '<title>mosql-file dashboard' \
+            || { echo "::error title=smoke FAILED::serve /dashboard"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/query -H 'content-type: application/json' \
+            -d '{"op":"insert","file":"e2e.ndjson","doc":{"n":1}}' | grep -q '"ok":true' \
+            || { echo "::error title=smoke FAILED::serve /query insert"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/query -H 'content-type: application/json' \
+            -d '{"op":"find","file":"e2e.ndjson","query":{}}' | grep -q '"n":1' \
+            || { echo "::error title=smoke FAILED::serve /query find"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/api/v1/notes -d '{"title":"ship"}' >/tmp/e2e-post.json \
+            || { echo "::error title=smoke FAILED::serve REST POST"; exit 1; }
+          grep -q '"_id"' /tmp/e2e-post.json \
+            || { echo "::error title=smoke FAILED::serve REST POST has no _id"; exit 1; }
+          id=$(sed -E 's/.*"_id":"([^"]+)".*/\1/' /tmp/e2e-post.json)
+          curl -sf -X PATCH "127.0.0.1:8792/api/v1/notes/$id" -d '{"done":true}' | grep -q '"done":true' \
+            || { echo "::error title=smoke FAILED::serve REST PATCH"; exit 1; }
+          curl -sf 127.0.0.1:8792/api/v1/notes | grep -q '^\[' \
+            || { echo "::error title=smoke FAILED::serve list not a plain array"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT 127.0.0.1:8792/api/v1/notes -d '{}') \
+            || { echo "::error title=smoke FAILED::serve unreachable for PUT"; exit 1; }
+          [ "$code" = "405" ] \
+            || { echo "::error title=smoke FAILED::serve PUT collection => $code (want 405)"; exit 1; }
+          curl -s -D - -o /dev/null -X OPTIONS 127.0.0.1:8792/api/v1/notes \
+            | grep -qi 'access-control-allow-origin' \
+            || { echo "::error title=smoke FAILED::serve OPTIONS preflight CORS"; exit 1; }
+          curl -sf -I 127.0.0.1:8792/health | grep -qi '^content-length' \
+            || { echo "::error title=smoke FAILED::serve HEAD /health"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' '127.0.0.1:8792/api/v1/..%2f..%2fetc%2fpasswd') \
+            || { echo "::error title=smoke FAILED::serve unreachable for traversal"; exit 1; }
+          [ "$code" = "400" ] \
+            || { echo "::error title=smoke FAILED::serve traversal => $code (want 400)"; exit 1; }
+          for i in 1 2 3 4 5; do
+            curl -sf -X POST 127.0.0.1:8793/api/v1/nums -d "{\"n\":$i}" >/dev/null \
+              || { echo "::error title=smoke FAILED::paginate seed $i"; exit 1; }
+          done
+          page=$(curl -sf 127.0.0.1:8793/api/v1/nums) \
+            || { echo "::error title=smoke FAILED::paginate default page"; exit 1; }
+          { echo "$page" | grep -q '"total":5' && echo "$page" | grep -q '"limit":2'; } \
+            || { echo "::error title=smoke FAILED::paginate default page: $page"; exit 1; }
+          curl -sf '127.0.0.1:8793/api/v1/nums?$limit=99' | grep -q '"limit":3' \
+            || { echo "::error title=smoke FAILED::paginate max clamp"; exit 1; }
+          curl -sf '127.0.0.1:8793/api/v1/nums?$limit=0' | grep -q '"data":\[\]' \
+            || { echo "::error title=smoke FAILED::paginate count-only"; exit 1; }
+          kill $srv1 $srv2 2>/dev/null || true
+          wait $srv1 $srv2 2>/dev/null || true
+          trap - EXIT
+          rm -rf "$svcd"
+          say "serve: health/dashboard/query/REST/CORS/HEAD/traversal/pagination over real HTTP"
+
           # ---- schema: describe a file without loading it ---------------
           # Two claims get checked: the numbers in the table are right, and the
           # scan really stops at the sample cap (the 200k-row corpus must say

@@ -17,6 +17,14 @@ name = "spec"
 path = "tests/spec.rs"
 required-features = ["std-panic"]
 
+# Spawns the built `mosql-file serve` binary and speaks raw HTTP to it:
+# health, dashboard, /query, REST CRUD + envelopes + Allow, CORS/OPTIONS/
+# HEAD/keep-alive, Feathers pagination, --static path jail, protocol caps.
+[[test]]
+name = "serve_http"
+path = "tests/serve_http.rs"
+required-features = ["std-panic"]
+
 [features]
 # Compile the binary against the standard library instead of the crate's own
 # `#[panic_handler]`. Only needed for `cargo test` (integration tests link std)
