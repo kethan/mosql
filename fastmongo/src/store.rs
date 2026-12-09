@@ -100,11 +100,13 @@ impl Db {
         }
         if profile {
             let total = t_open.elapsed();
+            let pk_ms = crate::store::PK_BENCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
             eprintln!(
-                "open: {} bytes, read {:.1} ms, decode {:.1} ms, total {:.1} ms ({:.0} MB/s)",
+                "open: {} bytes, read {:.1} ms, decode {:.1} ms (of which rebuild_pk {:.1} ms), total {:.1} ms ({:.0} MB/s)",
                 blob.len(),
                 t_read.as_secs_f64() * 1000.0,
                 (total - t_read).as_secs_f64() * 1000.0,
+                pk_ms,
                 total.as_secs_f64() * 1000.0,
                 blob.len() as f64 / 1048576.0 / total.as_secs_f64().max(1e-9)
             );
@@ -576,7 +578,11 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
     Ok((col, i))
 }
 
+/// Accumulated rebuild_pk nanoseconds, for FM_PROFILE=1. Not a hot path.
+pub static PK_BENCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn rebuild_pk(coll: &mut Collection) {
+    let t = std::time::Instant::now();
     // Hash straight out of the column. The old version built a `Json` per row
     // (and a `String` clone for dict ids) just to feed `id_hash`, which on a
     // 1M-row open is a million throwaway allocations.
@@ -618,6 +624,10 @@ pub(crate) fn rebuild_pk(coll: &mut Collection) {
         pk.insert(h, row);
     }
     coll.pk = pk;
+    PK_BENCH_NS.fetch_add(
+        t.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 impl Col {
