@@ -213,7 +213,8 @@ jobs:
           # Without this the action tags the repo's DEFAULT branch, so a
           # dispatched release would point its tag at main while the assets
           # were built from the dispatched ref. Tag it at the run's commit.
-          target: ${{ github.sha }}
+          # (The input is named target_commitish — `target` is ignored.)
+          target_commitish: ${{ github.sha }}
           draft: false
           # A dispatched prerelease is how a build gets smoke-tested before it
           # is offered as `latest`; tag pushes still publish a full release.
