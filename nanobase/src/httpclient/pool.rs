@@ -222,8 +222,8 @@ fn read_one(
             length = value.trim().parse().ok();
         } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             chunked = true;
-        } else if lower.starts_with("connection:") {
-            let value = lower["connection:".len()..].trim().to_string();
+        } else if let Some(value) = lower.strip_prefix("connection:") {
+            let value = value.trim().to_string();
             if value.contains("close") {
                 keep_alive = false;
             } else if value.contains("keep-alive") {

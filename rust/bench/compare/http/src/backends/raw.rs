@@ -79,7 +79,10 @@ impl Backend for Pooled {
 }
 
 /// The status, the headers and the body of one reply.
-fn read_reply<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+type Parts = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// Reads one reply.
+fn read_reply<R: BufRead>(reader: &mut R) -> Result<Parts, String> {
     let mut line = String::new();
     read_line(reader, &mut line)?;
     let status = line

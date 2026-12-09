@@ -79,7 +79,7 @@ extern "C" fn write_body(
 /// A client that keeps its connection between requests.
 pub struct Client {
     handle: Handle,
-    body: Box<Vec<u8>>,
+    body: Vec<u8>,
 }
 
 impl Client {
@@ -100,7 +100,7 @@ impl Client {
         if handle.is_null() {
             return Err("libcurl would not make a handle".to_string());
         }
-        let mut body: Box<Vec<u8>> = Box::new(Vec::new());
+        let body = Vec::new();
         unsafe {
             curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, write_body as extern "C" fn(
                 *mut c_char,
@@ -108,11 +108,6 @@ impl Client {
                 usize,
                 *mut c_void,
             ) -> usize);
-            curl_easy_setopt(
-                handle,
-                CURLOPT_WRITEDATA,
-                &mut *body as *mut Vec<u8> as *mut c_void,
-            );
             curl_easy_setopt(handle, CURLOPT_HTTPGET, 1 as c_long);
             curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 20_000 as c_long);
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
@@ -156,6 +151,15 @@ impl Backend for Client {
         let url = CString::new(url).map_err(|_| "a URL with a zero byte in it".to_string())?;
         self.body.clear();
         unsafe {
+            // The pointer to the buffer is set before every request:
+            // the client is moved into the box it is measured in, so a
+            // pointer set when the handle was made would point at the
+            // place the buffer used to be.
+            curl_easy_setopt(
+                self.handle,
+                CURLOPT_WRITEDATA,
+                &mut self.body as *mut Vec<u8> as *mut c_void,
+            );
             curl_easy_setopt(self.handle, CURLOPT_URL, url.as_ptr());
             let code = curl_easy_perform(self.handle);
             if code != 0 {
@@ -168,7 +172,7 @@ impl Backend for Client {
             curl_easy_getinfo(self.handle, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
             Ok(Reply {
                 status: status as u16,
-                body: (*self.body).clone(),
+                body: self.body.clone(),
             })
         }
     }
