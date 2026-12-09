@@ -210,6 +210,10 @@ jobs:
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: mosql-file ${{ github.event.inputs.tag || github.ref_name }}
+          # Without this the action tags the repo's DEFAULT branch, so a
+          # dispatched release would point its tag at main while the assets
+          # were built from the dispatched ref. Tag it at the run's commit.
+          target: ${{ github.sha }}
           draft: false
           # A dispatched prerelease is how a build gets smoke-tested before it
           # is offered as `latest`; tag pushes still publish a full release.
