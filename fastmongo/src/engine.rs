@@ -347,7 +347,10 @@ impl Pred {
 }
 
 /// Rows matched by `f`, as a streaming iterator over decoded documents.
-pub struct Find<'a> {
+/// Streams matching **row indices** chunk by chunk. This is the one scan in
+/// the engine: `find` decodes each row, `$group` folds each row. Neither
+/// materializes the other's output (SPEC §5.1, §5.4).
+pub struct Rows<'a> {
     coll: &'a Collection,
     filter: &'a Filter,
     base: usize,
@@ -355,7 +358,7 @@ pub struct Find<'a> {
     next: usize,
 }
 
-impl<'a> Find<'a> {
+impl<'a> Rows<'a> {
     fn fill_chunk(&mut self) -> bool {
         while self.base < self.coll.rows {
             let n = (self.coll.rows - self.base).min(VECTOR_SIZE);
@@ -389,14 +392,14 @@ impl<'a> Find<'a> {
     }
 }
 
-impl<'a> Iterator for Find<'a> {
-    type Item = Json;
-    fn next(&mut self) -> Option<Json> {
+impl<'a> Iterator for Rows<'a> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
         loop {
             if self.next < self.chunk.len() {
                 let row = self.chunk.get(self.next).copied()?;
                 self.next += 1;
-                return Some(self.coll.row_json(row));
+                return Some(row);
             }
             if !self.fill_chunk() {
                 return None;
@@ -405,15 +408,34 @@ impl<'a> Iterator for Find<'a> {
     }
 }
 
-/// Stream the documents matching `filter` (SPEC §5.1).
-pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
-    Find {
+/// Stream the row indices matching `filter`.
+pub fn rows<'a>(coll: &'a Collection, filter: &'a Filter) -> Rows<'a> {
+    Rows {
         coll,
         filter,
         base: 0,
         chunk: Vec::new(),
         next: 0,
     }
+}
+
+/// Stream the documents matching `filter` (SPEC §5.1). Decoding happens here,
+/// one row at a time, and only for rows the caller actually pulls.
+pub struct Find<'a> {
+    rows: Rows<'a>,
+}
+
+impl<'a> Iterator for Find<'a> {
+    type Item = Json;
+    fn next(&mut self) -> Option<Json> {
+        let row = self.rows.next()?;
+        Some(self.rows.coll.row_json(row))
+    }
+}
+
+/// Stream the documents matching `filter`.
+pub fn find<'a>(coll: &'a Collection, filter: &'a Filter) -> Find<'a> {
+    Find { rows: rows(coll, filter) }
 }
 
 /// `find` + `collect`, for tests and the CLI. Never used on the hot path.
@@ -564,8 +586,6 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
         }
         _ => &empty,
     };
-    let matched = find_all(coll, filter);
-
     let mut result: Vec<Json> = Vec::new();
     let mut grouped = false;
     for st in iter {
@@ -577,7 +597,7 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
                 if grouped {
                     return Err(bad("only one $group stage in v1"));
                 }
-                result = group(coll, spec, &matched)?;
+                result = group(coll, spec, filter)?;
                 grouped = true;
             }
             Stage::Sort { field, desc } => {
@@ -627,7 +647,10 @@ fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {
     }
 }
 
-fn group(coll: &Collection, spec: &GroupSpec, matched: &[Json]) -> Result<Vec<Json>, DbError> {
+/// `$group` over the mask scan (SPEC §5.4): one pass over matched **rows**,
+/// never documents. The group key is read as a dict *id* (O(1)); accumulators
+/// read their columns directly.
+fn group(coll: &Collection, spec: &GroupSpec, filter: &Filter) -> Result<Vec<Json>, DbError> {
     let dict = match coll.col(&spec.by) {
         Some(Col::Dict { dict, .. }) => dict.clone(),
         Some(_) => {
@@ -637,27 +660,32 @@ fn group(coll: &Collection, spec: &GroupSpec, matched: &[Json]) -> Result<Vec<Js
         }
         None => return Err(DbError::UnsupportedPipeline(format!("unknown field {}", spec.by))),
     };
-    // NOTE: grouping over the *matched rows* via their dict ids would avoid
-    // decoding documents. v1 decodes because $group can follow a filter whose
-    // column is not the group column; the benchmark measures the cost.
+    let acc_cols: Vec<Option<&Col>> =
+        spec.accs.iter().map(|(_, acc)| match acc {
+            Acc::Count => None,
+            Acc::Sum(f) | Acc::Avg(f) | Acc::Min(f) | Acc::Max(f) => coll.col(f),
+        }).collect();
+
     let g = dict.len() + 1;
     let mut counts = vec![0u64; g];
     let mut sums = vec![vec![0.0f64; g]; spec.accs.len()];
     let mut mins = vec![vec![f64::INFINITY; g]; spec.accs.len()];
     let mut maxs = vec![vec![f64::NEG_INFINITY; g]; spec.accs.len()];
-    for doc in matched {
-        let key = doc
-            .get(&spec.by)
-            .and_then(|v| v.as_str())
-            .and_then(|s| dict.iter().position(|d| d == s))
-            .unwrap_or(dict.len());
+    let by = match coll.col(&spec.by) {
+        Some(Col::Dict { ids, .. }) => ids,
+        _ => unreachable!("checked above"),
+    };
+
+    for row in rows(coll, filter) {
+        let key = by.get(row).map(|id| *id as usize).unwrap_or(dict.len());
         counts[key] += 1;
         for (i, (_, acc)) in spec.accs.iter().enumerate() {
-            let field = match acc {
-                Acc::Sum(f) | Acc::Avg(f) | Acc::Min(f) | Acc::Max(f) => f.as_str(),
-                Acc::Count => continue,
+            if matches!(acc, Acc::Count) {
+                continue;
+            }
+            let Some(Some(x)) = acc_cols.get(i).and_then(|c| c.map(|c| num_at(c, row))) else {
+                continue;
             };
-            let Some(x) = doc.get(field).and_then(num_of) else { continue };
             match acc {
                 Acc::Avg(_) | Acc::Sum(_) => sums[i][key] += x,
                 Acc::Min(_) if x < mins[i][key] => mins[i][key] = x,
@@ -666,6 +694,7 @@ fn group(coll: &Collection, spec: &GroupSpec, matched: &[Json]) -> Result<Vec<Js
             }
         }
     }
+
     let mut out = Vec::new();
     for key in 0..g {
         if counts[key] == 0 {
@@ -686,6 +715,32 @@ fn group(coll: &Collection, spec: &GroupSpec, matched: &[Json]) -> Result<Vec<Js
         out.push(Json::Obj(kv));
     }
     Ok(out)
+}
+
+/// Read a numeric column at `row` as f64; `None` when null.
+fn num_at(col: &Col, row: usize) -> Option<f64> {
+    if col.is_null(row) {
+        return None;
+    }
+    match col {
+        Col::Int { v, .. } => v.get(row).map(|x| *x as f64),
+        Col::Float { v, .. } => v.get(row).copied(),
+        Col::Bool { bits, .. } => Some(u64::from(get_bit(bits, row)) as f64),
+        Col::Dict { .. } => None,
+    }
+}
+
+fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(Json::Int(x)), Some(Json::Int(y))) => x.cmp(y),
+        (Some(Json::Float(x)), Some(Json::Float(y))) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Some(Json::Str(x)), Some(Json::Str(y))) => x.cmp(y),
+        (Some(_), Some(_)) => Ordering::Equal,
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 fn num_of(v: &Json) -> Option<f64> {
