@@ -318,6 +318,13 @@ fn health_dashboard_and_query_over_http() {
     assert_eq!(r.status, 200, "body: {}", r.body);
     assert!(r.header("content-type").unwrap_or("").starts_with("text/html"));
     assert!(r.body.contains("<title>mosql-file dashboard</title>"));
+    // The three dashboard features are wired to real endpoints: theme
+    // toggle (localStorage), pagination (find skip/limit), row edit
+    // (contenteditable + update $set).
+    assert!(r.body.contains("classList.toggle(\"light\")"));
+    assert!(r.body.contains("skip:sk"));
+    assert!(r.body.contains("contentEditable"));
+    assert!(r.body.contains("$set"));
     let len: usize = r
         .header("content-length")
         .expect("content-length")

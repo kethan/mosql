@@ -5,9 +5,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>mosql-file dashboard</title>
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#d7dce5;--dim:#8a93a3;--acc:#4da3ff;--ok:#3ddc84;--bad:#ff6b6b;--num:#ffca85;--str:#9fd0ff}
+:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#d7dce5;--dim:#8a93a3;--acc:#4da3ff;--ok:#3ddc84;--bad:#ff6b6b;--num:#ffca85;--str:#9fd0ff;--zeb:#ffffff05;--hov:#4da3ff12;--ebg:#ff6b6b14;--nbg:#3ddc8414}
+html.light{--bg:#f4f6f9;--panel:#fff;--line:#dde2ea;--fg:#1b2330;--dim:#5f697a;--acc:#0b63c4;--ok:#0e7a41;--bad:#c62828;--num:#8a5100;--str:#0b63c4;--zeb:#00000008}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,Menlo,Consolas,monospace}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;flex-wrap:wrap}
 h1{font-size:14px;margin:0;font-weight:600}
 h1 span{color:var(--dim);font-weight:400}
@@ -17,217 +18,171 @@ h1 span{color:var(--dim);font-weight:400}
 #stamp{margin-left:auto}
 .card{padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-input,button,textarea{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
+input,button,textarea,pre{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
 input:focus,textarea:focus{outline:none;border-color:var(--acc)}
-button{cursor:pointer;white-space:nowrap}
+button{cursor:pointer}
 button:hover{border-color:var(--acc);color:var(--acc)}
 button:disabled{opacity:.45;cursor:default}
 label{color:var(--dim);display:flex;align-items:center;gap:5px}
-#file{flex:2;min-width:170px}
-#q{flex:2;min-width:150px}
+#file,#q{flex:2;min-width:150px}
 #limit{width:74px}
-.pills{display:flex;gap:6px;overflow-x:auto;padding-top:9px;scrollbar-width:thin}
+.pills{display:flex;gap:6px;overflow-x:auto;padding-top:9px}
 .pill{flex:none;border:1px solid var(--line);border-radius:99px;padding:2px 9px;color:var(--dim);font-size:11px;white-space:nowrap}
-.pill b{color:var(--fg);font-weight:600}
 .pill.total{border-color:var(--acc);color:var(--acc)}
 #bar{display:none;margin:10px 14px 0;padding:8px 10px;border-radius:6px;white-space:pre-wrap}
-#bar.err{display:block;border:1px solid var(--bad);color:var(--bad);background:rgba(255,107,107,.08)}
-#bar.note{display:block;border:1px solid var(--ok);color:var(--ok);background:rgba(61,220,132,.08)}
+#bar.err{display:block;border:1px solid var(--bad);color:var(--bad);background:var(--ebg)}
+#bar.note{display:block;border:1px solid var(--ok);color:var(--ok);background:var(--nbg)}
 .meta{padding:8px 14px;color:var(--dim);font-size:12px;min-height:18px}
 .meta b{color:var(--fg)}
 .tw{overflow:auto;max-height:calc(100vh - 240px);margin:0 14px;border:1px solid var(--line);border-radius:8px}
 table{border-collapse:collapse;width:100%}
 th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis}
-th{position:sticky;top:0;background:var(--panel);color:var(--dim);font-weight:600;z-index:1;cursor:pointer;user-select:none}
+th{position:sticky;top:0;background:var(--panel);color:var(--dim);font-weight:600;z-index:1;cursor:pointer}
 th:hover{color:var(--acc)}
-.ar{color:var(--acc)}
 tbody tr{cursor:pointer}
-tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
-tbody tr:hover{background:rgba(77,163,255,.07)}
+tbody tr:nth-child(even){background:var(--zeb)}
+tbody tr:hover{background:var(--hov)}
 td.n{color:var(--num)}.s{color:var(--str)}.z{color:#555}
 .empty{padding:26px;color:var(--dim);text-align:center}
-.empty code{color:var(--acc)}
+code{color:var(--acc)}
 footer{padding:10px 14px 14px;color:var(--dim);font-size:11px}
-footer code{color:var(--acc)}
 dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:0;width:min(92vw,540px)}
-dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog::backdrop{background:#0009}
 dialog h2{margin:0;padding:11px 14px;font-size:13px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
 dialog h2 button{margin-left:auto;padding:2px 8px}
 .dbody{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
-.dbody textarea{width:100%;min-height:160px;resize:vertical;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace}
+.dbody textarea{min-height:160px;resize:vertical;font-size:12px}
 .hint{color:var(--dim);font-size:11px}
-pre{margin:0;padding:10px;background:var(--bg);border:1px solid var(--line);border-radius:6px;overflow:auto;max-height:44vh;font-size:12px}
+pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
 .drow{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .danger{border-color:var(--bad);color:var(--bad)}
-.danger:hover{background:rgba(255,107,107,.12);border-color:var(--bad);color:var(--bad)}
-@media (max-width:720px){
- body{font-size:12px}
- .controls{flex-direction:column;align-items:stretch}
- #file,#q,#limit{width:100%;min-width:0}
- label{justify-content:space-between}
- .tw{max-height:calc(100vh - 320px);margin:0;border-radius:0;border-left:0;border-right:0}
- header{gap:6px}
- #stamp{margin-left:0}
- .dbody{padding:10px}
-}
+.danger:hover{background:#ff6b6b1f;border-color:var(--bad);color:var(--bad)}
+@media (max-width:720px){body{font-size:12px}.controls{flex-direction:column;align-items:stretch}#file,#q,#limit{width:100%;min-width:0}.tw{max-height:calc(100vh - 320px);margin:0;border-radius:0}}
 </style>
 </head>
 <body>
 <header>
-<h1>mosql-file <span>&middot; dashboard</span></h1>
-<span class="dot" id="dot" title="health"></span>
-<span id="hp">&hellip;</span>
-<span id="stamp"></span>
+<h1>mosql-file <span>· dashboard</span></h1><span class="dot" id="dot" title="health"></span><span id="hp">…</span><span id="stamp"></span><button id="th" title="theme">◐</button>
 </header>
-<div class="card">
-<div class="controls">
-<input id="file" placeholder="path to file — e.g. ./notes.ndjson" spellcheck="false" aria-label="file path">
-<input id="q" placeholder='query — e.g. {"status":"open"}' spellcheck="false" aria-label="query">
-<label>limit <input id="limit" type="number" value="50" min="1" max="10000"></label>
-<button id="go">Refresh</button>
-<label><input type="checkbox" id="auto"> auto 2s</label>
-<button id="add">+ Add row</button>
-</div>
-<div class="pills" id="pills" hidden></div>
-</div>
-<div id="bar"></div>
-<div class="meta" id="meta"></div>
-<div class="tw" id="tw"><div class="empty">Enter a file path and press <b>Refresh</b><br>or open <code>/dashboard?file=./notes.ndjson</code></div></div>
-<footer>POST <code>/query</code> &middot; click a column to sort &middot; click a row to inspect or delete &middot; liveness at <code>/health</code></footer>
-
-<dialog id="rowDlg">
-<h2>Row <button id="rowClose" aria-label="close">&#10005;</button></h2>
-<div class="dbody">
+<div class="card"><div class="controls">
+<input id="file" placeholder="./notes.ndjson" spellcheck="false" aria-label="file path">
+<input id="q" placeholder='query — {"status":"open"}' spellcheck="false" aria-label="query">
+<label>limit <input id="limit" type="number" value="50"></label>
+<button id="pv">‹</button><b id=pgi></b><button id="nx">›</button>
+<button id="go">Refresh</button><label><input type="checkbox" id="auto"> auto 2s</label><button id="add">+ Add row</button>
+</div><div class="pills" id="pills" hidden></div></div>
+<div id="bar"></div><div class="meta" id="meta"></div>
+<div class="tw" id="tw"><div class="empty">Enter a file path and press <b>Refresh</b><br>or try <code>?file=./notes.ndjson</code></div></div>
+<footer>POST <code>/query</code> · click a column to sort · click a row to inspect, edit, delete · health at <code>/health</code></footer>
+<dialog id="rowDlg"><h2>Row <button id="rowClose" aria-label="close">✕</button></h2><div class="dbody">
 <pre id="rowJson"></pre>
-<div class="drow"><button id="rowCopy">Copy JSON</button><button id="rowDel" class="danger">Delete row</button></div>
-</div>
-</dialog>
-
-<dialog id="addDlg">
-<h2>Add row <button id="addClose" aria-label="close">&#10005;</button></h2>
-<div class="dbody">
+<div class="drow"><button id="rowEdit">Edit</button><button id="rowSave" hidden>Save</button><button id="rowCopy">Copy JSON</button><button id="rowDel" class="danger">Delete row</button></div>
+</div></dialog>
+<dialog id="addDlg"><h2>Add row <button id="addClose" aria-label="close">✕</button></h2><div class="dbody">
 <textarea id="addJson" spellcheck="false">{}</textarea>
-<div class="hint">JSON object appended to the file &mdash; omit <code>_id</code> to auto-generate.</div>
+<div class="hint">JSON appended to the file — omit <code>_id</code> to generate one.</div>
 <div id="addErr" class="hint" style="color:var(--bad);display:none"></div>
 <div class="drow"><button id="addCancel">Cancel</button><button id="addOk">Insert</button></div>
-</div>
-</dialog>
-
+</div></dialog>
 <script>
-var n=0,busy=false,rows=[],cols=[],sc=-1,sd=1,tot=null,smp=false,sel=null;
+var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false;
 var $=function(i){return document.getElementById(i)};
 try{var s=JSON.parse(localStorage.getItem("mosql-dash")||"{}");
-if(s.file)$("file").value=s.file;if(s.q)$("q").value=s.q;if(s.limit)$("limit").value=s.limit}catch(e){}
-var fp=new URLSearchParams(location.search).get("file");
+["file","q","limit"].forEach(function(k){if(s[k])$(k).value=s[k]});
+if(s.th=="1")document.documentElement.className="light"}catch(e){}var fp=new URLSearchParams(location.search).get("file");
 if(fp)$("file").value=fp;
-function save(){try{localStorage.setItem("mosql-dash",JSON.stringify({file:$("file").value,q:$("q").value,limit:$("limit").value}))}catch(e){}}
-function bar(c,m){var b=$("bar");b.className=c;b.textContent=m}
-function hideBar(){$("bar").className="";$("bar").textContent=""}
-function note(m){bar("note",m);clearTimeout(note._t);note._t=setTimeout(hideBar,2600)}
-function health(){fetch("/health").then(function(r){return r.json()}).then(function(j){
-$("dot").className="dot"+(j.ok?" on":" off");$("hp").textContent=j.ok?"live":"degraded"})
-.catch(function(){$("dot").className="dot off";$("hp").textContent="down"})}
-async function post(b){var r=await fetch("/query",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});return r.json()}
-function file(){return $("file").value.trim()}
-function lim(){var v=parseInt($("limit").value,10)||50;return v<1?1:v>10000?10000:v}
-function addErr(m){var e=$("addErr");e.style.display=m?"block":"none";e.textContent=m||""}
-async function schema(){
- try{var j=await post({id:++n,file:file(),op:"schema"});
- if(!j.ok)throw Error(j.error);
- var d=j.data||{};tot=d.rows;smp=!!d.sampled;
- var p=$("pills");p.innerHTML="";
- var t=document.createElement("span");t.className="pill total";
- t.textContent=(smp?"\u2248":"")+tot+" rows";p.appendChild(t);
- (d.fields||[]).forEach(function(f){var e=document.createElement("span");
- e.className="pill";e.textContent=f.field+" \u00b7 "+f.type;p.appendChild(e)});
- p.hidden=false}catch(e){$("pills").hidden=true;tot=null}}
-function render(){
- cols=[];var seen=Object.create(null);
- rows.forEach(function(r){if(r&&typeof r==="object")for(var k in r)if(!seen[k]){seen[k]=1;cols.push(k)}});
- var i=cols.indexOf("_id");if(i>0){cols.splice(i,1);cols.unshift("_id")}
- if(sc>=0&&cols[sc]){var key=cols[sc],d=sd;
- rows.sort(function(a,b){var x=a?a[key]:null,y=b?b[key]:null;
- if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;
- if(typeof x==="number"&&typeof y==="number")return(x-y)*d;
- return(String(x)<String(y)?-1:String(x)>String(y)?1:0)*d})}
- var tw=$("tw");
- if(!rows.length){tw.innerHTML='<div class="empty">0 rows'+(tot!=null?" of "+(smp?"~":"")+tot:"")+
- " &mdash; file empty or no match</div>";$("meta").innerHTML="";return}
- var t=document.createElement("table"),hr=document.createElement("tr");
- cols.forEach(function(c,ci){var th=document.createElement("th");
- th.innerHTML='<span class="ar">'+(sc===ci?(sd>0?"\u25b2":"\u25bc"):"")+"</span> ";
- th.appendChild(document.createTextNode(c));
- th.onclick=function(){if(sc===ci)sd=-sd;else{sc=ci;sd=1}render()};
- hr.appendChild(th)});
- var head=document.createElement("thead");head.appendChild(hr);t.appendChild(head);
- var tb=document.createElement("tbody");
- rows.forEach(function(r){var tr=document.createElement("tr");
- cols.forEach(function(c){var td=document.createElement("td"),v=r==null?undefined:r[c];
- if(v===null){td.className="z";td.textContent="null"}
- else if(v===undefined){td.className="z"}
- else if(typeof v==="number"||typeof v==="boolean"){td.className="n";td.textContent=String(v)}
- else if(typeof v==="object"){td.textContent=JSON.stringify(v)}
- else{td.className="s";td.textContent=String(v)}
- tr.appendChild(td)});
- tr.onclick=function(){openRow(r)};
- tb.appendChild(tr)});
- t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);
- var m="showing <b>"+rows.length+"</b> rows";
- if(tot!=null)m+=" of <b>"+(smp?"\u2248":"")+tot+"</b>";
- if(sc>=0&&cols[sc])m+=" &middot; sorted by <b>"+cols[sc]+"</b> "+(sd>0?"\u2191":"\u2193");
- $("meta").innerHTML=m}
-async function refresh(){
- var f=file();
- if(!f){bar("err","Enter a file path \u2014 or open /dashboard?file=./data.ndjson");return}
- var q={};
- try{var qs=$("q").value.trim();if(qs)q=JSON.parse(qs)}
- catch(e){bar("err","Query: "+e.message);return}
- if(busy)return;busy=true;
- $("go").disabled=true;$("go").textContent="\u2026";
- try{var j=await post({id:++n,file:f,op:"find",query:q,limit:lim()});
- if(!j.ok)throw Error(j.error||"request failed");
- rows=Array.isArray(j.data)?j.data:[];
- hideBar();render();
- $("stamp").textContent="refreshed "+new Date().toLocaleTimeString();
- try{history.replaceState(null,"","?file="+encodeURIComponent(f))}catch(e){}
- save();health()}
- catch(e){bar("err",e.message)}
- busy=false;$("go").disabled=false;$("go").textContent="Refresh"}
-async function reload(){await Promise.all([refresh(),schema()])}
-function openRow(r){sel=r;$("rowJson").textContent=JSON.stringify(r,null,2);
- $("rowDel").disabled=!(r&&r._id!=null);
- $("rowDel").title=r&&r._id!=null?"":"row has no _id";
- $("rowDlg").showModal()}
-$("go").onclick=reload;
-$("file").addEventListener("keydown",function(e){if(e.key==="Enter")save(),reload()});
-$("q").addEventListener("keydown",function(e){if(e.key==="Enter")save(),reload()});
-$("auto").onchange=function(){if(this.checked)reload()};
+function sv(){try{localStorage.setItem("mosql-dash",JSON.stringify({file:$("file").value,q:$("q").value,limit:$("limit").value,th:document.documentElement.classList.contains("light")?1:0}))}catch(e){}}
+function br(c,m){var b=$("bar");b.className=c||"";b.textContent=m||""}
+function nt(m){br("note",m);clearTimeout(nt._t);nt._t=setTimeout(br,2600)}
+function hl(){fetch("/health").then(function(r){return r.json()}).then(function(j){$("dot").className="dot"+(j.ok?" on":" off");
+$("hp").textContent=j.ok?"live":"degraded"}).catch(function(){$("dot").className="dot off";
+$("hp").textContent="down"})}
+async function P(op,x){return (await fetch("/query",{method:"POST",body:JSON.stringify(Object.assign({id:++n,file:fl(),op:op},x))})).json()}
+function fl(){return $("file").value.trim()}
+function lm(){var v=+$("limit").value||50;return v<1?1:v>10000?10000:v|0}
+function ae(m){var e=$("addErr");e.style.display=m?"block":"none";e.textContent=m}
+async function sh(){try{var j=await P("schema");
+if(!j.ok)throw Error(j.error);
+var d=j.data||{};tt=d.rows;sp=!!d.sampled;
+var p=$("pills");p.innerHTML="";
+var t=document.createElement("span");t.className="pill total";t.textContent=(sp?"≈":"")+tt+" rows";p.appendChild(t);(d.fields||[]).forEach(function(f){var e=document.createElement("span");e.className="pill";e.textContent=f.field+" · "+f.type;p.appendChild(e)});p.hidden=false}catch(e){$("pills").hidden=true;tt=null}}
+function rn(){cl=[];
+var seen=Object.create(null);rw.forEach(function(r){if(r&&typeof r=="object")for(var k in r)if(!seen[k]){seen[k]=1;cl.push(k)}});
+var i=cl.indexOf("_id");
+if(i>0){cl.splice(i,1);cl.unshift("_id")}if(sc>=0&&cl[sc]){var key=cl[sc],d=sd;rw.sort(function(a,b){var x=a&&a[key],y=b&&b[key];
+if(x==null)return y==null?0:1;
+if(y==null)return -1;return typeof x=="number"&&typeof y=="number"?(x-y)*d:(String(x)<String(y)?-1:String(x)>String(y))*d})}$("pv").disabled=!sk;
+$("nx").disabled=!mr;
+$("pgi").textContent="p"+((sk/lm()|0)+1);
+var tw=$("tw");
+if(!rw.length){tw.innerHTML='<div class="empty">0 rows'+(tt!=null?" of "+(sp?"~":"")+tt:"")+" — none</div>";
+$("meta").innerHTML="";return}var t=document.createElement("table"),hr=document.createElement("tr");cl.forEach(function(c,ci){var th=document.createElement("th");th.textContent=(sc===ci?(sd>0?"▲":"▼")+" ":"")+c;th.onclick=function(){if(sc===ci)sd=-sd;else{sc=ci;sd=1}rn()};hr.appendChild(th)});t.appendChild(document.createElement("thead")).appendChild(hr);
+var tb=document.createElement("tbody");rw.forEach(function(r){var tr=document.createElement("tr");cl.forEach(function(c){var td=document.createElement("td"),v=r==null?undefined:r[c];
+var ty=v===null||v===undefined?"z":typeof v=="number"||typeof v=="boolean"?"n":typeof v=="object"?"":"s";
+if(ty)td.className=ty;td.textContent=v===null?"null":v===undefined?"":typeof v=="object"?JSON.stringify(v):String(v);tr.appendChild(td)});tr.onclick=function(){openRow(r)};tb.appendChild(tr)});t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);
+var m="showing <b>"+rw.length+"</b> rows";
+if(tt!=null)m+=" of <b>"+(sp?"~":"")+tt+"</b>";
+if(sc>=0&&cl[sc])m+=" · sorted by <b>"+cl[sc]+"</b> "+(sd>0?"↑":"↓");
+$("meta").innerHTML=m}
+async function rf(){var f=fl();
+if(!f){br("err","Enter a file path first");return}var q={};
+try{var qs=$("q").value.trim();
+if(qs)q=JSON.parse(qs)}catch(e){br("err","Query: "+e.message);return}if(bz)return;bz=true;
+$("go").disabled=true;
+$("go").textContent="…";
+try{var j=await P("find",{query:q,skip:sk,limit:lm()+1});
+if(!j.ok)throw Error(j.error||"failed");rw=Array.isArray(j.data)?j.data:[];mr=rw.length>lm();
+if(mr)rw.length=lm();br();rn();
+$("stamp").textContent="refreshed "+new Date().toLocaleTimeString();
+try{history.replaceState(null,"","?file="+encodeURIComponent(f))}catch(e){}sv();
+hl()}catch(e){br("err",e.message)}bz=false;
+$("go").disabled=false;
+$("go").textContent="Refresh"}
+async function rl(){await Promise.all([rf(),sh()])}
+function em(on){var p=$("rowJson");p.contentEditable=on;
+$("rowEdit").hidden=on;
+$("rowSave").hidden=!on;
+if(on)p.focus()}
+function openRow(r){sl=r;em(false);
+$("rowJson").textContent=JSON.stringify(r,null,2);
+var has=r&&r._id!=null;
+$("rowDel").disabled=$("rowEdit").disabled=!has;
+$("rowDlg").showModal()}
+$("go").onclick=rl;
+["file","q"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter"){sv();sk=0;rl()}})});
+$("auto").onchange=function(){if(this.checked)rl()};
+$("pv").onclick=function(){if(sk>0){sk=Math.max(0,sk-lm());rl()}};
+$("nx").onclick=function(){if(mr){sk+=lm();rl()}};
+$("th").onclick=function(){document.documentElement.classList.toggle("light");sv()};
 $("rowClose").onclick=function(){$("rowDlg").close()};
-$("rowCopy").onclick=function(){if(!sel)return;
- if(navigator.clipboard&&navigator.clipboard.writeText)
- navigator.clipboard.writeText(JSON.stringify(sel,null,2)).then(function(){note("copied")}).catch(function(){note("copy failed")});
- else note("clipboard unavailable")}
-$("rowDel").onclick=async function(){if(!sel||sel._id==null)return;
- var id=JSON.stringify(sel._id);
- if(!confirm("Delete _id "+id+" from "+file()+"?"))return;
- try{var j=await post({id:++n,file:file(),op:"delete",query:{_id:sel._id}});
- if(!j.ok)throw Error(j.error);
- $("rowDlg").close();note("deleted 1 row");await reload()}
- catch(e){bar("err",e.message)}};
-$("add").onclick=function(){addErr("");$("addDlg").showModal()};
+$("rowCopy").onclick=function(){if(!sl)return;
+var t=JSON.stringify(sl,null,2);
+if(navigator.clipboard)navigator.clipboard.writeText(t).then(function(){nt("copied")},function(){nt("copy failed")});else nt("no clipboard")};
+$("rowDel").onclick=async function(){if(!sl||sl._id==null)return;
+var id=JSON.stringify(sl._id);
+if(!confirm("Delete "+id+" from "+fl()+"?"))return;
+try{var j=await P("delete",{query:{_id:sl._id}});
+if(!j.ok)throw Error(j.error);
+$("rowDlg").close();nt("deleted 1 row");await rl()}catch(e){br("err",e.message)}};
+$("rowEdit").onclick=function(){em(true)};
+$("rowSave").onclick=async function(){if(!sl||sl._id==null)return;
+var o;
+try{o=JSON.parse($("rowJson").textContent)}catch(e){return br("err","JSON: "+e.message)}if(!o||typeof o!=="object"||Array.isArray(o))return br("err","must be a JSON object");delete o._id;
+if(!Object.keys(o).length)return br("err","nothing to change");
+try{var j=await P("update",{query:{_id:sl._id},update:{$set:o}});
+if(!j.ok)throw Error(j.error);
+$("rowDlg").close();nt("updated 1 row");await rl()}catch(e){br("err",e.message)}};
+$("add").onclick=function(){ae("");
+$("addDlg").showModal()};
 $("addClose").onclick=$("addCancel").onclick=function(){$("addDlg").close()};
-$("addOk").onclick=async function(){
- var o;try{o=JSON.parse($("addJson").value)}catch(e){addErr("JSON: "+e.message);return}
- if(!o||typeof o!=="object"||Array.isArray(o)){addErr("must be a JSON object");return}
- var f=file();if(!f){addErr("enter a file path above first");return}
- try{var j=await post({id:++n,file:f,op:"insert",doc:o});
- if(!j.ok)throw Error(j.error);
- $("addDlg").close();note("inserted 1 row");await reload()}
- catch(e){addErr(e.message)}};
-setInterval(function(){if(!$("auto").checked||busy)return;
- if(document.querySelector("dialog[open]"))return;reload()},2000);
-health();
-if(file())reload();
-</script>
+$("addOk").onclick=async function(){var o;
+try{o=JSON.parse($("addJson").value)}catch(e){ae("JSON: "+e.message);return}if(!o||typeof o!=="object"||Array.isArray(o)){ae("must be a JSON object");return}var f=fl();
+if(!f){ae("file path required");return}try{var j=await P("insert",{doc:o});
+if(!j.ok)throw Error(j.error);
+$("addDlg").close();nt("inserted 1 row");await rl()}catch(e){ae(e.message)}};
+setInterval(function(){if(!$("auto").checked||bz)return;
+if($("rowDlg").open||$("addDlg").open)return;rl()},2000);
+hl();
+if(fl())rl();</script>
 </body>
 </html>
