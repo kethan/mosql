@@ -4,7 +4,7 @@
 // RFC-4180 record splitter, atomic save and the append encoding.
 
 import type { Val } from "./json.ts";
-import { Obj, isObj } from "./json.ts";
+import { Obj, isObj, isDigitString, trimLineEnd, splitWhitespace, raise, lastThrownMessage } from "./json.ts";
 import {
   parse as jsonParse,
   serialize as jsonSerialize,
@@ -102,7 +102,7 @@ export function readFileSyncBytes(path: string): Buffer {
   try {
     return readFileSync(path);
   } catch {
-    throw new Error(`cannot open ${path}`);
+    raise(`cannot open ${path}`);
   }
 }
 
@@ -118,7 +118,7 @@ export function writeFileSyncBytes(path: string, data: Buffer | string): void {
   try {
     writeFileSync(path, data);
   } catch {
-    throw new Error(`cannot write ${path}`);
+    raise(`cannot write ${path}`);
   }
 }
 
@@ -126,7 +126,7 @@ export function renameFileSync(from: string, to: string): void {
   try {
     renameSync(from, to);
   } catch {
-    throw new Error(`cannot rename ${from} -> ${to}`);
+    raise(`cannot rename ${from} -> ${to}`);
   }
 }
 
@@ -134,7 +134,7 @@ export function removeFileSync(path: string): void {
   try {
     rmSync(path, { force: true });
   } catch {
-    throw new Error(`cannot delete ${path}`);
+    raise(`cannot delete ${path}`);
   }
 }
 
@@ -148,7 +148,7 @@ export function createDirAll(path: string): void {
   try {
     mkdirSync(path, { recursive: true });
   } catch {
-    throw new Error(`cannot create directory ${path}`);
+    raise(`cannot create directory ${path}`);
   }
 }
 
@@ -249,21 +249,21 @@ export function scanText(
   if (format === "ndjson") {
     for (const rawLine of lines) {
       lineNo += 1;
-      let line = rawLine.replace(/[\r\n]+$/, "");
+      let line = trimLineEnd(rawLine);
       if (!sawContent && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
       if (line === "") continue;
       sawContent = true;
       let v: Val;
       try {
         v = jsonParse(line);
-      } catch (e) {
+      } catch {
         // A crash mid-append leaves a half-written final record with no
         // trailing newline: it never completed, so it never existed — drop it.
-        const msg = `line ${lineNo}: ${e instanceof Error ? e.message : e}`;
+        const msg = `line ${lineNo}: ${lastThrownMessage()}`;
         // (no further lines: torn tail)
         const isLast = lineNo >= lines.length;
         if (isLast) continue;
-        throw new Error(msg);
+        raise(msg);
       }
       const doc = normalizeDoc(v);
       if (header === null && isObj(doc)) header = doc.keys().slice().sort();
@@ -288,14 +288,14 @@ export function scanText(
     let pendingWidth = 0;
     for (const rawLine of lines) {
       lineNo += 1;
-      let line = rawLine.replace(/[\r\n]+$/, "");
+      let line = trimLineEnd(rawLine);
       if (!sawContent && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
       if (line === "") continue;
       sawContent = true;
       // Stitch quoted cells containing newlines until quotes balance.
       let chunk = line;
       while (!quotesBalanced(chunk)) {
-        const more = lines[lineNo] !== undefined ? lines[lineNo].replace(/[\r\n]+$/, "") : null;
+        const more = lines[lineNo] !== undefined ? trimLineEnd(lines[lineNo]) : null;
         if (more === null) break;
         lineNo += 1;
         chunk += "\n" + more;
@@ -343,14 +343,14 @@ export function scanText(
   // format === "txt"
   for (const rawLine of lines) {
     lineNo += 1;
-    let line = rawLine.replace(/[\r\n]+$/, "");
+    let line = trimLineEnd(rawLine);
     if (!sawContent && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
     if (line === "") continue;
     sawContent = true;
     const m = Obj.new();
     m.insert("$0", line);
     const fields =
-      opts.delimiter !== null ? line.split(opts.delimiter) : line.split(/\s+/).filter((s) => s !== "");
+      opts.delimiter !== null ? line.split(opts.delimiter) : splitWhitespace(line);
     for (let i = 0; i < fields.length; i++) {
       m.insert("$" + (i + 1), opts.raw ? fields[i] : coerceCell(fields[i]));
     }
@@ -602,7 +602,7 @@ function encodeTxt(docs: Val[], opts: WriteOpts): string {
 }
 
 function isPositionalKey(k: string): boolean {
-  return k.length > 1 && k.charCodeAt(0) === 36 /* $ */ && /^[0-9]+$/.test(k.slice(1));
+  return k.length > 1 && k.charCodeAt(0) === 36 /* $ */ && isDigitString(k.slice(1));
 }
 
 /// The `$1..$n` values of a TXT row, in field order (`$0` excluded).
@@ -655,7 +655,7 @@ function valEq(a: Val, b: Val): boolean {
 
 function splitLine(line: string, delim: string, explicit: boolean): string[] {
   if (explicit) return line.split(delim);
-  return line.split(/\s+/).filter((s) => s !== "");
+  return splitWhitespace(line);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +667,7 @@ export function loadFile(path: string, opts: ReadOpts): Table {
   const ext = extension(path);
   const format = formatFromExtension(ext);
   if (format === null) {
-    throw new Error(
+    raise(
       `unsupported file extension '.${ext}' (expected ndjson, jsonl, json, csv, tsv or txt)`
     );
   }
@@ -714,7 +714,7 @@ export function encodeAppend(
 /// Persist `table` atomically: write `<path>.tmp.<pid>`, flush, then rename.
 export function saveAtomic(path: string, table: Table, opts: WriteOpts): void {
   if (table.format === "txt" && txtHasNamedFields(table.docs)) {
-    throw new Error(
+    raise(
       "cannot write named fields to a .txt file: TXT is positional ($0 raw line, $1..$n cells). " +
         "Write ndjson, json, csv or tsv instead, or keep the -d delimiter form."
     );
@@ -740,7 +740,7 @@ export function saveAtomic(path: string, table: Table, opts: WriteOpts): void {
 export function getPath(doc: Val, path: string): Val | undefined {
   if (path === "") return undefined;
   let cur: Val | undefined = doc;
-  if (path.charCodeAt(0) === 36 && /^[0-9]+$/.test(path)) {
+  if (path.charCodeAt(0) === 36 && isDigitString(path)) {
     // positional TXT keys are plain fields
   }
   const parts = path.split(".");

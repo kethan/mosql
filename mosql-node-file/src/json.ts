@@ -234,8 +234,46 @@ function pow10(exp: number): number {
 // ---------------------------------------------------------------------------
 
 /// Parse strict or relaxed JSON. Returns a labeled error string on failure.
+// Error side-channel: `raise` records the message so binding-less `catch {}`
+// blocks can report it without reading the caught value (which would pull the
+// dynamic tier back in).
+let lastThrown = "";
+
+/** Throw `msg`, recording it for the nearest binding-less catch. */
+export function raise(msg: string): never {
+  lastThrown = msg;
+  throw new Error(msg);
+}
+
+/** Message recorded by the most recent `raise` / `Parser.fail`. */
+export function lastThrownMessage(): string {
+  return lastThrown;
+}
+
+/** Clear the side-channel (called at CLI entry). */
+export function resetThrown(): void {
+  lastThrown = "";
+}
+
 export function parse(text: string): Val {
-  const p = new Parser(text);
+  return parseWith(text, null);
+}
+
+/// Parse, returning a helpful error string (Rust `Result<Val, String>`).
+export function tryParse(text: string): { ok: true; val: Val } | { ok: false; err: string } {
+  try {
+    return { ok: true, val: parse(text) };
+  } catch {
+    return { ok: false, err: lastThrownMessage() };
+  }
+}
+
+export function parseLabeled(text: string, label: string): Val {
+  return parseWith(text, label);
+}
+
+function parseWith(text: string, label: string | null): Val {
+  const p = new Parser(text, label);
   p.skipWs();
   const v = p.parseValue();
   p.skipWs();
@@ -243,36 +281,24 @@ export function parse(text: string): Val {
   return v;
 }
 
-/// Parse, returning a helpful error string (Rust `Result<Val, String>`).
-export function tryParse(text: string): { ok: true; val: Val } | { ok: false; err: string } {
-  try {
-    return { ok: true, val: parse(text) };
-  } catch (e) {
-    return { ok: false, err: String(e instanceof Error ? e.message : e) };
-  }
-}
-
-export function parseLabeled(text: string, label: string): Val {
-  try {
-    return parse(text);
-  } catch (e) {
-    throw new Error(`${label}: ${e instanceof Error ? e.message : e}`);
-  }
-}
-
 class JsonError extends Error {}
 
 class Parser {
   s: string;
   i: number;
+  label: string | null;
 
-  constructor(text: string) {
+  constructor(text: string, label: string | null) {
     this.s = text;
     this.i = 0;
+    this.label = label;
   }
 
   fail(msg: string): never {
-    throw new JsonError(`invalid JSON at byte ${this.i}: ${msg}`);
+    const body = `invalid JSON at byte ${this.i}: ${msg}`;
+    const full = this.label !== null ? `${this.label}: ${body}` : body;
+    lastThrown = full;
+    throw new JsonError(full);
   }
 
   peek(): number {
@@ -909,12 +935,7 @@ export function quote(s: string): string {
 export function loadArg(arg: string): Val {
   if (arg.startsWith("@")) {
     const path = arg.slice(1);
-    let text: string;
-    try {
-      text = readFileSyncCompat(path);
-    } catch (e) {
-      throw new Error(`cannot read JSON file (${path}): ${e instanceof Error ? e.message : e}`);
-    }
+    const text = readFileSyncCompat(path);
     return parseLabeled(text, path);
   }
   return parse(arg);
@@ -922,8 +943,99 @@ export function loadArg(arg: string): Val {
 
 // File reads go through the fs shim so scriptc's coverage sees a supported
 // API (node:fs is in the supported set).
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 
 function readFileSyncCompat(path: string): string {
-  return readFileSync(path, "utf8");
+  // Rust `sys::read_file` detail without reading any caught value.
+  if (!existsSync(path)) {
+    raise(`cannot read JSON file (${path}): No such file or directory (os error 2)`);
+  }
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    if (statIsDirectory(path)) {
+      raise(`cannot read JSON file (${path}): Is a directory (os error 21)`);
+    }
+    raise(`cannot read JSON file (${path}): Permission denied (os error 13)`);
+  }
+}
+
+function statIsDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers - hand-rolled replacements for the regex literals, so the
+// binary never links the regexp runtime (parity with the Rust implementation,
+// which has no regex crate either).
+// ---------------------------------------------------------------------------
+
+/** `^[0-9]+$` - at least one ASCII digit, nothing else. */
+export function isDigitString(s: string): boolean {
+  if (s.length === 0) return false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+/** Rust `str::parse::<i64>()` shape: optional sign, at least one digit. */
+export function isIntegerString(s: string): boolean {
+  let i = 0;
+  if (s.length > 0 && (s.charCodeAt(0) === 45 || s.charCodeAt(0) === 43)) i = 1;
+  if (i >= s.length) return false;
+  for (; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+/** Strip one trailing run of CR/LF (the `[\r\n]+$` trim). */
+export function trimLineEnd(s: string): string {
+  let end = s.length;
+  while (end > 0) {
+    const c = s.charCodeAt(end - 1);
+    if (c !== 10 && c !== 13) break;
+    end -= 1;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
+const WHITESPACE = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/** `s.split(/\s+/).filter((x) => x !== "")` - same semantics, no regexp. */
+export function splitWhitespace(s: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let sawAny = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charAt(i);
+    if (WHITESPACE.indexOf(c) >= 0) {
+      if (sawAny) {
+        out.push(current);
+        current = "";
+        sawAny = false;
+      }
+    } else {
+      current += c;
+      sawAny = true;
+    }
+  }
+  if (sawAny) out.push(current);
+  return out;
+}
+
+/** Strip one leading `-` or `+` (the `^[-+]` replace). */
+export function stripSignPrefix(s: string): string {
+  if (s.length > 0) {
+    const c = s.charCodeAt(0);
+    if (c === 45 || c === 43) return s.slice(1);
+  }
+  return s;
 }

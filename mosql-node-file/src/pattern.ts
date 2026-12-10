@@ -141,7 +141,7 @@ function foldChar(c: string): string {
   return Array.from(lower).length === 1 ? lower : c;
 }
 
-function atomMatches(atom: Atom, c: string, ignoreCase: boolean): boolean { // scriptc-allow SC6107
+function atomMatches(atom: Atom, c: string, ignoreCase: boolean): boolean {
   switch (atom.kind) {
     case "any":
       return true;
@@ -150,10 +150,13 @@ function atomMatches(atom: Atom, c: string, ignoreCase: boolean): boolean { // s
     case "class": {
       const cc = ignoreCase ? foldChar(c) : c;
       let hit = false;
-      for (const [lo0, hi0] of atom.ranges) {
-        const lo = ignoreCase ? foldChar(lo0) : lo0;
-        const hi = ignoreCase ? foldChar(hi0) : hi0;
-        if (cc >= lo && cc <= hi) {
+      for (const range of atom.ranges) {
+        const lo = ignoreCase ? foldChar(range[0]) : range[0];
+        const hi = ignoreCase ? foldChar(range[1]) : range[1];
+        const ccN = cc.codePointAt(0);
+        const loN = lo.codePointAt(0);
+        const hiN = hi.codePointAt(0);
+        if (ccN !== undefined && loN !== undefined && hiN !== undefined && ccN >= loN && ccN <= hiN) {
           hit = true;
           break;
         }

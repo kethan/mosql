@@ -2,6 +2,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { raise } from "./json.ts";
 
 export function isFile(p: string): boolean {
   try {
@@ -22,8 +23,8 @@ export function isDir(p: string): boolean {
 export function listDir(dir: string): string[] {
   try {
     return fs.readdirSync(dir);
-  } catch (e) {
-    throw new Error(`cannot list ${dir}`);
+  } catch {
+    raise(`cannot list ${dir}`);
   }
 }
 
@@ -58,7 +59,11 @@ export function tailByte(p: string): number | null {
 }
 
 export function appendFileSync(p: string, data: Buffer | string): void {
-  fs.appendFileSync(p, data);
+  try {
+    fs.appendFileSync(p, data);
+  } catch {
+    raise(`cannot append ${p}`);
+  }
 }
 
 export function readStdin(): string {
@@ -94,7 +99,11 @@ export function exit(code: number): never {
 }
 
 export function createDirAll(p: string): void {
-  fs.mkdirSync(p, { recursive: true });
+  try {
+    fs.mkdirSync(p, { recursive: true });
+  } catch {
+    raise(`cannot create directory ${p}`);
+  }
 }
 
 export function stdoutWrite(text: string): void {

@@ -4,7 +4,7 @@
 // projection, update modifiers, sorting, the pipeline executor and distinct.
 
 import type { Val } from "./json.ts";
-import { Obj, isObj, typeName, truthy, numericValue, serialize as jsonSerialize, writeNumber, parse as jsonParse } from "./json.ts";
+import { Obj, isObj, typeName, truthy, numericValue, serialize as jsonSerialize, writeNumber, parse as jsonParse, isDigitString, raise } from "./json.ts";
 import { isMatch as patternMatch } from "./pattern.ts";
 
 export type EngineResult<T> = { ok: true; val: T } | { ok: false; err: string };
@@ -16,7 +16,7 @@ function err<T>(msg: string): EngineResult<T> {
   return { ok: false, err: msg };
 }
 function unwrap<T>(r: EngineResult<T>): T {
-  if (!r.ok) throw new Error(r.err);
+  if (!r.ok) raise(r.err);
   return r.val;
 }
 
@@ -75,7 +75,7 @@ function setPathSegments(v: Val, segs: string[], val: Val): void {
       v.insert(seg, val);
       return;
     }
-    const nextIsIndex = /^[0-9]+$/.test(segs[1]);
+    const nextIsIndex = isDigitString(segs[1]);
     let entry = v.get(seg);
     if (entry === undefined) {
       entry = nextIsIndex ? [] : Obj.new();
@@ -103,7 +103,7 @@ function setPathSegments(v: Val, segs: string[], val: Val): void {
   } else {
     // Scalar container: replace with an object and continue — the Rust code
     // mutates through &mut; in TS the caller's reference must be an Obj/Arr.
-    throw new Error("internal: set_path hit a scalar root");
+    raise("internal: set_path hit a scalar root");
   }
 }
 
@@ -162,7 +162,7 @@ export function valuesEqual(a: Val, b: Val): boolean {
 
 /// Ordering used by `$sort` / `$min` / `$max`: numbers, then strings, then
 /// booleans; null sorts last (like MongoDB's ascending null placement).
-export function compareValues(a: Val, b: Val): number { // scriptc-allow SC6107
+export function compareValues(a: Val, b: Val): number {
   const rank = (v: Val): number => {
     if (v === null) return 5;
     if (typeof v === "number") return 0;
@@ -180,12 +180,25 @@ export function compareValues(a: Val, b: Val): number { // scriptc-allow SC6107
     return 0;
   }
   if (typeof a === "string" && typeof b === "string") {
-    return a < b ? -1 : a > b ? 1 : 0;
+    return compareStrings(a, b);
   }
   if (typeof a === "boolean" && typeof b === "boolean") {
     return a === b ? 0 : a ? 1 : -1;
   }
   return 0;
+}
+
+/// Lexicographic compare on UTF-16 code units (what JS `<` on strings does,
+/// without pulling the dynamic-tier string-compare builtin).
+function compareStrings(a: string, b: string): number {
+  const n = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  if (a.length === b.length) return 0;
+  return a.length < b.length ? -1 : 1;
 }
 
 /// Compare two documents on pre-split sort keys (shared by sort and top-k).
@@ -873,7 +886,7 @@ export function evalValue(doc: Val, expr: Val): EngineResult<Val> {
 
 function firstArg(arg: Val): Val {
   if (Array.isArray(arg)) {
-    if (arg.length === 0) throw new Error("expression requires an argument");
+    if (arg.length === 0) raise("expression requires an argument");
     return arg[0];
   }
   return arg;
@@ -1032,7 +1045,7 @@ export function reorderKeys(doc: Val, preferred: string[]): void {
 
 /// Apply an update document (`{$set: {...}, $inc: {...}}` or a whole-object
 /// replacement) to `doc` in place. Returns true when something changed.
-export function applyUpdate(doc: Val, update: Val): EngineResult<boolean> { // scriptc-allow SC6107
+export function applyUpdate(doc: Val, update: Val): EngineResult<boolean> {
   if (!isObj(update)) return err("update must be a JSON object");
   const spec = update;
   const allOps = spec.len() > 0 && spec.pairs.every(([k]) => k.startsWith("$"));
@@ -1106,7 +1119,10 @@ export function applyUpdate(doc: Val, update: Val): EngineResult<boolean> { // s
             const each: Val[] = eachIsArray ? (rawEach as Val[]) : [];
             const posVal = v.get("$position");
             let position: number | null = null;
-            if (typeof posVal === "number") position = Math.trunc(posVal);
+            if (typeof posVal === "number") {
+              const whole: number = posVal;
+              position = Math.trunc(whole);
+            }
             if (position !== null && position >= 0) {
               const at = Math.min(position, arr.length);
               const tail = arr.splice(at);
@@ -1117,7 +1133,8 @@ export function applyUpdate(doc: Val, update: Val): EngineResult<boolean> { // s
             }
             const sliceVal = v.get("$slice");
             if (typeof sliceVal === "number") {
-              const slice = Math.trunc(sliceVal);
+              const wholeSlice: number = sliceVal;
+              const slice = Math.trunc(wholeSlice);
               if (slice >= 0) arr.length = Math.min(arr.length, slice);
               else {
                 const keep = -slice;
@@ -1270,7 +1287,7 @@ export function aggregate(docs: Val[], pipeline: Val): EngineResult<Val[]> {
 export function aggregateWith(
   docs: Val[],
   pipeline: Val,
-  join: ((collection: string) => EngineResult<Val[]>) | null
+  join: ((collection: string) => Val[]) | null
 ): EngineResult<Val[]> {
   if (!Array.isArray(pipeline)) return err("pipeline must be a JSON array");
   let current = docs;
@@ -1377,11 +1394,12 @@ export function aggregateWith(
         if (typeof foreignV !== "string") return err("$lookup requires a `foreignField`");
         if (typeof asV !== "string") return err("$lookup requires an `as` field name");
         if (join === null) return err("$lookup needs a collection to read from (use --db <dir>)");
-        const foreignR = join(fromV);
-        if (!foreignR.ok) return err(foreignR.err);
+        // A join failure throws; it propagates to the CLI's top-level catch
+        // with the store layer's exact message.
+        const foreignDocs = join(fromV);
         // Index by the foreign key: O(n+m).
         const index = new Map<string, Val[]>();
-        for (const fdoc of foreignR.val) {
+        for (const fdoc of foreignDocs) {
           const key = getPath(fdoc, foreignV);
           if (key === undefined) continue;
           const k = jsonSerialize(key);

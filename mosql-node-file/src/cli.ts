@@ -1,13 +1,13 @@
 // CLI — faithful port of mosql-file/src/cli.rs (arg parsing, dispatch, emit).
 
 import type { Val } from "./json.ts";
-import { Obj, isObj, parse as jsonParse, loadArg, serializePrettyInOrder, serializeInOrder } from "./json.ts";
+import { Obj, isObj, parse as jsonParse, loadArg, serializePrettyInOrder, serializeInOrder, isIntegerString, raise, lastThrownMessage, resetThrown } from "./json.ts";
 import type { Format, Table } from "./codec.ts";
 import { formatFromName, extension, formatFromExtension, encode } from "./codec.ts";
 import * as sys from "./sys.ts";
 import * as fs from "node:fs";
 import type { Options, Request, Target } from "./store.ts";
-import { defaultOptions, newRequest, executeFull, renderOutputOrdered, payloadOrder } from "./store.ts";
+import { defaultOptions, newRequest, executeFull, renderOutputOrdered, payloadOrder, cloneOptions } from "./store.ts";
 
 export const HELP = `mosql-file — MongoDB-compatible queries over flat files
 
@@ -88,13 +88,13 @@ function parseSelectArg(text: string): Val {
 
 function parseFormat(name: string): Format {
   const f = formatFromName(name);
-  if (f === null) throw new Error(`unknown format '${name}' (expected ndjson|json|csv|tsv|txt)`);
+  if (f === null) raise(`unknown format '${name}' (expected ndjson|json|csv|tsv|txt)`);
   return f;
 }
 
 function parseI64(flagName: string, value: string): number {
   const t = value.trim();
-  if (!/^-?\d+$/.test(t)) throw new Error(`${flagName} expects an integer, got '${value}'`);
+  if (!isIntegerString(t)) raise(`${flagName} expects an integer, got '${value}'`);
   return parseInt(t, 10);
 }
 
@@ -155,7 +155,7 @@ function newParsed(): Parsed {
 
 function setTarget(parsed: Parsed, target: Target): void {
   if (parsed.target !== null) {
-    throw new Error("specify either --db <dir> <collection> or a single file, not both");
+    raise("specify either --db <dir> <collection> or a single file, not both");
   }
   parsed.target = target;
 }
@@ -165,7 +165,7 @@ function parseArgs(args: string[]): Parsed {
   let i = 1; // skip argv[0]
   let dbDir: string | null = null;
   const tv = (flag: string): string => {
-    if (i + 1 >= args.length) throw new Error(`${flag} requires a value`);
+    if (i + 1 >= args.length) raise(`${flag} requires a value`);
     i += 1;
     return args[i];
   };
@@ -184,14 +184,14 @@ function parseArgs(args: string[]): Parsed {
       case "--paginate": {
         const v = tv("--paginate");
         const n = parseI64("--paginate", v);
-        if (n < 1) throw new Error("--paginate expects a positive integer");
+        if (n < 1) raise("--paginate expects a positive integer");
         parsed.paginate = n;
         break;
       }
       case "--paginate-max": {
         const v = tv("--paginate-max");
         const n = parseI64("--paginate-max", v);
-        if (n < 1) throw new Error("--paginate-max expects a positive integer");
+        if (n < 1) raise("--paginate-max expects a positive integer");
         parsed.paginateMax = n;
         break;
       }
@@ -209,7 +209,7 @@ function parseArgs(args: string[]): Parsed {
       case "--collection":
       case "-c": {
         const name = tv("--collection");
-        if (dbDir === null) throw new Error("--collection requires --db <dir> before it");
+        if (dbDir === null) raise("--collection requires --db <dir> before it");
         setTarget(parsed, { kind: "db", dir: dbDir, collection: name });
         dbDir = null;
         break;
@@ -276,7 +276,7 @@ function parseArgs(args: string[]): Parsed {
       case "--delim":
       case "--delimiter": {
         const v = tv("-d");
-        if (v.length === 0) throw new Error("-d requires a delimiter character");
+        if (v.length === 0) raise("-d requires a delimiter character");
         parsed.opts.delimiter = Array.from(v)[0];
         break;
       }
@@ -310,10 +310,10 @@ function parseArgs(args: string[]): Parsed {
         break;
       default:
         if (arg.startsWith("--") && arg.length > 2) {
-          throw new Error(`unknown flag '${arg}' (try --help)`);
+          raise(`unknown flag '${arg}' (try --help)`);
         }
         if (arg.startsWith("-") && arg.length > 1 && arg !== "-") {
-          throw new Error(`unknown flag '${arg}' (try --help)`);
+          raise(`unknown flag '${arg}' (try --help)`);
         }
         if (parsed.command === null && !isCommand(arg) && parsed.target === null && dbDir === null) {
           setTarget(parsed, { kind: "file", path: arg });
@@ -338,7 +338,7 @@ function parseArgs(args: string[]): Parsed {
         parsed.command = cmd;
       } else if (cmd === "drop") {
         if (parsed.positionals.length === 0) {
-          throw new Error(
+          raise(
             "drop requires a collection name: mosql-file --db <dir> drop <collection>"
           );
         }
@@ -350,7 +350,7 @@ function parseArgs(args: string[]): Parsed {
         parsed.target = { kind: "db", dir: dbDir, collection: cmd };
         parsed.command = command;
       } else {
-        throw new Error(
+        raise(
           "--db requires a collection name: mosql-file --db <dir> <collection> <command>"
         );
       }
@@ -359,7 +359,7 @@ function parseArgs(args: string[]): Parsed {
 
   // `--paginate-max` without a default would silently never apply.
   if (parsed.paginateMax !== null && parsed.paginate === null) {
-    throw new Error("--paginate-max requires --paginate <n>");
+    raise("--paginate-max requires --paginate <n>");
   }
 
   return parsed;
@@ -369,10 +369,10 @@ function parseArgs(args: string[]): Parsed {
 function buildRequest(parsed: Parsed): Request {
   const target = parsed.target;
   if (target === null) {
-    throw new Error("missing target: pass a file, `-` for stdin, or --db <dir> <collection>");
+    raise("missing target: pass a file, `-` for stdin, or --db <dir> <collection>");
   }
   const command = parsed.command;
-  if (command === null) throw new Error("missing command (find, insert, update, …)");
+  if (command === null) raise("missing command (find, insert, update, …)");
   const req = newRequest(target, command);
   req.opts = parsed.opts;
 
@@ -390,7 +390,7 @@ function buildRequest(parsed: Parsed): Request {
       break;
     }
     case "distinct": {
-      if (pos.length === 0) throw new Error("distinct requires a field name");
+      if (pos.length === 0) raise("distinct requires a field name");
       req.field = pos[0];
       if (pos.length > 1) req.query = loadArg(pos[1]);
       break;
@@ -398,13 +398,13 @@ function buildRequest(parsed: Parsed): Request {
     case "insert":
     case "insert-one":
     case "insert-many": {
-      if (pos.length === 0) throw new Error("insert requires a document or an array of documents");
+      if (pos.length === 0) raise("insert requires a document or an array of documents");
       req.doc = loadArg(pos[0]);
       break;
     }
     case "update":
     case "update-one": {
-      if (pos.length < 2) throw new Error("update requires <query> <update>");
+      if (pos.length < 2) raise("update requires <query> <update>");
       req.query = loadArg(pos[0]);
       req.update = loadArg(pos[1]);
       break;
@@ -415,30 +415,30 @@ function buildRequest(parsed: Parsed): Request {
       break;
     }
     case "aggregate": {
-      if (pos.length === 0) throw new Error("aggregate requires a pipeline array");
+      if (pos.length === 0) raise("aggregate requires a pipeline array");
       req.pipeline = loadArg(pos[0]);
       break;
     }
     case "schema": {
       if (target.kind === "db" && target.collection === "") {
-        throw new Error(`'schema' needs a collection in '${target.dir}'`);
+        raise(`'schema' needs a collection in '${target.dir}'`);
       }
       break;
     }
     case "collections": {
       if (target.kind === "file") {
-        throw new Error(`'collections' requires --db <directory> (got '${target.path}')`);
+        raise(`'collections' requires --db <directory> (got '${target.path}')`);
       }
       break;
     }
     case "drop": {
       if (target.kind === "file") {
-        throw new Error(`'drop' requires --db <directory> (got '${target.path}')`);
+        raise(`'drop' requires --db <directory> (got '${target.path}')`);
       }
       break;
     }
     default:
-      throw new Error(`unknown command '${command}' (try --help)`);
+      raise(`unknown command '${command}' (try --help)`);
   }
 
   const consumed =
@@ -456,7 +456,7 @@ function buildRequest(parsed: Parsed): Request {
           ? 1
           : 0;
   if (pos.length > consumed) {
-    throw new Error(`unexpected extra argument for '${command}'`);
+    raise(`unexpected extra argument for '${command}'`);
   }
   return req;
 }
@@ -471,11 +471,12 @@ export function runAndExit(args: string[]): never {
 
 /// Run the CLI once; returns the process exit code.
 export function run(args: string[]): number {
+  resetThrown();
   let parsed: Parsed;
   try {
     parsed = parseArgs(args);
-  } catch (e) {
-    return fail((e as Error).message, 2);
+  } catch {
+    return fail(lastThrownMessage(), 2);
   }
   if (parsed.help || args.length <= 1) {
     sys.stdoutWrite(HELP);
@@ -497,8 +498,8 @@ export function run(args: string[]): number {
   let req: Request;
   try {
     req = buildRequest(parsed);
-  } catch (e) {
-    return fail((e as Error).message, 2);
+  } catch {
+    return fail(lastThrownMessage(), 2);
   }
 
   try {
@@ -516,8 +517,8 @@ export function run(args: string[]): number {
       return emit(payload, req.opts, parsed.pretty, outcome.order);
     }
     return emit(outcome.data, req.opts, parsed.pretty, outcome.order);
-  } catch (e) {
-    return fail((e as Error).message, 1);
+  } catch {
+    return fail(lastThrownMessage(), 1);
   }
 }
 
@@ -537,18 +538,18 @@ function emit(data: Val, opts: Options, pretty: boolean, order: string[] | null)
     );
   }
   // Re-render with the destination's own format.
-  const emitOpts: Options = { ...opts, outFormat: format };
+  const emitOpts: Options = cloneOptions(opts, format);
   let text: string;
   try {
     text = renderOutputOrdered(data, emitOpts, order);
-  } catch (e) {
-    return fail((e as Error).message, 1);
+  } catch {
+    return fail(lastThrownMessage(), 1);
   }
   try {
     writeDest(dest, text);
     return 0;
-  } catch (e) {
-    return fail((e as Error).message, 1);
+  } catch {
+    return fail(lastThrownMessage(), 1);
   }
 }
 
@@ -559,23 +560,27 @@ function writeDest(dest: string, text: string): void {
   const tmp = dest + ".tmp." + sys.pid();
   try {
     fs.writeFileSync(tmp, text);
+  } catch {
+    raise(`cannot write ${tmp}`);
+  }
+  try {
+    fs.renameSync(tmp, dest);
+  } catch {
+    try {
+      fs.unlinkSync(dest);
+    } catch {
+      /* target may not exist */
+    }
     try {
       fs.renameSync(tmp, dest);
     } catch {
       try {
-        fs.unlinkSync(dest);
+        fs.unlinkSync(tmp);
       } catch {
-        /* target may not exist */
+        /* best effort */
       }
-      fs.renameSync(tmp, dest);
+      raise(`cannot rename ${tmp} -> ${dest}`);
     }
-  } catch (e) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      /* best effort */
-    }
-    throw e;
   }
 }
 
@@ -596,8 +601,8 @@ function emitStdout(data: Val, opts: Options, pretty: boolean, order: string[] |
     }
     sys.stdoutWrite(text);
     return 0;
-  } catch (e) {
-    return fail((e as Error).message, 1);
+  } catch {
+    return fail(lastThrownMessage(), 1);
   }
 }
 

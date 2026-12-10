@@ -2,7 +2,18 @@
 // resolve/load/persist, command execution, output rendering).
 
 import type { Val } from "./json.ts";
-import { Obj, isObj, truthy, parse as jsonParse, serializeInOrder, serialize, loadArg } from "./json.ts";
+import {
+  Obj,
+  isObj,
+  truthy,
+  parse as jsonParse,
+  serializeInOrder,
+  serialize,
+  loadArg,
+  stripSignPrefix,
+  trimLineEnd,
+  raise,
+} from "./json.ts";
 import type { Format, ReadOpts, WriteOpts, Table } from "./codec.ts";
 import {
   decode,
@@ -68,6 +79,31 @@ export interface Options {
   dryRun: boolean;
   writeTo: string | null;
   sample: number | null;
+}
+
+/** Field-by-field Options copy (no object spread — keeps the static tier). */
+export function cloneOptions(o: Options, outFormat: Format | null): Options {
+  return {
+    select: o.select,
+    sort: o.sort,
+    skip: o.skip,
+    limit: o.limit,
+    distinct: o.distinct,
+    upsert: o.upsert,
+    allowDeleteAll: o.allowDeleteAll,
+    returning: o.returning,
+    inFormat: o.inFormat,
+    outFormat,
+    createFormat: o.createFormat,
+    delimiter: o.delimiter,
+    noHeader: o.noHeader,
+    raw: o.raw,
+    autoId: o.autoId,
+    noId: o.noId,
+    dryRun: o.dryRun,
+    writeTo: o.writeTo,
+    sample: o.sample,
+  };
 }
 
 export function defaultOptions(): Options {
@@ -149,7 +185,7 @@ export const RESOLVE_ORDER: Format[] = ["ndjson", "csv", "tsv", "json", "txt"];
 // ---------------------------------------------------------------------------
 
 export function listCollections(dir: string): Val {
-  if (!sys.isDir(dir)) throw new Error(`database directory '${dir}' does not exist`);
+  if (!sys.isDir(dir)) raise(`database directory '${dir}' does not exist`);
   const names: string[] = [];
   for (const entry of sys.listDir(dir)) {
     const ext = extension(entry);
@@ -175,7 +211,7 @@ function stripExtension(name: string): string {
 
 export function dropCollection(dir: string, collection: string): Val {
   const p = resolveExisting(dir, collection);
-  if (p === null) throw new Error(`collection '${collection}' not found in '${dir}'`);
+  if (p === null) raise(`collection '${collection}' not found in '${dir}'`);
   removeFileSync(p);
   const o = Obj.new();
   o.insert("dropped", true);
@@ -183,7 +219,7 @@ export function dropCollection(dir: string, collection: string): Val {
 }
 
 function resolveExisting(dir: string, collection: string): string | null {
-  if (collection === "") throw new Error("collection name must not be empty");
+  if (collection === "") raise("collection name must not be empty");
   for (const format of RESOLVE_ORDER) {
     const candidate = sys.join(dir, `${collection}.${extensionOf(format)}`);
     if (sys.isFile(candidate)) return candidate;
@@ -211,7 +247,7 @@ function resolve(state: Request): { path: string | null; format: Format; exists:
     const format =
       formatFromExtension(ext) ?? state.opts.createFormat ?? state.opts.inFormat;
     if (format === undefined || format === null) {
-      throw new Error(
+      raise(
         `cannot infer format of '${t.path}' (use --format ndjson|json|csv|tsv|txt)`
       );
     }
@@ -242,7 +278,7 @@ function load(state: Request): Loaded {
 function persist(state: Request, loaded: Loaded, docs: Val[], header: string[] | null): void {
   if (state.opts.dryRun) return;
   const path = loaded.path;
-  if (path === null) throw new Error("cannot write to stdin");
+  if (path === null) raise("cannot write to stdin");
   if (state.target.kind === "db") sys.createDirAll(state.target.dir);
   const table: Table = { docs, header, format: loaded.table.format };
   saveAtomic(path, table, writeOpts(state.opts));
@@ -372,7 +408,7 @@ function applySelect(state: Request, docs: Val[], header: string[] | null): Val[
     out = [];
     for (const doc of docs) {
       const r = project(doc, norm);
-      if (!r.ok) throw new Error(r.err);
+      if (!r.ok) raise(r.err);
       const projected = r.val;
       if (preferred.length > 0) reorderKeys(projected, preferred);
       out.push(projected);
@@ -392,7 +428,7 @@ function applyWindow(state: Request, docs: Val[]): Val[] {
   let out = docs;
   if (state.opts.sort !== null) {
     const keys = parseSort(state.opts.sort);
-    if (!keys.ok) throw new Error(keys.err);
+    if (!keys.ok) raise(keys.err);
     sortDocs(out, keys.val);
   }
   if (state.opts.skip !== null && state.opts.skip > 0) out = out.slice(state.opts.skip);
@@ -434,7 +470,7 @@ export function executeFull(state: Request): Outcome {
   const op = state.op;
   if (op === COLLECTIONS_COMMAND || op === DROP_COMMAND) {
     if (state.target.kind !== "db") {
-      throw new Error(`'${op}' requires --db <directory> (got file target '${(state.target as any).path}')`);
+      raise(`'${op}' requires --db <directory> (got file target '${(state.target as any).path}')`);
     }
     const dir = state.target.dir;
     const data =
@@ -451,7 +487,7 @@ export function executeFull(state: Request): Outcome {
   if (op === "insert" || op === "insert-one" || op === "insert-many") return insertOp(state);
   if (op === "update" || op === "update-one") return updateOp(state, op === "update-one");
   if (op === "delete" || op === "delete-one") return deleteOp(state, op === "delete-one");
-  throw new Error(`unknown command '${op}'`);
+  raise(`unknown command '${op}'`);
 }
 
 /// Field order implied by a projection: the caller's order for arrays and
@@ -461,7 +497,7 @@ function selectOrder(spec: Val | null): string[] | null {
   const order: string[] = [];
   if (Array.isArray(spec)) {
     for (const item of spec) {
-      if (typeof item === "string") order.push(item.replace(/^[-+]/, ""));
+      if (typeof item === "string") order.push(stripSignPrefix(item));
     }
     return order;
   }
@@ -469,7 +505,7 @@ function selectOrder(spec: Val | null): string[] | null {
   if (typeof spec === "string") {
     if (spec.trim() === "*") return null;
     for (const part of spec.split(",")) {
-      const name = part.trim().replace(/^[-+]/, "").trim();
+      const name = stripSignPrefix(part.trim()).trim();
       if (name !== "") order.push(name);
     }
     return order;
@@ -483,12 +519,12 @@ function selectOrder(spec: Val | null): string[] | null {
 
 function schemaOp(state: Request): Outcome {
   const { path, format, exists } = resolve(state);
-  if (!exists) throw new Error(`no such file: '${path ?? ""}'`);
-  if (path === null) throw new Error("schema requires a file on disk (not stdin)");
+  if (!exists) raise(`no such file: '${path ?? ""}'`);
+  if (path === null) raise("schema requires a file on disk (not stdin)");
   let sample: number;
   if (state.opts.sample !== null) {
     if (state.opts.sample > 0) sample = state.opts.sample;
-    else throw new Error("--sample expects a positive number of rows");
+    else raise("--sample expects a positive number of rows");
   } else {
     sample = DEFAULT_SAMPLE;
   }
@@ -525,7 +561,7 @@ function readOp(state: Request): Outcome {
     const matched: Val[] = [];
     for (const doc of loaded.table.docs) {
       const r = matches(doc, query);
-      if (!r.ok) throw new Error(r.err);
+      if (!r.ok) raise(r.err);
       if (r.val) matched.push(doc);
     }
     return finishWindowed(state, matched, order, loaded.table.header, headerHint);
@@ -558,7 +594,7 @@ function readOp(state: Request): Outcome {
     const hist = new Set<string>();
     for (const doc of loaded.table.docs) {
       const r = matches(doc, query);
-      if (!r.ok) throw new Error(r.err);
+      if (!r.ok) raise(r.err);
       if (r.val) {
         const field = state.field ?? "";
         for (const v of distinctOne(doc, field)) hist.add(serialize(v));
@@ -581,7 +617,7 @@ function readOp(state: Request): Outcome {
   const matched: Val[] = [];
   for (const doc of loaded.table.docs) {
     const r = matches(doc, query);
-    if (!r.ok) throw new Error(r.err);
+    if (!r.ok) raise(r.err);
     if (r.val) matched.push(doc);
   }
   return finishWindowed(state, matched, order, loaded.table.header, headerHint);
@@ -607,7 +643,7 @@ function finishWindowed(
     return plain(window.length);
   }
   if (state.op === "distinct") {
-    if (state.field === null) throw new Error("distinct requires a field name");
+    if (state.field === null) raise("distinct requires a field name");
     const window = applyWindow(state, matched);
     return plain(distinct(window, state.field));
   }
@@ -641,41 +677,32 @@ function dedupe(docs: Val[]): Val[] {
 // ---------------------------------------------------------------------------
 
 function lookupDocs(dir: string | null, opts: ReadOpts, collection: string): Val[] {
-  if (dir === null) throw new Error("$lookup needs --db <dir> to find the `from` collection");
+  if (dir === null) raise("$lookup needs --db <dir> to find the `from` collection");
   const found = resolveExisting(dir, collection);
-  if (found === null) throw new Error(`$lookup: collection '${collection}' not found in '${dir}'`);
+  if (found === null) raise(`$lookup: collection '${collection}' not found in '${dir}'`);
   return loadFile(found, opts).docs;
 }
 
 function aggregateOp(state: Request): Outcome {
-  if (state.pipeline === null) throw new Error("aggregate requires a pipeline array");
+  if (state.pipeline === null) raise("aggregate requires a pipeline array");
   const pipeline = state.pipeline;
   const order = selectOrder(state.opts.select);
   const { path, format, exists } = resolve(state);
   const dir = state.target.kind === "db" ? state.target.dir : null;
   const opts = readOpts(state.opts);
 
+  const join = (c: string): Val[] => lookupDocs(dir, opts, c);
   if (!exists) {
-    const outR = aggregateWith([], pipeline, (c) => wrap(() => lookupDocs(dir, opts, c)));
-    if (!outR.ok) throw new Error(outR.err);
+    const outR = aggregateWith([], pipeline, join);
+    if (!outR.ok) raise(outR.err);
     return ordered(outR.val, order);
   }
   const loaded = load(state);
   const header = loaded.table.header;
-  const outR = aggregateWith(loaded.table.docs, pipeline, (c) =>
-    wrap(() => lookupDocs(dir, opts, c))
-  );
-  if (!outR.ok) throw new Error(outR.err);
+  const outR = aggregateWith(loaded.table.docs, pipeline, join);
+  if (!outR.ok) raise(outR.err);
   const selected = applySelect(state, outR.val, header);
   return ordered(selected, order);
-}
-
-function wrap(fn: () => Val[]): EngineResult<Val[]> {
-  try {
-    return { ok: true, val: fn() };
-  } catch (e) {
-    return { ok: false, err: (e as Error).message };
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -686,20 +713,20 @@ function collectInsertDocs(state: Request): Val[] {
   const docs: Val[] = [];
   if (state.docs !== null) pushDocs(docs, state.docs);
   if (state.doc !== null) pushDocs(docs, state.doc);
-  if (docs.length === 0) throw new Error("insert requires a document or an array of documents");
+  if (docs.length === 0) raise("insert requires a document or an array of documents");
   return docs;
 }
 
 function pushDocs(out: Val[], v: Val): void {
   if (Array.isArray(v)) {
     for (const item of v) {
-      if (!isObj(item)) throw new Error("insert documents must be JSON objects");
+      if (!isObj(item)) raise("insert documents must be JSON objects");
       out.push(item);
     }
   } else if (isObj(v)) {
     out.push(v);
   } else {
-    throw new Error("insert documents must be JSON objects");
+    raise("insert documents must be JSON objects");
   }
 }
 
@@ -736,7 +763,7 @@ function lastRecordParses(path: string): boolean {
   }
   const at = data.lastIndexOf("\n");
   let seg = at >= 0 ? data.slice(at + 1) : data;
-  seg = seg.replace(/[\r\n]+$/, "");
+  seg = trimLineEnd(seg);
   if (seg === "") return true;
   try {
     jsonParse(seg);
@@ -762,7 +789,7 @@ function insertOp(state: Request): Outcome {
     inserted = [];
     for (const doc of docs) {
       const r = project(doc, returning);
-      if (!r.ok) throw new Error(r.err);
+      if (!r.ok) raise(r.err);
       inserted.push(r.val);
     }
   } else {
@@ -790,7 +817,7 @@ function insertOp(state: Request): Outcome {
 // ---------------------------------------------------------------------------
 
 function updateOp(state: Request, single: boolean): Outcome {
-  if (state.update === null) throw new Error("update requires an update document");
+  if (state.update === null) raise("update requires an update document");
   const update = state.update;
   // Updates with an empty query are allowed by MongoDB; the safety guard
   // only covers deletes.
@@ -803,7 +830,7 @@ function updateOp(state: Request, single: boolean): Outcome {
 
   for (let i = 0; i < docs.length; i++) {
     const r = matches(docs[i], state.query);
-    if (!r.ok) throw new Error(r.err);
+    if (!r.ok) raise(r.err);
     if (!r.val) continue;
     matched += 1;
     if (single && matched > 1) {
@@ -812,14 +839,14 @@ function updateOp(state: Request, single: boolean): Outcome {
     }
     const next = docs[i];
     const changedR = applyUpdate(next, update);
-    if (!changedR.ok) throw new Error(changedR.err);
+    if (!changedR.ok) raise(changedR.err);
     if (changedR.val) {
       modified += 1;
       if (loaded.table.format === "txt") syncTxtRow(next, state.opts.delimiter);
     }
     if (returning !== null) {
       const p = project(next, returning);
-      if (!p.ok) throw new Error(p.err);
+      if (!p.ok) raise(p.err);
       affected.push(p.val);
     } else {
       affected.push(next);
@@ -829,12 +856,12 @@ function updateOp(state: Request, single: boolean): Outcome {
   let upserted = 0;
   if (matched === 0 && state.opts.upsert) {
     const newDocR = buildUpsertDoc(state.query, update);
-    if (!newDocR.ok) throw new Error(newDocR.err);
+    if (!newDocR.ok) raise(newDocR.err);
     const newDoc = newDocR.val;
     ensureId(state, loaded, newDoc);
     if (returning !== null) {
       const p = project(newDoc, returning);
-      if (!p.ok) throw new Error(p.err);
+      if (!p.ok) raise(p.err);
       affected.push(p.val);
     } else {
       affected.push(newDoc);
@@ -856,7 +883,7 @@ function updateOp(state: Request, single: boolean): Outcome {
 
 function deleteOp(state: Request, single: boolean): Outcome {
   if (isEmptyQuery(state.query) && !state.opts.allowDeleteAll) {
-    throw new Error("refusing to delete with an empty query — pass --allow-delete-all to confirm");
+    raise("refusing to delete with an empty query — pass --allow-delete-all to confirm");
   }
   const loaded = load(state);
   const returning = returningProjection(state.opts);
@@ -865,11 +892,11 @@ function deleteOp(state: Request, single: boolean): Outcome {
   const removed: Val[] = [];
   for (const doc of docs) {
     const r = matches(doc, state.query);
-    if (!r.ok) throw new Error(r.err);
+    if (!r.ok) raise(r.err);
     if (r.val && (!single || removed.length === 0)) {
       if (returning !== null) {
         const p = project(doc, returning);
-        if (!p.ok) throw new Error(p.err);
+        if (!p.ok) raise(p.err);
         removed.push(p.val);
       } else {
         removed.push(doc);
@@ -941,7 +968,7 @@ export function renderOutputOrdered(data: Val, opts: Options, order: string[] | 
     const table: Table = { docs, header: base.slice(), format: format === "csv" ? "csv" : "tsv" };
     text = encode(table, writeOpts(opts));
   } else {
-    throw new Error("--out supports json, ndjson, csv and tsv");
+    raise("--out supports json, ndjson, csv and tsv");
   }
   return text;
 }
