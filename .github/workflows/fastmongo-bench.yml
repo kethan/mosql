@@ -1,0 +1,81 @@
+name: fastmongo bench
+
+# Head-to-head benchmark: fastmongo vs mosql-file vs sqlite.
+# Manual dispatch so it never slows the correctness gate, plus a weekly run
+# so regressions show up without anyone having to remember.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: corpus size in documents
+        required: false
+        default: "1000000"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  bench:
+    name: bench (${{ matrix.rows }} rows)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rows: ["200000", "1000000"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build fastmongo
+        working-directory: fastmongo
+        run: cargo build --release
+
+      - name: Build mosql-file
+        working-directory: mosql-file
+        run: cargo build --release
+
+      - name: Benchmark
+        run: |
+          python3 fastmongo/bench/compare.py --rows "${{ matrix.rows }}" 2>&1 | tee /tmp/bench.txt
+          {
+            echo '### fastmongo bench'
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The sandbox that reviews this cannot read Actions logs, so publish the
+      # numbers as an artifact AND as a committed file on the bench-results
+      # branch. Nothing lands on the working branch.
+      - name: Publish results
+        run: |
+          mkdir -p out
+          {
+            echo "# fastmongo bench, ${{ matrix.rows }} rows"
+            echo
+            echo "runner: $(nproc) cpus, $(free -m | awk '/^Mem:/{print $2}') MB"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } > out/BENCH.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.rows }}
+          path: out/BENCH.md
+
+      - name: Commit to bench-results
+        run: |
+          git config user.name "bench bot"
+          git config user.email "bench@users.noreply.github.com"
+          git fetch origin bench-results || true
+          git checkout -B bench-results
+          git add -f out/BENCH.md
+          git commit -m "bench: ${{ matrix.rows }} rows"
+          git push -f origin bench-results

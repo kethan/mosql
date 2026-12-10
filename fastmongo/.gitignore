@@ -1,0 +1,7 @@
+# Build output and local benchmark data. The crate has no dependencies, so
+# Cargo.lock is committed (it pins the one allowed dependency, libc).
+/target
+*.fdb
+*.fdb.tmp
+*.fdb.lock
+/bench-data
