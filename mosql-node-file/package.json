@@ -1,0 +1,18 @@
+{
+  "name": "mosql-node-file",
+  "version": "0.6.0",
+  "description": "TypeScript drop-in replacement for mosql-file, compiled to a native binary with scriptc",
+  "type": "module",
+  "license": "ISC",
+  "repository": "https://github.com/kethan/mosql",
+  "bin": {
+    "mosql-file": "mosql-file"
+  },
+  "scripts": {
+    "build": "bash build.sh",
+    "test": "scriptc run tests/all.ts"
+  },
+  "scriptc": {
+    "strict": true
+  }
+}
