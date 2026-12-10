@@ -5,8 +5,8 @@ MongoDB-style query engine. **The contract is [`SPEC.md`](SPEC.md); read that
 first.**
 
 ```bash
-cargo test --release          # 49 tests incl. the fault-injection suite
-cargo build --release         # 512 KB stripped (gate < 750 KB, target < 450 KB)
+cargo test --release          # 53 integration + 29 unit + 3 gate tests
+cargo build --release         # 512 KB stripped (target < 550 KB, gate < 750 KB)
 ./target/release/fastmongo --file app.fdb -e 'insert clicks {"_id":1,"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'find clicks {"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'updateOne clicks {"_id":1} {"$set":{"city":"Mumbai"}}'

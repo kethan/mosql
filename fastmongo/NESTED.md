@@ -93,14 +93,29 @@ scan logic.
 
 Applying it:
 
-| change | lines | est. binary | confidence |
-| --- | ---: | ---: | --- |
-| A: dotted paths | ~400–600 | 480 → **~530–550 KB** | medium |
-| B: array column + codec | ~700–900 | → **~575–600 KB** | low — a codec arm is not 114 B/line |
-| C: nested storage path | ~1,500+ | → **~680–720 KB** | low |
+| change | est. binary | actual |
+| --- | ---: | ---: |
+| A: dotted paths | ~530–550 KB | **473 KB** (predates arrays) |
+| B: array column + codec | ~575–600 KB | **478 KB** — +5 KB over A |
+| indexes (rev. 3) | not estimated | **512 KB** — +34 KB |
+| C: nested storage path | ~680–720 KB | not attempted |
 
-**The 750 KB hard gate (`SPEC §2 C2`) survives A and B. It probably survives C.
-The 450 KB soft target is already missed and none of this recovers it.**
+**Both estimates were wrong by an order of magnitude, in the same direction.**
+The array column and its codec — estimated at ~700–900 lines and +95 KB —
+actually cost **5 KB**, because the child is an ordinary `Col`: the codec
+reuses the existing column writer and adds one tag plus a `child_len` field.
+The estimate assumed a second codec where the design allowed reuse.
+
+The row that *was* underestimated is the one nobody modelled: persisted
+secondary indexes cost 34 KB, six times what arrays did.
+
+That is worth recording rather than quietly deleting. The two rows labelled
+"low confidence" were the two that were most wrong, which is what a
+low-confidence estimate should mean and rarely does — and the biggest actual
+cost was in the row that had no estimate at all.
+
+Rev. 3 moved the size target to 550 KB (`SPEC §12c`). The 750 KB hard gate is
+untouched and has 238 KB of headroom.
 
 ### The performance budget
 

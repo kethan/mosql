@@ -73,14 +73,15 @@ jobs:
           printf '  %-16s %8d bytes\n' "fastmongo" "$n"
           echo "::notice::size fastmongo = $n bytes"
 
-      - name: Size gate (750 KB hard, 450 KB target)
+      - name: Size gate (750 KB hard, 550 KB target)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set +e
           cargo build --release > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
           size=$(wc -c < target/release/fastmongo)
-          echo "fastmongo: $size bytes ($((size/1024)) KB)"
+          echo "fastmongo: $size bytes ($((size/1024)) KB)  [target 550 KB, gate 750 KB]"
+          if [ "$size" -ge 563200 ]; then echo "::warning title=size::over the 550 KB target (still inside the 750 KB gate)"; fi
           echo "::notice title=binary size::$size bytes ($((size/1024)) KB)"
           if [ "$size" -ge 768000 ]; then echo "::error title=size::exceeds the 750 KB budget"; exit 1; fi
 
