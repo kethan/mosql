@@ -58,8 +58,8 @@ FLAGS
   --upsert                  create the document when update matches nothing
   --allow-delete-all        required to delete with an empty {} query
   --returning [*|f1,f2]     return affected documents (bare = all fields)
-  --in <csv|tsv|txt|json|ndjson|yaml|toon>  input format override
-  --out <json|ndjson|csv|tsv|toon>          output format for results
+  --in <csv|tsv|txt|json|ndjson>   input format override
+  --out <json|ndjson|csv|tsv>      output format for results
   --write <path>            write results to <path> (format from its extension)
   -d <char>                 TXT split delimiter
   --no-header               CSV/TSV rows have no header (fields $1,$2,…)
@@ -105,8 +105,7 @@ fn parse_select_arg(text: &str) -> Result<Val, String> {
 
 /// Map a `--in/--out/--format` value to a [`Format`].
 fn parse_format(name: &str) -> Result<Format, String> {
-    Format::from_name(name)
-        .ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt|yaml|toon)", name))
+    Format::from_name(name).ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
 }
 
 fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
@@ -673,38 +672,6 @@ mod tests {
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.starts_with("a\n"), "got {:?}", text);
         assert_eq!(text.trim_end().lines().count(), 3, "header + 2 rows");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `--write out.toon` renders through `render_output_ordered`'s Toon arm
-    /// (a different path from `codec::encode`, which `save_atomic` uses) and
-    /// the result must decode back to the same rows.
-    #[test]
-    fn write_flag_lands_results_as_toon() {
-        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-toon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("in.ndjson");
-        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
-        let out = dir.join("out.toon");
-
-        let code = run_ok(&[
-            &src.to_string_lossy(),
-            "find",
-            "{}",
-            "--write",
-            &out.to_string_lossy(),
-        ]);
-        assert_eq!(code, 0);
-        let text = std::fs::read_to_string(&out).unwrap();
-        let table = crate::codec::decode(
-            text.as_bytes(),
-            crate::codec::Format::Toon,
-            &crate::codec::ReadOpts::default(),
-        )
-        .expect("written file must decode as TOON");
-        assert_eq!(table.docs.len(), 2, "two rows from two records: {text:?}");
-        assert_eq!(table.docs[1].as_obj().unwrap()["a"].as_f64(), Some(2.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
