@@ -460,6 +460,8 @@ const ALL_FORMATS: &[(&str, Format)] = &[
     ("csv", Format::Csv),
     ("tsv", Format::Tsv),
     ("txt", Format::Txt),
+    ("yaml", Format::Yaml),
+    ("toon", Format::Toon),
 ];
 
 /// The formats that carry field *names*, so `{"city": "Paris"}` means the same
@@ -474,6 +476,7 @@ const NAMED_FORMATS: &[(&str, Format)] = &[
     ("json", Format::Json),
     ("csv", Format::Csv),
     ("tsv", Format::Tsv),
+    ("toon", Format::Toon),
 ];
 
 fn seed() -> Vec<Val> {
@@ -575,6 +578,8 @@ fn auto_id_is_injected_only_for_document_formats() {
         ("d", "", Format::Tsv, false),
         // txt is positional: there is no field to put an _id in
         ("e", "", Format::Txt, false),
+        // toon is a document format like json
+        ("f", "id: 1\n", Format::Toon, true),
     ];
     for &(tag, body, format, expect_id) in cases {
         let dir = temp_dir(&format!("auto-id-{tag}"));
@@ -583,7 +588,7 @@ fn auto_id_is_injected_only_for_document_formats() {
         let mut insert = Request::new(Target::File { path: path.to_string_lossy().into_owned() }, "insert");
         // Positional fields keep the txt write guard from rejecting the insert.
         insert.doc = Some(match format {
-            Format::Ndjson | Format::Json => parse(r#"{"name":"Ann"}"#),
+            Format::Ndjson | Format::Json | Format::Toon => parse(r#"{"name":"Ann"}"#),
             _ => parse(r#"{"$1":"Ann"}"#),
         });
         insert.opts.returning = Some(Val::str("*"));
@@ -745,6 +750,7 @@ fn every_format_survives_its_own_delimiter_in_a_value() {
         ("tsv", Format::Tsv, "a\tb"),
         ("ndjson", Format::Ndjson, "a,b"),
         ("json", Format::Json, "a,b"),
+        ("toon", Format::Toon, "a,b"),
     ];
     for &(ext, fmt, tricky) in cases {
         let dir = temp_dir(&format!("matrix-delim-{ext}"));
@@ -977,5 +983,255 @@ fn raw_cells_do_not_participate_in_range_comparisons() {
     assert!(
         !engine::matches(&raw.docs[0], &range).unwrap(),
         "current behaviour: a raw numeric string does not satisfy a numeric range"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// YAML (v1): read-only input format
+// ---------------------------------------------------------------------------
+
+/// YAML is the one format mosql reads but never writes. Every mutation and
+/// every `--write`/`--out` targeting YAML must refuse with a clear error and
+/// leave the file byte-for-byte untouched — a partial write would corrupt the
+/// collection.
+#[test]
+fn yaml_is_read_only() {
+    let dir = temp_dir("yaml-readonly");
+    let path = dir.join("data.yaml");
+    let body = "---\nid: 1\nname: Ada\n---\nid: 2\nname: Bob\n";
+    std::fs::write(&path, body).unwrap();
+    let target = || Target::File { path: path.to_string_lossy().into_owned() };
+
+    // Reads (queries) work.
+    let mut find = Request::new(target(), "find");
+    find.query = parse(r#"{"name":"Bob"}"#);
+    let rows = store::execute(&find).unwrap();
+    assert_eq!(rows.as_arr().unwrap().len(), 1, "yaml query should match one row");
+
+    // insert refuses…
+    let mut insert = Request::new(target(), "insert");
+    insert.doc = Some(parse(r#"{"id":3,"name":"Cleo"}"#));
+    let err = store::execute(&insert).unwrap_err();
+    assert!(err.contains("read-only"), "insert error should say read-only: {err}");
+    // …update refuses…
+    let mut upd = Request::new(target(), "update");
+    upd.query = parse(r#"{"id":1}"#);
+    upd.update = Some(parse(r#"{"$set":{"name":"X"}}"#));
+    let err = store::execute(&upd).unwrap_err();
+    assert!(err.contains("read-only"), "update error should say read-only: {err}");
+    // …and delete refuses.
+    let mut del = Request::new(target(), "delete");
+    del.query = parse(r#"{"id":1}"#);
+    let err = store::execute(&del).unwrap_err();
+    assert!(err.contains("read-only"), "delete error should say read-only: {err}");
+
+    // The file is untouched by all three attempts.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "yaml file must not be modified");
+
+    // The direct persist guard refuses too (the choke point all writes share).
+    let table = codec::Table { docs: seed(), header: None, format: Format::Yaml };
+    let err = codec::save_atomic(&path.to_string_lossy(), &table, &codec::WriteOpts::default())
+        .unwrap_err();
+    assert!(err.contains("read-only"), "save_atomic error should say read-only: {err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "yaml file must not be modified");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// YAML reads: multi-document files become rows, block/flow syntax decodes,
+/// comments are stripped, and unsupported constructs fail loudly.
+#[test]
+fn yaml_decodes_documents_to_rows() {
+    let text = "---\nid: 1\nname: Ada\ntags:\n  - a\n  - b\nnote: |\n  line1\n  line2\n# trailing comment\n---\nid: 2\nname: Bob\n";
+    let table = codec::decode(text.as_bytes(), Format::Yaml, &ReadOpts::default()).unwrap();
+    assert_eq!(table.docs.len(), 2, "two documents -> two rows");
+    let row0 = table.docs[0].as_obj().unwrap();
+    assert_eq!(row0["name"].as_str(), Some("Ada"));
+    let tags = row0["tags"].as_arr().unwrap();
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[1].as_str(), Some("b"));
+    assert_eq!(row0["note"].as_str(), Some("line1\nline2\n"), "block scalar keeps its newlines");
+    assert_eq!(table.docs[1].as_obj().unwrap()["id"].as_f64(), Some(2.0));
+
+    // A single (document) file is one row even without `---`.
+    let single = codec::decode(b"a: 1\nb: [1, 2]\n", Format::Yaml, &ReadOpts::default()).unwrap();
+    assert_eq!(single.docs.len(), 1);
+    assert_eq!(single.docs[0].as_obj().unwrap()["b"].as_arr().unwrap().len(), 2);
+
+    // Anchors/aliases/tags are an explicit error with the line number.
+    let err = codec::decode(b"base: &a 1\ncopy: *a\n", Format::Yaml, &ReadOpts::default())
+        .unwrap_err();
+    assert!(err.contains("anchor") || err.contains("alias"), "anchor error: {err}");
+
+    // Tab indentation is refused with a line number, not silently accepted.
+    let err = codec::decode(b"a:\n\tb: 1\n", Format::Yaml, &ReadOpts::default()).unwrap_err();
+    assert!(err.contains("line 2"), "tab error should carry a line number: {err}");
+    let _ = std::fs::remove_dir_all(&temp_dir("yaml-decode"));
+}
+
+// ---------------------------------------------------------------------------
+// TOON (spec v4.4): round-trips and the official conformance fixtures
+// ---------------------------------------------------------------------------
+
+/// Encode -> decode is the identity for every array form, comments are
+/// stripped on read, and numbers come back canonical.
+#[test]
+fn toon_roundtrips_canonically() {
+    let docs = vec![
+        parse(r#"{"id":1,"name":"Ada","score":1.5}"#),
+        parse(r#"{"id":2,"name":"Bob","score":2}"#),
+    ];
+    let text = mosql_file::toon::encode_rows(&docs);
+    assert_eq!(text, "[2]{id,name,score}:\n  1,Ada,1.5\n  2,Bob,2");
+    let back = mosql_file::toon::decode_rows(&text).unwrap();
+    assert_eq!(back, docs, "tabular round-trip must be the identity");
+
+    // Keyed tabular (§9.5) decodes to an object keyed by the entry keys.
+    let keyed = mosql_file::toon::decode_value("[2:]{age,city}:\n  alice: 30,Berlin\n  bob: 25,Oslo")
+        .unwrap();
+    let obj = keyed.as_obj().unwrap();
+    assert_eq!(obj["alice"].as_obj().unwrap()["age"].as_f64(), Some(30.0));
+    assert_eq!(obj["bob"].as_obj().unwrap()["city"].as_str(), Some("Oslo"));
+
+    // List form and inline arrays round-trip too.
+    let rows = vec![parse(r#"{"a":1,"b":[1,2]}"#), parse(r#"{"a":2,"b":[]}"#)];
+    let text = mosql_file::toon::encode_rows(&rows);
+    let back = mosql_file::toon::decode_rows(&text).unwrap();
+    assert_eq!(back, rows, "list/inline round-trip must be the identity");
+
+    // Full-line comments are stripped on read; canonical numbers survive.
+    let v = mosql_file::toon::decode_value("# heading\nk: 1\n").unwrap();
+    assert_eq!(v.as_obj().unwrap()["k"].as_f64(), Some(1.0));
+    assert_eq!(mosql_file::toon::encode_value(&Val::Num(-0.0)), "0");
+    assert_eq!(mosql_file::toon::encode_value(&Val::Arr(Vec::new())), "[]");
+    assert_eq!(mosql_file::toon::encode_value(&Val::Obj(mosql_file::json::Obj::new())), "");
+}
+
+fn fixture_deep_eq(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Obj(x), Val::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| y.get(k).map(|w| fixture_deep_eq(v, w)).unwrap_or(false))
+        }
+        (Val::Arr(x), Val::Arr(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| fixture_deep_eq(p, q))
+        }
+        (x, y) => x == y,
+    }
+}
+
+/// Skip cases that exercise non-default spec options (the mosql codec hard-
+/// codes indentSize 2, strict, and the comma document delimiter).
+fn fixture_skipped(t: &Val) -> bool {
+    let Some(obj) = t.as_obj() else { return false };
+    let Some(opts) = obj.get("options").and_then(|o| o.as_obj()) else { return false };
+    if let Some(v) = opts.get("indentSize") {
+        if v.as_f64() != Some(2.0) {
+            return true;
+        }
+    }
+    if let Some(v) = opts.get("strict") {
+        if v.as_bool() != Some(true) {
+            return true;
+        }
+    }
+    if let Some(v) = opts.get("delimiter") {
+        if v.as_str() != Some(",") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drive the vendored official TOON conformance suite (23 files from
+/// `toon-format/spec`, MIT). Decode cases assert values or errors; encode
+/// cases assert the exact canonical text.
+#[test]
+fn toon_official_conformance_fixtures() {
+    use mosql_file::toon;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/toon");
+    let mut checked = 0usize;
+    let mut skipped = 0usize;
+
+    let mut decode_files: Vec<PathBuf> = std::fs::read_dir(base.join("decode"))
+        .expect("vendored decode fixtures")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    decode_files.sort();
+    assert!(decode_files.len() >= 10, "decode fixtures missing");
+    for f in decode_files {
+        let file_tag = String::from(f.file_name().unwrap().to_str().unwrap());
+        let spec = json::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let tests = spec.as_obj().unwrap().get("tests").unwrap().as_arr().unwrap().clone();
+        for t in &tests {
+            let name = t.as_obj().unwrap().get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let tag = format!("decode/{file_tag}::{name}");
+            if fixture_skipped(t) {
+                skipped += 1;
+                continue;
+            }
+            let input = t.as_obj().unwrap().get("input").and_then(|v| v.as_str()).unwrap_or("");
+            let should_err = t
+                .as_obj()
+                .unwrap()
+                .get("shouldError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let result = toon::decode_value(input);
+            if should_err {
+                assert!(result.is_err(), "{tag}: expected an error, got {result:?}");
+            } else {
+                let got = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                let expected = t.as_obj().unwrap().get("expected").cloned().unwrap_or(Val::Null);
+                assert!(
+                    fixture_deep_eq(&got, &expected),
+                    "{tag}:\n  got      {}\n  expected {}",
+                    json::serialize(&got),
+                    json::serialize(&expected)
+                );
+            }
+            checked += 1;
+        }
+    }
+
+    let mut encode_files: Vec<PathBuf> = std::fs::read_dir(base.join("encode"))
+        .expect("vendored encode fixtures")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    encode_files.sort();
+    assert!(encode_files.len() >= 6, "encode fixtures missing");
+    for f in encode_files {
+        let file_tag = String::from(f.file_name().unwrap().to_str().unwrap());
+        let spec = json::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let tests = spec.as_obj().unwrap().get("tests").unwrap().as_arr().unwrap().clone();
+        for t in &tests {
+            let name = t.as_obj().unwrap().get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let tag = format!("encode/{file_tag}::{name}");
+            if fixture_skipped(t) {
+                skipped += 1;
+                continue;
+            }
+            let input = t.as_obj().unwrap().get("input").cloned().unwrap_or(Val::Null);
+            let expected = t
+                .as_obj()
+                .unwrap()
+                .get("expected")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let got = toon::encode_value(&input);
+            assert_eq!(
+                got.trim_end_matches('\n'),
+                expected.trim_end_matches('\n'),
+                "{tag}"
+            );
+            checked += 1;
+        }
+    }
+
+    assert!(
+        checked > 250,
+        "only {checked} fixture cases ran ({skipped} skipped) — the walk is broken"
     );
 }

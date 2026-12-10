@@ -58,8 +58,8 @@ FLAGS
   --upsert                  create the document when update matches nothing
   --allow-delete-all        required to delete with an empty {} query
   --returning [*|f1,f2]     return affected documents (bare = all fields)
-  --in <csv|tsv|txt|json|ndjson>   input format override
-  --out <json|ndjson|csv|tsv>      output format for results
+  --in <csv|tsv|txt|json|ndjson|yaml|toon>  input format override
+  --out <json|ndjson|csv|tsv|toon>          output format for results
   --write <path>            write results to <path> (format from its extension)
   -d <char>                 TXT split delimiter
   --no-header               CSV/TSV rows have no header (fields $1,$2,…)
@@ -105,7 +105,8 @@ fn parse_select_arg(text: &str) -> Result<Val, String> {
 
 /// Map a `--in/--out/--format` value to a [`Format`].
 fn parse_format(name: &str) -> Result<Format, String> {
-    Format::from_name(name).ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
+    Format::from_name(name)
+        .ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt|yaml|toon)", name))
 }
 
 fn parse_i64(name: &str, value: &str) -> Result<i64, String> {

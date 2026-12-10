@@ -4,7 +4,8 @@
 
 `mosql-file` speaks the MongoDB query language — filters, CRUD, update modifiers and
 aggregation pipelines — directly against flat files: `.ndjson`, `.jsonl`, `.json`,
-`.csv`, `.tsv` and `.txt`. One static binary, no crates, no runtime — plus an
+`.csv`, `.tsv`, `.txt`, `.yaml` (read-only) and `.toon`. One static binary, no
+crates, no runtime — plus an
 optional built-in HTTP server (`serve`) that hosts a static site and this same
 query API for offline, single-user apps.
 
@@ -34,7 +35,7 @@ Two hard constraints shaped the design:
 | Constraint | How it is met |
 | --- | --- |
 | `[dependencies]` completely empty | Pure `core` + `alloc`; every OS call is a handful of `extern "C"` declarations in `src/sys.rs`. |
-| Release binary `< 350 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
+| Release binary `< 365 KB` | The crate is `#![no_std]` with a custom `#[panic_handler]`, starts at the C `main` symbol (no Rust runtime shim) and is built with `opt-level="z"`, fat LTO, `codegen-units=1`, `strip`, `panic="abort"`. |
 
 `std` alone blows the budget before a single line of our code is linked:
 
@@ -86,7 +87,7 @@ run.
 cd mosql-file
 cargo build --release
 ls -l target/release/mosql-file          # 240 KB on x86_64-linux (245,760 bytes)
-scripts/check-size.sh                    # enforces < 350 KB + zero deps
+scripts/check-size.sh                    # enforces < 365 KB + zero deps
 ```
 
 Tests:
@@ -104,7 +105,7 @@ builds never enable it.)
 Optional: an even smaller build (~150 KB) by recompiling `core`/`alloc` with
 `panic_immediate_abort` via `-Z build-std` (nightly) — see `scripts/smallest.sh`.
 The plain `cargo build --release` binary is the supported artifact and already
-satisfies the 350 KB budget.
+satisfies the 365 KB budget.
 
 ---
 
@@ -127,8 +128,9 @@ UTF-8 either way.
 
 `-` reads the table from stdin. In `--db` mode every `<collection>.<ext>` file in
 `<dir>` is a collection; reads resolve in this order:
-`ndjson → csv → tsv → json → txt`. Writes create `<dir>` and `<collection>.ndjson`
-(unless `--format csv|tsv|json|txt` says otherwise).
+`ndjson → csv → tsv → json → txt → yaml → toon`. Writes create `<dir>` and
+`<collection>.ndjson` (unless `--format csv|tsv|json|txt|yaml|toon` says
+otherwise).
 
 ### Commands
 
@@ -239,11 +241,13 @@ Full protocol, op table and curl tour:
 | `.csv` | RFC-4180 (quoted commas, `""`, embedded newlines) | RFC-4180, header auto-expands for new fields | only if `_id` column exists or `--auto-id` |
 | `.tsv` | same, tab-separated | same | same as CSV |
 | `.txt` | split on `-d <char>` or whitespace → `$0` (raw line), `$1`, `$2`, … | re-joined from `$0` | never |
+| `.yaml` / `.yml` | multi-document (`---`), block maps/seqs, `\|`/`>` scalars, flow; anchors/aliases/tags are an explicit error | **read-only** — every write is refused | auto (writes refused) |
+| `.toon` | TOON spec v4.4 working draft: inline/list/tabular/keyed arrays, `#` comments | canonical TOON (§13.1) | auto (24-hex) |
 
 TXT is positional, so a mutated TXT collection can only be re-written from
 rows that were read out of it. Inserting documents with named fields into a
 `.txt` target is refused rather than written as empty lines; use ndjson, json,
-csv or tsv for data with field names.
+csv, tsv or toon for data with field names.
 
 CSV/TSV/TXT cells are type-coerced on read: `1` → number, `true`/`false` → bool,
 empty/null → `null`; pass `--raw` to keep everything as strings.
@@ -271,7 +275,7 @@ mosql-file dump.ndjson find '{"paid":true}' --write paid.csv
 mosql-file sales.csv find '{"region":"APAC"}' --write apac.ndjson
 ```
 
-The extension must be one of the five formats; an extensionless path is refused
+The extension must be one of the seven formats; an extensionless path is refused
 rather than guessed. Combining `--write out.csv` with a conflicting `--out ndjson`
 is an error rather than a silent mismatch.
 
@@ -507,8 +511,9 @@ Pune,899
 
 A file whose last line is missing its newline is repaired rather than corrupted:
 appending to `{"a":1}` would otherwise weld two records into one line, which
-parses as a single object and silently loses a row. `.json` (an array) and
-`.txt` (positional) still rewrite, because a record cannot be appended to them.
+parses as a single object and silently loses a row. `.json` (an array),
+`.toon` (canonically re-encoded) and `.txt` (positional) still rewrite, because
+a record cannot be appended to them.
 
 **`_id` is not unique.** Checking for a duplicate needs a full scan — the exact
 cost the append path removes. Use `update … --upsert` when you need
@@ -620,7 +625,7 @@ Rust is not slower than C. At the same scope, `rust` and `c` are 13 and 15 ms �
 a difference smaller than this runner's run-to-run noise (C measured 10 and
 12 ms on earlier runs of the same commit). What looked like C beating Rust was
 C beating *a different program*: `mosql-file` is a general engine compiled with
-`opt-level="z"` to stay inside a 350 KB budget, so its time is the price of
+`opt-level="z"` to stay inside a 365 KB budget, so its time is the price of
 that decision, not of the language. Building the identical source at
 `opt-level=3` moves it from 45 ms to 30 ms — the size budget costs about a
 third of the speed, which is a trade worth knowing and easy to measure.
@@ -796,7 +801,7 @@ mosql-file/
 │   ├── vs-native.mjs   CLI vs the same query in Node/Python
 │   └── vs-compiled.mjs CLI vs the same query compiled
 └── scripts/
-    ├── check-size.sh   verifies zero deps + < 350 KB (and runs the test suite)
+    ├── check-size.sh   verifies zero deps + < 365 KB (and runs the test suite)
     └── smallest.sh     optional nightly build-std size recipe
 ```
 
@@ -821,8 +826,8 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
   is indistinguishable from a short row, so keep append targets NDJSON.
 * `insert` appends rather than rewrites for `ndjson`, `csv` and `tsv`, so adding
   one row to a large file costs one `write` instead of a full read + rewrite.
-  `.json` (an array) and `.txt` (positional) still rewrite, and `--dry-run`
-  never touches the file.
+  `.json` (an array), `.toon` (canonically re-encoded) and `.txt` (positional)
+  still rewrite, and `--dry-run` never touches the file.
 * **`_id` is not unique.** The append path cannot check for an existing `_id`
   without reading the whole file, which is the cost it exists to avoid.
   Appending a document whose `_id` already exists succeeds and produces a

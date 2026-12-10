@@ -2,7 +2,7 @@
 name = "mosql-file"
 version = "0.5.0"
 edition = "2021"
-description = "Zero-dependency MongoDB-compatible CLI & JSON-RPC engine for flat files (NDJSON, JSON, CSV, TSV, TXT) — companion to mosql"
+description = "Zero-dependency MongoDB-compatible CLI & JSON-RPC engine for flat files (NDJSON, JSON, CSV, TSV, TXT, YAML, TOON) — companion to mosql"
 license = "ISC"
 repository = "https://github.com/kethan/mosql"
 readme = "README.md"
@@ -44,7 +44,7 @@ path = "src/main.rs"
 test = false
 bench = false
 
-# Aggressive size optimization: release binary stays under 350 KB.
+# Aggressive size optimization: release binary stays under 365 KB.
 [profile.release]
 opt-level = "z"
 lto = "fat"

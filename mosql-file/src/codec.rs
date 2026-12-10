@@ -21,6 +21,10 @@ pub enum Format {
     Csv,
     Tsv,
     Txt,
+    /// YAML (v1 read-only: decoded whole, writes refused in `save_atomic`).
+    Yaml,
+    /// TOON (read-write; spec v4.4 working draft).
+    Toon,
 }
 
 impl Format {
@@ -31,6 +35,8 @@ impl Format {
             "csv" => Some(Format::Csv),
             "tsv" => Some(Format::Tsv),
             "txt" => Some(Format::Txt),
+            "yaml" | "yml" => Some(Format::Yaml),
+            "toon" => Some(Format::Toon),
             _ => None,
         }
     }
@@ -42,6 +48,8 @@ impl Format {
             "csv" => Some(Format::Csv),
             "tsv" => Some(Format::Tsv),
             "txt" => Some(Format::Txt),
+            "yaml" | "yml" => Some(Format::Yaml),
+            "toon" => Some(Format::Toon),
             _ => None,
         }
     }
@@ -53,6 +61,8 @@ impl Format {
             Format::Csv => "csv",
             Format::Tsv => "tsv",
             Format::Txt => "txt",
+            Format::Yaml => "yaml",
+            Format::Toon => "toon",
         }
     }
 
@@ -137,6 +147,8 @@ pub fn decode(bytes: &[u8], format: Format, opts: &ReadOpts) -> Result<Table, St
             Ok(Table { docs, header, format })
         }
         Format::Json => decode_json(text),
+        Format::Yaml => Ok(table_of(crate::yaml::decode_rows(text)?, Format::Yaml)),
+        Format::Toon => Ok(table_of(crate::toon::decode_rows(text)?, Format::Toon)),
         Format::Csv | Format::Tsv | Format::Txt => {
             // There is exactly one CSV/TSV/TXT reader: it streams from a file or
             // from an in-memory buffer.
@@ -215,7 +227,7 @@ pub fn scan_file_filtered(
     plan: Option<&crate::prefilter::Plan>,
     on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String> {
-    if format == Format::Json {
+    if matches!(format, Format::Json | Format::Yaml | Format::Toon) {
         let bytes = sys::read_file(path)?;
         return scan_source_filtered(sys::FileSource::Memory(bytes), format, opts, max_rows, plan, on_doc);
     }
@@ -251,8 +263,9 @@ pub fn scan_source_filtered(
     on_doc: &mut dyn FnMut(&Val) -> Result<Flow, String>,
 ) -> Result<(Option<Vec<String>>, usize, bool), String>
 {
-    // `.json` is a single value: decode it whole (only reachable from a file).
-    if format == Format::Json {
+    // Whole-text formats (`.json`, `.yaml`, `.toon`): decode it whole (only
+    // reachable with a memory source — `scan_file_filtered` slurps the file).
+    if matches!(format, Format::Json | Format::Yaml | Format::Toon) {
         if let sys::FileSource::Memory(bytes) = source {
             let table = decode(&bytes, format, opts)?;
             let total = table.docs.len();
@@ -261,7 +274,7 @@ pub fn scan_source_filtered(
             }
             return Ok((table.header, total, true));
         }
-        return Err(String::from("internal: json streams need a memory source"));
+        return Err(String::from("internal: whole-text formats need a memory source"));
     }
 
     if format == Format::Ndjson {
@@ -563,7 +576,7 @@ pub fn scan_source_filtered(
                 }
                 idx += 1;
             }
-            Format::Json => unreachable!(),
+            Format::Json | Format::Yaml | Format::Toon => unreachable!(),
         }
         if truncated {
             // An inner `break` (the callback's Flow::Break) only leaves the
@@ -620,9 +633,28 @@ fn decode_json(text: &str) -> Result<Table, String> {
     Ok(Table::with_header(docs, order, Format::Json))
 }
 
+/// Build a [`Table`] from whole-document rows, taking the column order from
+/// the first appearance of each key across the docs (same rule as JSON).
+fn table_of(docs: Vec<Val>, format: Format) -> Table {
+    if docs.is_empty() {
+        return Table::docs_only(Vec::new(), format);
+    }
+    let mut order: Vec<String> = Vec::new();
+    for doc in &docs {
+        if let Val::Obj(map) = doc {
+            for k in map.keys() {
+                if !order.iter().any(|x| x == k) {
+                    order.push(k.clone());
+                }
+            }
+        }
+    }
+    Table::with_header(docs, order, format)
+}
+
 /// Documents must be objects; bare scalars in arrays get wrapped as `{"$0": v}`
 /// the same way TXT rows do so nothing is silently dropped.
-fn normalize_doc(v: Val) -> Val {
+pub(crate) fn normalize_doc(v: Val) -> Val {
     match v {
         Val::Obj(_) => v,
         other => {
@@ -788,6 +820,10 @@ pub fn encode(table: &Table, opts: &WriteOpts) -> Vec<u8> {
         Format::Csv => encode_delimited(&table.docs, table.header.as_deref(), ',', opts),
         Format::Tsv => encode_delimited(&table.docs, table.header.as_deref(), '\t', opts),
         Format::Txt => encode_txt(&table.docs, opts),
+        // `save_atomic` refuses YAML writes before this is reachable; a panic
+        // (abort in release) must never truncate the target file.
+        Format::Yaml => unreachable!("yaml is read-only"),
+        Format::Toon => crate::toon::encode_rows(&table.docs),
     };
     text.into_bytes()
 }
@@ -1057,7 +1093,10 @@ impl HasRows for Flow {
 pub fn load_file(path: &str, opts: &ReadOpts) -> Result<Table, String> {
     let ext = sys::extension(path);
     let format = Format::from_extension(&ext).ok_or_else(|| {
-        alloc::format!("unsupported file extension '.{}' (expected ndjson, jsonl, json, csv, tsv or txt)", ext)
+        alloc::format!(
+            "unsupported file extension '.{}' (expected ndjson, jsonl, json, csv, tsv, txt, yaml/yml or toon)",
+            ext
+        )
     })?;
     let bytes = sys::read_file(path)?;
     decode(&bytes, format, opts)
@@ -1105,13 +1144,23 @@ pub fn encode_append(docs: &[Val], format: Format, header: Option<&[String]>, op
         Format::Ndjson => encode_ndjson(docs).into_bytes(),
         Format::Csv => encode_delimited(docs, header, ',', &rows_only).into_bytes(),
         Format::Tsv => encode_delimited(docs, header, '\t', &rows_only).into_bytes(),
-        // `can_append` gates this; TXT is positional and JSON is an array.
-        Format::Json | Format::Txt => Vec::new(),
+        // `can_append` gates this; TXT is positional, JSON/YAML are single
+        // documents and TOON is canonically re-encoded whole.
+        Format::Json | Format::Txt | Format::Yaml | Format::Toon => Vec::new(),
     }
 }
 
 /// Persist `table` atomically: write `<path>.tmp.<pid>`, flush, then rename.
 pub fn save_atomic(path: &str, table: &Table, opts: &WriteOpts) -> Result<(), String> {
+    // YAML is a read-only input format in v1: every write path (insert, update,
+    // delete, rename, `--write`) funnels through here, so this one guard
+    // refuses all of them before a single byte is written.
+    if table.format == Format::Yaml {
+        return Err(String::from(
+            "yaml files are read-only: mosql can query .yaml and .yml files but cannot write them. \
+             Write ndjson, json, csv or tsv instead (e.g. --out data.ndjson).",
+        ));
+    }
     if table.format == Format::Txt && txt_has_named_fields(&table.docs) {
         return Err(String::from(
             "cannot write named fields to a .txt file: TXT is positional ($0 raw line, $1..$n cells). \
@@ -1598,8 +1647,9 @@ pub fn count_records(path: &str, format: Format) -> Result<usize, String> {
         // through `scan_file`, which built every row just to bump a counter.
         Format::Csv => count_delimited(path, b',', true),
         Format::Tsv => count_delimited(path, b'\t', true),
-        // A JSON array holds N documents, so it still has to be decoded.
-        Format::Json => {
+        // Whole-text formats (JSON array, YAML docs, TOON root) hold N
+        // documents, so they still have to be decoded.
+        Format::Json | Format::Yaml | Format::Toon => {
             let opts = ReadOpts::default();
             let mut n = 0usize;
             scan_file(path, format, &opts, None, &mut |_d| {

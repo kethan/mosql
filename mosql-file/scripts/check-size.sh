@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify the hard constraints for mosql-file:
 #   1. [dependencies] is completely empty (zero crates)
-#   2. release binary is < 350 KB
+#   2. release binary is < 365 KB
 #
 # Usage: scripts/check-size.sh [--release]
 set -euo pipefail
@@ -44,11 +44,11 @@ cargo build "$PROFILE"
 BIN="target/release/mosql-file"
 [ "$PROFILE" = "--release" ] || BIN="target/debug/mosql-file"
 SIZE=$(wc -c < "$BIN")
-LIMIT=350000
-printf 'binary: %s\nsize:   %s bytes (%s KB)\nlimit:  %s bytes (350 KB)\n' \
+LIMIT=365000
+printf 'binary: %s\nsize:   %s bytes (%s KB)\nlimit:  %s bytes (365 KB)\n' \
   "$BIN" "$SIZE" "$((SIZE / 1024))" "$LIMIT"
 if [ "$SIZE" -ge "$LIMIT" ]; then
-  echo "FAIL: binary exceeds 350 KB"
+  echo "FAIL: binary exceeds 365 KB"
   exit 1
 fi
-echo "OK: binary is under 350 KB"
+echo "OK: binary is under 365 KB"

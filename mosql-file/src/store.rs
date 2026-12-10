@@ -11,7 +11,15 @@ use crate::json::{self, Obj, Val};
 use crate::sys;
 
 /// Order in which a collection name resolves to a file inside `--db <dir>`.
-pub const RESOLVE_ORDER: [Format; 5] = [Format::Ndjson, Format::Csv, Format::Tsv, Format::Json, Format::Txt];
+pub const RESOLVE_ORDER: [Format; 7] = [
+    Format::Ndjson,
+    Format::Csv,
+    Format::Tsv,
+    Format::Json,
+    Format::Txt,
+    Format::Yaml,
+    Format::Toon,
+];
 
 /// Where a command reads/writes.
 #[derive(Clone, Debug)]
@@ -358,7 +366,7 @@ fn auto_id_enabled(state: &Request, loaded: &Loaded) -> bool {
         return true;
     }
     match loaded.table.format {
-        Format::Ndjson | Format::Json => true,
+        Format::Ndjson | Format::Json | Format::Yaml | Format::Toon => true,
         // Tabular formats have no `_id` unless the file declares one. TXT never
         // does: it is positional, so there is nowhere to put the field.
         Format::Csv | Format::Tsv => loaded
@@ -1232,7 +1240,16 @@ pub fn render_output_ordered(data: &Val, opts: &Options, order: Option<&[String]
             let bytes = codec::encode(&table, &opts.write_opts());
             text.push_str(&String::from_utf8_lossy(&bytes));
         }
+        Format::Toon => {
+            text.push_str(&crate::toon::encode_value(data));
+            text.push('\n');
+        }
         Format::Txt => return Err(String::from("--out supports json, ndjson, csv and tsv")),
+        Format::Yaml => {
+            return Err(String::from(
+                "--out supports json, ndjson, csv, tsv and toon (yaml is read-only)",
+            ))
+        }
     }
     Ok(text)
 }
