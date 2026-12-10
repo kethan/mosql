@@ -676,6 +676,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--write out.toon` renders through `render_output_ordered`'s Toon arm
+    /// (a different path from `codec::encode`, which `save_atomic` uses) and
+    /// the result must decode back to the same rows.
+    #[test]
+    fn write_flag_lands_results_as_toon() {
+        let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-toon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ndjson");
+        std::fs::write(&src, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let out = dir.join("out.toon");
+
+        let code = run_ok(&[
+            &src.to_string_lossy(),
+            "find",
+            "{}",
+            "--write",
+            &out.to_string_lossy(),
+        ]);
+        assert_eq!(code, 0);
+        let text = std::fs::read_to_string(&out).unwrap();
+        let table = crate::codec::decode(
+            text.as_bytes(),
+            crate::codec::Format::Toon,
+            &crate::codec::ReadOpts::default(),
+        )
+        .expect("written file must decode as TOON");
+        assert_eq!(table.docs.len(), 2, "two rows from two records: {text:?}");
+        assert_eq!(table.docs[1].as_obj().unwrap()["a"].as_f64(), Some(2.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn write_rejects_extensionless_and_conflicting_out() {
         let dir = std::env::temp_dir().join(alloc::format!("mosql-file-write-bad-{}", std::process::id()));
