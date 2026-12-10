@@ -7,6 +7,7 @@
 <style>
 :root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#d7dce5;--dim:#8a93a3;--acc:#4da3ff;--ok:#3ddc84;--bad:#ff6b6b;--num:#ffca85;--str:#9fd0ff;--zeb:#ffffff05;--hov:#4da3ff12;--ebg:#ff6b6b14;--nbg:#3ddc8414}
 html.light{--bg:#f4f6f9;--panel:#fff;--line:#dde2ea;--fg:#1b2330;--dim:#5f697a;--acc:#0b63c4;--ok:#0e7a41;--bad:#c62828;--num:#8a5100;--str:#0b63c4;--zeb:#00000008}
+html{scrollbar-gutter:stable}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,Menlo,Consolas,monospace}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;flex-wrap:wrap}
@@ -20,16 +21,19 @@ h1 span{color:var(--dim);font-weight:400}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 input,button,textarea,pre{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
 input:focus,textarea:focus{outline:none;border-color:var(--acc)}
-button{cursor:pointer}
+button{cursor:pointer;white-space:nowrap}
 button:hover{border-color:var(--acc);color:var(--acc)}
 button:disabled{opacity:.45;cursor:default}
 label{color:var(--dim);display:flex;align-items:center;gap:5px}
 #file,#q{flex:2;min-width:150px}
 #limit{width:74px}
+#go{min-width:76px}
+#pgj{width:54px;text-align:center}
+#pgi{color:var(--dim);font-weight:400}
 .pills{display:flex;gap:6px;overflow-x:auto;padding-top:9px}
 .pill{flex:none;border:1px solid var(--line);border-radius:99px;padding:2px 9px;color:var(--dim);font-size:11px;white-space:nowrap}
 .pill.total{border-color:var(--acc);color:var(--acc)}
-#bar{display:none;margin:10px 14px 0;padding:8px 10px;border-radius:6px;white-space:pre-wrap}
+#bar{display:none;position:fixed;bottom:12px;left:14px;right:14px;z-index:5;padding:8px 10px;border-radius:6px;white-space:pre-wrap}
 #bar.err{display:block;border:1px solid var(--bad);color:var(--bad);background:var(--ebg)}
 #bar.note{display:block;border:1px solid var(--ok);color:var(--ok);background:var(--nbg)}
 .meta{padding:8px 14px;color:var(--dim);font-size:12px;min-height:18px}
@@ -54,6 +58,7 @@ dialog h2 button{margin-left:auto;padding:2px 8px}
 .dbody textarea{min-height:160px;resize:vertical;font-size:12px}
 .hint{color:var(--dim);font-size:11px}
 pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
+pre[contenteditable=true]{outline:1px solid var(--acc)}
 .drow{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .danger{border-color:var(--bad);color:var(--bad)}
 .danger:hover{background:#ff6b6b1f;border-color:var(--bad);color:var(--bad)}
@@ -68,7 +73,7 @@ pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
 <input id="file" placeholder="./notes.ndjson" spellcheck="false" aria-label="file path">
 <input id="q" placeholder='query — {"status":"open"}' spellcheck="false" aria-label="query">
 <label>limit <input id="limit" type="number" value="50"></label>
-<button id="pv">‹</button><b id=pgi></b><button id="nx">›</button>
+<button id="pf" title="first page">«</button><button id="pv" title="previous page">‹</button><input id="pgj" type="number" min="1" value="1" aria-label="page"><b id="pgi"></b><button id="nx" title="next page">›</button><button id="pl" title="last page">»</button>
 <button id="go">Refresh</button><label><input type="checkbox" id="auto"> auto 2s</label><button id="add">+ Add row</button>
 </div><div class="pills" id="cols" hidden></div><div class="pills" id="pills" hidden></div></div>
 <div id="bar"></div><div class="meta" id="meta"></div>
@@ -80,12 +85,13 @@ pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
 </div></dialog>
 <dialog id="addDlg"><h2>Add row <button id="addClose" aria-label="close">✕</button></h2><div class="dbody">
 <textarea id="addJson" spellcheck="false">{}</textarea>
+<div id="addSt" class="hint"></div>
 <div class="hint">JSON appended to the file — omit <code>_id</code> to generate one.</div>
 <div id="addErr" class="hint" style="color:var(--bad);display:none"></div>
 <div class="drow"><button id="addCancel">Cancel</button><button id="addOk">Insert</button></div>
 </div></dialog>
 <script>
-var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false,coll=null,dbv=false,lcFor="";
+var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false,coll=null,dbv=false,lcFor="",cn=null,dArm=0;
 var $=function(i){return document.getElementById(i)};
 try{var s=JSON.parse(localStorage.getItem("mosql-dash")||"{}");
 ["file","q","limit"].forEach(function(k){if(s[k])$(k).value=s[k]});
@@ -109,6 +115,10 @@ c.hidden=!j.data.length;dbv=true;return true}catch(e){c.hidden=true;return false
 function fl(){return $("file").value.trim()}
 function lm(){var v=+$("limit").value||50;return v<1?1:v>10000?10000:v|0}
 function ae(m){var e=$("addErr");e.style.display=m?"block":"none";e.textContent=m}
+function av(){var e=$("addSt");try{var o=JSON.parse($("addJson").value);
+var ok=o&&typeof o=="object"&&!Array.isArray(o);
+e.textContent=ok?"✓ valid JSON object":Array.isArray(o)?"✓ JSON, array — the server may reject it":"✓ JSON, not an object ("+(o===null?"null":typeof o)+")";
+e.style.color=ok?"var(--ok)":"var(--num)"}catch(err){e.textContent="✗ "+err.message;e.style.color="var(--bad)"}}
 async function sh(){try{var j=await P("schema");
 if(!j.ok)throw Error(j.error);
 var d=j.data||{};tt=d.rows;sp=!!d.sampled;
@@ -119,17 +129,22 @@ var seen=Object.create(null);rw.forEach(function(r){if(r&&typeof r=="object")for
 var i=cl.indexOf("_id");
 if(i>0){cl.splice(i,1);cl.unshift("_id")}if(sc>=0&&cl[sc]){var key=cl[sc],d=sd;rw.sort(function(a,b){var x=a&&a[key],y=b&&b[key];
 if(x==null)return y==null?0:1;
-if(y==null)return -1;return typeof x=="number"&&typeof y=="number"?(x-y)*d:(String(x)<String(y)?-1:String(x)>String(y))*d})}$("pv").disabled=!sk;
+if(y==null)return -1;return typeof x=="number"&&typeof y=="number"?(x-y)*d:(String(x)<String(y)?-1:String(x)>String(y))*d})}
+var pg=(sk/lm()|0)+1,pgs=cn!=null?Math.max(1,Math.ceil(cn/lm())):null;
+$("pf").disabled=$("pv").disabled=!sk;
 $("nx").disabled=!mr;
-$("pgi").textContent="p"+((sk/lm()|0)+1);
-var tw=$("tw");
+$("pl").disabled=pgs==null||pg>=pgs;
+$("pgj").value=pg;
+$("pgi").textContent=pgs?"/ "+pgs:"";
+var tw=$("tw"),st=tw.scrollTop;
 if(!rw.length){tw.innerHTML='<div class="empty">0 rows'+(tt!=null?" of "+(sp?"~":"")+tt:"")+" — none</div>";
 $("meta").innerHTML="";return}var t=document.createElement("table"),hr=document.createElement("tr");cl.forEach(function(c,ci){var th=document.createElement("th");th.textContent=(sc===ci?(sd>0?"▲":"▼")+" ":"")+c;th.onclick=function(){if(sc===ci)sd=-sd;else{sc=ci;sd=1}rn()};hr.appendChild(th)});t.appendChild(document.createElement("thead")).appendChild(hr);
 var tb=document.createElement("tbody");rw.forEach(function(r){var tr=document.createElement("tr");cl.forEach(function(c){var td=document.createElement("td"),v=r==null?undefined:r[c];
 var ty=v===null||v===undefined?"z":typeof v=="number"||typeof v=="boolean"?"n":typeof v=="object"?"":"s";
-if(ty)td.className=ty;td.textContent=v===null?"null":v===undefined?"":typeof v=="object"?JSON.stringify(v):String(v);tr.appendChild(td)});tr.onclick=function(){openRow(r)};tb.appendChild(tr)});t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);
+if(ty)td.className=ty;td.textContent=v===null?"null":v===undefined?"":typeof v=="object"?JSON.stringify(v):String(v);tr.appendChild(td)});tr.onclick=function(){openRow(r)};tb.appendChild(tr)});t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);tw.scrollTop=st;
 var m="showing <b>"+rw.length+"</b> rows";
 if(tt!=null)m+=" of <b>"+(sp?"~":"")+tt+"</b>";
+if(cn!=null)m+=" · <b>"+cn+"</b> match"+(cn==1?"":"es");
 if(coll)m+=" · <b>"+coll+"</b>";
 if(sc>=0&&cl[sc])m+=" · sorted by <b>"+cl[sc]+"</b> "+(sd>0?"↑":"↓");
 $("meta").innerHTML=m}
@@ -138,60 +153,72 @@ if(!f){br("err","Enter a file path first");return}var q={};
 try{var qs=$("q").value.trim();
 if(qs)q=JSON.parse(qs)}catch(e){br("err","Query: "+e.message);return}if(bz)return;bz=true;
 $("go").disabled=true;
-$("go").textContent="…";
-try{var j=await P("find",{query:q,skip:sk,limit:lm()+1});
+try{var res=await Promise.all([P("find",{query:q,skip:sk,limit:lm()+1}),P("count",{query:q})]);
+var j=res[0];cn=res[1]&&res[1].ok&&typeof res[1].data=="number"?res[1].data:null;
 if(!j.ok)throw Error(j.error||"failed");rw=Array.isArray(j.data)?j.data:[];mr=rw.length>lm();
 if(mr)rw.length=lm();br();rn();
 $("stamp").textContent="refreshed "+new Date().toLocaleTimeString();
 try{history.replaceState(null,"","?file="+encodeURIComponent(f))}catch(e){}sv();
 hl()}catch(e){br("err",e.message)}bz=false;
-$("go").disabled=false;
-$("go").textContent="Refresh"}
+$("go").disabled=false}
 async function rl(){if(await lc()&&!coll){$("meta").innerHTML="db folder · pick a collection";return}await Promise.all([rf(),sh()])}
 function em(on){var p=$("rowJson");p.contentEditable=on;
 $("rowEdit").hidden=on;
 $("rowSave").hidden=!on;
 if(on)p.focus()}
+function rq(r){if(!r||typeof r!="object")return null;
+if(r._id!=null)return{_id:r._id};
+var o={};for(var k in r)if(k.charCodeAt(0)!==36)o[k]=r[k];
+return Object.keys(o).length?o:null}
 function openRow(r){sl=r;em(false);
 $("rowJson").textContent=JSON.stringify(r,null,2);
-var has=r&&r._id!=null;
-$("rowDel").disabled=$("rowEdit").disabled=!has;
+var q=rq(r),d=$("rowDel");
+d.textContent="Delete row";dArm=0;
+$("rowEdit").disabled=d.disabled=!q;
+$("rowEdit").title=d.title=q?"":"no matchable fields";
 $("rowDlg").showModal()}
 $("go").onclick=rl;
 ["file","q"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter"){sv();sk=0;coll=null;rl()}})});
 $("auto").onchange=function(){if(this.checked)rl()};
+$("pf").onclick=function(){if(sk){sk=0;rl()}};
 $("pv").onclick=function(){if(sk>0){sk=Math.max(0,sk-lm());rl()}};
+$("pgj").onchange=function(){var p=+this.value||1;if(p<1)p=1;var np=(p-1)*lm();
+if(np!==sk){sk=np;rl()}else this.value=(sk/lm()|0)+1};
 $("nx").onclick=function(){if(mr){sk+=lm();rl()}};
+$("pl").onclick=function(){if(cn!=null){var np=Math.max(0,(Math.ceil(cn/lm())-1)*lm());
+if(np!==sk){sk=np;rl()}}};
 $("th").onclick=function(){document.documentElement.classList.toggle("light");sv()};
 $("rowClose").onclick=function(){$("rowDlg").close()};
 $("rowCopy").onclick=function(){if(!sl)return;
 var t=JSON.stringify(sl,null,2);
 if(navigator.clipboard)navigator.clipboard.writeText(t).then(function(){nt("copied")},function(){nt("copy failed")});else nt("no clipboard")};
-$("rowDel").onclick=async function(){if(!sl||sl._id==null)return;
-var id=JSON.stringify(sl._id);
-if(!confirm("Delete "+id+" from "+fl()+"?"))return;
-try{var j=await P("delete",{query:{_id:sl._id}});
+$("rowDel").onclick=async function(){var q=rq(sl);if(!q)return;
+if(Date.now()>dArm){dArm=Date.now()+3000;$("rowDel").textContent="Sure? click again";
+var d=$("rowDel"),t=dArm;setTimeout(function(){if(Date.now()>=t){d.textContent="Delete row";dArm=0}},3050);return}
+dArm=0;$("rowDel").textContent="Delete row";
+try{var j=await P(q._id!=null?"delete":"delete-one",{query:q});
 if(!j.ok)throw Error(j.error);
-$("rowDlg").close();nt("deleted 1 row");await rl()}catch(e){br("err",e.message)}};
+$("rowDlg").close();nt("deleted "+(j.data&&j.data.deletedCount!=null?j.data.deletedCount:1)+" row");await rl()}catch(e){br("err",e.message)}};
 $("rowEdit").onclick=function(){em(true)};
-$("rowSave").onclick=async function(){if(!sl||sl._id==null)return;
-var o;
+$("rowSave").onclick=async function(){var q=rq(sl);if(!q)return;var o;
 try{o=JSON.parse($("rowJson").textContent)}catch(e){return br("err","JSON: "+e.message)}if(!o||typeof o!=="object"||Array.isArray(o))return br("err","must be a JSON object");delete o._id;
 if(!Object.keys(o).length)return br("err","nothing to change");
-try{var j=await P("update",{query:{_id:sl._id},update:{$set:o}});
+try{var j=await P(q._id!=null?"update":"update-one",{query:q,update:{$set:o}});
 if(!j.ok)throw Error(j.error);
-$("rowDlg").close();nt("updated 1 row");await rl()}catch(e){br("err",e.message)}};
-$("add").onclick=function(){ae("");
+$("rowDlg").close();nt("updated "+(j.data&&j.data.modifiedCount!=null?j.data.modifiedCount:1)+" row");await rl()}catch(e){br("err",e.message)}};
+$("add").onclick=function(){ae("");av();
 $("addDlg").showModal()};
 $("addClose").onclick=$("addCancel").onclick=function(){$("addDlg").close()};
+$("addJson").oninput=av;
 $("addOk").onclick=async function(){var o;
-try{o=JSON.parse($("addJson").value)}catch(e){ae("JSON: "+e.message);return}if(!o||typeof o!=="object"||Array.isArray(o)){ae("must be a JSON object");return}var f=fl();
+try{o=JSON.parse($("addJson").value)}catch(e){ae("JSON: "+e.message);return}var f=fl();
 if(!f){ae("file path required");return}try{var j=await P("insert",{doc:o});
 if(!j.ok)throw Error(j.error);
 $("addDlg").close();nt("inserted 1 row");await rl()}catch(e){ae(e.message)}};
 setInterval(function(){if(!$("auto").checked||bz)return;
 if($("rowDlg").open||$("addDlg").open)return;rl()},2000);
 hl();
-if(fl())rl();</script>
+if(fl())rl();
+</script>
 </body>
 </html>
