@@ -1,7 +1,7 @@
 //! Tiny cross-platform OS layer for `mosql-file`.
 //!
 //! The crate is `#![no_std]` (alloc only) so the release binary can stay far
-//! below 365 KB — `std` alone drags in ~290 KB of panic/backtrace machinery on
+//! below 430 KB — `std` alone drags in ~290 KB of panic/backtrace machinery on
 //! Linux. Everything the CLI actually needs (argv, file I/O, stdio, a clock and
 //! the process id) is implemented here with a handful of direct FFI calls.
 //!

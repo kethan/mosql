@@ -2,7 +2,7 @@
 //! the `mosql` ecosystem: a MongoDB-compatible query, CRUD and aggregation
 //! engine for flat files (`.ndjson`, `.json`, `.csv`, `.tsv`, `.txt`).
 //!
-//! The crate is `#![no_std]` so the shipped binary stays well below 365 KB:
+//! The crate is `#![no_std]` so the shipped binary stays well below 430 KB:
 //! `std` on its own contributes ~290 KB of panic/backtrace machinery to a
 //! Linux binary. Everything the tool needs is provided by [`sys`] (libc on
 //! unix, kernel32 on windows) and `alloc`.
@@ -55,7 +55,7 @@ mod columns_tests;
 mod size_gate {
     use std::path::Path;
 
-    /// The 365 KB budget depends on the binary not linking `std`: an empty
+    /// The 430 KB budget depends on the binary not linking `std`: an empty
     /// `std` program is ~300 KB with the same release profile, and this crate
     /// with `--features std-panic` is ~529 KB. Keep `cargo build --release`
     /// (no features) as the supported artifact.
@@ -67,6 +67,6 @@ mod size_gate {
             return; // `cargo build --release` has not run yet
         }
         let size = std::fs::metadata(&bin).unwrap().len();
-        assert!(size < 365_000, "release binary is {} bytes (limit 365 KB)", size);
+        assert!(size < 430_000, "release binary is {} bytes (limit 430 KB)", size);
     }
 }

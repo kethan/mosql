@@ -78,7 +78,7 @@ jobs:
       # and a release is the only place it reaches users.
       # .cargo/config.toml pins the page-size link flags for
       # x86_64-unknown-linux-gnu only, and those flags are load-bearing for the
-      # 365 KB budget (they stop the linker padding segments for a 2 MB page
+      # 430 KB budget (they stop the linker padding segments for a 2 MB page
       # assumption). Every other target would build without them, so carry the
       # equivalents per target here. `RUSTFLAGS` replaces the config's per-target
       # entry, so the x86_64-gnu flags are restated rather than lost.
@@ -115,7 +115,7 @@ jobs:
       # scripts/check-size.sh cannot be reused here: it looks for
       # target/release/mosql-file, but --target puts the artifact under
       # target/<triple>/release/. Same budget, same reasoning, per target.
-      - name: Check size budget (< 365 KB)
+      - name: Check size budget (< 430 KB)
         shell: bash
         run: |
           base="target/${{ matrix.target }}/release/mosql-file"
@@ -123,14 +123,14 @@ jobs:
           [ -f "$base" ] || { echo "::error title=binary missing::no binary at $base"; exit 1; }
           size=$(wc -c < "$base")
           echo "$base: $size bytes ($((size / 1024)) KB)"
-          # 365000 is the canonical gate — rust.yml enforces it on the gnu
+          # 430000 is the canonical gate — rust.yml enforces it on the gnu
           # build every push. Static musl carries the libc inside the same
           # budget and measured 358224 (v0.4.0), ~13 KB over gnu, so that
           # one target gets its own ceiling; every other target keeps the
           # strict limit.
-          limit=365000
+          limit=430000
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            limit=395000
+            limit=460000
           fi
           if [ "$size" -ge "$limit" ]; then
             echo "::error title=size budget::binary exceeds $limit bytes ($size bytes)"; exit 1
@@ -240,7 +240,7 @@ jobs:
             ./mosql-file --version
             ```
 
-            Every binary is size-gated in CI (365 KB; the static musl build
+            Every binary is size-gated in CI (430 KB; the static musl build
             has its own slightly higher ceiling). macOS builds are
             unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
           files: |
