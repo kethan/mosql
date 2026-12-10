@@ -1477,3 +1477,42 @@ fn cli_array_operators() {
     assert_eq!(out.trim(), "1", "$elemMatch");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A reopened database must answer dictionary-column queries from the map.
+///
+/// The map was built only on the insert path, so after a reopen every
+/// `{name: "..."}` filter fell back to `dict.iter().position(..)` -- a linear
+/// scan of the whole dictionary, once per chunk. On a 1M-entry column that
+/// took 18.9 s for one filter instead of 3.2 ms.
+///
+/// A timing assertion would be flaky, so this asserts the structure the fast
+/// path depends on: after decode, every Dict column has a populated lookup.
+#[test]
+fn reopened_dict_columns_have_their_lookup_map() {
+    let d = tmpdir("dict-lookup");
+    let path = d.join("app.fdb");
+    // Enough distinct strings that a linear fallback would be obvious, and
+    // more rows than one 1024-row chunk so the per-chunk cost multiplied.
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        let mut tx = db.begin();
+        for i in 0..3000 {
+            tx.insert("t", doc(&format!(r#"{{"_id":{},"name":"user{}"}}"#, i, i)))
+                .expect("stage");
+        }
+        tx.commit().expect("commit");
+    }
+    {
+        let db = Db::open(&path, Mode::ReadOnly).expect("reopen");
+        let c = db.coll("t").expect("coll");
+        let col = c.col("name").expect("name column");
+        assert!(
+            col.lookup_is_populated(),
+            "dict lookup map is empty after decode: filters will linear-scan the dictionary"
+        );
+        // And the query still answers correctly through that path.
+        let f = fastmongo::engine::compile_filter(&doc(r#"{"name":"user1234"}"#)).expect("filter");
+        assert_eq!(fastmongo::engine::rows(c, &f).count(), 1);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

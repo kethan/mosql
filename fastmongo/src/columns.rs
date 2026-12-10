@@ -229,6 +229,15 @@ impl Col {
         }
     }
 
+    /// Is the string->id map built? Public so a test can assert the fast path
+    /// exists rather than trusting a timing threshold.
+    pub fn lookup_is_populated(&self) -> bool {
+        match self {
+            Col::Dict { dict, lookup, .. } => !dict.is_empty() && lookup.len() == dict.len(),
+            _ => true,
+        }
+    }
+
     /// Resolve a string to its dict id, materialising the map if needed.
     pub fn lookup_id(&self, s: &str) -> Option<u32> {
         match self {

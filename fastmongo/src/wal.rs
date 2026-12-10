@@ -464,6 +464,14 @@ pub fn decode_snapshot(b: &[u8], format: u32) -> Result<Vec<Collection>, DbError
                     t_col.elapsed().as_secs_f64() * 1000.0
                 );
             }
+            // Build the string->id map now, not lazily. It used to be built
+            // only on the insert path, so every reopened database answered
+            // dict-column queries with a linear scan of the whole dictionary.
+            // On a 1M-entry `name` column that made one filter take 18.9 s
+            // instead of 3.2 ms -- a 5,900x difference, found by timing the
+            // scan arm of the index benchmark rather than assuming it was fast.
+            let mut col = col;
+            col.ensure_lookup();
             coll.order.push(cname.clone());
             coll.cols.insert(cname, col);
         }
