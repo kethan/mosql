@@ -237,6 +237,52 @@ Indexes are equality indexes on one top-level field. The definition is stored
 in the file; the index itself is rebuilt from the columns on open.
 "#;
 
+/// Best-of-`reps` wall time in ms for a closure returning a count.
+fn best_ms<F: FnMut() -> usize>(reps: usize, mut f: F) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..reps {
+        let t = std::time::Instant::now();
+        let n = f();
+        std::hint::black_box(n);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms < best {
+            best = ms;
+        }
+    }
+    best
+}
+
+/// Same, also returning the count from the fastest run.
+fn best_ms_n<F: FnMut() -> usize>(reps: usize, mut f: F) -> (f64, usize) {
+    let mut best = f64::MAX;
+    let mut n_best = 0;
+    for _ in 0..reps {
+        let t = std::time::Instant::now();
+        let n = f();
+        std::hint::black_box(n);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms < best {
+            best = ms;
+            n_best = n;
+        }
+    }
+    (best, n_best)
+}
+
+fn ratio(scan: f64, indexed: f64) -> f64 {
+    if indexed > 0.0 {
+        scan / indexed
+    } else {
+        0.0
+    }
+}
+
+/// A row index in the middle of the corpus, for picking a probe value that
+/// exists without compiling a filter per row.
+fn c_live_mid(rows: usize) -> usize {
+    rows / 2
+}
+
 /// One command: `find <coll> <filter-json>`, `aggregate <coll> <pipeline>`,
 /// `insert <coll> <doc>`, `updateOne ...`, `deleteOne ...`, `createIndex
 /// <coll> <field>`, `dropIndex`, `indexes`, `compact`, `stats`.
@@ -318,65 +364,85 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             }
             println!("{{\"aggregate_ms\":{:.3}}}", best);
 
-            // Index vs scan, measured on THIS corpus in THIS process. The
-            // architecture doc's ~1000x figure was a cost model written when
-            // there was no index to measure; this replaces it with a number.
+            // Index vs scan, measured on THIS corpus in THIS process.
             //
-            // The corpus is whatever the caller ingested, so "find a city"
-            // selectivity is whatever the data says -- both arms answer the
-            // same query, so the comparison is like-for-like regardless.
+            // TWO shapes, because they are different claims:
+            //   point  -- `name` is unique, so exactly one row matches. This
+            //             is the case ARCHITECTURE.md called ~1000x.
+            //   group  -- `city` matches ~12.5% of rows. A selective index
+            //             cannot help much here, and saying so is more honest
+            //             than only reporting the flattering shape.
+            //
+            // The first version of this benchmark measured only `city` and
+            // reported 1.3x against a doc claim of ~1000x. The claim was
+            // about a point lookup; the benchmark was not.
             {
-                // Scan timing re-borrows `c` per rep rather than holding it,
-                // because `create_index` below needs `&mut db` and an
-                // outstanding `&Collection` would make that a compile error.
-                let mut scan_best = f64::MAX;
-                for _ in 0..reps {
-                    let Some(cc) = db.coll(coll) else { break };
-                    let t = std::time::Instant::now();
-                    let n = engine::rows(cc, &f).count();
-                    std::hint::black_box(n);
-                    let ms = t.elapsed().as_secs_f64() * 1000.0;
-                    if ms < scan_best {
-                        scan_best = ms;
+                // Pick a probe value that actually matches one row, rather
+                // than assuming `user{rows/2}` survived compaction. If none of
+                // the candidates match, the point-lookup comparison is
+                // meaningless, so say so instead of timing a query that
+                // returns nothing (which would look infinitely fast).
+                let mid = c_live_mid(live_rows);
+                let mut pf = None;
+                let mut probe_val = String::new();
+                for cand in [mid, 0, live_rows.saturating_sub(1), mid / 2] {
+                    let probe = format!(r#"{{"name":"user{}"}}"#, cand);
+                    let f2 = engine::compile_filter(&json::parse(probe.as_bytes())?)?;
+                    let hits = db.coll(coll).map_or(0, |c| engine::rows(c, &f2).count());
+                    if hits == 1 {
+                        pf = Some(f2);
+                        probe_val = format!("user{}", cand);
+                        break;
                     }
                 }
-                // Build the index outside the timed region: its cost is an
-                // open-time cost, not a query cost, and mixing them would
-                // flatter neither arm honestly.
+                let Some(pf) = pf else {
+                    println!("{{\"point_error\":\"no unique name found to probe\"}}");
+                    return Ok(());
+                };
+
+                let scan_point = best_ms(reps, || {
+                    let Some(cc) = db.coll(coll) else { return 0 };
+                    engine::rows(cc, &pf).count()
+                });
+                let scan_group = best_ms(reps, || {
+                    let Some(cc) = db.coll(coll) else { return 0 };
+                    engine::rows(cc, &f).count()
+                });
+
                 let needs_index = db
                     .coll(coll)
-                    .map_or(true, |c| !c.index_names.iter().any(|n| n == "city"));
+                    .map_or(true, |c| !c.index_names.iter().any(|n| n == "name"));
                 if needs_index {
-                    // Report rather than swallow: a silent `let _` here would
-                    // make a failed index build look like "the index was not
-                    // faster", which is the most misleading possible outcome
-                    // for a benchmark.
-                    if let Err(e) = db.create_index(coll, "city") {
+                    // Report rather than swallow: a silent `let _` would make
+                    // "the index was not faster" and "the index failed to
+                    // build" print the same thing.
+                    if let Err(e) = db.create_index(coll, "name") {
                         println!("{{\"index_error\":\"{}\"}}", e);
                         return Ok(());
                     }
                 }
-                let mut idx_best = f64::MAX;
-                let mut idx_rows = 0usize;
-                for _ in 0..reps {
-                    let Some(c2) = db.coll(coll) else { break };
-                    let t = std::time::Instant::now();
-                    let mut it = engine::rows(c2, &f);
-                    let n = it.by_ref().count();
-                    std::hint::black_box(n);
-                    let ms = t.elapsed().as_secs_f64() * 1000.0;
-                    idx_rows = n;
-                    if ms < idx_best {
-                        idx_best = ms;
-                    }
-                }
-                let ratio = if idx_best > 0.0 { scan_best / idx_best } else { 0.0 };
+
+                let (idx_point, point_rows) = best_ms_n(reps, || {
+                    let Some(cc) = db.coll(coll) else { return 0 };
+                    engine::rows(cc, &pf).count()
+                });
+                let idx_group = best_ms(reps, || {
+                    let Some(cc) = db.coll(coll) else { return 0 };
+                    engine::rows(cc, &f).count()
+                });
+
                 println!(
-                    "{{\"scan_ms\":{:.4},\"indexed_ms\":{:.4},\"ratio\":{:.1},\"matched\":{},\"indexed\":{}}}",
-                    scan_best, idx_best, ratio, idx_rows, !needs_index
+                    "{{\"point_probe\":\"{}\",\"point_scan_ms\":{:.4},\"point_indexed_ms\":{:.4},\"point_ratio\":{:.1},\"point_rows\":{},\"group_scan_ms\":{:.4},\"group_indexed_ms\":{:.4},\"group_ratio\":{:.1}}}",
+                    probe_val,
+                    scan_point,
+                    idx_point,
+                    ratio(scan_point, idx_point),
+                    point_rows,
+                    scan_group,
+                    idx_group,
+                    ratio(scan_group, idx_group)
                 );
-            }
-            Ok(())
+            }            Ok(())
         }
         "stats" => {
             let cols = db.colls.len();

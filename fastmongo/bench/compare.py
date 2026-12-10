@@ -195,12 +195,20 @@ def main():
         for k, v in d.items():
             if k.endswith("_ms"):
                 print(f"    {k:<30} {v:>9.2f} ms")
-        # The index-vs-scan pair describes the same query measured two ways.
-        if "ratio" in d:
-            print(f"    {'scan (no index)':<30} {d['scan_ms']:>9.4f} ms")
-            print(f"    {'indexed point lookup':<30} {d['indexed_ms']:>9.4f} ms")
-            print(f"    {'speedup':<30} {d['ratio']:>9.1f}x  "
-                  f"({d['matched']} of {d.get('rows', '?')} rows matched)")
+        # Two index shapes, because they are different claims: a point
+        # lookup on a unique field, and a group query matching ~12% of rows.
+        if "point_ratio" in d:
+            print(f"    index vs scan, point lookup ({d['point_probe']}):")
+            print(f"      {'scan':<28} {d['point_scan_ms']:>9.4f} ms")
+            print(f"      {'indexed':<28} {d['point_indexed_ms']:>9.4f} ms")
+            print(f"      {'speedup':<28} {d['point_ratio']:>9.1f}x"
+                  f"  ({d['point_rows']} row matched)")
+            print(f"    index vs scan, group (city, ~12% of rows):")
+            print(f"      {'scan':<28} {d['group_scan_ms']:>9.4f} ms")
+            print(f"      {'indexed':<28} {d['group_indexed_ms']:>9.4f} ms")
+            print(f"      {'speedup':<28} {d['group_ratio']:>9.1f}x")
+        if "point_error" in d or "index_error" in d:
+            print(f"    !! {d}")
 
     # --------------------------------------------------------- mosql-file --
     print("\n=== mosql-file (no load step; re-reads the file per query) ===")
