@@ -442,7 +442,7 @@ impl<'a> Parser<'a> {
     /// entry key is `None` for plain tabular rows.
     fn parse_row(&mut self, content: &str, h: &Header) -> Result<(Option<String>, Val), String> {
         self.i += 1;
-        let leaf = leaf_count(&h.fields);
+        let leaf = leaf_count(h.fields.as_deref().unwrap_or(&[]));
         if h.keyed {
             let colon = first_colon(content)
                 .ok_or_else(|| String::from("toon: entry row without a colon"))?;
@@ -461,7 +461,7 @@ impl<'a> Parser<'a> {
                     leaf
                 ));
             }
-            return Ok((Some(key), Val::Obj(build_row(&h.fields, &cells)?)));
+            return Ok((Some(key), Val::Obj(build_row(h.fields.as_deref().unwrap_or(&[]), &cells)?)));
         }
         let cells = typed_cells(split_delim(content, h.delim))?;
         if cells.len() != leaf {
@@ -471,7 +471,7 @@ impl<'a> Parser<'a> {
                 leaf
             ));
         }
-        Ok((None, Val::Obj(build_row(&h.fields, &cells)?)))
+        Ok((None, Val::Obj(build_row(h.fields.as_deref().unwrap_or(&[]), &cells)?)))
     }
 
     /// One list item at `item_depth` (cursor at the `- …` line).
@@ -887,7 +887,7 @@ fn parse_header(content: &str) -> Result<Header, String> {
             return Err(String::from("toon: expected ':' after the bracket segment"));
         }
         i += 1;
-        inline = content[i..].trim_matches(' ').to_string();
+        inline = String::from(content[i..].trim_matches(' '));
         if keyed {
             return Err(String::from("toon: keyed header without a field list"));
         }
@@ -1651,7 +1651,7 @@ mod tests {
 
     #[test]
     fn encode_round_trips_rows() {
-        let rows = vec![
+        let rows = alloc::vec![
             crate::json::parse(r#"{"id":1,"name":"Ada"}"#).unwrap(),
             crate::json::parse(r#"{"id":2,"name":"Bob"}"#).unwrap(),
         ];
@@ -1673,7 +1673,7 @@ mod tests {
 
     #[test]
     fn encode_list_form_for_non_uniform_arrays() {
-        let rows = vec![crate::json::parse(r#"{"a":1}"#).unwrap(), crate::json::parse(r#"{"a":2,"b":"x"}"#).unwrap()];
+        let rows = alloc::vec![crate::json::parse(r#"{"a":1}"#).unwrap(), crate::json::parse(r#"{"a":2,"b":"x"}"#).unwrap()];
         let text = encode_rows(&rows);
         assert_eq!(text, "[2]:\n  - a: 1\n  - a: 2\n    b: x");
         let back = decode_rows(&text).unwrap();
