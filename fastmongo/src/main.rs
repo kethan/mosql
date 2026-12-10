@@ -281,6 +281,52 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             }
             println!("{{\"count_all_ms\":{:.3}}}", best);
 
+            // Index vs scan, measured on THIS corpus in THIS process. The
+            // architecture doc's ~1000x figure was a cost model written when
+            // there was no index to measure; this replaces it with a number.
+            //
+            // The corpus is whatever the caller ingested, so "find a city"
+            // selectivity is whatever the data says -- both arms answer the
+            // same query, so the comparison is like-for-like regardless.
+            {
+                let mut scan_best = f64::MAX;
+                for _ in 0..reps {
+                    let t = std::time::Instant::now();
+                    let n = engine::rows(c, &f).count();
+                    std::hint::black_box(n);
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    if ms < scan_best {
+                        scan_best = ms;
+                    }
+                }
+                // Build the index outside the timed region: its cost is an
+                // open-time cost, not a query cost, and mixing them would
+                // flatter neither arm honestly.
+                let needs_index = !c.index_names.iter().any(|n| n == "city");
+                if needs_index {
+                    let _ = db.create_index(coll, "city");
+                }
+                let mut idx_best = f64::MAX;
+                let mut idx_rows = 0usize;
+                for _ in 0..reps {
+                    let Some(c2) = db.coll(coll) else { break };
+                    let t = std::time::Instant::now();
+                    let mut it = engine::rows(c2, &f);
+                    let n = it.by_ref().count();
+                    std::hint::black_box(n);
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    idx_rows = n;
+                    if ms < idx_best {
+                        idx_best = ms;
+                    }
+                }
+                let ratio = if idx_best > 0.0 { scan_best / idx_best } else { 0.0 };
+                println!(
+                    "{{\"scan_ms\":{:.4},\"indexed_ms\":{:.4},\"ratio\":{:.1},\"matched\":{},\"indexed\":{}}}",
+                    scan_best, idx_best, ratio, idx_rows, !needs_index
+                );
+            }
+
             let mut best = f64::MAX;
             let mut rows_out = 0usize;
             for _ in 0..reps {

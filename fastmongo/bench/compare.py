@@ -195,6 +195,12 @@ def main():
         for k, v in d.items():
             if k.endswith("_ms"):
                 print(f"    {k:<30} {v:>9.2f} ms")
+        # The index-vs-scan pair describes the same query measured two ways.
+        if "ratio" in d:
+            print(f"    {'scan (no index)':<30} {d['scan_ms']:>9.4f} ms")
+            print(f"    {'indexed point lookup':<30} {d['indexed_ms']:>9.4f} ms")
+            print(f"    {'speedup':<30} {d['ratio']:>9.1f}x  "
+                  f"({d['matched']} of {d.get('rows', '?')} rows matched)")
 
     # --------------------------------------------------------- mosql-file --
     print("\n=== mosql-file (no load step; re-reads the file per query) ===")
