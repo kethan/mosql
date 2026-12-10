@@ -189,6 +189,7 @@ impl<'a> Parser<'a> {
                 // field, handled by the object path below.
                 return self.parse_object(0);
             }
+            self.i += 1; // header line
             let v = self.parse_array_body(0, &h)?;
             self.trailing()?;
             return Ok(v);
@@ -270,6 +271,7 @@ impl<'a> Parser<'a> {
                 if obj.get(&key).is_some() {
                     return Err(alloc::format!("toon: duplicate key {:?}", key));
                 }
+                self.i += 1; // header line
                 let v = self.parse_array_body(depth, &h)?;
                 obj.0.push((key, v));
             } else if let Some(colon) = first_colon(&content) {
@@ -334,7 +336,9 @@ impl<'a> Parser<'a> {
     /// (a list-item first field passes its conceptual field depth, so its body
     /// lands at hyphen depth + 2 per §10).
     fn parse_array_body(&mut self, hdepth: usize, h: &Header) -> Result<Val, String> {
-        self.i += 1; // header line
+        // The cursor sits just PAST the header line: `parse_root` and
+        // `parse_object` advance before calling (they still need the line's
+        // text), while `parse_list_item` already consumed the hyphen line.
         let body = hdepth + 1;
 
         if h.fields.is_none() && !h.inline.is_empty() {
