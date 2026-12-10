@@ -255,11 +255,15 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             let reps = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(5usize);
             let f = engine::compile_filter(&json::parse(br#"{"city":"Pune"}"#)?)?;
             let all = engine::compile_filter(&json::parse(b"{}")?)?;
-            let Some(c) = db.coll(coll) else {
+            // Existence check only: no borrow is held, because `create_index`
+            // below needs `&mut db`.
+            if db.coll(coll).is_none() {
                 return Ok(());
-            };
+            }
+            let live_rows = db.coll(coll).map_or(0, |c| c.live);
             let mut best = f64::MAX;
             for _ in 0..reps {
+                let Some(c) = db.coll(coll) else { break };
                 let t = std::time::Instant::now();
                 let n = engine::rows(c, &f).count();
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -268,9 +272,10 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
                     best = ms;
                 }
             }
-            println!("{{\"count_pune_ms\":{:.3},\"rows\":{}}}", best, c.live);
+            println!("{{\"count_pune_ms\":{:.3},\"rows\":{}}}", best, live_rows);
             let mut best = f64::MAX;
             for _ in 0..reps {
+                let Some(c) = db.coll(coll) else { break };
                 let t = std::time::Instant::now();
                 let n = engine::rows(c, &all).count();
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -281,6 +286,38 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             }
             println!("{{\"count_all_ms\":{:.3}}}", best);
 
+
+            let mut best = f64::MAX;
+            let mut rows_out = 0usize;
+            for _ in 0..reps {
+                let Some(c) = db.coll(coll) else { break };
+                let t = std::time::Instant::now();
+                let n = engine::find(c, &f).count();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                rows_out = n;
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"find_all_ms\":{:.3},\"rows\":{}}}", best, rows_out);
+
+            let pipe = engine::compile_pipeline(&json::parse(
+                br#"[{"$match":{"city":"Pune"}},{"$group":{"_id":"$city","n":{"$sum":1}}}]"#,
+            )?)?;
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                let Some(c) = db.coll(coll) else { break };
+                let t = std::time::Instant::now();
+                let n = engine::aggregate(c, &pipe)?.len();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("{{\"aggregate_ms\":{:.3}}}", best);
+
             // Index vs scan, measured on THIS corpus in THIS process. The
             // architecture doc's ~1000x figure was a cost model written when
             // there was no index to measure; this replaces it with a number.
@@ -289,10 +326,14 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             // selectivity is whatever the data says -- both arms answer the
             // same query, so the comparison is like-for-like regardless.
             {
+                // Scan timing re-borrows `c` per rep rather than holding it,
+                // because `create_index` below needs `&mut db` and an
+                // outstanding `&Collection` would make that a compile error.
                 let mut scan_best = f64::MAX;
                 for _ in 0..reps {
+                    let Some(cc) = db.coll(coll) else { break };
                     let t = std::time::Instant::now();
-                    let n = engine::rows(c, &f).count();
+                    let n = engine::rows(cc, &f).count();
                     std::hint::black_box(n);
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     if ms < scan_best {
@@ -302,9 +343,18 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
                 // Build the index outside the timed region: its cost is an
                 // open-time cost, not a query cost, and mixing them would
                 // flatter neither arm honestly.
-                let needs_index = !c.index_names.iter().any(|n| n == "city");
+                let needs_index = db
+                    .coll(coll)
+                    .map_or(true, |c| !c.index_names.iter().any(|n| n == "city"));
                 if needs_index {
-                    let _ = db.create_index(coll, "city");
+                    // Report rather than swallow: a silent `let _` here would
+                    // make a failed index build look like "the index was not
+                    // faster", which is the most misleading possible outcome
+                    // for a benchmark.
+                    if let Err(e) = db.create_index(coll, "city") {
+                        println!("{{\"index_error\":\"{}\"}}", e);
+                        return Ok(());
+                    }
                 }
                 let mut idx_best = f64::MAX;
                 let mut idx_rows = 0usize;
@@ -326,35 +376,6 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
                     scan_best, idx_best, ratio, idx_rows, !needs_index
                 );
             }
-
-            let mut best = f64::MAX;
-            let mut rows_out = 0usize;
-            for _ in 0..reps {
-                let t = std::time::Instant::now();
-                let n = engine::find(c, &f).count();
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                std::hint::black_box(n);
-                rows_out = n;
-                if ms < best {
-                    best = ms;
-                }
-            }
-            println!("{{\"find_all_ms\":{:.3},\"rows\":{}}}", best, rows_out);
-
-            let pipe = engine::compile_pipeline(&json::parse(
-                br#"[{"$match":{"city":"Pune"}},{"$group":{"_id":"$city","n":{"$sum":1}}}]"#,
-            )?)?;
-            let mut best = f64::MAX;
-            for _ in 0..reps {
-                let t = std::time::Instant::now();
-                let n = engine::aggregate(c, &pipe)?.len();
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                std::hint::black_box(n);
-                if ms < best {
-                    best = ms;
-                }
-            }
-            println!("{{\"aggregate_ms\":{:.3}}}", best);
             Ok(())
         }
         "stats" => {
