@@ -74,6 +74,7 @@ pre[contenteditable=true]{outline:1px solid var(--acc)}
 <input id="q" placeholder='query — {"status":"open"}' spellcheck="false" aria-label="query">
 <label>limit <input id="limit" type="number" value="50"></label>
 <button id="pf" title="first page">«</button><button id="pv" title="previous page">‹</button><input id="pgj" type="number" min="1" value="1" aria-label="page"><b id="pgi"></b><button id="nx" title="next page">›</button><button id="pl" title="last page">»</button>
+<label title="split delimiter for csv/txt (default: comma for csv, whitespace for txt)">delim <input id="dlm" maxlength="1" placeholder="auto" aria-label="delimiter"></label>
 <button id="go">Refresh</button><label><input type="checkbox" id="auto"> auto 2s</label><button id="add">+ Add row</button>
 </div><div class="pills" id="cols" hidden></div><div class="pills" id="pills" hidden></div></div>
 <div id="bar"></div><div class="meta" id="meta"></div>
@@ -94,10 +95,10 @@ pre[contenteditable=true]{outline:1px solid var(--acc)}
 var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false,coll=null,dbv=false,lcFor="",cn=null,dArm=0;
 var $=function(i){return document.getElementById(i)};
 try{var s=JSON.parse(localStorage.getItem("mosql-dash")||"{}");
-["file","q","limit"].forEach(function(k){if(s[k])$(k).value=s[k]});
+["file","q","limit","dlm"].forEach(function(k){if(s[k])$(k).value=s[k]});
 if(s.th=="1")document.documentElement.className="light"}catch(e){}var fp=new URLSearchParams(location.search).get("file");
 if(fp)$("file").value=fp;
-function sv(){try{localStorage.setItem("mosql-dash",JSON.stringify({file:$("file").value,q:$("q").value,limit:$("limit").value,th:document.documentElement.classList.contains("light")?1:0}))}catch(e){}}
+function sv(){try{localStorage.setItem("mosql-dash",JSON.stringify({file:$("file").value,q:$("q").value,limit:$("limit").value,dlm:$("dlm").value,th:document.documentElement.classList.contains("light")?1:0}))}catch(e){}}
 function br(c,m){var b=$("bar");b.className=c||"";b.textContent=m||""}
 function nt(m){br("note",m);clearTimeout(nt._t);nt._t=setTimeout(br,2600)}
 function hl(){fetch("/health").then(function(r){return r.json()}).then(function(j){$("dot").className="dot"+(j.ok?" on":" off");
@@ -105,6 +106,7 @@ $("hp").textContent=j.ok?"live":"degraded"}).catch(function(){$("dot").className
 $("hp").textContent="down"})}
 async function P(op,x){var b={id:++n,op:op};
 if(op=="collections")b.db=fl();else if(coll){b.db=fl();b.collection=coll}else b.file=fl();
+var dlm=$("dlm").value;if(dlm)b.delimiter=dlm[0];
 return (await fetch("/query",{method:"POST",body:JSON.stringify(Object.assign(b,x))})).json()}
 async function lc(){var v=fl();if(v==lcFor)return dbv;lcFor=v;dbv=false;var c=$("cols");
 try{var j=await P("collections");

@@ -328,6 +328,7 @@ fn health_dashboard_and_query_over_http() {
     assert!(r.body.contains("P(\"collections\")"));
     assert!(r.body.contains("P(\"count\""));
     assert!(r.body.contains("id=\"addSt\""));
+    assert!(r.body.contains("id=\"dlm\""));
     let len: usize = r
         .header("content-length")
         .expect("content-length")
