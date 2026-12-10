@@ -146,39 +146,64 @@ scans while staying durable.
 
 ---
 
-## The measurement you asked for: index vs nested, modeled
+## The measurement you asked for: index vs nested, MEASURED
 
-You asked which is worse in practice before committing. I could not measure it
-on the engine (no toolchain — see below), so here is the cost model, stated
-explicitly so it can be refuted.
+This section used to be a cost model, written when there was no index to
+measure, and it ended by recommending exactly one thing: *"run the index
+prototype and measure point-lookup latency at 1M rows. If it is not ~1000×
+better than the 3.2 ms scan, the cost model is wrong."*
 
-Per row, the current loop performs: one null-bit test (branch), one `Vec::get`
-(bounds check returning `Option`), one predicate match, one conditional
-`word |= …`. Assume 2–4 cycles/row after inlining — reasonable for that
-sequence, **unverified**.
+That has now been done. The model was wrong in both directions, and the
+errors are instructive.
 
-| query | 1M rows, no index | with index | with zone map |
+### The numbers
+
+`fastmongo/bench/compare.py`, 1,000,000 rows, ubuntu-latest 4 vCPU, committed
+to the `bench-results` branch. In-process (open once, then query):
+
+| query | scan | indexed | speedup |
 | --- | ---: | ---: | ---: |
-| point lookup, unique field | 3.2 ms (full scan) | **~1 µs** | 3.2 ms (no help) |
-| range, 1% selectivity | 3.2 ms | **~30 µs** | ~3.2 ms (min/max too coarse) |
-| range, 10% selectivity | 3.2 ms | ~1.5 ms (index + fetch) | ~1.6 ms |
-| full count | 3.4 ms | no help | no help |
-| `$group`, 8 keys | 3.4 ms | no help | no help |
+| point lookup, unique field (`name`) | 3.63 ms | **0.0004 ms** | **9,044×** |
+| group, ~12% selectivity (`city`) | 5.56 ms | 5.54 ms | 1.0× |
+| full count | 6.17 ms | — | no help |
+| `$group` 8 keys | 5.72 ms | — | no help |
 
-**Conclusion: index first.** It changes the complexity class of the query
-shape users actually issue (find a document by something other than `_id`),
-by ~1000× at 1M rows. Nested support is a *capability* gap — it makes some
-schemas impossible — but it is not a *performance* gap, and it does not make
-any existing query faster.
+**The claim holds and then some: ~9,000×, not ~1,000×.** The model assumed
+the index lookup itself was ~1 µs; it is 0.4 µs.
 
-Zone maps only pay off for scans large enough to matter, which is a scale
-(>10M rows) this product's stated envelope (50–250 MB, ~1M docs) does not
-reach. **They are the wrong first investment for this product envelope.**
+**But the second row matters just as much.** An equality index does *nothing*
+for a query matching 12% of the table — 1.0×, because you still touch
+125,000 rows and counting them dominates. Indexes change the complexity class
+of *point* queries, not of *analytical* ones. Anyone expecting "indexes make
+it fast" to apply to `{city: "Pune"}` at 12% selectivity will be disappointed,
+and the table says so rather than leaving it implied.
 
-That last point is the strongest argument in this study: at 1M docs, a full
-scan is 3 ms. Zone maps exist to avoid work that already takes 3 ms. Indexes
-exist to avoid work that would take *hours* at the scale people actually put
-documents.
+### Two bugs the measurement found that no test did
+
+1. **The first version of this benchmark measured only `city`** and reported
+   **1.3×** against a doc claim of ~1,000×. The claim was about a point
+   lookup; the benchmark was not. A benchmark that measures the wrong shape
+   is worse than no benchmark, because it produces a number.
+
+2. **Dictionary columns were O(dictionary) per chunk after every reopen.**
+   `Col::Dict`'s string→id map was built only on the insert path, so a
+   reopened database answered `{name: "..."}` with a linear scan of the whole
+   dictionary, once per chunk. The scan arm took **18.9 seconds** instead of
+   3.6 ms — 5,200× slower. It was invisible because every prior timing used
+   `city`, which has 8 distinct values; linear-scanning 8 strings is free.
+   The bug only appears on a column with many distinct values, which is
+   exactly what a unique field is.
+
+   Fixed by building the map at decode time, with a test that asserts the
+   structure rather than a duration.
+
+### What this does not change
+
+Nested support was the *capability* gap and was already built; this study was
+about performance. Zone maps are still the wrong investment: they avoid work
+that already takes 5 ms, in a product envelope (~1M docs) where nothing takes
+hours. That conclusion is unchanged and now rests on measurements instead of
+assumptions.
 
 ---
 
