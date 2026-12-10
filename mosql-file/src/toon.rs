@@ -81,7 +81,14 @@ fn prep(text: &str) -> Result<Vec<TLine>, String> {
         if spaces % 2 != 0 {
             return Err(alloc::format!("toon: indentation is not a multiple of 2: {:?}", raw));
         }
-        out.push(TLine { depth: spaces / 2, content: String::from(raw), blank: false });
+        // `content` is the line WITHOUT its indentation: every predicate
+        // (list item, header key, row) reads it as text, and `depth` carries
+        // the structural level separately.
+        out.push(TLine {
+            depth: spaces / 2,
+            content: String::from(&raw[spaces..]),
+            blank: false,
+        });
     }
     Ok(out)
 }
@@ -1571,9 +1578,17 @@ mod tests {
 
     #[test]
     fn root_tabular_array_is_rows() {
-        let rows = decode_rows("users[2]{id,name}:\n  1,Ada\n  2,Bob").unwrap();
+        // A keyless root header is an array document -> one row per element.
+        let rows = decode_rows("[2]{id,name}:\n  1,Ada\n  2,Bob").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].as_obj().unwrap()["name"].as_str(), Some("Bob"));
+        // With a key the root is an object -> exactly one row holding the array.
+        let rows = decode_rows("users[2]{id,name}:\n  1,Ada\n  2,Bob").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].as_obj().unwrap()["users"].as_arr().unwrap().len(),
+            2
+        );
     }
 
     #[test]
