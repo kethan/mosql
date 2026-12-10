@@ -665,7 +665,7 @@ fn flow_value(s: &str, pos: &mut usize, no: usize) -> Result<Val, String> {
                     *pos += 1;
                     break;
                 } else {
-                    return Err(alloc::format!("yaml line {}: expected ',' or '}' in flow mapping", no));
+                    return Err(alloc::format!("yaml line {}: expected ',' or '}}' in flow mapping", no));
                 }
             }
             Ok(Val::Obj(obj))

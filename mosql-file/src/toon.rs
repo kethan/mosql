@@ -255,7 +255,8 @@ impl<'a> Parser<'a> {
             }
             if header_candidate(&content) {
                 let h = parse_header(&content)?;
-                let key = match h.key {
+                // Clone the key: `h` itself is still needed below.
+                let key = match h.key.clone() {
                     Some(k) => k,
                     None => return Err(String::from("toon: keyless array header in object field position")),
                 };
@@ -501,7 +502,8 @@ impl<'a> Parser<'a> {
                     }
                     self.parse_array_body(item_depth, &h)
                 }
-                Some(key) => {
+                Some(ref key) => {
+                    let key = key.clone();
                     // First field of a list-item object on the hyphen line
                     // (§10): the field stands at depth + 1, its scope at +2.
                     let field_depth = item_depth + 1;
@@ -1245,14 +1247,14 @@ fn column_field(key: &str, items: &[Val]) -> Option<Field> {
         };
         values.push(o.get(key)?);
     }
-    if values.iter().all(is_prim) {
+    if values.iter().all(|v| is_prim(v)) {
         return Some(Field { name: String::from(key), group: None });
     }
     // Nested-uniform: all non-empty objects with the same key set.
     let objs: Vec<&Obj> = values
         .iter()
         .filter_map(|v| match v {
-            Val::Obj(o) if !o.is_empty() => Some(*o),
+            Val::Obj(o) if !o.is_empty() => Some(o),
             _ => None,
         })
         .collect();

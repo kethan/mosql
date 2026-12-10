@@ -111,7 +111,10 @@ jobs:
             # Linker and harness failures put the cause after the summary, so
             # include the tail in the annotation itself (the job log is not
             # readable everywhere).
-            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
+            # Every error line, not just the first: a multi-error compile
+            # used to hide errors 2..N behind `head -4`, and the job log is
+            # not readable from every environment.
+            msg=$(grep -E '^(error| *--> )' /tmp/plain.log | head -60 | tr '\n' ' ')
             msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
             # Assertion detail lives in the panic block, not in the summary.
