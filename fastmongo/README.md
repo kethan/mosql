@@ -6,7 +6,7 @@ first.**
 
 ```bash
 cargo test --release          # 53 integration + 29 unit + 3 gate tests
-cargo build --release         # 512 KB stripped (target < 550 KB, gate < 750 KB)
+cargo build --release         # 515 KB stripped (target < 550 KB, gate < 750 KB)
 ./target/release/fastmongo --file app.fdb -e 'insert clicks {"_id":1,"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'find clicks {"city":"Pune"}'
 ./target/release/fastmongo --file app.fdb -e 'updateOne clicks {"_id":1} {"$set":{"city":"Mumbai"}}'

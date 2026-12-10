@@ -97,7 +97,7 @@ Applying it:
 | --- | ---: | ---: |
 | A: dotted paths | ~530–550 KB | **473 KB** (predates arrays) |
 | B: array column + codec | ~575–600 KB | **478 KB** — +5 KB over A |
-| indexes (rev. 3) | not estimated | **512 KB** — +34 KB |
+| indexes (rev. 3) | not estimated | **515 KB** — +37 KB |
 | C: nested storage path | ~680–720 KB | not attempted |
 
 **Both estimates were wrong by an order of magnitude, in the same direction.**
