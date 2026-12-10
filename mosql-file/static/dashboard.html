@@ -70,7 +70,7 @@ pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
 <label>limit <input id="limit" type="number" value="50"></label>
 <button id="pv">‹</button><b id=pgi></b><button id="nx">›</button>
 <button id="go">Refresh</button><label><input type="checkbox" id="auto"> auto 2s</label><button id="add">+ Add row</button>
-</div><div class="pills" id="pills" hidden></div></div>
+</div><div class="pills" id="cols" hidden></div><div class="pills" id="pills" hidden></div></div>
 <div id="bar"></div><div class="meta" id="meta"></div>
 <div class="tw" id="tw"><div class="empty">Enter a file path and press <b>Refresh</b><br>or try <code>?file=./notes.ndjson</code></div></div>
 <footer>POST <code>/query</code> · click a column to sort · click a row to inspect, edit, delete · health at <code>/health</code></footer>
@@ -85,7 +85,7 @@ pre{margin:0;overflow:auto;max-height:44vh;font-size:12px}
 <div class="drow"><button id="addCancel">Cancel</button><button id="addOk">Insert</button></div>
 </div></dialog>
 <script>
-var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false;
+var n=0,bz=false,rw=[],cl=[],sc=-1,sd=1,tt=null,sp=false,sl=null,sk=0,mr=false,coll=null,dbv=false,lcFor="";
 var $=function(i){return document.getElementById(i)};
 try{var s=JSON.parse(localStorage.getItem("mosql-dash")||"{}");
 ["file","q","limit"].forEach(function(k){if(s[k])$(k).value=s[k]});
@@ -97,7 +97,15 @@ function nt(m){br("note",m);clearTimeout(nt._t);nt._t=setTimeout(br,2600)}
 function hl(){fetch("/health").then(function(r){return r.json()}).then(function(j){$("dot").className="dot"+(j.ok?" on":" off");
 $("hp").textContent=j.ok?"live":"degraded"}).catch(function(){$("dot").className="dot off";
 $("hp").textContent="down"})}
-async function P(op,x){return (await fetch("/query",{method:"POST",body:JSON.stringify(Object.assign({id:++n,file:fl(),op:op},x))})).json()}
+async function P(op,x){var b={id:++n,op:op};
+if(op=="collections")b.db=fl();else if(coll){b.db=fl();b.collection=coll}else b.file=fl();
+return (await fetch("/query",{method:"POST",body:JSON.stringify(Object.assign(b,x))})).json()}
+async function lc(){var v=fl();if(v==lcFor)return dbv;lcFor=v;dbv=false;var c=$("cols");
+try{var j=await P("collections");
+if(!j.ok||!Array.isArray(j.data)){c.hidden=true;return false}
+c.innerHTML="";j.data.forEach(function(nm){var b=document.createElement("button");
+b.className="pill";b.textContent=nm;b.onclick=function(){coll=nm;rl()};c.appendChild(b)});
+c.hidden=!j.data.length;dbv=true;return true}catch(e){c.hidden=true;return false}}
 function fl(){return $("file").value.trim()}
 function lm(){var v=+$("limit").value||50;return v<1?1:v>10000?10000:v|0}
 function ae(m){var e=$("addErr");e.style.display=m?"block":"none";e.textContent=m}
@@ -122,6 +130,7 @@ var ty=v===null||v===undefined?"z":typeof v=="number"||typeof v=="boolean"?"n":t
 if(ty)td.className=ty;td.textContent=v===null?"null":v===undefined?"":typeof v=="object"?JSON.stringify(v):String(v);tr.appendChild(td)});tr.onclick=function(){openRow(r)};tb.appendChild(tr)});t.appendChild(tb);tw.innerHTML="";tw.appendChild(t);
 var m="showing <b>"+rw.length+"</b> rows";
 if(tt!=null)m+=" of <b>"+(sp?"~":"")+tt+"</b>";
+if(coll)m+=" · <b>"+coll+"</b>";
 if(sc>=0&&cl[sc])m+=" · sorted by <b>"+cl[sc]+"</b> "+(sd>0?"↑":"↓");
 $("meta").innerHTML=m}
 async function rf(){var f=fl();
@@ -138,7 +147,7 @@ try{history.replaceState(null,"","?file="+encodeURIComponent(f))}catch(e){}sv();
 hl()}catch(e){br("err",e.message)}bz=false;
 $("go").disabled=false;
 $("go").textContent="Refresh"}
-async function rl(){await Promise.all([rf(),sh()])}
+async function rl(){if(await lc()&&!coll){$("meta").innerHTML="db folder · pick a collection";return}await Promise.all([rf(),sh()])}
 function em(on){var p=$("rowJson");p.contentEditable=on;
 $("rowEdit").hidden=on;
 $("rowSave").hidden=!on;
@@ -149,7 +158,7 @@ var has=r&&r._id!=null;
 $("rowDel").disabled=$("rowEdit").disabled=!has;
 $("rowDlg").showModal()}
 $("go").onclick=rl;
-["file","q"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter"){sv();sk=0;rl()}})});
+["file","q"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter"){sv();sk=0;coll=null;rl()}})});
 $("auto").onchange=function(){if(this.checked)rl()};
 $("pv").onclick=function(){if(sk>0){sk=Math.max(0,sk-lm());rl()}};
 $("nx").onclick=function(){if(mr){sk+=lm();rl()}};

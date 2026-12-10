@@ -325,6 +325,7 @@ fn health_dashboard_and_query_over_http() {
     assert!(r.body.contains("skip:sk"));
     assert!(r.body.contains("contentEditable"));
     assert!(r.body.contains("$set"));
+    assert!(r.body.contains("P(\"collections\")"));
     let len: usize = r
         .header("content-length")
         .expect("content-length")
