@@ -1156,6 +1156,14 @@ fn toon_official_conformance_fixtures() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/toon");
     let mut checked = 0usize;
     let mut skipped = 0usize;
+    // Collect instead of asserting on the first mismatch: one CI round then
+    // shows every failing case (the job log is not readable remotely).
+    let mut failures: Vec<String> = Vec::new();
+    let note = |tag: String, msg: String, failures: &mut Vec<String>| {
+        if failures.len() < 40 {
+            failures.push(format!("{tag}: {msg}"));
+        }
+    };
 
     let mut decode_files: Vec<PathBuf> = std::fs::read_dir(base.join("decode"))
         .expect("vendored decode fixtures")
@@ -1184,16 +1192,25 @@ fn toon_official_conformance_fixtures() {
                 .unwrap_or(false);
             let result = toon::decode_value(input);
             if should_err {
-                assert!(result.is_err(), "{tag}: expected an error, got {result:?}");
+                if result.is_ok() {
+                    note(tag, String::from("expected an error, got ok"), &mut failures);
+                }
             } else {
-                let got = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                let expected = t.as_obj().unwrap().get("expected").cloned().unwrap_or(Val::Null);
-                assert!(
-                    fixture_deep_eq(&got, &expected),
-                    "{tag}:\n  got      {}\n  expected {}",
-                    json::serialize(&got),
-                    json::serialize(&expected)
-                );
+                match result {
+                    Ok(got) => {
+                        let expected =
+                            t.as_obj().unwrap().get("expected").cloned().unwrap_or(Val::Null);
+                        if !fixture_deep_eq(&got, &expected) {
+                            let msg = format!(
+                                "got {} expected {}",
+                                json::serialize(&got),
+                                json::serialize(&expected)
+                            );
+                            note(tag, msg, &mut failures);
+                        }
+                    }
+                    Err(e) => note(tag, e, &mut failures),
+                }
             }
             checked += 1;
         }
@@ -1225,11 +1242,10 @@ fn toon_official_conformance_fixtures() {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let got = toon::encode_value(&input);
-            assert_eq!(
-                got.trim_end_matches('\n'),
-                expected.trim_end_matches('\n'),
-                "{tag}"
-            );
+            if got.trim_end_matches('\n') != expected.trim_end_matches('\n') {
+                let msg = format!("got {:?} expected {:?}", got, expected);
+                note(tag, msg, &mut failures);
+            }
             checked += 1;
         }
     }
@@ -1237,5 +1253,11 @@ fn toon_official_conformance_fixtures() {
     assert!(
         checked > 250,
         "only {checked} fixture cases ran ({skipped} skipped) — the walk is broken"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} conformance case(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

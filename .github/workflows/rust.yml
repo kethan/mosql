@@ -116,6 +116,9 @@ jobs:
             # not readable from every environment.
             msg=$(grep -E '^(error| *--> )' /tmp/plain.log | head -60 | tr '\n' ' ')
             msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
+            # Panic messages (assert details) live after `failures:` — the
+            # job log is not readable remotely, so fold them in too.
+            msg="$msg >>> FAIL: $(sed -n '/^failures:/,$p' /tmp/plain.log | head -50 | tr '\n' ' ')"
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
             # Assertion detail lives in the panic block, not in the summary.
             # `assert_eq!` prints its own "left/right" block a few lines below
