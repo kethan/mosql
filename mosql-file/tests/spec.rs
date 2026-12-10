@@ -1059,12 +1059,16 @@ fn yaml_decodes_documents_to_rows() {
     assert_eq!(single.docs[0].as_obj().unwrap()["b"].as_arr().unwrap().len(), 2);
 
     // Anchors/aliases/tags are an explicit error with the line number.
+    // `.err()` instead of `.unwrap_err()`: `Table` has no `Debug` impl.
     let err = codec::decode(b"base: &a 1\ncopy: *a\n", Format::Yaml, &ReadOpts::default())
-        .unwrap_err();
+        .err()
+        .expect("anchors must be rejected");
     assert!(err.contains("anchor") || err.contains("alias"), "anchor error: {err}");
 
     // Tab indentation is refused with a line number, not silently accepted.
-    let err = codec::decode(b"a:\n\tb: 1\n", Format::Yaml, &ReadOpts::default()).unwrap_err();
+    let err = codec::decode(b"a:\n\tb: 1\n", Format::Yaml, &ReadOpts::default())
+        .err()
+        .expect("tab indentation must be rejected");
     assert!(err.contains("line 2"), "tab error should carry a line number: {err}");
     let _ = std::fs::remove_dir_all(&temp_dir("yaml-decode"));
 }
