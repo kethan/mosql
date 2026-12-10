@@ -761,11 +761,17 @@ pub fn parse_f64(s: &str) -> Option<f64> {
     let mut mant: u64 = 0;
     let mut digits = 0usize;
     let mut any = false;
+    // Integer digits past the 19-digit mantissa cap still carry magnitude:
+    // remember how many were dropped and scale by 10^n afterwards. (Skipping
+    // them silently turned 10^20 into 10^18.)
+    let mut extra_exp = 0i32;
     while i < b.len() && b[i].is_ascii_digit() {
         any = true;
         if digits < 19 {
             mant = mant * 10 + (b[i] - b'0') as u64;
             digits += 1;
+        } else {
+            extra_exp += 1;
         }
         i += 1;
     }
@@ -786,6 +792,9 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         return None;
     }
     let mut value = mant as f64 / frac_scale;
+    for _ in 0..extra_exp {
+        value *= 10.0;
+    }
     if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
         i += 1;
         let mut exp_neg = false;

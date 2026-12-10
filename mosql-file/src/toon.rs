@@ -258,9 +258,6 @@ impl<'a> Parser<'a> {
             if next.depth > depth {
                 return Err(alloc::format!("toon: over-indented line: {:?}", content));
             }
-            if is_list_item(&content) {
-                return Err(alloc::format!("toon: list item where a field was expected: {:?}", content));
-            }
             if header_candidate(&content) {
                 let h = parse_header(&content)?;
                 // Clone the key: `h` itself is still needed below.
@@ -289,6 +286,11 @@ impl<'a> Parser<'a> {
                     typed(rest)?
                 };
                 obj.0.push((key, v));
+            } else if is_list_item(&content) {
+                // No colon: a list item cannot appear at object depth. With a
+                // colon the line is a key-value line whose key starts with
+                // `- ` (§: "a hyphen-leading line outside a list is kv").
+                return Err(alloc::format!("toon: list item where a field was expected: {:?}", content));
             } else {
                 return Err(alloc::format!("toon: expected 'key: value': {:?}", content));
             }
@@ -989,7 +991,8 @@ fn parse_fields(s: &str, delim: char) -> Result<Vec<Field>, String> {
             }
         }
         let name = key_token(name_raw)?;
-        if name.is_empty() {
+        // A quoted name may be empty (`{"": …}`); an unquoted one may not.
+        if name.is_empty() && !name_raw.starts_with('"') {
             return Err(String::from("toon: field entry without a name"));
         }
         if out.iter().any(|f| f.name == name) {
