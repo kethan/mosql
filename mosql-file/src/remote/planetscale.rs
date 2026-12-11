@@ -71,8 +71,8 @@ fn parse_response(status: i32, body: &str) -> Result<Step, String> {
     if let Some(Val::Arr(fields)) = result.get("fields") {
         for f in fields {
             if let Val::Obj(fo) = f {
-                cols.push(fo.get("name").and_then(as_str).unwrap_or("").to_string());
-                types.push(fo.get("type").and_then(as_str).unwrap_or("").to_string());
+                cols.push(String::from(fo.get("name").and_then(as_str).unwrap_or("")));
+                types.push(String::from(fo.get("type").and_then(as_str).unwrap_or("")));
             }
         }
     }
@@ -202,7 +202,10 @@ mod tests {
         // lengths = [2, 3, 10, 5] — and a -1 for NULL.
         let joined = "427.52024-01-01hello";
         let encoded = b64_encode(joined);
-        let types = ["INT32", "FLOAT64", "DATE", "TEXT", "INT64"];
+        let types: Vec<String> = ["INT32", "FLOAT64", "DATE", "TEXT", "INT64"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect();
         let mut ro = Obj::new();
         let mut lengths = Vec::new();
         for w in [2i64, 3, 10, 5, -1] {

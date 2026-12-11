@@ -115,11 +115,10 @@ fn parse_response(status: i32, body: &str, n_stmts: usize) -> Result<Vec<Step>, 
         if ro.get("success") == Some(&Val::Bool(false)) {
             return Err(format!("d1 error: {}", head(body, 200)));
         }
-        let affected = ro
-            .get("meta")
-            .and_then(|m| m.get("changes"))
-            .and_then(num_i64)
-            .unwrap_or(0);
+        let affected = match ro.get("meta") {
+            Some(Val::Obj(m)) => m.get("changes").and_then(num_i64).unwrap_or(0),
+            _ => 0,
+        };
         // Row-objects: columns from the first row's keys, values by name.
         let rows_v = match ro.get("results") {
             Some(Val::Arr(a)) => a.clone(),

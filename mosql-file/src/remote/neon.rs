@@ -125,12 +125,7 @@ fn step_from_result(item: Val) -> Result<Step, String> {
     if let Some(Val::Arr(fields)) = o.get("fields") {
         for f in fields {
             if let Val::Obj(fo) = f {
-                cols.push(
-                    fo.get("name")
-                        .and_then(as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                );
+                cols.push(String::from(fo.get("name").and_then(as_str).unwrap_or("")));
                 oids.push(fo.get("dataTypeID").and_then(num_i64).unwrap_or(0));
             }
         }
