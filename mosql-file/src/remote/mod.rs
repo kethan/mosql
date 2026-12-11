@@ -1456,6 +1456,14 @@ fn cmd_delete(conn: &Conn, table: &str, req: &Request, single: bool) -> Result<V
 // ---------------------------------------------------------------------------
 
 pub fn run(target_name: &str, req: &Request, pretty: bool) -> Result<i32, String> {
+    let data = execute(target_name, req)?;
+    Ok(cli::emit(&data, &req.opts, pretty, None))
+}
+
+/// Execute `req` against the named target and return the result data.
+/// [`run`] is the CLI wrapper (it emits to stdout); `serve --target` and the
+/// `/query` protocol call this directly to answer HTTP with the same bytes.
+pub fn execute(target_name: &str, req: &Request) -> Result<Val, String> {
     let table = match &req.target {
         Target::File { path } if !path.is_empty() => path.clone(),
         Target::File { .. } => {
@@ -1470,20 +1478,23 @@ pub fn run(target_name: &str, req: &Request, pretty: bool) -> Result<i32, String
         }
     };
     let conn = load_conn(target_name)?;
-    let data = match req.op.as_str() {
-        "find" | "find-one" => cmd_find(&conn, &table, req)?,
-        "count" => cmd_count(&conn, &table, req)?,
-        "insert" | "insert-one" | "insert-many" => cmd_insert(&conn, &table, req)?,
-        "update" | "update-one" => cmd_update(&conn, &table, req, req.op == "update-one")?,
-        "delete" | "delete-one" => cmd_delete(&conn, &table, req, req.op == "delete-one")?,
-        other => {
-            return Err(format!(
-                "command '{}' is not supported with --target yet",
-                other
-            ))
-        }
-    };
-    Ok(cli::emit(&data, &req.opts, pretty, None))
+    exec_conn(&conn, &table, req)
+}
+
+/// The provider dispatch with the connection already loaded — testable
+/// against a mock server without touching `./mosql-targets.json`.
+fn exec_conn(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
+    match req.op.as_str() {
+        "find" | "find-one" => cmd_find(conn, table, req),
+        "count" => cmd_count(conn, table, req),
+        "insert" | "insert-one" | "insert-many" => cmd_insert(conn, table, req),
+        "update" | "update-one" => cmd_update(conn, table, req, req.op == "update-one"),
+        "delete" | "delete-one" => cmd_delete(conn, table, req, req.op == "delete-one"),
+        other => Err(format!(
+            "command '{}' is not supported with --target yet",
+            other
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,6 +1523,69 @@ mod tests {
 
         assert!(parse_url("ftp://x").is_err());
         assert!(parse_url("no-scheme").is_err());
+    }
+
+    #[test]
+    fn rest_shaped_requests_dispatch_through_exec_conn() {
+        // The exact op-objects `rest` builds (op/file/query/…) must compile
+        // through stdio::build_request and dispatch over a provider wire —
+        // this is the contract `serve --target` runs on.
+        let respond = r#"{"columns":["_id","n"],"rows":[["r1",7]],"rowCount":1}"#;
+        let (base, h) = mock_one(
+            "/v1/databases/db-1/query",
+            &[("headers", "Authorization: Bearer sk_test")],
+            respond,
+        );
+        let conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base),
+            Dialect::postgres(),
+        );
+
+        // find — what the REST list route sends.
+        let mut o = Obj::new();
+        o.insert(String::from("op"), Val::str("find"));
+        o.insert(String::from("file"), Val::str("people"));
+        o.insert(String::from("query"), Val::Obj(Obj::new()));
+        let req = crate::stdio::build_request(&Val::Obj(o)).unwrap();
+        let data = exec_conn(&conn, "people", &req).unwrap();
+        let arr = data.as_arr().expect("find answers an array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].as_obj().and_then(|d| d.get("_id")),
+            Some(&Val::str("r1"))
+        );
+        h.join().unwrap();
+
+        // find-one — what the REST get route sends.
+        let (base2, h2) = mock_one(
+            "/v1/databases/db-1/query",
+            &[("headers", "Authorization: Bearer sk_test")],
+            respond,
+        );
+        let conn2 = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base2),
+            Dialect::postgres(),
+        );
+        let mut o2 = Obj::new();
+        o2.insert(String::from("op"), Val::str("find-one"));
+        o2.insert(String::from("file"), Val::str("people"));
+        let mut q = Obj::new();
+        q.insert(String::from("_id"), Val::str("r1"));
+        o2.insert(String::from("query"), Val::Obj(q));
+        let req2 = crate::stdio::build_request(&Val::Obj(o2)).unwrap();
+        let doc = exec_conn(&conn2, "people", &req2).unwrap();
+        assert_eq!(doc.as_obj().and_then(|d| d.get("n")), Some(&Val::Num(7.0)));
+        h2.join().unwrap();
+
+        // An op the remote path does not know refuses by name.
+        let mut o3 = Obj::new();
+        o3.insert(String::from("op"), Val::str("aggregate"));
+        o3.insert(String::from("file"), Val::str("people"));
+        let req3 = crate::stdio::build_request(&Val::Obj(o3)).unwrap();
+        let err = exec_conn(&conn, "people", &req3).unwrap_err();
+        assert!(err.contains("not supported with --target"), "err={}", err);
     }
 
     #[test]

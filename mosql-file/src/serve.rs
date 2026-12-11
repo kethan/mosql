@@ -16,6 +16,11 @@
 //! * CORS (`access-control-allow-origin: *`) on `/query` and preflights, so a
 //!   browser frontend on any origin can talk to it.
 //!
+//! * `serve --target <name>` (feature `remote`) — every `/api/v1` route and
+//!   `POST /query` executes against the serverless DB named in
+//!   `./mosql-targets.json` instead of local files. The bytes on the wire do
+//!   not change: one API, two backends.
+//!
 //! Deliberate scope, documented rather than hidden:
 //!
 //! * **Sequential accept** — one connection at a time. Fine for a local,
@@ -59,6 +64,7 @@ pub fn run(
     addr: &str,
     static_dir: Option<&str>,
     paginate: Option<rest::Pagination>,
+    target: Option<&str>,
 ) -> Result<(), String> {
     let (ip, port) = parse_addr(addr)?;
     let root = match static_dir {
@@ -68,6 +74,10 @@ pub fn run(
     sys::net_startup()?;
     let listener = sys::tcp_listen(ip, port)?;
     let mut banner = format!("mosql-serve: http://{}/query", addr);
+    if let Some(t) = target {
+        banner.push_str(" -> target ");
+        banner.push_str(t);
+    }
     if let Some(r) = &root {
         banner.push_str(" + static ");
         banner.push_str(r);
@@ -79,7 +89,7 @@ pub fn run(
         // anything else (EMFILE, aborted connection) drops and continues, the
         // same shape every production accept loop uses.
         if let Ok(stream) = listener.accept() {
-            let _ = serve_conn(stream, root.as_deref(), paginate);
+            let _ = serve_conn(stream, root.as_deref(), paginate, target);
         }
     }
 }
@@ -562,15 +572,16 @@ fn serve_static(
 fn rest_reply(
     stream: &mut sys::TcpStream,
     method: Method,
-    target: &str,
+    http_target: &str,
     body: &[u8],
     keep: bool,
     head_only: bool,
     paginate: Option<rest::Pagination>,
+    db_target: Option<&str>,
 ) -> Result<(), String> {
-    let (path, query) = match target.find('?') {
-        Some(i) => (&target[..i], &target[i + 1..]),
-        None => (target, ""),
+    let (path, query) = match http_target.find('?') {
+        Some(i) => (&http_target[..i], &http_target[i + 1..]),
+        None => (http_target, ""),
     };
     let verb = match method {
         Method::Get | Method::Head => "GET",
@@ -580,7 +591,7 @@ fn rest_reply(
         Method::Delete => "DELETE",
         _ => "GET",
     };
-    let resp = rest::handle_with_pagination(verb, path, query, body, paginate);
+    let resp = rest::handle_with_target(verb, path, query, body, paginate, db_target);
     let mut extra: Vec<(&str, &str)> = CORS.to_vec();
     if let Some(a) = resp.allow {
         extra.push(("allow", a));
@@ -604,6 +615,7 @@ fn serve_conn(
     mut stream: sys::TcpStream,
     root: Option<&str>,
     paginate: Option<rest::Pagination>,
+    db_target: Option<&str>,
 ) -> Result<(), String> {
     let mut rbuf: Vec<u8> = Vec::with_capacity(HEADER_CAP + READ_CHUNK);
     let mut pos: usize = 0;
@@ -704,7 +716,7 @@ fn serve_conn(
             ),
             Method::Get | Method::Head => {
                 if path.starts_with("/api/v1") {
-                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate)
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate, db_target)
                 } else if path == "/health" {
                     respond_json(
                         &mut stream,
@@ -750,7 +762,7 @@ fn serve_conn(
             }
             Method::Post | Method::Put | Method::Patch | Method::Delete => {
                 if path.starts_with("/api/v1") {
-                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate)
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate, db_target)
                 } else if method == Method::Post && path == "/query" {
                     let text = match core::str::from_utf8(&body) {
                         Ok(t) => t,
@@ -767,7 +779,7 @@ fn serve_conn(
                         }
                     };
                     // The whole point: the stdio engine, in-process.
-                    let response = stdio::handle_line(text);
+                    let response = stdio::handle_line_target(text, db_target);
                     respond_json(
                         &mut stream,
                         "200 OK",

@@ -496,17 +496,22 @@ pub fn run(args: Vec<String>) -> i32 {
         if parsed.stdio {
             return fail("--target is not supported with --stdio yet", 2);
         }
-        if parsed.target.is_none() {
-            parsed.target = Some(Target::File { path: String::from("") });
+        // `serve --target <name>` falls through: every HTTP request runs
+        // against the target itself (REST routes and POST /query), so the
+        // server — not one CLI request — owns the dispatch.
+        if parsed.command.as_deref() != Some("serve") {
+            if parsed.target.is_none() {
+                parsed.target = Some(Target::File { path: String::from("") });
+            }
+            let req = match build_request(&mut parsed) {
+                Ok(r) => r,
+                Err(e) => return fail(&e, 2),
+            };
+            return match crate::remote::run(&remote_name, &req, parsed.pretty) {
+                Ok(code) => code,
+                Err(e) => fail(&e, 1),
+            };
         }
-        let req = match build_request(&mut parsed) {
-            Ok(r) => r,
-            Err(e) => return fail(&e, 2),
-        };
-        return match crate::remote::run(&remote_name, &req, parsed.pretty) {
-            Ok(code) => code,
-            Err(e) => fail(&e, 1),
-        };
     }
 
     if parsed.stdio {
@@ -526,7 +531,12 @@ pub fn run(args: Vec<String>) -> i32 {
             max: parsed.paginate_max,
         });
         // The server owns the process from here: no request build, no store.
-        return match serve::run(&addr, parsed.static_dir.as_deref(), paginate) {
+        // With `--target`, each request executes against the serverless DB.
+        #[cfg(feature = "remote")]
+        let db_target: Option<&str> = parsed.remote_target.as_deref();
+        #[cfg(not(feature = "remote"))]
+        let db_target: Option<&str> = None;
+        return match serve::run(&addr, parsed.static_dir.as_deref(), paginate, db_target) {
             Ok(()) => 0,
             Err(e) => fail(&e, 1),
         };

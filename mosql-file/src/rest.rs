@@ -75,6 +75,21 @@ pub fn handle_with_pagination(
     body: &[u8],
     paginate: Option<Pagination>,
 ) -> Response {
+    handle_with_target(verb, path, raw_query, body, paginate, None)
+}
+
+/// [`handle_with_pagination`] with a remote serverless-DB target threaded to
+/// every route. The op-objects the handlers build are the same grammar the
+/// CLI sends, so they execute through `remote::execute` instead of the local
+/// store; `target: None` selects the local-file backend (the default).
+pub fn handle_with_target(
+    verb: &str,
+    path: &str,
+    raw_query: &str,
+    body: &[u8],
+    paginate: Option<Pagination>,
+    target: Option<&str>,
+) -> Response {
     // Fragments are never sent by clients; strip defensively.
     let path = match path.find('#') {
         Some(i) => &path[..i],
@@ -103,8 +118,8 @@ pub fn handle_with_pagination(
     }
     if segs.len() == 1 {
         return match verb {
-            "GET" => list(&collection, raw_query, paginate),
-            "POST" => create(&collection, body),
+            "GET" => list(target, &collection, raw_query, paginate),
+            "POST" => create(target, &collection, body),
             _ => method_not_allowed("GET, HEAD, POST"),
         };
     }
@@ -116,24 +131,24 @@ pub fn handle_with_pagination(
         return bad("id must not be empty");
     }
     match verb {
-        "GET" => get(&collection, &id, raw_query),
-        "PUT" => replace(&collection, &id, raw_query, body),
-        "PATCH" => patch(&collection, &id, raw_query, body),
-        "DELETE" => remove(&collection, &id, raw_query),
+        "GET" => get(target, &collection, &id, raw_query),
+        "PUT" => replace(target, &collection, &id, raw_query, body),
+        "PATCH" => patch(target, &collection, &id, raw_query, body),
+        "DELETE" => remove(target, &collection, &id, raw_query),
         _ => method_not_allowed("GET, HEAD, PUT, PATCH, DELETE"),
     }
 }
 
 // ---------------------------------------------------------------- route ops
 
-fn list(collection: &str, raw_query: &str, paginate: Option<Pagination>) -> Response {
+fn list(target: Option<&str>, collection: &str, raw_query: &str, paginate: Option<Pagination>) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     if let Some(pag) = paginate {
-        return list_page(&file, qs, pag);
+        return list_page(target, &file, qs, pag);
     }
     let mut o = Obj::new();
     o.insert(String::from("op"), Val::Str(String::from("find")));
@@ -150,7 +165,7 @@ fn list(collection: &str, raw_query: &str, paginate: Option<Pagination>) -> Resp
     if let Some(v) = qs.select {
         o.insert(String::from("select"), v);
     }
-    match run(&file, o) {
+    match run(target, &file, o) {
         Ok(v) => out("200 OK", json::serialize(&v), None),
         Err(e) => engine_err(e),
     }
@@ -160,7 +175,7 @@ fn list(collection: &str, raw_query: &str, paginate: Option<Pagination>) -> Resp
 /// page — the same COUNT + SELECT pair every Feathers adapter issues. The
 /// response keys follow the documented order (`total,limit,skip,data`), so
 /// the bytes match what a feathers-memory client expects.
-fn list_page(file: &str, qs: Qs, pag: Pagination) -> Response {
+fn list_page(target: Option<&str>, file: &str, qs: Qs, pag: Pagination) -> Response {
     let mut limit = qs.limit.unwrap_or(pag.default);
     let skip = qs.skip.unwrap_or(0);
     if limit < 0 || skip < 0 {
@@ -177,7 +192,7 @@ fn list_page(file: &str, qs: Qs, pag: Pagination) -> Response {
     let mut c = Obj::new();
     c.insert(String::from("op"), Val::Str(String::from("count")));
     c.insert(String::from("query"), Val::Obj(qs.query.clone()));
-    let total = match run(file, c) {
+    let total = match run(target, file, c) {
         Ok(v) => v.as_i64().unwrap_or(0),
         Err(e) => return engine_err(e),
     };
@@ -194,7 +209,7 @@ fn list_page(file: &str, qs: Qs, pag: Pagination) -> Response {
     if let Some(v) = qs.select {
         o.insert(String::from("select"), v);
     }
-    let data = match run(file, o) {
+    let data = match run(target, file, o) {
         Ok(v) => v,
         Err(e) => return engine_err(e),
     };
@@ -211,7 +226,7 @@ fn list_page(file: &str, qs: Qs, pag: Pagination) -> Response {
     out("200 OK", body, None)
 }
 
-fn create(collection: &str, body: &[u8]) -> Response {
+fn create(target: Option<&str>, collection: &str, body: &[u8]) -> Response {
     let v = match parse_body(body) {
         Ok(v) => v,
         Err(e) => return bad(&e),
@@ -226,7 +241,7 @@ fn create(collection: &str, body: &[u8]) -> Response {
         }
         _ => return bad("body must be a JSON object or array"),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     let mut o = Obj::new();
     o.insert(String::from("op"), Val::Str(String::from("insert")));
     o.insert(String::from("returning"), Val::Str(String::from("*")));
@@ -235,7 +250,7 @@ fn create(collection: &str, body: &[u8]) -> Response {
     } else {
         o.insert(String::from("docs"), v);
     }
-    match run(&file, o) {
+    match run(target, &file, o) {
         Ok(data) => {
             let docs = data
                 .as_obj()
@@ -254,12 +269,12 @@ fn create(collection: &str, body: &[u8]) -> Response {
     }
 }
 
-fn get(collection: &str, id: &str, raw_query: &str) -> Response {
+fn get(target: Option<&str>, collection: &str, id: &str, raw_query: &str) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     let mut q = qs.query;
     q.insert(String::from("_id"), coerce(id, None));
     let mut o = Obj::new();
@@ -268,14 +283,14 @@ fn get(collection: &str, id: &str, raw_query: &str) -> Response {
     if let Some(v) = qs.select {
         o.insert(String::from("select"), v);
     }
-    match run(&file, o) {
+    match run(target, &file, o) {
         Ok(Val::Null) => fail404(),
         Ok(v) => out("200 OK", json::serialize(&v), None),
         Err(e) => engine_err(e),
     }
 }
 
-fn replace(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
+fn replace(target: Option<&str>, collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
@@ -285,13 +300,13 @@ fn replace(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response
         Ok(_) => return bad("body must be a JSON object"),
         Err(e) => return bad(&e),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     let idv = coerce(id, None);
     let mut q = qs.query.clone();
     q.insert(String::from("_id"), idv.clone());
     // One streaming read: proves the row exists (else 404) and names the
     // fields the replace must `$unset`.
-    let existing = match run_find_one(&file, &q, None) {
+    let existing = match run_find_one(target, &file, &q, None) {
         Ok(Some(doc)) => doc,
         Ok(None) => return fail404(),
         Err(e) => return engine_err(e),
@@ -316,10 +331,10 @@ fn replace(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response
     if !unset.0.is_empty() {
         update.insert(String::from("$unset"), Val::Obj(unset));
     }
-    update_to_doc(&file, q, update)
+    update_to_doc(target, &file, q, update)
 }
 
-fn patch(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
+fn patch(target: Option<&str>, collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
@@ -329,12 +344,12 @@ fn patch(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
         Ok(_) => return bad("body must be a JSON object"),
         Err(e) => return bad(&e),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     let mut q = qs.query;
     q.insert(String::from("_id"), coerce(id, None));
     // Existence probe first: a missing file must answer 404, not an
     // "cannot open" IO error from the update below.
-    match run_find_one(&file, &q, None) {
+    match run_find_one(target, &file, &q, None) {
         Ok(Some(_)) => {}
         Ok(None) => return fail404(),
         Err(e) => return engine_err(e),
@@ -348,18 +363,18 @@ fn patch(collection: &str, id: &str, raw_query: &str, body: &[u8]) -> Response {
     }
     let mut update = Obj::new();
     update.insert(String::from("$set"), Val::Obj(set));
-    update_to_doc(&file, q, update)
+    update_to_doc(target, &file, q, update)
 }
 
-fn remove(collection: &str, id: &str, raw_query: &str) -> Response {
+fn remove(target: Option<&str>, collection: &str, id: &str, raw_query: &str) -> Response {
     let qs = match parse_qs(raw_query) {
         Ok(q) => q,
         Err(e) => return bad(&e),
     };
-    let file = resolve_collection(collection);
+    let file = source(target, collection);
     let mut q = qs.query;
     q.insert(String::from("_id"), coerce(id, None));
-    match run_find_one(&file, &q, None) {
+    match run_find_one(target, &file, &q, None) {
         Ok(Some(_)) => {}
         Ok(None) => return fail404(),
         Err(e) => return engine_err(e),
@@ -368,7 +383,7 @@ fn remove(collection: &str, id: &str, raw_query: &str) -> Response {
     o.insert(String::from("op"), Val::Str(String::from("delete-one")));
     o.insert(String::from("query"), Val::Obj(q));
     o.insert(String::from("returning"), Val::Str(String::from("*")));
-    match run(&file, o) {
+    match run(target, &file, o) {
         Ok(data) => doc_from(&data, "deletedCount"),
         Err(e) => engine_err(e),
     }
@@ -376,35 +391,46 @@ fn remove(collection: &str, id: &str, raw_query: &str) -> Response {
 
 // -------------------------------------------------------------- engine glue
 
-fn run(file: &str, mut obj: Obj) -> Result<Val, String> {
+fn run(target: Option<&str>, file: &str, mut obj: Obj) -> Result<Val, String> {
     obj.insert(String::from("file"), Val::Str(String::from(file)));
     let req = stdio::build_request(&Val::Obj(obj))?;
+    #[cfg(feature = "remote")]
+    if let Some(t) = target {
+        return crate::remote::execute(t, &req);
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = target;
     Ok(store::execute_full(&req)?.data)
 }
 
 /// `find-one` with the row's absence expressed as `Ok(None)` rather than an
 /// error (a missing file reads as "no rows", which is exactly right here).
-fn run_find_one(file: &str, q: &Obj, select: Option<Val>) -> Result<Option<Val>, String> {
+fn run_find_one(
+    target: Option<&str>,
+    file: &str,
+    q: &Obj,
+    select: Option<Val>,
+) -> Result<Option<Val>, String> {
     let mut o = Obj::new();
     o.insert(String::from("op"), Val::Str(String::from("find-one")));
     o.insert(String::from("query"), Val::Obj(q.clone()));
     if let Some(s) = select {
         o.insert(String::from("select"), s);
     }
-    match run(file, o)? {
+    match run(target, file, o)? {
         Val::Null => Ok(None),
         v => Ok(Some(v)),
     }
 }
 
 /// Run `update-one` and unwrap `documents[0]`; `matchedCount == 0` is a 404.
-fn update_to_doc(file: &str, q: Obj, update: Obj) -> Response {
+fn update_to_doc(target: Option<&str>, file: &str, q: Obj, update: Obj) -> Response {
     let mut o = Obj::new();
     o.insert(String::from("op"), Val::Str(String::from("update-one")));
     o.insert(String::from("query"), Val::Obj(q));
     o.insert(String::from("update"), Val::Obj(update));
     o.insert(String::from("returning"), Val::Str(String::from("*")));
-    match run(file, o) {
+    match run(target, file, o) {
         Ok(data) => doc_from(&data, "matchedCount"),
         Err(e) => engine_err(e),
     }
@@ -447,6 +473,19 @@ fn check_collection(c: &str) -> Result<(), String> {
 /// Map a collection name onto a file: a known extension is used as-is, an
 /// extensionless name probes the `--db` resolution order (plus `.jsonl`),
 /// and a brand-new collection defaults to `.ndjson`.
+/// The file (or, under `serve --target`, the table name) a collection maps
+/// to. Target mode skips resolution entirely — the collection name *is* the
+/// remote table.
+fn source(target: Option<&str>, collection: &str) -> String {
+    #[cfg(feature = "remote")]
+    if target.is_some() {
+        return String::from(collection);
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = target;
+    resolve_collection(collection)
+}
+
 fn resolve_collection(name: &str) -> String {
     let ext = sys::extension(name);
     if !ext.is_empty() && Format::from_name(&ext).is_some() {
@@ -1130,5 +1169,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn target_mode_dispatches_to_the_remote_path() {
+        // With a target set, the request must reach remote::execute and come
+        // back with its config error — proving the target threaded through
+        // every handler layer. (No ./mosql-targets.json exists in the test
+        // cwd, and none is created.)
+        let r = handle_with_target(
+            "GET",
+            "/api/v1/people",
+            "",
+            &[],
+            None,
+            Some("no-such-target"),
+        );
+        assert!(
+            r.body.contains("mosql-targets.json"),
+            "target did not reach remote: {}",
+            r.body
+        );
+        // The local path stays local: same route, no config error.
+        let local = handle_with_pagination("GET", "/api/v1/people", "", &[], None);
+        assert!(
+            !local.body.contains("mosql-targets.json"),
+            "local path leaked into remote: {}",
+            local.body
+        );
     }
 }

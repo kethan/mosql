@@ -516,6 +516,69 @@ jobs:
           rm -rf "$svcd"
           say "serve: health/dashboard/query/REST/CORS/HEAD/traversal/pagination over real HTTP"
 
+          # ---- serve --target: REST + /query over a serverless-DB wire ----
+          # The remote-feature binary (Remote step, Linux only) points every
+          # route at a python mock speaking the layerbase query wire — an
+          # end-to-end proof of serve -> rest -> remote::execute -> HTTP ->
+          # provider -> bytes back, without needing real cloud credentials.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            bremote="$PWD/target-remote/release/mosql-file"
+            [ -f "$bremote" ] \
+              || { echo "::error title=smoke FAILED::remote-feature binary missing (Remote step)"; exit 1; }
+            tgtd=$(mktemp -d)
+            cat > "$tgtd/mock.py" <<'PYM'
+          import http.server, json, sys
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get('content-length') or 0)
+                  self.rfile.read(n)
+                  body = json.dumps({"columns": ["_id", "n"], "rows": [["r1", 7]], "rowCount": 1}).encode()
+                  self.send_response(200)
+                  self.send_header('content-type', 'application/json')
+                  self.send_header('content-length', str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *a):
+                  pass
+          http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+          PYM
+            python3 "$tgtd/mock.py" 8795 >/tmp/tgt-mock.log 2>&1 &
+            mockpid=$!
+            cat > "$tgtd/mosql-targets.json" <<'JCFG'
+          {"people":{"type":"layerbase","url":"http://127.0.0.1:8795/v1/databases/db-1","token":"sk_test"}}
+          JCFG
+            ( cd "$tgtd" && exec "$bremote" serve --addr 127.0.0.1:8794 ) >/tmp/tgt-serve.log 2>&1 &
+            tgtsrv=$!
+            trap 'kill $mockpid $tgtsrv 2>/dev/null || true' EXIT
+            for _ in $(seq 1 40); do
+              curl -sf 127.0.0.1:8794/health >/dev/null 2>&1 && break
+              sleep 0.25
+            done
+            curl -sf 127.0.0.1:8794/health | grep -q '"ok":true' \
+              || { echo "::error title=smoke FAILED::serve --target /health"; cat /tmp/tgt-serve.log; exit 1; }
+            # list route -> remote find (a plain array of documents)
+            curl -sf 127.0.0.1:8794/api/v1/people >/tmp/tgt-list.json \
+              || { echo "::error title=smoke FAILED::serve --target list"; cat /tmp/tgt-serve.log; exit 1; }
+            { grep -q '^\[' /tmp/tgt-list.json && grep -q '"_id":"r1"' /tmp/tgt-list.json; } \
+              || { echo "::error title=smoke FAILED::serve --target list body: $(cat /tmp/tgt-list.json)"; exit 1; }
+            # get route -> remote find-one (a single document)
+            curl -sf 127.0.0.1:8794/api/v1/people/r1 >/tmp/tgt-get.json \
+              || { echo "::error title=smoke FAILED::serve --target get"; exit 1; }
+            grep -q '"n":7' /tmp/tgt-get.json \
+              || { echo "::error title=smoke FAILED::serve --target get body: $(cat /tmp/tgt-get.json)"; exit 1; }
+            # /query -> the stdio protocol, executed against the target
+            curl -sf -X POST 127.0.0.1:8794/query -H 'content-type: application/json' \
+              -d '{"op":"find","file":"people","query":{}}' >/tmp/tgt-q.json \
+              || { echo "::error title=smoke FAILED::serve --target /query"; cat /tmp/tgt-serve.log; exit 1; }
+            { grep -q '"ok":true' /tmp/tgt-q.json && grep -q '"r1"' /tmp/tgt-q.json; } \
+              || { echo "::error title=smoke FAILED::serve --target /query body: $(cat /tmp/tgt-q.json)"; exit 1; }
+            kill $tgtsrv $mockpid 2>/dev/null || true
+            wait $tgtsrv $mockpid 2>/dev/null || true
+            trap - EXIT
+            rm -rf "$tgtd"
+            say "serve --target: REST list/get + /query over a layerbase-wire mock"
+          fi
+
           # ---- schema: describe a file without loading it ---------------
           # Two claims get checked: the numbers in the table are right, and the
           # scan really stops at the sample cap (the 200k-row corpus must say
