@@ -2127,7 +2127,7 @@ mod tests {
                 break p;
             }
         };
-        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
         let cl = head
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
@@ -2144,6 +2144,9 @@ mod tests {
         }
         (head, body)
     }
+
+    /// What any mutation statement answers under the layerbase wire.
+    const EMPTY_STEP: &str = r#"{"columns":[],"rows":[],"rowCount":1}"#;
 
     fn write_resp(stream: &mut std::net::TcpStream, body: &str) {
         let resp = format!(
@@ -2295,7 +2298,7 @@ mod tests {
                     if h.is_empty() {
                         break;
                     }
-                    let path = h.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let path = String::from(h.split_whitespace().nth(1).unwrap_or(""));
                     let resp = if path.contains("/query") {
                         let sql = String::from_utf8_lossy(&body).to_ascii_lowercase();
                         if sql.contains("information_schema") {
@@ -2308,17 +2311,22 @@ mod tests {
                             } else {
                                 vec!["_id", "a", "b"]
                             };
-                            let rows: Vec<serde_json::Value> =
-                                cols.iter().map(|c| serde_json::json!([c])).collect();
-                            serde_json::json!({"columns": ["column_name"], "rows": rows})
-                                .to_string()
+                            let rows = cols
+                                .iter()
+                                .map(|c| format!("[\"{}\"]", c))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!(
+                                "{{\"columns\":[\"column_name\"],\"rows\":[{}],\"rowCount\":{}}}",
+                                rows,
+                                cols.len()
+                            )
                         } else {
                             i2.fetch_add(1, Ordering::SeqCst);
-                            serde_json::json!({"columns": [], "rows": [], "rowCount": 1})
-                                .to_string()
+                            String::from(EMPTY_STEP)
                         }
                     } else {
-                        serde_json::json!({"columns": [], "rows": [], "rowCount": 1}).to_string()
+                        String::from(EMPTY_STEP)
                     };
                     write_resp(&mut s, &resp);
                 }
@@ -2346,14 +2354,23 @@ mod tests {
         };
         // 1) discovery + write.
         let v1 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1)]))).unwrap();
-        assert_eq!(v1.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            v1.as_obj().and_then(|o| o.get("insertedCount")).and_then(|v| v.as_i64()),
+            Some(1)
+        );
         // 2) the cached list is stale (no c): the build fails locally, the
         //    cache busts, the refetch returns (a,b,c), the retry succeeds.
         let v2 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1), ("b", 2), ("c", 3)]))).unwrap();
-        assert_eq!(v2.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            v2.as_obj().and_then(|o| o.get("insertedCount")).and_then(|v| v.as_i64()),
+            Some(1)
+        );
         // 3) served entirely from cache — no discovery.
         let v3 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1)]))).unwrap();
-        assert_eq!(v3.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            v3.as_obj().and_then(|o| o.get("insertedCount")).and_then(|v| v.as_i64()),
+            Some(1)
+        );
         assert_eq!(
             inserts.load(Ordering::SeqCst),
             3,
@@ -2393,22 +2410,14 @@ mod tests {
                     let sql = String::from_utf8_lossy(&body).to_ascii_lowercase();
                     let resp = if sql.contains("information_schema") {
                         q2.fetch_add(1, Ordering::SeqCst);
-                        serde_json::json!({
-                            "columns": ["column_name"],
-                            "rows": [["_id"], ["a"], ["b"]],
-                            "rowCount": 3
-                        })
-                        .to_string()
+                        String::from(
+                            r#"{"columns":["column_name"],"rows":[["_id"],["a"],["b"]],"rowCount":3}"#,
+                        )
                     } else if sql.contains("select") {
-                        serde_json::json!({
-                            "columns": ["_id", "a", "b"],
-                            "rows": [["r1", 1, 2]],
-                            "rowCount": 1
-                        })
-                        .to_string()
+                        String::from(r#"{"columns":["_id","a","b"],"rows":[["r1",1,2]],"rowCount":1}"#)
                     } else {
                         u2.fetch_add(1, Ordering::SeqCst);
-                        serde_json::json!({"columns": [], "rows": [], "rowCount": 1}).to_string()
+                        String::from(EMPTY_STEP)
                     };
                     write_resp(&mut s, &resp);
                 }
@@ -2432,7 +2441,7 @@ mod tests {
         let req = crate::stdio::build_request(&Val::Obj(o)).unwrap();
         let v = exec_conn(&conn, "t", &req).unwrap();
         assert_eq!(
-            v.get("modifiedCount").and_then(|x| x.as_i64()),
+            v.as_obj().and_then(|o| o.get("modifiedCount")).and_then(|x| x.as_i64()),
             Some(1),
             "plan reports one modified document"
         );
