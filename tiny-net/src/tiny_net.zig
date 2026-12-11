@@ -700,6 +700,7 @@ const curl = struct {
     extern "curl" fn curl_easy_perform(h: ?*anyopaque) i32;
     extern "curl" fn curl_easy_getinfo(h: ?*anyopaque, info: i32, ...) i32;
     extern "curl" fn curl_easy_cleanup(h: ?*anyopaque) void;
+    extern "curl" fn curl_easy_reset(h: ?*anyopaque) void;
     extern "curl" fn curl_slist_append(list: ?*anyopaque, s: [*:0]const u8) ?*anyopaque;
     extern "curl" fn curl_slist_free_all(list: ?*anyopaque) void;
 };
@@ -719,6 +720,14 @@ const CURLOPT_FOLLOWLOCATION: i32 = 52;
 const CURLOPT_PATH_AS_IS: i32 = 234;
 const CURLINFO_RESPONSE_CODE: i32 = 0x200002;
 
+// One easy handle for the process: curl_easy_reset clears the options but
+// keeps the connection and DNS caches, so a repeat request to a live host
+// skips the TCP(+TLS) handshake. The flag turns a concurrent second caller
+// into -6 instead of racing the handle — callers are sequential by contract
+// (CLI and the single-threaded serve loop).
+var http_handle: ?*anyopaque = null;
+var http_busy: bool = false;
+
 fn requestCurl(
     method: []const u8,
     is_https: bool,
@@ -730,9 +739,18 @@ fn requestCurl(
     timeout_ms: u32,
     out: []u8,
 ) i32 {
+    if (@atomicRmw(bool, &http_busy, .Xchg, true, .acq_rel) != false) return -6;
+    defer @atomicStore(bool, &http_busy, false, .release);
     last_body_len = 0;
-    const h = curl.curl_easy_init();
-    if (h == null) return -1;
+    const h = if (http_handle) |hh| blk: {
+        curl.curl_easy_reset(hh);
+        break :blk hh;
+    } else blk: {
+        const init = curl.curl_easy_init();
+        if (init == null) return -1;
+        http_handle = init;
+        break :blk init.?;
+    };
 
     // URL: scheme://host[:port]path
     var url: [2048]u8 = undefined;
@@ -746,7 +764,6 @@ fn requestCurl(
     }
     n += copyInto(url[n..], if (path.len > 0) path else "/");
     if (n + 1 > url.len) {
-        curl.curl_easy_cleanup(h);
         return -2;
     }
     url[n] = 0;
@@ -794,15 +811,12 @@ fn requestCurl(
     const rc = curl.curl_easy_perform(h);
     if (list != null) curl.curl_slist_free_all(list);
     if (rc != CURLE_OK) {
-        curl.curl_easy_cleanup(h);
         return -3;
     }
     var status: i64 = 0;
     if (curl.curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) {
-        curl.curl_easy_cleanup(h);
         return -4;
     }
-    curl.curl_easy_cleanup(h);
     last_body_len = @intCast(wctx.total);
     if (status < 100) return -5;
     return @intCast(status);

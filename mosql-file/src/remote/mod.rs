@@ -139,6 +139,9 @@ fn parse_url(url: &str) -> Result<UrlParts, String> {
 fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(i32, String), String> {
     let u = parse_url(url)?;
     let mut cap: usize = 256 * 1024;
+    // Reads may re-establish a dropped connection; mutations never retry
+    // (a network error after a write is ambiguous — the caller sees it).
+    let mut net_retries: u32 = if retry_safe { 2 } else { 0 };
     loop {
         let mut buf = alloc::vec![0u8; cap];
         // SAFETY: all pointers are valid for their lengths; the buffer is
@@ -165,11 +168,16 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
             )
         };
         if status < 0 {
+            if status == -3 && net_retries > 0 {
+                net_retries -= 1;
+                continue;
+            }
             let why = match status {
                 -1 => "http client init failed",
                 -2 => "url too long",
                 -3 => "network request failed",
                 -4 => "could not read http status",
+                -6 => "http client busy (concurrent request)",
                 _ => "no http status",
             };
             return Err(format!("{} (tiny-net code {})", why, status));
@@ -979,7 +987,69 @@ fn order_clause(d: &Dialect, sort: Option<&Val>) -> Result<String, String> {
 // Schema probe + mutation statements
 // ---------------------------------------------------------------------------
 
+// --- table-schema cache --------------------------------------------------
+// Every mutation used to pay a round trip for `table_columns`; now one
+// discovery per (target, table) per process. Keyed by the connection's base
+// url so distinct targets (and the serial test suite) never share entries.
+// Staleness self-heals: schema-shaped errors bust the entry and are retried
+// once (see cmd_insert / cmd_update).
+static SCHEMA_CACHE: sys::GlobalSlot<Vec<(String, Vec<String>)>> =
+    sys::GlobalSlot::new(Vec::new());
+const SCHEMA_CACHE_CAP: usize = 64;
+
+fn schema_key(conn: &Conn, table: &str) -> String {
+    let mut k = conn.base.clone();
+    k.push('\u{0}');
+    k.push_str(table);
+    k
+}
+
+fn schema_cached(key: &str) -> Option<Vec<String>> {
+    sys::with_slot(&SCHEMA_CACHE, |entries| {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_str() == key)
+            .map(|(_, c)| c.clone())
+    })
+}
+
+fn schema_store(key: String, cols: Vec<String>) {
+    sys::with_slot(&SCHEMA_CACHE, |entries| {
+        entries.retain(|(k, _)| k != &key);
+        if entries.len() >= SCHEMA_CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push((key, cols));
+    });
+}
+
+fn schema_bust(key: &str) {
+    sys::with_slot(&SCHEMA_CACHE, |entries| {
+        entries.retain(|(k, _)| k.as_str() != key);
+    });
+}
+
+/// Errors that mean "our idea of the table is wrong": a stale cached column
+/// list (locally: a document key the real table gained; remotely: a column
+/// or table that changed under us). Only these trigger bust-and-retry.
+fn schema_smells(e: &str) -> bool {
+    let lc = e.to_ascii_lowercase();
+    [
+        "no such column",
+        "does not exist",
+        "unknown column",
+        "has no column named",
+        "is not a column of table",
+    ]
+    .iter()
+    .any(|w| lc.contains(w))
+}
+
 fn table_columns(conn: &Conn, table: &str) -> Result<Vec<String>, String> {
+    let key = schema_key(conn, table);
+    if let Some(cols) = schema_cached(&key) {
+        return Ok(cols);
+    }
     let (sql, args) = conn.dialect.columns_stmt(table);
     let steps = execute(conn, &[(sql, args)])?;
     let step = steps
@@ -1004,6 +1074,7 @@ fn table_columns(conn: &Conn, table: &str) -> Result<Vec<String>, String> {
     if cols.is_empty() {
         return Err(format!("table '{}' not found in target", table));
     }
+    schema_store(key, cols.clone());
     Ok(cols)
 }
 
@@ -1309,11 +1380,30 @@ fn cmd_insert(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
     for d in docs.iter_mut() {
         ensure_remote_id(&req.opts, d);
     }
-    let cols = table_columns(conn, table)?;
-    let mut stmts: Vec<(String, Vec<Val>)> = Vec::new();
-    for d in &docs {
-        stmts.push(insert_stmt(&conn.dialect, table, d, &cols)?);
-    }
+    // Build from the cached column list; a schema-shaped failure busts the
+    // entry and retries once. Build retries are always safe (nothing sent);
+    // the execute retry is single-statement only so a partially-applied
+    // multi-statement batch can never repeat.
+    let key = schema_key(conn, table);
+    let mut retried = false;
+    let build = |cols: &[String]| -> Result<Vec<(String, Vec<Val>)>, String> {
+        let mut out: Vec<(String, Vec<Val>)> = Vec::with_capacity(docs.len());
+        for d in &docs {
+            out.push(insert_stmt(&conn.dialect, table, d, cols)?);
+        }
+        Ok(out)
+    };
+    let mut stmts = loop {
+        let cols = table_columns(conn, table)?;
+        match build(&cols) {
+            Ok(s) => break s,
+            Err(e) if !retried && schema_smells(&e) => {
+                retried = true;
+                schema_bust(&key);
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let ids: Vec<Val> = docs
         .iter()
         .map(|d| engine::get_path(d, "_id").cloned().unwrap_or(Val::Null))
@@ -1339,7 +1429,16 @@ fn cmd_insert(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
         result.insert(String::from("dryRun"), Val::Bool(true));
         return Ok(Val::Obj(result));
     }
-    execute(conn, &stmts)?;
+    if let Err(e) = execute(conn, &stmts) {
+        if !retried && stmts.len() == 1 && schema_smells(&e) {
+            schema_bust(&key);
+            let cols = table_columns(conn, table)?;
+            stmts = build(&cols)?;
+            execute(conn, &stmts)?;
+        } else {
+            return Err(e);
+        }
+    }
     Ok(Val::Obj(result))
 }
 
@@ -1372,25 +1471,49 @@ fn cmd_update(conn: &Conn, table: &str, req: &Request, single: bool) -> Result<V
         return Ok(Val::Obj(result));
     }
     if !plan.changed.is_empty() || plan.upsert_doc.is_some() {
-        let cols = table_columns(conn, table)?;
-        if !cols.iter().any(|c| c == "_id") {
-            return Err(format!(
-                "table '{}' needs an _id column for update with --target",
-                table
-            ));
-        }
-        let mut stmts: Vec<(String, Vec<Val>)> = Vec::new();
-        for (row_id, next) in &plan.changed {
-            let (sql, args) = update_stmt(&conn.dialect, table, row_id, next, &cols)?;
-            if !sql.is_empty() {
-                stmts.push((sql, args));
+        let key = schema_key(conn, table);
+        let mut retried = false;
+        let build = |cols: &[String]| -> Result<Vec<(String, Vec<Val>)>, String> {
+            let mut out: Vec<(String, Vec<Val>)> = Vec::new();
+            for (row_id, next) in &plan.changed {
+                let (sql, args) = update_stmt(&conn.dialect, table, row_id, next, cols)?;
+                if !sql.is_empty() {
+                    out.push((sql, args));
+                }
             }
-        }
-        if let Some(new_doc) = &plan.upsert_doc {
-            stmts.push(insert_stmt(&conn.dialect, table, new_doc, &cols)?);
-        }
+            if let Some(new_doc) = &plan.upsert_doc {
+                out.push(insert_stmt(&conn.dialect, table, new_doc, cols)?);
+            }
+            Ok(out)
+        };
+        let mut stmts = loop {
+            let cols = table_columns(conn, table)?;
+            if !cols.iter().any(|c| c == "_id") {
+                return Err(format!(
+                    "table '{}' needs an _id column for update with --target",
+                    table
+                ));
+            }
+            match build(&cols) {
+                Ok(s) => break s,
+                Err(e) if !retried && schema_smells(&e) => {
+                    retried = true;
+                    schema_bust(&key);
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !stmts.is_empty() {
-            execute(conn, &stmts)?;
+            if let Err(e) = execute(conn, &stmts) {
+                if !retried && stmts.len() == 1 && schema_smells(&e) {
+                    schema_bust(&key);
+                    let cols = table_columns(conn, table)?;
+                    let fresh = build(&cols)?;
+                    execute(conn, &fresh)?;
+                } else {
+                    return Err(e);
+                }
+            }
         }
     }
     Ok(Val::Obj(result))
@@ -1527,6 +1650,7 @@ mod tests {
 
     #[test]
     fn rest_shaped_requests_dispatch_through_exec_conn() {
+        let _g = http_test_guard();
         // The exact op-objects `rest` builds (op/file/query/…) must compile
         // through stdio::build_request and dispatch over a provider wire —
         // this is the contract `serve --target` runs on.
@@ -1779,6 +1903,7 @@ mod tests {
     /// the whole client stack without touching the network.
     #[test]
     fn http_post_roundtrip_via_tiny_net() {
+        let _g = http_test_guard();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let body = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{
@@ -1956,5 +2081,369 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("oracle"), "err={}", err);
+    }
+
+    // --- battle-testing the HTTP layer ------------------------------------
+    // The client keeps one process-wide curl handle (connection reuse) and
+    // the schema cache lives in a process-wide slot, so every test that
+    // touches HTTP serializes on this lock. CI runs with --test-threads=1
+    // anyway; the lock keeps local parallel runs honest too.
+    static HTTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn http_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Accept loop: one thread per connection, `accepted` counts TCP
+    /// handshakes (keep-alive evidence). The listener is bound by the caller
+    /// so the client never races the bind.
+    fn serve_conns<F>(
+        listener: std::net::TcpListener,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        handler: F,
+    ) where
+        F: Fn(std::net::TcpStream) + Send + Sync + 'static,
+    {
+        let handler = std::sync::Arc::new(handler);
+        for s in listener.incoming() {
+            let Ok(sock) = s else { continue };
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let h = std::sync::Arc::clone(&handler);
+            std::thread::spawn(move || h(sock));
+        }
+    }
+
+    /// Read one HTTP request (head + Content-Length body). An empty head
+    /// means the peer closed without sending anything.
+    fn read_req(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                return (String::new(), Vec::new());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let cl = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+            .and_then(|l| l.split(':').nth(1))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = buf[head_end + 4..].to_vec();
+        while body.len() < cl {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        (head, body)
+    }
+
+    fn write_resp(stream: &mut std::net::TcpStream, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
+
+    /// T1 — three requests must share one TCP connection: without handle
+    /// reuse every request re-handshakes and the accept count goes to 3.
+    #[test]
+    fn t_http_connection_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let a2 = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            serve_conns(listener, a2, |mut s: std::net::TcpStream| {
+                loop {
+                    let (h, _) = read_req(&mut s);
+                    if h.is_empty() {
+                        break;
+                    }
+                    write_resp(&mut s, "ok");
+                }
+            });
+        });
+        for path in ["/a", "/b", "/c"] {
+            let (code, _) = http_post(&format!("{}{}", base, path), "", "", true)
+                .unwrap_or_else(|e| panic!("{}: {}", path, e));
+            assert_eq!(code, 200, "{}", path);
+        }
+        let n = accepted.load(Ordering::SeqCst);
+        assert_eq!(
+            n, 1,
+            "keep-alive: three requests must share one connection, saw {} accepts",
+            n
+        );
+    }
+
+    /// T2 — a connection that dies before the response must be retried on a
+    /// fresh one (reads are safe to repeat; mutations never retry).
+    #[test]
+    fn t_http_read_retry_after_dead_connection() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let first = Arc::new(AtomicBool::new(true));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (a2, f2) = (Arc::clone(&accepted), Arc::clone(&first));
+        std::thread::spawn(move || {
+            serve_conns(listener, a2, move |mut s: std::net::TcpStream| {
+                let (h, _) = read_req(&mut s);
+                if h.is_empty() {
+                    return;
+                }
+                if f2.swap(false, Ordering::SeqCst) {
+                    // Read-side failure: consume the request, then die
+                    // without writing a single response byte.
+                    drop(s);
+                } else {
+                    write_resp(&mut s, "pong");
+                }
+            });
+        });
+        let (code, text) = http_post(&format!("{}/x", base), "", "", true)
+            .expect("a dropped connection must be retried, not surfaced");
+        assert_eq!(code, 200);
+        assert_eq!(text, "pong");
+        let n = accepted.load(Ordering::SeqCst);
+        assert!(n >= 2, "the retry reconnected ({} accepts)", n);
+    }
+
+    /// T3 — the client is single-flight: while one request owns the shared
+    /// handle, a concurrent one is refused immediately with a busy error
+    /// instead of queueing or crashing.
+    #[test]
+    fn t_http_client_busy_flag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let a2 = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            serve_conns(listener, a2, |mut s: std::net::TcpStream| {
+                let (h, _) = read_req(&mut s);
+                if h.is_empty() {
+                    return;
+                }
+                // Hold the shared handle for six seconds.
+                std::thread::sleep(Duration::from_secs(6));
+                write_resp(&mut s, "ok");
+            });
+        });
+        let b = base.clone();
+        let held = std::thread::spawn(move || http_post(&format!("{}/hold", b), "", "", true));
+        std::thread::sleep(Duration::from_millis(400));
+        let t1 = Instant::now();
+        let second = http_post(&format!("{}/second", base), "", "", true);
+        let second_dt = t1.elapsed();
+        let held = held.join().unwrap();
+        assert_eq!(
+            held.as_ref().map(|(c, _)| *c),
+            Ok(200),
+            "the held request still completes: {:?}",
+            held
+        );
+        let err = second.expect_err("second request must be refused while the client is busy");
+        assert!(err.contains("concurrent request"), "busy error: {err}");
+        assert!(
+            second_dt < Duration::from_secs(2),
+            "busy refusal is immediate, took {:?}",
+            second_dt
+        );
+    }
+
+    /// T4 — schema cache: one discovery per table, a stale cached column
+    /// list busts + refetches once (the {c} insert succeeds only through
+    /// that retry), and the third insert is served entirely from cache.
+    #[test]
+    fn t_schema_cache_skips_queries_and_busts_on_stale() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let cols_seen = Arc::new(AtomicUsize::new(0));
+        let inserts = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (c2, q2, i2) = (
+            Arc::clone(&accepted),
+            Arc::clone(&cols_seen),
+            Arc::clone(&inserts),
+        );
+        std::thread::spawn(move || {
+            serve_conns(listener, c2, move |mut s: std::net::TcpStream| {
+                loop {
+                    let (h, body) = read_req(&mut s);
+                    if h.is_empty() {
+                        break;
+                    }
+                    let path = h.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let resp = if path.contains("/query") {
+                        let sql = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                        if sql.contains("information_schema") {
+                            // Discovery #1 serves (_id,a,b); the stale-bust
+                            // refetch serves (_id,a,b,c) — the table "gained"
+                            // a column between the two reads.
+                            let n = q2.fetch_add(1, Ordering::SeqCst);
+                            let cols: Vec<&str> = if n >= 1 {
+                                vec!["_id", "a", "b", "c"]
+                            } else {
+                                vec!["_id", "a", "b"]
+                            };
+                            let rows: Vec<serde_json::Value> =
+                                cols.iter().map(|c| serde_json::json!([c])).collect();
+                            serde_json::json!({"columns": ["column_name"], "rows": rows})
+                                .to_string()
+                        } else {
+                            i2.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({"columns": [], "rows": [], "rowCount": 1})
+                                .to_string()
+                        }
+                    } else {
+                        serde_json::json!({"columns": [], "rows": [], "rowCount": 1}).to_string()
+                    };
+                    write_resp(&mut s, &resp);
+                }
+            });
+        });
+        let mut conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base),
+            Dialect::postgres(),
+        );
+        conn.token = String::from("sk_test");
+        let doc = |pairs: &[(&str, i64)]| {
+            let mut d = Obj::new();
+            for (k, v) in pairs {
+                d.insert(String::from(*k), Val::int(*v));
+            }
+            Val::Obj(d)
+        };
+        let insert_req = |doc: Val| {
+            let mut o = Obj::new();
+            o.insert(String::from("op"), Val::str("insert"));
+            o.insert(String::from("file"), Val::str("t"));
+            o.insert(String::from("doc"), doc);
+            crate::stdio::build_request(&Val::Obj(o)).unwrap()
+        };
+        // 1) discovery + write.
+        let v1 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1)]))).unwrap();
+        assert_eq!(v1.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        // 2) the cached list is stale (no c): the build fails locally, the
+        //    cache busts, the refetch returns (a,b,c), the retry succeeds.
+        let v2 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1), ("b", 2), ("c", 3)]))).unwrap();
+        assert_eq!(v2.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        // 3) served entirely from cache — no discovery.
+        let v3 = exec_conn(&conn, "t", &insert_req(doc(&[("a", 1)]))).unwrap();
+        assert_eq!(v3.get("insertedCount").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            inserts.load(Ordering::SeqCst),
+            3,
+            "all three inserts reached the server"
+        );
+        assert_eq!(
+            cols_seen.load(Ordering::SeqCst),
+            2,
+            "one discovery + one bust refetch; insert3 came from cache"
+        );
+    }
+
+    /// T5 — update runs end-to-end over the wire: fetch → discover →
+    /// execute, with exactly one column discovery (the schema cache).
+    #[test]
+    fn t_update_executes_over_http() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let cols_seen = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (c2, q2, u2) = (
+            Arc::clone(&accepted),
+            Arc::clone(&cols_seen),
+            Arc::clone(&updates),
+        );
+        std::thread::spawn(move || {
+            serve_conns(listener, c2, move |mut s: std::net::TcpStream| {
+                loop {
+                    let (h, body) = read_req(&mut s);
+                    if h.is_empty() {
+                        break;
+                    }
+                    let sql = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                    let resp = if sql.contains("information_schema") {
+                        q2.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "columns": ["column_name"],
+                            "rows": [["_id"], ["a"], ["b"]],
+                            "rowCount": 3
+                        })
+                        .to_string()
+                    } else if sql.contains("select") {
+                        serde_json::json!({
+                            "columns": ["_id", "a", "b"],
+                            "rows": [["r1", 1, 2]],
+                            "rowCount": 1
+                        })
+                        .to_string()
+                    } else {
+                        u2.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({"columns": [], "rows": [], "rowCount": 1}).to_string()
+                    };
+                    write_resp(&mut s, &resp);
+                }
+            });
+        });
+        let mut conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base),
+            Dialect::postgres(),
+        );
+        conn.token = String::from("sk_test");
+        let mut o = Obj::new();
+        o.insert(String::from("op"), Val::str("update"));
+        o.insert(String::from("file"), Val::str("t"));
+        o.insert(String::from("query"), Val::Obj(Obj::new()));
+        let mut set = Obj::new();
+        set.insert(String::from("a"), Val::int(5));
+        let mut upd = Obj::new();
+        upd.insert(String::from("$set"), Val::Obj(set));
+        o.insert(String::from("update"), Val::Obj(upd));
+        let req = crate::stdio::build_request(&Val::Obj(o)).unwrap();
+        let v = exec_conn(&conn, "t", &req).unwrap();
+        assert_eq!(
+            v.get("modifiedCount").and_then(|x| x.as_i64()),
+            Some(1),
+            "plan reports one modified document"
+        );
+        assert_eq!(
+            cols_seen.load(Ordering::SeqCst),
+            1,
+            "one discovery for the update"
+        );
+        assert!(
+            updates.load(Ordering::SeqCst) >= 1,
+            "the UPDATE reached the server"
+        );
     }
 }
