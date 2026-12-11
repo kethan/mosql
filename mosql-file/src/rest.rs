@@ -80,7 +80,7 @@ pub fn handle_with_pagination(
 
 /// [`handle_with_pagination`] with a remote serverless-DB target threaded to
 /// every route. The op-objects the handlers build are the same grammar the
-/// CLI sends, so they execute through `remote::execute` instead of the local
+/// CLI sends, so they execute through `remote::execute_target` instead of the local
 /// store; `target: None` selects the local-file backend (the default).
 pub fn handle_with_target(
     verb: &str,
@@ -396,7 +396,7 @@ fn run(target: Option<&str>, file: &str, mut obj: Obj) -> Result<Val, String> {
     let req = stdio::build_request(&Val::Obj(obj))?;
     #[cfg(feature = "remote")]
     if let Some(t) = target {
-        return crate::remote::execute(t, &req);
+        return crate::remote::execute_target(t, &req);
     }
     #[cfg(not(feature = "remote"))]
     let _ = target;
@@ -1174,7 +1174,7 @@ mod tests {
     #[cfg(feature = "remote")]
     #[test]
     fn target_mode_dispatches_to_the_remote_path() {
-        // With a target set, the request must reach remote::execute and come
+        // With a target set, the request must reach remote::execute_target and come
         // back with its config error — proving the target threaded through
         // every handler layer. (No ./mosql-targets.json exists in the test
         // cwd, and none is created.)

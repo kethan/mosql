@@ -1456,14 +1456,14 @@ fn cmd_delete(conn: &Conn, table: &str, req: &Request, single: bool) -> Result<V
 // ---------------------------------------------------------------------------
 
 pub fn run(target_name: &str, req: &Request, pretty: bool) -> Result<i32, String> {
-    let data = execute(target_name, req)?;
+    let data = execute_target(target_name, req)?;
     Ok(cli::emit(&data, &req.opts, pretty, None))
 }
 
 /// Execute `req` against the named target and return the result data.
 /// [`run`] is the CLI wrapper (it emits to stdout); `serve --target` and the
 /// `/query` protocol call this directly to answer HTTP with the same bytes.
-pub fn execute(target_name: &str, req: &Request) -> Result<Val, String> {
+pub fn execute_target(target_name: &str, req: &Request) -> Result<Val, String> {
     let table = match &req.target {
         Target::File { path } if !path.is_empty() => path.clone(),
         Target::File { .. } => {

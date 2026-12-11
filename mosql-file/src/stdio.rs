@@ -31,7 +31,7 @@ pub fn handle_line(line: &str) -> String {
 }
 
 /// [`handle_line`] with an optional remote target: when set, the request
-/// runs against the serverless DB (`remote::execute`) instead of the local
+/// runs against the serverless DB (`remote::execute_target`) instead of the local
 /// store — the wire protocol and response bytes are identical either way.
 pub fn handle_line_target(line: &str, target: Option<&str>) -> String {
     #[cfg(not(feature = "remote"))]
@@ -49,7 +49,7 @@ pub fn handle_line_target(line: &str, target: Option<&str>) -> String {
         Ok(req) => {
             #[cfg(feature = "remote")]
             if let Some(t) = target {
-                return match crate::remote::execute(t, &req) {
+                return match crate::remote::execute_target(t, &req) {
                     Ok(data) => success_response(&id, &data, None),
                     Err(e) => error_response(&id, &e),
                 };
