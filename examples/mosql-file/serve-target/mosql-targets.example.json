@@ -1,0 +1,27 @@
+{
+  "lb-prod": {
+    "type": "layerbase",
+    "url": "https://cloud.layerbase.dev/v1/databases/<uuid>",
+    "token": "sk_…",
+    "dialect": "postgres"
+  },
+  "turso-prod": {
+    "type": "turso",
+    "url": "https://db-org.turso.io",
+    "token": "…"
+  },
+  "neon-prod": {
+    "type": "neon",
+    "url": "https://ep-x.y.aws.neon.tech/sql",
+    "token": "postgresql://…"
+  },
+  "d1-prod": {
+    "type": "d1",
+    "url": "https://api.cloudflare.com/client/v4/accounts/<acct>/d1/database/<db>",
+    "token": "…"
+  },
+  "ps-prod": {
+    "type": "planetscale",
+    "url": "https://user:pw@aws.connect.psdb.cloud"
+  }
+}

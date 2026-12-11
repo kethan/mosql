@@ -18,13 +18,24 @@ fn main() {
     }
 
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let obj_name = match os.as_str() {
-        "linux" => "tiny_net_linux.o",
-        "macos" => "tiny_net_mac.o",
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let env_ = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if env_ == "musl" {
+        // The object itself is portable, but linking needs a musl-built
+        // libcurl.a (the runner's dev package is glibc) — not vendored yet.
+        panic!("--features remote is not supported on musl (needs a static musl libcurl)");
+    }
+    let obj_name = match (os.as_str(), arch.as_str()) {
+        ("linux", "x86_64") => "tiny_net_linux.o",
+        ("linux", "aarch64") => "tiny_net_linux_arm.o",
+        ("macos", "aarch64") => "tiny_net_mac.o",
+        ("macos", "x86_64") => "tiny_net_mac_x64.o",
         // P1: packaged for completeness; the MSVC toolchain has no `ar`, so a
-        // `--features remote` build on Windows needs llvm-ar on PATH.
-        "windows" => "tiny_net_win.o",
-        other => panic!("--features remote is not supported on '{}'", other),
+        // `--features remote` build on Windows needs llvm-ar on PATH, and the
+        // mingw object's `___chkstk_ms` needs the mingw runtime (ship Windows
+        // remote via a windows-gnu build or an MSVC-target object).
+        ("windows", _) => "tiny_net_win.o",
+        (os, arch) => panic!("--features remote is not supported on '{}/{}'", os, arch),
     };
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

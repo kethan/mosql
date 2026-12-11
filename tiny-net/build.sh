@@ -30,11 +30,13 @@ if [ ! -e lib/libcurl.so ]; then
 fi
 export LIBRARY_PATH="$PWD/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
-# --- 1) C-ABI objects: all three targets compile from any host -------------
+# --- 1) C-ABI objects: all five targets compile from any host ---------------
 "${ZIG[@]}" build-obj src/tiny_net.zig -target x86_64-linux-gnu -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_linux.o
+"${ZIG[@]}" build-obj src/tiny_net.zig -target aarch64-linux-gnu -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_linux_arm.o
 "${ZIG[@]}" build-obj src/tiny_net.zig -target x86_64-windows-gnu    -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_win.o
 "${ZIG[@]}" build-obj src/tiny_net.zig -target aarch64-macos      -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_mac.o
-echo "objects: dist/tiny_net_{linux,win,mac}.o"
+"${ZIG[@]}" build-obj src/tiny_net.zig -target x86_64-macos       -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_mac_x64.o
+echo "objects: dist/tiny_net_{linux,linux_arm,win,mac,mac_x64}.o"
 
 # --- 2) pure Zig demo binary (host target) ---------------------------------
 case "$(uname -s)" in
@@ -60,4 +62,4 @@ echo ""
 echo "=== tiny_net sizes ==="
 echo "pure Zig binary:        ${pure_bytes} bytes ($(kb "$pure_bytes") KB)"
 echo "scriptc + FFI binary:   ${app_bytes} bytes ($(kb "$app_bytes") KB)"
-echo "zig C-ABI objects (x3): ${obj_bytes} bytes"
+echo "zig C-ABI objects (x5): ${obj_bytes} bytes"

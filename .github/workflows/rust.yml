@@ -176,10 +176,12 @@ jobs:
           exit "$rc"
 
       # `--target` remote backends (feature `remote`): tiny-net FFI HTTP
-      # client + Turso adapter. Linux-only — the committed tiny-net object is
-      # x86_64 ELF and links against the system libcurl. The release build
-      # goes to its own target dir so the 350 KB gate on target/release (the
-      # default, feature-off artifact) stays untouched.
+      # client + serverless-DB adapters. Tests are Linux-only — the remote
+      # step needs libcurl and the mock servers. The committed tiny-net
+      # objects cover linux{ x86_64, aarch64 }, macos{ aarch64, x86_64 } and
+      # windows. The release build goes to its own target dir so the 350 KB
+      # gate on target/release (the default, feature-off artifact) stays
+      # untouched.
       - name: Remote feature (tiny-net FFI + Turso)
         if: runner.os == 'Linux'
         shell: bash
@@ -216,6 +218,41 @@ jobs:
           fi
           size=$(wc -c < target-remote/release/mosql-file)
           echo "::notice title=remote release size::$size bytes (feature build, not gated)"
+
+      # The four shapes the RTT analysis counts, timed over a local mock.
+      # Absolute numbers are loopback noise; the annotation surfaces the
+      # ratios (reconnect vs keep-alive, cold vs warm insert) from outside CI.
+      - name: Remote RTT bench (mock)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          cargo test --features std-panic,remote --lib t_remote_rtt_bench -- --ignored --nocapture > /tmp/rbench.log 2>&1
+          rc=$?
+          cat /tmp/rbench.log
+          line=$(grep -o 'REMOTE BENCH.*' /tmp/rbench.log | tail -1)
+          if [ "$rc" -ne 0 ]; then
+            msg=$(grep -E '^(error| *--> )' /tmp/rbench.log | head -30 | tr '\n' ' ')
+            msg="$msg >>> PANIC: $(grep -A10 'panicked at' /tmp/rbench.log | head -15 | tr '\n' ' ')"
+            echo "::error title=remote RTT bench failed::$msg"
+            exit "$rc"
+          fi
+          if [ -n "$line" ]; then
+            echo "::notice title=remote RTT bench::$line"
+          fi
+
+      # Release ships `--features remote` on macOS (both arches) — prove it
+      # links here, before a release job discovers it doesn't. Own target
+      # dir so the gated default artifact in target/release stays untouched.
+      - name: Remote feature build (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -e
+          rustup target add x86_64-apple-darwin
+          cargo build --release --features remote --target-dir target-remote-mac
+          cargo build --release --features remote --target x86_64-apple-darwin --target-dir target-remote-mac
+          echo "::notice title=macOS remote builds::arm64 + x86_64 linked with --features remote"
 
       # Timings, on a fixed corpus, printed as annotations so they are readable
       # from outside CI. Only Linux: the numbers are only comparable to

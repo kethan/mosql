@@ -159,6 +159,7 @@ $ mosql-file serve --static ./public
 #   http://127.0.0.1:8787/health  {"ok":true,"service":"mosql-file"}
 #   http://127.0.0.1:8787/dashboard  built-in dashboard: browse/sort/add/delete (works without --static too)
 #   http://127.0.0.1:8787/api/v1/…    Feathers-style REST: GET/POST/PUT/PATCH/DELETE (--paginate → {total,limit,skip,data})
+#   mosql-file serve --target <name>  same API from a serverless DB (Turso/Neon/D1/…; connection in ./mosql-targets.json)
 ```
 
 **Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in
@@ -171,6 +172,7 @@ both modes, auto-detected from the extension.
 | A CSV/TSV/NDJSON/JSON file on disk | `mosql-file <file> <op>` |
 | A directory of collections, no server | `mosql-file --db <dir> …` |
 | A static site + JSON API for an offline app | `mosql-file serve --static <dir>` |
+| A REST API over a serverless DB (Turso/Neon/D1/…) | `mosql-file serve --target <name>` |
 | PostgreSQL / MySQL / SQLite / DuckDB | `umosql` + `umosql/client` |
 | MongoDB, in memory or a server | `umosql/memory`, or the `mongodb` backend |
 | CouchDB / PouchDB | `umosql/couch` |

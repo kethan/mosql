@@ -14,6 +14,8 @@ mosql-file serve --static public --addr 127.0.0.1:8787
 
 A runnable example lives at
 [`examples/mosql-file/serve-app`](../../examples/mosql-file/serve-app/).
+With [`serve --target`](#target-mode-serve-a-serverless-db) the same routes
+answer from a serverless DB instead of a local file.
 
 ---
 
@@ -141,6 +143,10 @@ $regex $elemMatch $all $not`, logical `$and $or $nor`, dot paths and
 `$expr` — the full language documented in the
 [README](../README.md#query-language).
 
+With `serve --target` the served subset is `find · find-one · count ·
+insert · update · delete` (and their REST equivalents); every other op
+answers `… is not supported with --target yet` instead of guessing.
+
 ## curl tour
 
 ```bash
@@ -200,6 +206,54 @@ printf '%s\n' \
 
 See the README's [`--stdio` section](../README.md#persistent---stdio-mode)
 for the client pattern (one process, one JSON per line).
+
+## Target mode: serve a serverless DB
+
+`--target <name>` flips the engine: instead of reading a file, every
+request runs over HTTP against a serverless database — Turso, Neon,
+Cloudflare D1, PlanetScale or Layerbase. The routes, request shapes and
+response shapes do not change; only where the rows live does.
+
+```bash
+mosql-file serve --target lb-prod --static public
+# POST /query and /api/v1/* now answer from the "lb-prod" entry
+```
+
+The connection is read from `./mosql-targets.json` — the file next to
+where you start `serve` — so credentials never appear in `argv`, shell
+history or process listings:
+
+```json
+{
+  "lb-prod":    {"type":"layerbase","url":"https://cloud.layerbase.dev/v1/databases/<uuid>","token":"sk_…","dialect":"postgres"},
+  "turso-prod": {"type":"turso","url":"https://db-org.turso.io","token":"…"},
+  "neon-prod":  {"type":"neon","url":"https://ep-x.y.aws.neon.tech/sql","token":"postgresql://…"},
+  "d1-prod":    {"type":"d1","url":"https://api.cloudflare.com/client/v4/accounts/<acct>/d1/database/<db>","token":"…"},
+  "ps-prod":    {"type":"planetscale","url":"https://user:pw@aws.connect.psdb.cloud"}
+}
+```
+
+* **`file` becomes the collection/table name.** Column lists are
+  discovered once per table and cached process-wide; a schema that changes
+  under you self-heals on the next write.
+* **Reads retry, writes don't.** Transient connection failures on reads
+  re-establish and retry; a failed write is reported as-is (it may have
+  applied — the usual HTTP caveat). One request flies at a time; a
+  concurrent one gets an immediate `http client busy` error rather than
+  queueing behind a hidden handle.
+* **The dashboard browses** (`find`/`insert`/`update`/`delete` all work);
+  its schema strip and collections pills use ops target mode does not
+  serve yet.
+* **Builds:** release binaries ship the `remote` feature; a build without
+  `--features remote` does not recognize `--target`. `--target` with
+  `--stdio` is refused (`not supported with --stdio yet`).
+* **Still no auth.** Loopback stays the trust boundary — `chmod 600` the
+  targets file; bearer-token auth remains out of scope.
+* CI exercises this end-to-end on every push: `serve --target` REST
+  list/get + `/query` over a layerbase-wire mock.
+
+A copy-paste tour lives in
+[`examples/mosql-file/serve-target`](../../examples/mosql-file/serve-target/).
 
 ## Design limits (deliberate)
 

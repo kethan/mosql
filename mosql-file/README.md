@@ -117,7 +117,7 @@ mosql-file --db <dir> collections
 mosql-file --db <dir> drop <collection>
 mosql-file --db <dir> <collection> drop          # same thing
 mosql-file --stdio
-mosql-file serve [--addr ip:port] [--static dir]
+mosql-file serve [--addr ip:port] [--static dir] [--target name]
 ```
 
 On Windows the console is switched to UTF-8 while the command runs (and put
@@ -220,6 +220,11 @@ $ curl -s localhost:8787/query -H 'content-type: application/json' \
 * **`GET|HEAD /dashboard`** — the built-in table UI, compiled into the binary.
 * **`GET|HEAD /…`** — static files from `--static`: percent-decoded,
   `..`-rejected, symlink-jailed, `/dir` → `index.html`.
+* **`--target <name>`** — serve the same `POST /query` + `/api/v1` routes
+  from a serverless DB (Turso · Neon · D1 · PlanetScale · Layerbase)
+  instead of a local file; the connection comes from
+  `./mosql-targets.json`. Needs a `--features remote` build — release
+  binaries ship it. See [`docs/serve-usage.md`](docs/serve-usage.md#target-mode-serve-a-serverless-db).
 * Loopback by default (`--addr 127.0.0.1:8787`), IPv4 literal, no TLS,
   sequential accept, bodies ≤ 1 MB — a local single-user tool, not an
   internet-facing server.
@@ -766,7 +771,9 @@ These were considered and are **out of scope for v1** — the engine, CLI and
   is the trust boundary), `POST /:collection/:op` REST sugar (one route
   covers every op), `GET /collections`, and TLS. Reverse-proxy it if it
   ever leaves the host.
-* **No BSON, no S3, no remote storage.** Local paths and `-` (stdin) only.
+* **No BSON, no S3.** Local paths and `-` (stdin) only — plus
+  `serve --target` serverless DBs over HTTP (Turso/Neon/D1/PlanetScale/
+  Layerbase) in `--features remote` builds.
 * **No heavy regex engine.** `$regex` is the wildcard/anchored matcher in
   `pattern.rs`; `^ $ . * ? [...]` and the `i` option, nothing more.
 * **No concurrent writers.** Two processes writing the same file last-write-wins.

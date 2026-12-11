@@ -2455,4 +2455,138 @@ mod tests {
             "the UPDATE reached the server"
         );
     }
+
+    /// Perf probe CI runs explicitly (`--ignored`): the four shapes the RTT
+    /// analysis counts, timed over a local mock. Absolute numbers are
+    /// loopback noise — the ratios are the signal (reconnect vs keep-alive,
+    /// cold vs warm insert). No timing assertions; the structural ones below
+    /// prove each phase actually took the path it claims.
+    #[test]
+    #[ignore]
+    fn t_remote_rtt_bench() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+        let _g = http_test_guard();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let cols_seen = Arc::new(AtomicUsize::new(0));
+        let close_after = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (c2, q2, k2) = (
+            Arc::clone(&accepted),
+            Arc::clone(&cols_seen),
+            Arc::clone(&close_after),
+        );
+        std::thread::spawn(move || {
+            serve_conns(listener, c2, move |mut s: std::net::TcpStream| {
+                loop {
+                    let (h, body) = read_req(&mut s);
+                    if h.is_empty() {
+                        break;
+                    }
+                    let sql = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                    let resp = if sql.contains("information_schema") {
+                        q2.fetch_add(1, Ordering::SeqCst);
+                        String::from(
+                            r#"{"columns":["column_name"],"rows":[["_id"],["a"],["b"]],"rowCount":3}"#,
+                        )
+                    } else if sql.contains("select") {
+                        String::from(
+                            r#"{"columns":["_id","a","b"],"rows":[["r1",1,2]],"rowCount":1}"#,
+                        )
+                    } else {
+                        String::from(EMPTY_STEP)
+                    };
+                    let close = k2.load(Ordering::SeqCst);
+                    let head = if close {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    };
+                    let msg = format!("{}{}\r\n\r\n{}", head, resp.len(), resp);
+                    let _ = s.write_all(msg.as_bytes());
+                    if close {
+                        break; // drop the socket: the next request must reconnect
+                    }
+                }
+            });
+        });
+        let mut conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/bench", base),
+            Dialect::postgres(),
+        );
+        conn.token = String::from("sk_test");
+        let key = schema_key(&conn, "t");
+        let doc = |n: i64| {
+            let mut d = Obj::new();
+            d.insert(String::from("a"), Val::int(n));
+            Val::Obj(d)
+        };
+        let insert_req = |d: Val| {
+            let mut o = Obj::new();
+            o.insert(String::from("op"), Val::str("insert"));
+            o.insert(String::from("file"), Val::str("t"));
+            o.insert(String::from("doc"), d);
+            crate::stdio::build_request(&Val::Obj(o)).unwrap()
+        };
+        let find_req = || {
+            let mut o = Obj::new();
+            o.insert(String::from("op"), Val::str("find"));
+            o.insert(String::from("file"), Val::str("t"));
+            o.insert(String::from("query"), Val::Obj(Obj::new()));
+            crate::stdio::build_request(&Val::Obj(o)).unwrap()
+        };
+        const N: usize = 20;
+        let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / N as f64;
+
+        // Warm-up: establish the pooled connection, prime the schema cache.
+        exec_conn(&conn, "t", &find_req()).unwrap();
+        exec_conn(&conn, "t", &insert_req(doc(0))).unwrap();
+
+        let t = Instant::now();
+        for _ in 1..=N {
+            exec_conn(&conn, "t", &find_req()).unwrap();
+        }
+        let find_keep = per(t.elapsed());
+
+        // Every response now says `Connection: close` → one handshake per op.
+        close_after.store(true, Ordering::SeqCst);
+        exec_conn(&conn, "t", &find_req()).unwrap(); // drains the pooled conn
+        let accepts_before = accepted.load(Ordering::SeqCst);
+        let t = Instant::now();
+        for _ in 1..=N {
+            exec_conn(&conn, "t", &find_req()).unwrap();
+        }
+        let find_re = per(t.elapsed());
+        let reconnect_accepts = accepted.load(Ordering::SeqCst) - accepts_before;
+        close_after.store(false, Ordering::SeqCst);
+
+        // Warm inserts: schema cache hit → one statement, one round trip.
+        let t = Instant::now();
+        for i in 1..=N {
+            exec_conn(&conn, "t", &insert_req(doc(i as i64))).unwrap();
+        }
+        let insert_warm = per(t.elapsed());
+
+        // Cold inserts: bust the cache first → discovery + write, two RTTs.
+        let cols_before = cols_seen.load(Ordering::SeqCst);
+        let t = Instant::now();
+        for i in 1..=N {
+            schema_bust(&key);
+            exec_conn(&conn, "t", &insert_req(doc(i as i64))).unwrap();
+        }
+        let insert_cold = per(t.elapsed());
+        let cold_disc = cols_seen.load(Ordering::SeqCst) - cols_before;
+
+        println!(
+            "REMOTE BENCH find_keep_alive_avg={:.3}ms find_reconnect_avg={:.3}ms insert_warm_avg={:.3}ms insert_cold_avg={:.3}ms n={}",
+            find_keep, find_re, insert_warm, insert_cold, N
+        );
+        // Structural proof the phases took their paths (no timing asserts —
+        // CI machines lie about milliseconds, not about request counts).
+        assert_eq!(reconnect_accepts, N, "each closed response forces one fresh accept");
+        assert_eq!(cold_disc, N, "each busted insert re-discovers columns");
+    }
 }

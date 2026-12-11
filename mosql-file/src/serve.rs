@@ -53,8 +53,10 @@ const IDLE_TIMEOUT_MS: i32 = 300;
 const MAX_REQUESTS_PER_CONN: usize = 100;
 const READ_CHUNK: usize = 4096;
 
-/// The dashboard page, compiled into the binary (`static/dashboard.html`).
-/// Kept under 20 KB — the unit test below pins it.
+/// The dashboard page, compiled into the binary (`static/dashboard.html` —
+/// shipped minified: terser for the inline script, collapsed markup/styles;
+/// re-minify after any large hand-edit to keep the embed small).
+/// Kept under 16 KB — the unit test below pins it.
 const DASHBOARD: &str = include_str!("../static/dashboard.html");
 
 /// Run the server until the process is killed. Setup failures return `Err`;
@@ -950,10 +952,10 @@ mod tests {
 
     /// The dashboard is compiled into the binary — pin the size promise.
     #[test]
-    fn embedded_dashboard_under_20kb() {
+    fn embedded_dashboard_under_16kb() {
         assert!(
-            DASHBOARD.len() < 20_000,
-            "dashboard.html is {} bytes (budget 20 KB)",
+            DASHBOARD.len() < 16_000,
+            "dashboard.html is {} bytes (budget 16 KB)",
             DASHBOARD.len()
         );
         assert!(DASHBOARD.starts_with("<!doctype html>"));

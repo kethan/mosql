@@ -37,11 +37,14 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: mosql-file-linux-x86_64
+            remote: true
           # static Linux: no libc at all, so it runs anywhere x86-64 runs.
           # The whole sys layer is 10 POSIX core calls, so musl is a good fit.
+          # remote stays off: linking would need a vendored musl libcurl.a.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             asset: mosql-file-linux-x86_64-static
+            remote: false
           # arm64 Linux builds on the arm64 host: cross-linking a no_std binary
           # needs a cross libc, while the native arm host has one already.
           # NOTE: `-arm` labels only exist for PUBLIC repositories. If this repo
@@ -50,17 +53,23 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: mosql-file-linux-aarch64
+            remote: true
           # macos-latest is arm64 since 2025.
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: mosql-file-macos-arm64
+            remote: true
           # Intel macOS has no current hosted runner; build x86_64 on arm64.
           - os: macos-latest
             target: x86_64-apple-darwin
             asset: mosql-file-macos-x86_64
+            remote: true
+          # remote stays off: the committed object is mingw-built and its
+          # `___chkstk_ms` needs the mingw runtime, not the MSVC one.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: mosql-file-windows-x86_64.exe
+            remote: false
 
     defaults:
       run:
@@ -93,12 +102,27 @@ jobs:
               echo 'RUSTFLAGS=-C link-arg=-Wl,-dead_strip' >> "$GITHUB_ENV" ;;
           esac
 
+      # remote builds link the system libcurl; the runner image carries only
+      # the runtime, so the dev package (linker name) may need installing.
+      # Probe first — install is the slow path. macOS ships the SDK's curl.
+      - name: libcurl (remote builds)
+        if: matrix.remote && runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1
+            sudo apt-get install -y -qq libcurl4-openssl-dev >/dev/null 2>&1
+          fi
+          printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe
+
       - name: Build release
         shell: bash
+        env:
+          FEATURES: ${{ matrix.remote && '--features remote' || '' }}
         run: |
           set +e
           set -o pipefail
-          cargo build --release --target "${{ matrix.target }}" 2>&1 | tee /tmp/build.log
+          cargo build --release --target "${{ matrix.target }}" $FEATURES 2>&1 | tee /tmp/build.log
           rc=$?
           if [ "$rc" -ne 0 ]; then
             sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
@@ -131,6 +155,12 @@ jobs:
           limit=350000
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
             limit=375000
+          fi
+          # remote-feature builds carry the tiny-net object + libcurl binding
+          # (~456 KB measured on glibc x86-64). The 350 KB gate stays on the
+          # default build, which rust.yml enforces on every push.
+          if [ "${{ matrix.remote }}" = "true" ]; then
+            limit=500000
           fi
           if [ "$size" -ge "$limit" ]; then
             echo "::error title=size budget::binary exceeds $limit bytes ($size bytes)"; exit 1
@@ -224,14 +254,14 @@ jobs:
             Standalone `mosql-file` binaries — no Rust toolchain, no libc
             runtime, nothing to install.
 
-            | platform | asset |
-            | --- | --- |
-            | Linux x86-64 (glibc) | `mosql-file-linux-x86_64` |
-            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` |
-            | Linux arm64 | `mosql-file-linux-aarch64` |
-            | macOS Apple Silicon | `mosql-file-macos-arm64` |
-            | macOS Intel | `mosql-file-macos-x86_64` |
-            | Windows x86-64 | `mosql-file-windows-x86_64.exe` |
+            | platform | asset | `serve --target` |
+            | --- | --- | --- |
+            | Linux x86-64 (glibc) | `mosql-file-linux-x86_64` | ✅ |
+            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` | — |
+            | Linux arm64 | `mosql-file-linux-aarch64` | ✅ |
+            | macOS Apple Silicon | `mosql-file-macos-arm64` | ✅ |
+            | macOS Intel | `mosql-file-macos-x86_64` | ✅ |
+            | Windows x86-64 | `mosql-file-windows-x86_64.exe` | — |
 
             ```sh
             curl -fsSL -o mosql-file \
@@ -240,9 +270,18 @@ jobs:
             ./mosql-file --version
             ```
 
-            Every binary is size-gated in CI (350 KB; the static musl build
-            has its own slightly higher ceiling). macOS builds are
+            Every binary is size-gated in CI (350 KB default builds; the
+            static musl build has its own slightly higher ceiling; remote
+            feature builds are gated at 500 KB). macOS builds are
             unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
+
+            **`--features remote`** — the `serve --target` serverless-DB
+            client (Turso · Neon · D1 · PlanetScale · Layerbase) — ships in
+            the glibc x86-64, arm64 and both macOS assets. The static musl
+            build stays default-only (it would need a vendored musl
+            `libcurl.a`) and Windows is default-only for now (the mingw
+            object needs the mingw runtime, not the MSVC one) — both are
+            follow-ups.
           files: |
             /tmp/assets/mosql-file-linux-x86_64
             /tmp/assets/mosql-file-linux-x86_64-static
