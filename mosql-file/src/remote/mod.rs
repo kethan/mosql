@@ -2580,7 +2580,7 @@ mod tests {
         let insert_cold = per(t.elapsed());
         let cold_disc = cols_seen.load(Ordering::SeqCst) - cols_before;
 
-        println!(
+        std::println!(
             "REMOTE BENCH find_keep_alive_avg={:.3}ms find_reconnect_avg={:.3}ms insert_warm_avg={:.3}ms insert_cold_avg={:.3}ms n={}",
             find_keep, find_re, insert_warm, insert_cold, N
         );

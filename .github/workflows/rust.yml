@@ -248,10 +248,27 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          set -e
+          set +e
+          set -o pipefail
           rustup target add x86_64-apple-darwin
-          cargo build --release --features remote --target-dir target-remote-mac
-          cargo build --release --features remote --target x86_64-apple-darwin --target-dir target-remote-mac
+          cargo build --release --features remote --target-dir target-remote-mac 2>&1 | tee /tmp/macarm.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/macarm.log > /tmp/macarm.plain
+            msg=$(grep -E '^(error| *--> |ld: |Undefined symbol)' /tmp/macarm.plain | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -12 /tmp/macarm.plain | tr '\n' ' ')"
+            echo "::error title=macOS remote build failed (arm64)::$msg"
+            exit "$rc"
+          fi
+          cargo build --release --features remote --target x86_64-apple-darwin --target-dir target-remote-mac 2>&1 | tee /tmp/macx64.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/macx64.log > /tmp/macx64.plain
+            msg=$(grep -E '^(error| *--> |ld: |Undefined symbol)' /tmp/macx64.plain | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -12 /tmp/macx64.plain | tr '\n' ' ')"
+            echo "::error title=macOS remote build failed (x86_64)::$msg"
+            exit "$rc"
+          fi
           echo "::notice title=macOS remote builds::arm64 + x86_64 linked with --features remote"
 
       # Timings, on a fixed corpus, printed as annotations so they are readable

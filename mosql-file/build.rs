@@ -60,5 +60,21 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=tiny_net");
-    println!("cargo:rustc-link-lib=curl");
+    // Per-OS linkage of what the object actually calls: the linux objects
+    // use libcurl; the macOS objects speak CFNetwork (CoreFoundation is
+    // pulled in transitively, but name both frameworks explicitly); the
+    // windows object uses WinHTTP + winsock2 (still gated behind the
+    // mingw-runtime follow-up above).
+    match os.as_str() {
+        "linux" => println!("cargo:rustc-link-lib=curl"),
+        "macos" => {
+            println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rustc-link-lib=framework=CFNetwork");
+        }
+        "windows" => {
+            println!("cargo:rustc-link-lib=ws2_32");
+            println!("cargo:rustc-link-lib=winhttp");
+        }
+        _ => {}
+    }
 }
