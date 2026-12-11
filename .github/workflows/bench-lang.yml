@@ -1,0 +1,57 @@
+name: bench-lang
+# Fair same-machine benchmark: Rust release build vs scriptc (TS) build of
+# mosql-file, on identical workloads. (Complementary to bench.yml, which
+# compares mosql-file serve against other HTTP servers.)
+# Trigger: gh workflow run bench-lang.yml --ref arena/bfafedc4-mosql
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchains
+        run: |
+          cargo --version
+          rustc --version
+          node --version
+
+      - name: Build Rust mosql-file (release profile)
+        run: cargo build --release --manifest-path mosql-file/Cargo.toml
+
+      - name: Build scriptc mosql-file
+        run: |
+          npm install -g scriptc@0.5.2 --force
+          cd mosql-node-file
+          ./build.sh
+          ls -la mosql-file
+
+      - name: Sanity — both binaries answer --version
+        run: |
+          ./mosql-file/target/release/mosql-file --version
+          ./mosql-node-file/mosql-file --version
+
+      - name: Run benchmark
+        run: |
+          python3 bench/bench.py \
+            mosql-file/target/release/mosql-file \
+            mosql-node-file/mosql-file | tee "$RUNNER_TEMP/bench-out.txt"
+          {
+            echo "### mosql-file: Rust vs scriptc (same runner)"
+            echo '```'
+            cat "$RUNNER_TEMP/bench-out.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # API-readable annotations (one per scenario)
+          grep '^BENCH_RESULT' "$RUNNER_TEMP/bench-out.txt" | while IFS=$'\t' read -r _ name a b; do
+            echo "::notice title=bench-lang::$name | A=${a}ms | B=${b}ms"
+          done
+          grep -E 'scenario wins|^A =|^B =' "$RUNNER_TEMP/bench-out.txt" | while IFS= read -r line; do
+            echo "::notice title=bench-lang::${line}"
+          done
