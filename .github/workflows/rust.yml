@@ -545,9 +545,9 @@ jobs:
             python3 "$tgtd/mock.py" 8795 >/tmp/tgt-mock.log 2>&1 &
             mockpid=$!
             cat > "$tgtd/mosql-targets.json" <<'JCFG'
-          {"people":{"type":"layerbase","url":"http://127.0.0.1:8795/v1/databases/db-1","token":"sk_test"}}
+          {"mock":{"type":"layerbase","url":"http://127.0.0.1:8795/v1/databases/db-1","token":"sk_test"}}
           JCFG
-            ( cd "$tgtd" && exec "$bremote" serve --addr 127.0.0.1:8794 ) >/tmp/tgt-serve.log 2>&1 &
+            ( cd "$tgtd" && exec "$bremote" serve --addr 127.0.0.1:8794 --target mock ) >/tmp/tgt-serve.log 2>&1 &
             tgtsrv=$!
             trap 'kill $mockpid $tgtsrv 2>/dev/null || true' EXIT
             for _ in $(seq 1 40); do
