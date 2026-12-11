@@ -692,6 +692,8 @@ fn mock_one(
         let mut buf = [0u8; 8192];
         let head_end = loop {
             let n = sock.read(&mut buf).unwrap();
+            #[cfg(test)]
+            std::eprintln!("MOCK read n={} bytes={:?}", n, &buf[..core::cmp::min(n, 60)]);
             if n == 0 {
                 break usize::MAX;
             }
@@ -701,6 +703,13 @@ fn mock_one(
             }
         };
         assert_ne!(head_end, usize::MAX, "request never sent its headers");
+        #[cfg(test)]
+        std::eprintln!(
+            "MOCK head_end={} req_len={} first120={:?}",
+            head_end,
+            req.len(),
+            &req[..core::cmp::min(120, req.len())]
+        );
         let head_text = String::from_utf8_lossy(&req[..head_end]).into_owned();
         // Byte-level check with Debug output: a failed run must show exactly
         // what hit the socket, not an interpretation of it.
@@ -734,8 +743,6 @@ fn mock_one(
         }
         let body_text =
             String::from_utf8_lossy(&req[head_end + 4..head_end + 4 + content_len]).into_owned();
-        #[cfg(test)]
-        std::eprintln!("MOCK raw[0..160]={:?}", &req[..core::cmp::min(160, req.len())]);
         for (which, needle) in &expect_in {
             let hay = if which == "body" {
                 &body_text
