@@ -700,10 +700,21 @@ fn mock_one(
         };
         assert_ne!(head_end, usize::MAX, "request never sent its headers");
         let head_text = String::from_utf8_lossy(&req[..head_end]).into_owned();
+        // Byte-level check with Debug output: a failed run must show exactly
+        // what hit the socket, not an interpretation of it.
+        let expect_line = format!("POST {} HTTP/1.1", expect_path);
+        let got_line = head_text
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r');
         assert!(
-            head_text.starts_with(&format!("POST {} HTTP/1.1", expect_path)),
-            "path mismatch: {}",
-            head_text.lines().next().unwrap_or("")
+            got_line.as_bytes() == expect_line.as_bytes(),
+            "path mismatch: expected {:?} got {:?} (req_len={}, head_end={})",
+            expect_line,
+            got_line,
+            req.len(),
+            head_end
         );
         let mut content_len = 0usize;
         for line in head_text.lines() {

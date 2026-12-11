@@ -226,9 +226,13 @@ mod tests {
         assert_eq!(rows[0][3], Val::Str(String::from("hello")));
         assert_eq!(rows[0][4], Val::Null);
 
-        let body = r#"{"result":{"fields":[{"name":"id","type":"INT32"}],
-            "rows":[{"lengths":["2"],"values":"42"}],"rowsAffected":"1"}}"#;
-        let step = parse_response(200, body).unwrap();
+        // `values` is base64 of the concatenated raw field bytes.
+        let body = format!(
+            r#"{{"result":{{"fields":[{{"name":"id","type":"INT32"}}],
+            "rows":[{{"lengths":["2"],"values":"{}"}}],"rowsAffected":"1"}}}}"#,
+            b64_encode("42")
+        );
+        let step = parse_response(200, &body).unwrap();
         assert_eq!(step.cols, vec!["id"]);
         assert_eq!(step.rows[0][0], Val::Num(42.0));
         assert_eq!(step.affected, 1);
