@@ -1536,11 +1536,12 @@ mod tests {
             &[("headers", "Authorization: Bearer sk_test")],
             respond,
         );
-        let conn = test_conn(
+        let mut conn = test_conn(
             Provider::Layerbase,
             format!("{}/v1/databases/db-1", base),
             Dialect::postgres(),
         );
+        conn.token = String::from("sk_test");
 
         // find — what the REST list route sends.
         let mut o = Obj::new();
@@ -1563,11 +1564,12 @@ mod tests {
             &[("headers", "Authorization: Bearer sk_test")],
             respond,
         );
-        let conn2 = test_conn(
+        let mut conn2 = test_conn(
             Provider::Layerbase,
             format!("{}/v1/databases/db-1", base2),
             Dialect::postgres(),
         );
+        conn2.token = String::from("sk_test");
         let mut o2 = Obj::new();
         o2.insert(String::from("op"), Val::str("find-one"));
         o2.insert(String::from("file"), Val::str("people"));
