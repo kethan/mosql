@@ -2,9 +2,18 @@ name: bench-lang
 # Fair same-machine benchmark: Rust release build vs scriptc (TS) build of
 # mosql-file, on identical workloads. (Complementary to bench.yml, which
 # compares mosql-file serve against other HTTP servers.)
-# Trigger: gh workflow run bench-lang.yml --ref arena/bfafedc4-mosql
+# Triggers: workflow_dispatch once this file lands on main; until then a
+# path-filtered push to this branch runs it (branch-local workflows execute
+# on push, but the dispatch API only sees default-branch workflows).
 on:
   workflow_dispatch:
+  push:
+    branches: [arena/bfafedc4-mosql]
+    paths:
+      - bench/**
+      - .github/workflows/bench-lang.yml
+      - mosql-file/**
+      - mosql-node-file/**
 
 permissions:
   contents: read
