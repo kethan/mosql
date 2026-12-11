@@ -175,6 +175,41 @@ jobs:
           fi
           exit "$rc"
 
+      # `--target` remote backends (feature `remote`): tiny-net FFI HTTP
+      # client + Turso adapter. Linux-only — the committed tiny-net object is
+      # x86_64 ELF and links against the system libcurl. The release build
+      # goes to its own target dir so the 350 KB gate on target/release (the
+      # default, feature-off artifact) stays untouched.
+      - name: Remote feature (tiny-net FFI + Turso)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo test --features std-panic,remote --lib -- --test-threads=1 > /tmp/remote.log 2>&1
+          rc=$?
+          cat /tmp/remote.log
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/remote.log > /tmp/rplain.log
+            msg=$(grep -E '^(error| *--> )' /tmp/rplain.log | head -60 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/rplain.log | tr '\n' ' ')"
+            msg="$msg >>> PANIC: $(grep -A15 'panicked at' /tmp/rplain.log | head -25 | tr '\n' ' ')"
+            echo "::error title=remote feature tests failed::$msg"
+            exit "$rc"
+          fi
+          cargo build --release --features remote --target-dir target-remote > /tmp/rbuild.log 2>&1
+          brc=$?
+          if [ "$brc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/rbuild.log > /tmp/rbplain.log
+            tail -20 /tmp/rbplain.log
+            msg=$(grep -E '^(error| *--> )' /tmp/rbplain.log | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/rbplain.log | tr '\n' ' ')"
+            echo "::error title=remote release build failed::$msg"
+            exit "$brc"
+          fi
+          size=$(wc -c < target-remote/release/mosql-file)
+          echo "::notice title=remote release size::$size bytes (feature build, not gated)"
+
       # Timings, on a fixed corpus, printed as annotations so they are readable
       # from outside CI. Only Linux: the numbers are only comparable to
       # themselves, and the other runners are slower and noisier.

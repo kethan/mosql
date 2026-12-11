@@ -45,6 +45,11 @@ pub mod stdio;
 pub mod store;
 pub mod sys;
 
+/// `--target <name>` remote serverless-DB backends (tiny-net FFI + Turso).
+/// Compiled only with `--features remote`; the default build is unchanged.
+#[cfg(feature = "remote")]
+pub mod remote;
+
 #[cfg(test)]
 #[path = "columns_tests.rs"]
 mod columns_tests;

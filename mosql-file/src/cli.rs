@@ -143,6 +143,10 @@ struct Parsed {
     paginate: Option<i64>,
     /// `serve`: Feathers `paginate.max` — cap on the effective `$limit`.
     paginate_max: Option<i64>,
+    /// `--target <name>`: remote serverless-DB target from
+    /// `./mosql-targets.json` (feature `remote` only).
+    #[cfg(feature = "remote")]
+    remote_target: Option<String>,
     help: bool,
     version: bool,
 }
@@ -160,6 +164,8 @@ impl Parsed {
             static_dir: None,
             paginate: None,
             paginate_max: None,
+            #[cfg(feature = "remote")]
+            remote_target: None,
             help: false,
             version: false,
         }
@@ -216,6 +222,14 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--help" | "-h" => parsed.help = true,
             "--version" | "-V" => parsed.version = true,
+            #[cfg(feature = "remote")]
+            "--target" => {
+                let v = parsed.take_value("--target", args, &mut i)?;
+                if v.is_empty() {
+                    return Err(String::from("--target requires a name"));
+                }
+                parsed.remote_target = Some(v);
+            }
             "--db" => {
                 let dir = parsed.take_value("--db", args, &mut i)?;
                 db_dir = Some(dir);
@@ -473,6 +487,28 @@ pub fn run(args: Vec<String>) -> i32 {
         sys::stdout_write(out.as_bytes());
         return 0;
     }
+    // `--target <name>`: the positionals/commands are the same grammar, but
+    // execution runs against a remote serverless DB instead of a file. The
+    // placeholder target satisfies `build_request`; remote code reads the
+    // table name out of it and never touches the store.
+    #[cfg(feature = "remote")]
+    if let Some(remote_name) = parsed.remote_target.clone() {
+        if parsed.stdio {
+            return fail("--target is not supported with --stdio yet", 2);
+        }
+        if parsed.target.is_none() {
+            parsed.target = Some(Target::File { path: String::from("") });
+        }
+        let req = match build_request(&mut parsed) {
+            Ok(r) => r,
+            Err(e) => return fail(&e, 2),
+        };
+        return match crate::remote::run(&remote_name, &req, parsed.pretty) {
+            Ok(code) => code,
+            Err(e) => fail(&e, 1),
+        };
+    }
+
     if parsed.stdio {
         return match stdio::run() {
             Ok(_) => 0,
@@ -530,7 +566,7 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
-fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
+pub(crate) fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i32 {
     let Some(dest) = opts.write_to.as_deref() else {
         return emit_stdout(data, opts, pretty, order);
     };
@@ -620,7 +656,7 @@ fn emit_stdout(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]
     }
 }
 
-fn fail(message: &str, code: i32) -> i32 {
+pub(crate) fn fail(message: &str, code: i32) -> i32 {
     let mut line = String::from("mosql-file: ");
     line.push_str(message);
     line.push('\n');
