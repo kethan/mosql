@@ -138,8 +138,6 @@ fn parse_url(url: &str) -> Result<UrlParts, String> {
 /// retry, a too-large response is an error instead of a double write.
 fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(i32, String), String> {
     let u = parse_url(url)?;
-    #[cfg(test)]
-    std::eprintln!("HTTP_POST url={:?} -> host={:?} port={} path={:?}", url, u.host, u.port, u.path);
     let mut cap: usize = 256 * 1024;
     loop {
         let mut buf = alloc::vec![0u8; cap];
@@ -147,7 +145,9 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
         // exclusively owned for the duration of the call.
         let status = unsafe {
             tn_http_request(
-                b"POST".as_ptr(),
+                // curl reads CUSTOMREQUEST as a C string — the literal must
+                // carry its own NUL or curl runs on into .rodata.
+                b"POST\0".as_ptr(),
                 4,
                 u.https,
                 u.host.as_ptr(),
@@ -692,8 +692,6 @@ fn mock_one(
         let mut buf = [0u8; 8192];
         let head_end = loop {
             let n = sock.read(&mut buf).unwrap();
-            #[cfg(test)]
-            std::eprintln!("MOCK read n={} bytes={:?}", n, &buf[..core::cmp::min(n, 60)]);
             if n == 0 {
                 break usize::MAX;
             }
@@ -703,13 +701,6 @@ fn mock_one(
             }
         };
         assert_ne!(head_end, usize::MAX, "request never sent its headers");
-        #[cfg(test)]
-        std::eprintln!(
-            "MOCK head_end={} req_len={} first120={:?}",
-            head_end,
-            req.len(),
-            &req[..core::cmp::min(120, req.len())]
-        );
         let head_text = String::from_utf8_lossy(&req[..head_end]).into_owned();
         // Byte-level check with Debug output: a failed run must show exactly
         // what hit the socket, not an interpretation of it.
