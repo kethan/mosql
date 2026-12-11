@@ -138,6 +138,8 @@ fn parse_url(url: &str) -> Result<UrlParts, String> {
 /// retry, a too-large response is an error instead of a double write.
 fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(i32, String), String> {
     let u = parse_url(url)?;
+    #[cfg(test)]
+    eprintln!("HTTP_POST url={:?} -> host={:?} port={} path={:?}", url, u.host, u.port, u.path);
     let mut cap: usize = 256 * 1024;
     loop {
         let mut buf = alloc::vec![0u8; cap];
@@ -727,10 +729,13 @@ fn mock_one(
         while got < content_len {
             let n = sock.read(&mut buf).unwrap();
             assert!(n > 0, "request body truncated");
+            req.extend_from_slice(&buf[..n]);
             got += n;
         }
         let body_text =
             String::from_utf8_lossy(&req[head_end + 4..head_end + 4 + content_len]).into_owned();
+        #[cfg(test)]
+        eprintln!("MOCK raw[0..160]={:?}", &req[..core::cmp::min(160, req.len())]);
         for (which, needle) in &expect_in {
             let hay = if which == "body" {
                 &body_text
