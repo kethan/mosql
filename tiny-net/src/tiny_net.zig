@@ -19,6 +19,38 @@ const builtin = @import("builtin");
 const is_win = builtin.os.tag == .windows;
 const is_mac = builtin.os.tag == .macos;
 
+// The mingw-built object references `___chkstk_ms` (LLVM emits a stack probe
+// for >4 KB frames), which normally comes from libgcc — but the Windows
+// release links with MSVC's link.exe, which has no libgcc. Export it here:
+// probe-only, SP unchanged on return, ported verbatim from zig's compiler_rt
+// `win_probe_stack_only` (x86_64). Windows-only — every other target
+// dead-code-eliminates this, so the linux/mac objects stay byte-identical.
+comptime {
+    if (is_win) @export(&___chkstk_ms, .{ .name = "___chkstk_ms", .linkage = .strong });
+}
+
+fn ___chkstk_ms() callconv(.naked) void {
+    asm volatile (
+        \\ pushq %%rcx
+        \\ pushq %%rax
+        \\ cmpq $0x1000, %%rax
+        \\ leaq 24(%%rsp), %%rcx
+        \\ jb 1f
+        \\ 2:
+        \\ subq $0x1000, %%rcx
+        \\ testq %%rcx, (%%rcx)
+        \\ subq $0x1000, %%rax
+        \\ cmpq $0x1000, %%rax
+        \\ ja 2b
+        \\ 1:
+        \\ subq %%rax, %%rcx
+        \\ testq %%rcx, (%%rcx)
+        \\ popq %%rax
+        \\ popq %%rcx
+        \\ retq
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Small byte helpers (no std.fmt / no std.mem on purpose)
 // ---------------------------------------------------------------------------

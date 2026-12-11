@@ -48,15 +48,40 @@ fn main() {
     );
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let archive = out.join("libtiny_net.a");
+    // msvc's rustc looks for `{name}.lib`, unix for `lib{name}.a` — same
+    // COFF archive either way (link.exe reads the `!<arch>` format too).
+    let archive = out.join(if os == "windows" { "tiny_net.lib" } else { "libtiny_net.a" });
     let _ = std::fs::remove_file(&archive);
-    let status = Command::new("ar")
-        .arg("crs")
-        .arg(&archive)
-        .arg(&obj)
-        .status()
-        .expect("failed to run `ar` (needed to package the tiny-net object)");
-    assert!(status.success(), "`ar` failed packaging {}", obj.display());
+    // `ar` exists on unix toolchains; MSVC images ship `llvm-ar` (on PATH
+    // there, with the absolute path as a belt-and-braces fallback).
+    let ar_tools: &[&str] = if os == "windows" {
+        &["llvm-ar", "ar", r"C:\Program Files\LLVM\bin\llvm-ar.exe"]
+    } else {
+        &["ar", "llvm-ar"]
+    };
+    let mut packaged = false;
+    let mut last_err = String::new();
+    for tool in ar_tools {
+        match Command::new(tool)
+            .arg("crs")
+            .arg(&archive)
+            .arg(&obj)
+            .status()
+        {
+            Ok(st) if st.success() => {
+                packaged = true;
+                break;
+            }
+            Ok(st) => last_err = format!("`{}` exited with {}", tool, st),
+            Err(e) => last_err = format!("`{}`: {}", tool, e),
+        }
+    }
+    assert!(
+        packaged,
+        "could not package {} ({})",
+        obj.display(),
+        last_err
+    );
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=tiny_net");

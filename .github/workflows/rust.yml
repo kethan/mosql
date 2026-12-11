@@ -271,6 +271,25 @@ jobs:
           fi
           echo "::notice title=macOS remote builds::arm64 + x86_64 linked with --features remote"
 
+      # Release ships `--features remote` on Windows too (mingw object +
+      # zig-exported ___chkstk_ms, packaged as tiny_net.lib via llvm-ar) —
+      # prove it links here, before a release job discovers it doesn't.
+      - name: Remote feature build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release --features remote --target-dir target-remote-win 2>&1 | tee /tmp/win.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            msg=$(grep -E '^(error| *--> |LINK :|LNK[0-9])' /tmp/win.log | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -15 /tmp/win.log | tr '\n' ' ')"
+            echo "::error title=Windows remote build failed::$msg"
+            exit "$rc"
+          fi
+          echo "::notice title=Windows remote build::linked with --features remote"
+
       # Timings, on a fixed corpus, printed as annotations so they are readable
       # from outside CI. Only Linux: the numbers are only comparable to
       # themselves, and the other runners are slower and noisier.

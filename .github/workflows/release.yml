@@ -64,12 +64,12 @@ jobs:
             target: x86_64-apple-darwin
             asset: mosql-file-macos-x86_64
             remote: true
-          # remote stays off: the committed object is mingw-built and its
-          # `___chkstk_ms` needs the mingw runtime, not the MSVC one.
+          # remote on: the mingw-built object links under MSVC with the
+          # zig-exported ___chkstk_ms stack probe (see tiny_net.zig).
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: mosql-file-windows-x86_64.exe
-            remote: false
+            remote: true
 
     defaults:
       run:
@@ -261,7 +261,7 @@ jobs:
             | Linux arm64 | `mosql-file-linux-aarch64` | ✅ |
             | macOS Apple Silicon | `mosql-file-macos-arm64` | ✅ |
             | macOS Intel | `mosql-file-macos-x86_64` | ✅ |
-            | Windows x86-64 | `mosql-file-windows-x86_64.exe` | — |
+            | Windows x86-64 | `mosql-file-windows-x86_64.exe` | ✅ |
 
             ```sh
             curl -fsSL -o mosql-file \
@@ -277,11 +277,9 @@ jobs:
 
             **`--features remote`** — the `serve --target` serverless-DB
             client (Turso · Neon · D1 · PlanetScale · Layerbase) — ships in
-            the glibc x86-64, arm64 and both macOS assets. The static musl
-            build stays default-only (it would need a vendored musl
-            `libcurl.a`) and Windows is default-only for now (the mingw
-            object needs the mingw runtime, not the MSVC one) — both are
-            follow-ups.
+            every asset except the static musl build, which stays
+            default-only: linking it would need a vendored musl
+            `libcurl.a` (a follow-up).
           files: |
             /tmp/assets/mosql-file-linux-x86_64
             /tmp/assets/mosql-file-linux-x86_64-static
