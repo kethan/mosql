@@ -127,7 +127,7 @@ def main():
         ("schema (streaming)",     "read",    ["--db", "{base}", "users", "schema"],   None),
         ("insert 10k @file",       "write",   ["--db", "{work}", "bulk", "insert",
                                                "@" + ins_path],                       "bulk"),
-        ("update age<30 $inc",     "write",   ["--db", "{work}", "users", "update",
+        ("update age<30 $inc",     "write",   ["--db", "{base}", "users", "update",
                                                '{"age":{"$lt":30}}',
                                                '{"$inc":{"score":1}}'],                "base"),
         ("find --out csv (50k)",   "write",   ["--db", "{base}", "users", "find", "{}",
