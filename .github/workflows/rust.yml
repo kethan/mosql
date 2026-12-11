@@ -519,12 +519,16 @@ jobs:
           # ---- serve --target: REST + /query over a serverless-DB wire ----
           # The remote-feature binary (Remote step, Linux only) points every
           # route at a python mock speaking the layerbase query wire — an
-          # end-to-end proof of serve -> rest -> remote::execute -> HTTP ->
-          # provider -> bytes back, without needing real cloud credentials.
+          # end-to-end proof of serve -> rest -> remote::execute_target ->
+          # HTTP -> provider -> bytes back, without real cloud credentials.
           if [ "${{ runner.os }}" = "Linux" ]; then
             bremote="$PWD/target-remote/release/mosql-file"
             [ -f "$bremote" ] \
               || { echo "::error title=smoke FAILED::remote-feature binary missing (Remote step)"; exit 1; }
+            tfail() {
+              echo "::error title=smoke FAILED::serve --target $1 | $2 | serve_log=[$(tr '\n' ' ' </tmp/tgt-serve.log 2>/dev/null | head -c 500)] mock_log=[$(tr '\n' ' ' </tmp/tgt-mock.log 2>/dev/null | head -c 300)]"
+              exit 1
+            }
             tgtd=$(mktemp -d)
             cat > "$tgtd/mock.py" <<'PYM'
           import http.server, json, sys
@@ -547,6 +551,13 @@ jobs:
             cat > "$tgtd/mosql-targets.json" <<'JCFG'
           {"mock":{"type":"layerbase","url":"http://127.0.0.1:8795/v1/databases/db-1","token":"sk_test"}}
           JCFG
+            # The mock must answer before any route depends on it.
+            for _ in $(seq 1 20); do
+              curl -sf -X POST 127.0.0.1:8795/ -d '{}' -o /dev/null 2>/dev/null && break
+              sleep 0.25
+            done
+            curl -sf -X POST 127.0.0.1:8795/ -d '{}' -o /dev/null 2>/dev/null \
+              || tfail "mock" "python mock never answered on 8795"
             ( cd "$tgtd" && exec "$bremote" serve --addr 127.0.0.1:8794 --target mock ) >/tmp/tgt-serve.log 2>&1 &
             tgtsrv=$!
             trap 'kill $mockpid $tgtsrv 2>/dev/null || true' EXIT
@@ -555,23 +566,23 @@ jobs:
               sleep 0.25
             done
             curl -sf 127.0.0.1:8794/health | grep -q '"ok":true' \
-              || { echo "::error title=smoke FAILED::serve --target /health"; cat /tmp/tgt-serve.log; exit 1; }
-            # list route -> remote find (a plain array of documents)
-            curl -sf 127.0.0.1:8794/api/v1/people >/tmp/tgt-list.json \
-              || { echo "::error title=smoke FAILED::serve --target list"; cat /tmp/tgt-serve.log; exit 1; }
+              || tfail "health" "server never came up"
+            code=$(curl -s -o /tmp/tgt-list.json -w '%{http_code}' 127.0.0.1:8794/api/v1/people) \
+              || tfail "list" "curl failed"
+            [ "$code" = "200" ] || tfail "list" "HTTP $code body=$(head -c 300 /tmp/tgt-list.json 2>/dev/null)"
             { grep -q '^\[' /tmp/tgt-list.json && grep -q '"_id":"r1"' /tmp/tgt-list.json; } \
-              || { echo "::error title=smoke FAILED::serve --target list body: $(cat /tmp/tgt-list.json)"; exit 1; }
-            # get route -> remote find-one (a single document)
-            curl -sf 127.0.0.1:8794/api/v1/people/r1 >/tmp/tgt-get.json \
-              || { echo "::error title=smoke FAILED::serve --target get"; exit 1; }
+              || tfail "list" "body=$(head -c 300 /tmp/tgt-list.json)"
+            code=$(curl -s -o /tmp/tgt-get.json -w '%{http_code}' 127.0.0.1:8794/api/v1/people/r1) \
+              || tfail "get" "curl failed"
+            [ "$code" = "200" ] || tfail "get" "HTTP $code body=$(head -c 300 /tmp/tgt-get.json 2>/dev/null)"
             grep -q '"n":7' /tmp/tgt-get.json \
-              || { echo "::error title=smoke FAILED::serve --target get body: $(cat /tmp/tgt-get.json)"; exit 1; }
-            # /query -> the stdio protocol, executed against the target
-            curl -sf -X POST 127.0.0.1:8794/query -H 'content-type: application/json' \
-              -d '{"op":"find","file":"people","query":{}}' >/tmp/tgt-q.json \
-              || { echo "::error title=smoke FAILED::serve --target /query"; cat /tmp/tgt-serve.log; exit 1; }
+              || tfail "get" "body=$(head -c 300 /tmp/tgt-get.json)"
+            code=$(curl -s -o /tmp/tgt-q.json -w '%{http_code}' -X POST 127.0.0.1:8794/query \
+              -H 'content-type: application/json' -d '{"op":"find","file":"people","query":{}}') \
+              || tfail "query" "curl failed"
+            [ "$code" = "200" ] || tfail "query" "HTTP $code body=$(head -c 300 /tmp/tgt-q.json 2>/dev/null)"
             { grep -q '"ok":true' /tmp/tgt-q.json && grep -q '"r1"' /tmp/tgt-q.json; } \
-              || { echo "::error title=smoke FAILED::serve --target /query body: $(cat /tmp/tgt-q.json)"; exit 1; }
+              || tfail "query" "body=$(head -c 300 /tmp/tgt-q.json)"
             kill $tgtsrv $mockpid 2>/dev/null || true
             wait $tgtsrv $mockpid 2>/dev/null || true
             trap - EXIT
