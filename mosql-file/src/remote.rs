@@ -165,6 +165,7 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
 // Target configuration
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct Conn {
     /// Base url without a trailing slash (scheme://host[:port][/prefix]).
     base: String,
@@ -248,6 +249,7 @@ fn conn_from_json(name: &str, text: &str) -> Result<Conn, String> {
 // /v2/pipeline execution
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct Step {
     cols: Vec<String>,
     rows: Vec<Vec<Val>>,
@@ -320,7 +322,7 @@ fn num_i64(v: &Val) -> Option<i64> {
 /// have been observed in the wild, and a wrong guess here would corrupt
 /// every row.
 fn normalize_cell(v: Val) -> Val {
-    if let Val::Obj(o) = v {
+    if let Val::Obj(o) = &v {
         if let Some(t) = o.get("type") {
             let raw = o.get("value").cloned().unwrap_or(Val::Null);
             return match as_str(t).unwrap_or("") {
@@ -1373,7 +1375,7 @@ mod tests {
                 }
             };
             assert_ne!(head_end, usize::MAX, "request never sent its headers");
-            let head_text = String::from_utf8_lossy(&req[..head_end]).to_string();
+            let head_text = String::from_utf8_lossy(&req[..head_end]).into_owned();
             let mut content_len = 0usize;
             for line in head_text.lines() {
                 let lower = line.to_ascii_lowercase();
