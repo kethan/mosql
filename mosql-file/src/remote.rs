@@ -462,12 +462,17 @@ fn to_arg(v: &Val) -> Val {
             Val::Str(String::from(if *b { "1" } else { "0" })),
         ),
         Val::Num(n) => {
-            if n.fract() == 0.0
-                && n.abs() < 9_007_199_254_740_992.0
-                && *n >= i64::MIN as f64
-                && *n <= i64::MAX as f64
+            let n = *n;
+            // Integer-valued f64 within i64 (the cast round-trips) →
+            // INTEGER with an exact string value; else TEXT so a float is
+            // never read back as an integer. No std float methods here:
+            // fract/abs are std-only and this must compile in the no_std
+            // release build (the test build links std and hides that).
+            if n >= i64::MIN as f64
+                && n < 9_223_372_036_854_775_808.0 // 2^63: the as-i64 saturation edge
+                && n == (n as i64) as f64
             {
-                ("integer", Val::Str(format!("{}", *n as i64)))
+                ("integer", Val::Str(format!("{}", n as i64)))
             } else {
                 ("float", Val::Str(format!("{}", n)))
             }
