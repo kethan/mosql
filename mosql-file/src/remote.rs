@@ -1171,13 +1171,13 @@ mod tests {
         let mut args = Vec::new();
         let q = json::parse(r#"{"age":{"$gt":20},"name":"ada"}"#).unwrap();
         let w = where_clause(&q, &mut args).unwrap();
-        assert_eq!(w, r#""age" > ? AND "name" = ?"#);
+        assert_eq!(w, r#"("age" > ?) AND "name" = ?"#);
         assert_eq!(args.len(), 2);
 
         let mut args = Vec::new();
         let q = json::parse(r#"{"$or":[{"a":1},{"b":{"$in":[1,2]}}]}"#).unwrap();
         let w = where_clause(&q, &mut args).unwrap();
-        assert_eq!(w, r#"("a" = ? OR "b" IN (?, ?))"#);
+        assert_eq!(w, r#"("a" = ? OR ("b" IN (?, ?)))"#);
         assert_eq!(args.len(), 3);
 
         let mut args = Vec::new();
@@ -1193,10 +1193,10 @@ mod tests {
         // $in: [] matches nothing; $nin: [] matches everything.
         let mut args = Vec::new();
         let q = json::parse(r#"{"a":{"$in":[]}}"#).unwrap();
-        assert_eq!(where_clause(&q, &mut args).unwrap(), "0");
+        assert_eq!(where_clause(&q, &mut args).unwrap(), "(0)");
         let mut args = Vec::new();
         let q = json::parse(r#"{"a":{"$nin":[]}}"#).unwrap();
-        assert_eq!(where_clause(&q, &mut args).unwrap(), "1");
+        assert_eq!(where_clause(&q, &mut args).unwrap(), "(1)");
 
         // null equality uses IS NULL (SQL `= NULL` never matches).
         let mut args = Vec::new();
