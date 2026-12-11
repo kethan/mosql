@@ -1,28 +1,48 @@
 //! `--target <name>` — remote serverless-DB backends (feature `remote`).
 //!
-//! P1 ships one backend: **Turso** (libSQL) over its HTTPS `/v2/pipeline`
-//! API, carried by tiny-net's `tn_http_request` C ABI (system libcurl does
-//! the TLS). Targets live in `./mosql-targets.json`:
+//! Five providers share one command surface. The HTTP client is tiny-net's
+//! `tn_http_request` C ABI (system libcurl does the TLS); targets live in
+//! `./mosql-targets.json` (secrets never in argv):
+//!
+//! | `type`        | wire                                       | dialect  |
+//! |---------------|--------------------------------------------|----------|
+//! | `turso`       | libSQL HTTPS `/v2/pipeline` (typed args)   | sqlite   |
+//! | `neon`        | Neon HTTP `/sql` (`$1..$n` params)         | postgres |
+//! | `d1`          | Cloudflare D1 `/query` (string params)     | sqlite   |
+//! | `planetscale` | Vitess `psdb…/Execute` (SQL inlined)       | mysql    |
+//! | `layerbase`   | Layerbase `/databases/:id/query` (inlined) | config   |
 //!
 //! ```json
-//! { "turso-prod": { "type": "turso", "url": "https://db-org.turso.io", "token": "..." } }
+//! {
+//!   "turso-prod": {"type":"turso","url":"https://db-org.turso.io","token":"…"},
+//!   "neon-prod":  {"type":"neon","url":"https://ep-x.y.aws.neon.tech/sql","token":"postgresql://…"},
+//!   "xata-prod":  {"type":"neon","url":"https://<workspace>.<region>.xata.sh/db/<db>:/sql","token":"…"},
+//!   "d1-prod":    {"type":"d1","url":"https://api.cloudflare.com/client/v4/accounts/<acct>/d1/database/<db>","token":"…"},
+//!   "ps-prod":    {"type":"planetscale","url":"https://aws.connect.psdb.cloud","user":"…","password":"…"},
+//!   "lb-prod":    {"type":"layerbase","url":"https://cloud.layerbase.dev/v1/databases/<uuid>","token":"sk_…","dialect":"postgres"}
+//! }
 //! ```
 //!
 //! Usage keeps the file grammar — the positional slot becomes the table:
 //!
 //! ```text
 //! mosql-file users --target turso-prod find '{age:{"$gt":20}}' --limit 10
-//! mosql-file users --target turso-prod insert '{name:"ada"}'
+//! mosql-file users --target neon-prod insert '{name:"ada"}'
 //! ```
 //!
-//! Query strategy (P1): predicates push down to **parameterised SQL** —
-//! values are never interpolated — and update operators keep full parity via
-//! read-modify-write through the existing engine. Operators SQL cannot carry
-//! are refused with a clear error rather than silently fetched.
+//! Query strategy: predicates push down to **SQL** — parameterised where the
+//! wire supports parameters (`turso`/`neon`/`d1`), inlined as escaped
+//! literals where it does not (`planetscale`/`layerbase` take a complete
+//! SQL string) — and update operators keep full parity via read-modify-write
+//! through the existing engine. Operators SQL cannot carry are refused with
+//! a clear error rather than silently fetched.
 //!
-//! Known P1 gaps (documented, tested): `$ne`/`$nin` exclude SQL NULL rows
-//! where MongoDB matches missing fields; `count --distinct` is refused;
-//! `aggregate`/`distinct`/`schema`/`serve` are file-only.
+//! Known gaps (documented, tested): `$ne`/`$nin` exclude SQL NULL rows where
+//! MongoDB matches missing fields; `count --distinct` is refused;
+//! `aggregate`/`distinct`/`schema`/`serve` are file-only; `planetscale` and
+//! `layerbase` run multi-statement writes sequentially (not one
+//! transaction); a `layerbase` query is capped at 10240 characters by the
+//! service.
 
 use alloc::format;
 use alloc::string::String;
@@ -34,6 +54,12 @@ use crate::engine;
 use crate::json::{self, Obj, Val};
 use crate::store::{self, Options, Request, Target};
 use crate::sys;
+
+mod d1;
+mod layerbase;
+mod neon;
+mod planetscale;
+mod turso;
 
 // ---------------------------------------------------------------------------
 // tiny-net FFI — caller-owned buffers, no cross-boundary allocation.
@@ -162,23 +188,166 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// Target configuration
+// Target configuration — provider, dialect, connection
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Provider {
+    Turso,
+    Neon,
+    D1,
+    PlanetScale,
+    Layerbase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DialectKind {
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+/// Identifier quoting + the handful of dialect forks our statements hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dialect {
+    kind: DialectKind,
+}
+
+impl Dialect {
+    fn sqlite() -> Self {
+        Dialect {
+            kind: DialectKind::Sqlite,
+        }
+    }
+    fn postgres() -> Self {
+        Dialect {
+            kind: DialectKind::Postgres,
+        }
+    }
+    fn mysql() -> Self {
+        Dialect {
+            kind: DialectKind::Mysql,
+        }
+    }
+
+    fn quote_char(&self) -> char {
+        match self.kind {
+            DialectKind::Mysql => '`',
+            _ => '"',
+        }
+    }
+
+    /// `LIMIT <x>` for "no limit" when OFFSET is present — file mode's
+    /// `LIMIT -1` is SQLite-only (MySQL rejects it outright).
+    fn limit_all(&self) -> &'static str {
+        match self.kind {
+            DialectKind::Sqlite => "-1",
+            DialectKind::Postgres => "ALL",
+            DialectKind::Mysql => "18446744073709551615",
+        }
+    }
+
+    fn bool_lit(&self, b: bool) -> &'static str {
+        match self.kind {
+            DialectKind::Postgres => {
+                if b {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                }
+            }
+            _ => {
+                if b {
+                    "1"
+                } else {
+                    "0"
+                }
+            }
+        }
+    }
+
+    /// Empty-document insert (MySQL rejects `DEFAULT VALUES`).
+    fn insert_default(&self, table: &str) -> String {
+        match self.kind {
+            DialectKind::Mysql => format!("INSERT INTO {} () VALUES ()", qi(self, table)),
+            _ => format!("INSERT INTO {} DEFAULT VALUES", qi(self, table)),
+        }
+    }
+
+    /// Column discovery — one portable query per dialect family.
+    fn columns_stmt(&self, table: &str) -> (String, Vec<Val>) {
+        match self.kind {
+            DialectKind::Sqlite => (
+                format!("PRAGMA table_info({})", qi(self, table)),
+                Vec::new(),
+            ),
+            DialectKind::Postgres => (
+                String::from(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = 'public' AND table_name = ? \
+                     ORDER BY ordinal_position",
+                ),
+                vec![Val::str(table)],
+            ),
+            DialectKind::Mysql => (
+                String::from(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = DATABASE() AND table_name = ? \
+                     ORDER BY ordinal_position",
+                ),
+                vec![Val::str(table)],
+            ),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Conn {
-    /// Base url without a trailing slash (scheme://host[:port][/prefix]).
+    provider: Provider,
+    /// Base url without a trailing slash (scheme://host[:port][/path]).
     base: String,
     token: String,
+    user: String,
+    password: String,
+    dialect: Dialect,
 }
 
-impl Conn {
-    fn auth_headers(&self) -> String {
-        format!(
-            "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
-            self.token
-        )
-    }
+fn bearer_headers(token: &str) -> String {
+    format!(
+        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
+        token
+    )
+}
+
+/// Header-injection hygiene: a secret with CR/LF could forge headers.
+fn clean_secret(s: &str) -> String {
+    s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
+/// Strip `user:pass@` from a url's authority so `parse_url` sees a plain
+/// host; returns (cleaned url, user, password).
+fn split_userinfo(url: &str) -> (String, String, String) {
+    let Some(sc) = url.find("://") else {
+        return (String::from(url), String::new(), String::new());
+    };
+    let start = sc + 3;
+    let end = url[start..]
+        .find('/')
+        .map(|i| start + i)
+        .unwrap_or(url.len());
+    let authority = &url[start..end];
+    let Some(at) = authority.rfind('@') else {
+        return (String::from(url), String::new(), String::new());
+    };
+    let ui = &authority[..at];
+    let (u, p) = match ui.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (ui, ""),
+    };
+    let mut cleaned = String::with_capacity(url.len());
+    cleaned.push_str(&url[..start]);
+    cleaned.push_str(&url[start + at + 1..]);
+    (cleaned, String::from(u), String::from(p))
 }
 
 fn as_str(v: &Val) -> Option<&str> {
@@ -217,31 +386,78 @@ fn conn_from_json(name: &str, text: &str) -> Result<Conn, String> {
         Some(t) => as_str(t).ok_or_else(|| format!("target '{}' type must be a string", name))?,
         None => "turso",
     };
-    if kind != "turso" {
-        return Err(format!(
-            "target type '{}' is not supported yet (supported: turso)",
-            kind
-        ));
-    }
+    let provider = match kind {
+        "turso" => Provider::Turso,
+        "neon" => Provider::Neon,
+        "d1" => Provider::D1,
+        "planetscale" => Provider::PlanetScale,
+        "layerbase" => Provider::Layerbase,
+        other => {
+            return Err(format!(
+                "target type '{}' is not supported yet (supported: turso, neon, d1, planetscale, layerbase)",
+                other
+            ))
+        }
+    };
     let url = eo
         .get("url")
         .and_then(as_str)
         .ok_or_else(|| format!("target '{}' needs a url", name))?;
-    let token = eo
-        .get("token")
-        .and_then(as_str)
-        .ok_or_else(|| format!("target '{}' needs a token", name))?;
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!(
             "target '{}' url must start with http:// or https://",
             name
         ));
     }
-    // Header injection hygiene: a token with CR/LF could forge headers.
-    let token: String = token.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let (url, url_user, url_pass) = split_userinfo(url);
+    let token = eo.get("token").and_then(as_str).unwrap_or("");
+    let user = match eo.get("user").and_then(as_str) {
+        Some(u) => String::from(u),
+        None => url_user,
+    };
+    let password = match eo.get("password").and_then(as_str) {
+        Some(p) => String::from(p),
+        None => url_pass,
+    };
+    match provider {
+        Provider::PlanetScale => {
+            if user.is_empty() || password.is_empty() {
+                return Err(format!(
+                    "target '{}' needs user and password (or user:pass@ in the url)",
+                    name
+                ));
+            }
+        }
+        _ => {
+            if token.is_empty() {
+                return Err(format!("target '{}' needs a token", name));
+            }
+        }
+    }
+    let dialect = match provider {
+        Provider::Turso | Provider::D1 => Dialect::sqlite(),
+        Provider::Neon => Dialect::postgres(),
+        Provider::PlanetScale => Dialect::mysql(),
+        Provider::Layerbase => match eo.get("dialect").and_then(as_str) {
+            None => Dialect::postgres(),
+            Some("mysql") | Some("mariadb") => Dialect::mysql(),
+            Some("sqlite") | Some("libsql") | Some("sqlite3") => Dialect::sqlite(),
+            Some("postgres") | Some("postgresql") | Some("pg") => Dialect::postgres(),
+            Some(other) => {
+                return Err(format!(
+                    "target '{}' dialect '{}' is not supported (use postgres, mysql, or sqlite)",
+                    name, other
+                ))
+            }
+        },
+    };
     Ok(Conn {
+        provider,
         base: String::from(url.trim_end_matches('/')),
-        token,
+        token: clean_secret(token),
+        user: clean_secret(&user),
+        password: clean_secret(&password),
+        dialect,
     })
 }
 
@@ -261,40 +477,283 @@ fn is_read_sql(sql: &str) -> bool {
     u.starts_with("SELECT") || u.starts_with("PRAGMA")
 }
 
-/// Build the `/v2/pipeline` request body (pure — unit-tested).
-fn build_pipeline(stmts: &[(String, Vec<Val>)]) -> String {
-    let mut reqs = String::from("[");
-    for (i, (sql, args)) in stmts.iter().enumerate() {
-        if i > 0 {
-            reqs.push(',');
-        }
-        reqs.push_str("{\"type\":\"execute\",\"stmt\":{\"sql\":");
-        reqs.push_str(&json::serialize(&Val::Str(sql.clone())));
-        reqs.push_str(",\"args\":[");
-        for (j, a) in args.iter().enumerate() {
-            if j > 0 {
-                reqs.push(',');
-            }
-            reqs.push_str(&json::serialize(a));
-        }
-        reqs.push_str("]}}");
-    }
-    reqs.push_str(",{\"type\":\"close\"}]");
-    format!("{{\"requests\":{}}}", reqs)
+fn all_read(stmts: &[(String, Vec<Val>)]) -> bool {
+    stmts.iter().all(|(s, _)| is_read_sql(s))
 }
 
 fn execute(conn: &Conn, stmts: &[(String, Vec<Val>)]) -> Result<Vec<Step>, String> {
     if stmts.is_empty() {
         return Err(String::from("no statements to execute"));
     }
-    let payload = build_pipeline(stmts);
-    let url = format!("{}/v2/pipeline", conn.base);
-    let retry_safe = stmts.iter().all(|(s, _)| is_read_sql(s));
-    let (status, body) = http_post(&url, &conn.auth_headers(), &payload, retry_safe)?;
-    if !(200..300).contains(&status) {
-        return Err(format!("turso http {}: {}", status, head(&body, 200)));
+    match conn.provider {
+        Provider::Turso => turso::exec(conn, stmts),
+        Provider::Neon => neon::exec(conn, stmts),
+        Provider::D1 => d1::exec(conn, stmts),
+        Provider::PlanetScale => planetscale::exec(conn, stmts),
+        Provider::Layerbase => layerbase::exec(conn, stmts),
     }
-    parse_pipeline(&body)
+}
+
+// ---------------------------------------------------------------------------
+// Placeholder machinery — every statement here is generated in this module,
+// so a `?` outside quotes is always a placeholder (identifier and literal
+// regions are skipped). Parameterised providers renumber them; inline
+// providers substitute escaped literals.
+// ---------------------------------------------------------------------------
+
+fn map_placeholders(
+    sql: &str,
+    mut f: impl FnMut(usize) -> String,
+) -> Result<(String, usize), String> {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut count = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    if chars.peek() == Some(&q) {
+                        // Doubled quote stays inside the region.
+                        if let Some(n) = chars.next() {
+                            out.push(n);
+                        }
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => match c {
+                '"' | '\'' | '`' => {
+                    quote = Some(c);
+                    out.push(c);
+                }
+                '?' => {
+                    out.push_str(&f(count));
+                    count += 1;
+                }
+                _ => out.push(c),
+            },
+        }
+    }
+    Ok((out, count))
+}
+
+/// Render a statement for providers whose wire takes a complete SQL string
+/// (planetscale, layerbase): every `?` becomes an escaped literal.
+fn inline_stmt(d: &Dialect, sql: &str, args: &[Val]) -> Result<String, String> {
+    let bad = core::cell::Cell::new(false);
+    let (out, n) = map_placeholders(sql, |k| match args.get(k) {
+        Some(v) => sql_literal(d, v),
+        None => {
+            bad.set(true);
+            String::from("?")
+        }
+    })?;
+    if bad.get() || n != args.len() {
+        return Err(format!(
+            "internal: statement has {} placeholders but {} arguments",
+            n,
+            args.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Integer-valued f64 within i64 (the cast round-trips) → plain integer
+/// text; else the float's shortest round-trip form. No std float methods:
+/// this must compile in the no_std release build.
+fn num_text(n: f64) -> String {
+    if n >= i64::MIN as f64
+        && n < 9_223_372_036_854_775_808.0 // 2^63: the as-i64 saturation edge
+        && n == (n as i64) as f64
+    {
+        format!("{}", n as i64)
+    } else {
+        format!("{}", n)
+    }
+}
+
+fn sql_literal(d: &Dialect, v: &Val) -> String {
+    match v {
+        Val::Null => String::from("NULL"),
+        Val::Bool(b) => String::from(d.bool_lit(*b)),
+        Val::Num(n) => {
+            // JSON never carries NaN/Inf; be defensive anyway.
+            if n.is_nan() || n.is_infinite() {
+                return String::from("NULL");
+            }
+            num_text(*n)
+        }
+        Val::Str(s) => quote_str(d, s),
+        other => quote_str(d, &json::serialize(other)),
+    }
+}
+
+fn quote_str(d: &Dialect, s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("''");
+        } else if c == '\\' && d.kind == DialectKind::Mysql {
+            // MySQL treats backslash as an escape unless NO_BACKSLASH_ESCAPES.
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Standard base64 with padding (Basic auth, Vitess row payloads).
+fn b64_encode(s: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a') as u32 + 26),
+            b'0'..=b'9' => Ok((c - b'0') as u32 + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(String::from("invalid base64 in response")),
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in s.as_bytes() {
+        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot mock HTTP server for the provider round-trip tests: asserts the
+// request path / header / body substrings, then answers with `respond`.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+fn mock_one(
+    expect_path: &str,
+    expect_in: &[(&str, &str)],
+    respond: &str,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expect_path = String::from(expect_path);
+    let expect_in: Vec<(String, String)> = expect_in
+        .iter()
+        .map(|(a, b)| (String::from(*a), String::from(*b)))
+        .collect();
+    let respond = String::from(respond);
+    let handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        let head_end = loop {
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                break usize::MAX;
+            }
+            req.extend_from_slice(&buf[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        assert_ne!(head_end, usize::MAX, "request never sent its headers");
+        let head_text = String::from_utf8_lossy(&req[..head_end]).into_owned();
+        assert!(
+            head_text.starts_with(&format!("POST {} HTTP/1.1", expect_path)),
+            "path mismatch: {}",
+            head_text.lines().next().unwrap_or("")
+        );
+        let mut content_len = 0usize;
+        for line in head_text.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                content_len = v.trim().parse().unwrap();
+            }
+        }
+        let mut got = req.len() - (head_end + 4);
+        while got < content_len {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0, "request body truncated");
+            got += n;
+        }
+        let body_text =
+            String::from_utf8_lossy(&req[head_end + 4..head_end + 4 + content_len]).into_owned();
+        for (which, needle) in &expect_in {
+            let hay = if which == "body" {
+                &body_text
+            } else {
+                &head_text
+            };
+            assert!(
+                hay.contains(needle),
+                "{} missing {:?} in:\n{}",
+                which,
+                needle,
+                hay
+            );
+        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            respond.len(),
+            respond
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+    (format!("http://{}", addr), handle)
+}
+
+#[cfg(test)]
+fn test_conn(provider: Provider, base: String, dialect: Dialect) -> Conn {
+    Conn {
+        provider,
+        base,
+        token: String::from("test-token"),
+        user: String::from("u"),
+        password: String::from("p"),
+        dialect,
+    }
 }
 
 fn head(s: &str, n: usize) -> String {
@@ -317,120 +776,11 @@ fn num_i64(v: &Val) -> Option<i64> {
     }
 }
 
-/// Response cells arrive either raw or wrapped (`{type,value}` — the shape
-/// the pipeline API uses for typed values). Unwrap defensively: both forms
-/// have been observed in the wild, and a wrong guess here would corrupt
-/// every row.
-fn normalize_cell(v: Val) -> Val {
-    if let Val::Obj(o) = &v {
-        if let Some(t) = o.get("type") {
-            let raw = o.get("value").cloned().unwrap_or(Val::Null);
-            return match as_str(t).unwrap_or("") {
-                "null" => Val::Null,
-                "integer" | "float" => match raw {
-                    Val::Num(_) => raw,
-                    Val::Str(s) => s.parse::<f64>().map(Val::Num).unwrap_or(Val::Str(s)),
-                    other => other,
-                },
-                _ => raw,
-            };
-        }
-        if let Some(val) = o.get("value") {
-            return val.clone();
-        }
-    }
-    v
-}
-
-fn cols_of(v: Option<&Val>) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(Val::Arr(a)) = v {
-        for c in a {
-            match c {
-                Val::Str(s) => out.push(s.clone()),
-                Val::Obj(o) => {
-                    if let Some(n) = o.get("name").and_then(as_str) {
-                        out.push(String::from(n));
-                    }
-                }
-                other => out.push(json::serialize(other)),
-            }
-        }
-    }
-    out
-}
-
-fn parse_pipeline(body: &str) -> Result<Vec<Step>, String> {
-    let bad = || format!("unexpected turso response: {}", head(body, 200));
-    let v = json::parse(body).map_err(|_| bad())?;
-    let root = match v {
-        Val::Obj(o) => o,
-        _ => return Err(bad()),
-    };
-    let results = match root.get("results") {
-        Some(Val::Arr(a)) => a,
-        _ => return Err(bad()),
-    };
-    let mut steps = Vec::new();
-    for item in results {
-        let ro = match item {
-            Val::Obj(o) => o,
-            _ => continue,
-        };
-        let typ = ro.get("type").and_then(as_str).unwrap_or("");
-        if typ == "error" {
-            let msg = ro
-                .get("message")
-                .or_else(|| ro.get("error"))
-                .or_else(|| ro.get("error_name"))
-                .map(|m| match m {
-                    Val::Str(s) => s.clone(),
-                    other => json::serialize(other),
-                })
-                .unwrap_or_else(|| head(body, 200));
-            return Err(format!("turso error: {}", msg));
-        }
-        if typ != "ok" {
-            continue;
-        }
-        let resp = match ro.get("response") {
-            Some(Val::Obj(o)) => o,
-            _ => continue,
-        };
-        if resp.get("type").and_then(as_str).unwrap_or("") != "execute" {
-            continue; // "close" and friends
-        }
-        let result = match resp.get("result") {
-            Some(Val::Obj(o)) => o,
-            _ => continue,
-        };
-        let cols = cols_of(result.get("cols"));
-        let mut rows: Vec<Vec<Val>> = Vec::new();
-        if let Some(Val::Arr(rr)) = result.get("rows") {
-            for row in rr {
-                if let Val::Arr(cells) = row {
-                    rows.push(cells.iter().cloned().map(normalize_cell).collect());
-                }
-            }
-        }
-        let affected = result
-            .get("affected_row_count")
-            .and_then(num_i64)
-            .unwrap_or(0);
-        steps.push(Step {
-            cols,
-            rows,
-            affected,
-        });
-    }
-    Ok(steps)
-}
-
 fn one_step(steps: Vec<Step>) -> Result<Step, String> {
     steps
         .into_iter()
         .next()
-        .ok_or_else(|| String::from("empty turso response"))
+        .ok_or_else(|| String::from("empty response from target"))
 }
 
 fn row_to_doc(step: &Step, row: &[Val]) -> Val {
@@ -447,45 +797,13 @@ fn row_to_doc(step: &Step, row: &[Val]) -> Val {
 // SQL building — parameterised only, never interpolated.
 // ---------------------------------------------------------------------------
 
-fn qi(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+fn qi(d: &Dialect, name: &str) -> String {
+    let q = d.quote_char();
+    let esc = name.replace(q, &format!("{}{}", q, q));
+    format!("{}{}{}", q, esc, q)
 }
 
-/// A Turso pipeline typed argument: `{type,value}` (values ride as strings
-/// for integers/floats so JSON's float parsing cannot lose precision).
-fn to_arg(v: &Val) -> Val {
-    let mut o = Obj::new();
-    let (typ, value) = match v {
-        Val::Null => ("null", Val::Null),
-        Val::Bool(b) => (
-            "integer",
-            Val::Str(String::from(if *b { "1" } else { "0" })),
-        ),
-        Val::Num(n) => {
-            let n = *n;
-            // Integer-valued f64 within i64 (the cast round-trips) →
-            // INTEGER with an exact string value; else TEXT so a float is
-            // never read back as an integer. No std float methods here:
-            // fract/abs are std-only and this must compile in the no_std
-            // release build (the test build links std and hides that).
-            if n >= i64::MIN as f64
-                && n < 9_223_372_036_854_775_808.0 // 2^63: the as-i64 saturation edge
-                && n == (n as i64) as f64
-            {
-                ("integer", Val::Str(format!("{}", n as i64)))
-            } else {
-                ("float", Val::Str(format!("{}", n)))
-            }
-        }
-        Val::Str(s) => ("text", Val::Str(s.clone())),
-        Val::Arr(_) | Val::Obj(_) => ("text", Val::Str(json::serialize(v))),
-    };
-    o.insert(String::from("type"), Val::str(typ));
-    o.insert(String::from("value"), value);
-    Val::Obj(o)
-}
-
-fn where_clause(query: &Val, args: &mut Vec<Val>) -> Result<String, String> {
+fn where_clause(d: &Dialect, query: &Val, args: &mut Vec<Val>) -> Result<String, String> {
     match query {
         Val::Obj(map) => {
             if map.is_empty() {
@@ -506,7 +824,7 @@ fn where_clause(query: &Val, args: &mut Vec<Val>) -> Result<String, String> {
                         }
                         let mut inner = Vec::new();
                         for item in arr {
-                            inner.push(where_clause(item, args)?);
+                            inner.push(where_clause(d, item, args)?);
                         }
                         let sep = if k == "$and" { " AND " } else { " OR " };
                         parts.push(format!("({})", inner.join(sep)));
@@ -517,7 +835,7 @@ fn where_clause(query: &Val, args: &mut Vec<Val>) -> Result<String, String> {
                             op
                         ))
                     }
-                    field => parts.push(field_cond(field, v, args)?),
+                    field => parts.push(field_cond(d, field, v, args)?),
                 }
             }
             Ok(parts.join(" AND "))
@@ -526,35 +844,35 @@ fn where_clause(query: &Val, args: &mut Vec<Val>) -> Result<String, String> {
     }
 }
 
-fn field_cond(field: &str, cond: &Val, args: &mut Vec<Val>) -> Result<String, String> {
-    let col = qi(field);
+fn field_cond(d: &Dialect, field: &str, cond: &Val, args: &mut Vec<Val>) -> Result<String, String> {
+    let col = qi(d, field);
     if let Val::Obj(map) = cond {
         if map.keys().any(|k| k.starts_with('$')) {
             let mut parts = Vec::new();
             for (op, v) in map.iter() {
                 match op.as_str() {
                     "$eq" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} = ?", col));
                     }
                     "$ne" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} <> ?", col));
                     }
                     "$gt" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} > ?", col));
                     }
                     "$gte" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} >= ?", col));
                     }
                     "$lt" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} < ?", col));
                     }
                     "$lte" => {
-                        args.push(to_arg(v));
+                        args.push(v.clone());
                         parts.push(format!("{} <= ?", col));
                     }
                     "$in" => {
@@ -568,7 +886,7 @@ fn field_cond(field: &str, cond: &Val, args: &mut Vec<Val>) -> Result<String, St
                         }
                         let mut ph = Vec::new();
                         for item in arr {
-                            args.push(to_arg(item));
+                            args.push(item.clone());
                             ph.push(String::from("?"));
                         }
                         parts.push(format!("{} IN ({})", col, ph.join(", ")));
@@ -584,7 +902,7 @@ fn field_cond(field: &str, cond: &Val, args: &mut Vec<Val>) -> Result<String, St
                         }
                         let mut ph = Vec::new();
                         for item in arr {
-                            args.push(to_arg(item));
+                            args.push(item.clone());
                             ph.push(String::from("?"));
                         }
                         parts.push(format!("{} NOT IN ({})", col, ph.join(", ")));
@@ -615,13 +933,13 @@ fn field_cond(field: &str, cond: &Val, args: &mut Vec<Val>) -> Result<String, St
         // MongoDB {a:null} matches missing-or-null; SQL needs IS NULL.
         Val::Null => Ok(format!("{} IS NULL", col)),
         _ => {
-            args.push(to_arg(cond));
+            args.push(cond.clone());
             Ok(format!("{} = ?", col))
         }
     }
 }
 
-fn order_clause(sort: Option<&Val>) -> Result<String, String> {
+fn order_clause(d: &Dialect, sort: Option<&Val>) -> Result<String, String> {
     let spec = match sort {
         None => return Ok(String::new()),
         Some(s) => s,
@@ -635,7 +953,7 @@ fn order_clause(sort: Option<&Val>) -> Result<String, String> {
                     Val::Num(n) if *n < 0.0 => "DESC",
                     _ => "ASC",
                 };
-                parts.push(format!("{} {}", qi(k), dir));
+                parts.push(format!("{} {}", qi(d, k), dir));
             }
             Ok(format!(" ORDER BY {}", parts.join(", ")))
         }
@@ -648,16 +966,24 @@ fn order_clause(sort: Option<&Val>) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 fn table_columns(conn: &Conn, table: &str) -> Result<Vec<String>, String> {
-    let sql = format!("PRAGMA table_info({})", qi(table));
-    let steps = execute(conn, &[(sql, Vec::new())])?;
+    let (sql, args) = conn.dialect.columns_stmt(table);
+    let steps = execute(conn, &[(sql, args)])?;
     let step = steps
         .into_iter()
         .next()
         .ok_or_else(|| format!("table '{}' not found in target", table))?;
+    // PRAGMA rows carry a `name` column at index 1; information_schema
+    // rows return just the column name (position 0).
+    let idx = if let Some(i) = step.cols.iter().position(|c| c == "name") {
+        i
+    } else if !step.cols.is_empty() {
+        0
+    } else {
+        return Err(format!("table '{}' not found in target", table));
+    };
     let mut cols = Vec::new();
     for row in &step.rows {
-        // PRAGMA table_info rows: [cid, name, type, notnull, dflt_value, pk]
-        if let Some(Val::Str(name)) = row.get(1) {
+        if let Some(Val::Str(name)) = row.get(idx) {
             cols.push(name.clone());
         }
     }
@@ -667,13 +993,13 @@ fn table_columns(conn: &Conn, table: &str) -> Result<Vec<String>, String> {
     Ok(cols)
 }
 
-fn insert_stmt(table: &str, doc: &Val, cols: &[String]) -> Result<(String, Vec<Val>), String> {
+fn insert_stmt(d: &Dialect, table: &str, doc: &Val, cols: &[String]) -> Result<(String, Vec<Val>), String> {
     let map = match doc {
         Val::Obj(o) => o,
         _ => return Err(String::from("insert requires documents (JSON objects)")),
     };
     if map.is_empty() {
-        return Ok((format!("INSERT INTO {} DEFAULT VALUES", qi(table)), Vec::new()));
+        return Ok((d.insert_default(table), Vec::new()));
     }
     let mut names: Vec<&String> = Vec::new();
     for k in map.keys() {
@@ -685,16 +1011,16 @@ fn insert_stmt(table: &str, doc: &Val, cols: &[String]) -> Result<(String, Vec<V
         }
         names.push(k);
     }
-    let mut sql = format!("INSERT INTO {} (", qi(table));
+    let mut sql = format!("INSERT INTO {} (", qi(d, table));
     let mut ph = Vec::new();
     let mut args = Vec::new();
     for (i, k) in names.iter().enumerate() {
         if i > 0 {
             sql.push_str(", ");
         }
-        sql.push_str(&qi(k));
+        sql.push_str(&qi(d, k));
         ph.push(String::from("?"));
-        args.push(to_arg(map.get(k).unwrap_or(&Val::Null)));
+        args.push(map.get(k).cloned().unwrap_or(Val::Null));
     }
     sql.push_str(") VALUES (");
     sql.push_str(&ph.join(", "));
@@ -706,6 +1032,7 @@ fn insert_stmt(table: &str, doc: &Val, cols: &[String]) -> Result<(String, Vec<V
 /// (missing keys become NULL) so the row mirrors file-mode replace
 /// semantics, including `$unset`. A changed `_id` updates the key itself.
 fn update_stmt(
+    d: &Dialect,
     table: &str,
     row_id: &Val,
     next: &Val,
@@ -729,18 +1056,19 @@ fn update_stmt(
         if col == "_id" {
             continue;
         }
-        set.push(format!("{} = ?", qi(col)));
-        args.push(to_arg(map.get(col).unwrap_or(&Val::Null)));
+        set.push(format!("{} = ?", qi(d, col)));
+        args.push(map.get(col).cloned().unwrap_or(Val::Null));
     }
     if set.is_empty() {
         return Ok((String::new(), Vec::new())); // nothing to write
     }
-    args.push(to_arg(row_id));
+    args.push(row_id.clone());
     Ok((
         format!(
-            "UPDATE {} SET {} WHERE \"_id\" = ?",
-            qi(table),
-            set.join(", ")
+            "UPDATE {} SET {} WHERE {} = ?",
+            qi(d, table),
+            set.join(", "),
+            qi(d, "_id")
         ),
         args,
     ))
@@ -841,13 +1169,13 @@ fn is_empty_query(q: &Val) -> bool {
 
 fn fetch_docs(conn: &Conn, table: &str, req: &Request, one: bool) -> Result<Vec<Val>, String> {
     let mut args: Vec<Val> = Vec::new();
-    let mut sql = format!("SELECT * FROM {}", qi(table));
-    let w = where_clause(&req.query, &mut args)?;
+    let mut sql = format!("SELECT * FROM {}", qi(&conn.dialect, table));
+    let w = where_clause(&conn.dialect, &req.query, &mut args)?;
     if !w.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&w);
     }
-    sql.push_str(&order_clause(req.opts.sort.as_ref())?);
+    sql.push_str(&order_clause(&conn.dialect, req.opts.sort.as_ref())?);
     let distinct = req.opts.distinct;
     if one && !distinct {
         sql.push_str(" LIMIT 1");
@@ -866,7 +1194,7 @@ fn fetch_docs(conn: &Conn, table: &str, req: &Request, one: bool) -> Result<Vec<
             }
             _ => {
                 if skip > 0 {
-                    sql.push_str(" LIMIT -1");
+                    sql.push_str(&format!(" LIMIT {}", conn.dialect.limit_all()));
                     sql.push_str(&format!(" OFFSET {}", skip));
                 }
             }
@@ -928,8 +1256,8 @@ fn cmd_count(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
         ));
     }
     let mut args: Vec<Val> = Vec::new();
-    let mut sql = format!("SELECT COUNT(*) AS n FROM {}", qi(table));
-    let w = where_clause(&req.query, &mut args)?;
+    let mut sql = format!("SELECT COUNT(*) AS n FROM {}", qi(&conn.dialect, table));
+    let w = where_clause(&conn.dialect, &req.query, &mut args)?;
     if !w.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&w);
@@ -970,7 +1298,7 @@ fn cmd_insert(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
     let cols = table_columns(conn, table)?;
     let mut stmts: Vec<(String, Vec<Val>)> = Vec::new();
     for d in &docs {
-        stmts.push(insert_stmt(table, d, &cols)?);
+        stmts.push(insert_stmt(&conn.dialect, table, d, &cols)?);
     }
     let ids: Vec<Val> = docs
         .iter()
@@ -1039,13 +1367,13 @@ fn cmd_update(conn: &Conn, table: &str, req: &Request, single: bool) -> Result<V
         }
         let mut stmts: Vec<(String, Vec<Val>)> = Vec::new();
         for (row_id, next) in &plan.changed {
-            let (sql, args) = update_stmt(table, row_id, next, &cols)?;
+            let (sql, args) = update_stmt(&conn.dialect, table, row_id, next, &cols)?;
             if !sql.is_empty() {
                 stmts.push((sql, args));
             }
         }
         if let Some(new_doc) = &plan.upsert_doc {
-            stmts.push(insert_stmt(table, new_doc, &cols)?);
+            stmts.push(insert_stmt(&conn.dialect, table, new_doc, &cols)?);
         }
         if !stmts.is_empty() {
             execute(conn, &stmts)?;
@@ -1093,15 +1421,15 @@ fn cmd_delete(conn: &Conn, table: &str, req: &Request, single: bool) -> Result<V
                         table
                     )
                 })?;
-            let stmt = format!("DELETE FROM {} WHERE \"_id\" = ?", qi(table));
-            execute(conn, &[(stmt, vec![to_arg(&id)])])?;
+            let stmt = format!("DELETE FROM {} WHERE {} = ?", qi(&conn.dialect, table), qi(&conn.dialect, "_id"));
+            execute(conn, &[(stmt, vec![id])])?;
         } else {
             let mut args: Vec<Val> = Vec::new();
-            let w = where_clause(&req.query, &mut args)?;
+            let w = where_clause(&conn.dialect, &req.query, &mut args)?;
             let sql = if w.is_empty() {
-                format!("DELETE FROM {}", qi(table))
+                format!("DELETE FROM {}", qi(&conn.dialect, table))
             } else {
-                format!("DELETE FROM {} WHERE {}", qi(table), w)
+                format!("DELETE FROM {} WHERE {}", qi(&conn.dialect, table), w)
             };
             execute(conn, &[(sql, args)])?;
         }
@@ -1150,6 +1478,7 @@ pub fn run(target_name: &str, req: &Request, pretty: bool) -> Result<i32, String
 
 #[cfg(test)]
 mod tests {
+    use super::turso::{build_pipeline, parse_pipeline, to_arg};
     use super::*;
     use std::io::{Read, Write};
 
@@ -1175,38 +1504,38 @@ mod tests {
     fn builds_where_pushdown() {
         let mut args = Vec::new();
         let q = json::parse(r#"{"age":{"$gt":20},"name":"ada"}"#).unwrap();
-        let w = where_clause(&q, &mut args).unwrap();
+        let w = where_clause(&Dialect::postgres(), &q, &mut args).unwrap();
         assert_eq!(w, r#"("age" > ?) AND "name" = ?"#);
         assert_eq!(args.len(), 2);
 
         let mut args = Vec::new();
         let q = json::parse(r#"{"$or":[{"a":1},{"b":{"$in":[1,2]}}]}"#).unwrap();
-        let w = where_clause(&q, &mut args).unwrap();
+        let w = where_clause(&Dialect::postgres(), &q, &mut args).unwrap();
         assert_eq!(w, r#"("a" = ? OR ("b" IN (?, ?)))"#);
         assert_eq!(args.len(), 3);
 
         let mut args = Vec::new();
-        assert_eq!(where_clause(&json::parse("{}").unwrap(), &mut args).unwrap(), "");
+        assert_eq!(where_clause(&Dialect::postgres(), &json::parse("{}").unwrap(), &mut args).unwrap(), "");
         assert!(args.is_empty());
 
         // Unsupported operators are refused, not silently fetched.
         let mut args = Vec::new();
         let q = json::parse(r#"{"name":{"$regex":"^a"}}"#).unwrap();
-        let err = where_clause(&q, &mut args).unwrap_err();
+        let err = where_clause(&Dialect::postgres(), &q, &mut args).unwrap_err();
         assert!(err.contains("$regex"), "err={}", err);
 
         // $in: [] matches nothing; $nin: [] matches everything.
         let mut args = Vec::new();
         let q = json::parse(r#"{"a":{"$in":[]}}"#).unwrap();
-        assert_eq!(where_clause(&q, &mut args).unwrap(), "(0)");
+        assert_eq!(where_clause(&Dialect::postgres(), &q, &mut args).unwrap(), "(0)");
         let mut args = Vec::new();
         let q = json::parse(r#"{"a":{"$nin":[]}}"#).unwrap();
-        assert_eq!(where_clause(&q, &mut args).unwrap(), "(1)");
+        assert_eq!(where_clause(&Dialect::postgres(), &q, &mut args).unwrap(), "(1)");
 
         // null equality uses IS NULL (SQL `= NULL` never matches).
         let mut args = Vec::new();
         let q = json::parse(r#"{"a":null}"#).unwrap();
-        assert_eq!(where_clause(&q, &mut args).unwrap(), r#""a" IS NULL"#);
+        assert_eq!(where_clause(&Dialect::postgres(), &q, &mut args).unwrap(), r#""a" IS NULL"#);
     }
 
     #[test]
@@ -1241,33 +1570,33 @@ mod tests {
 
     #[test]
     fn builds_order_clause() {
-        assert_eq!(order_clause(None).unwrap(), "");
+        assert_eq!(order_clause(&Dialect::postgres(), None).unwrap(), "");
         let s = json::parse(r#"{"age":-1,"name":1}"#).unwrap();
-        assert_eq!(order_clause(Some(&s)).unwrap(), r#" ORDER BY "age" DESC, "name" ASC"#);
-        assert!(order_clause(Some(&Val::str("age"))).is_err());
+        assert_eq!(order_clause(&Dialect::postgres(), Some(&s)).unwrap(), r#" ORDER BY "age" DESC, "name" ASC"#);
+        assert!(order_clause(&Dialect::postgres(), Some(&Val::str("age"))).is_err());
     }
 
     #[test]
     fn builds_insert_and_update_statements() {
         let cols = vec![String::from("_id"), String::from("name"), String::from("age")];
         let doc = json::parse(r#"{"_id":"abc","name":"ada","age":36}"#).unwrap();
-        let (sql, args) = insert_stmt("users", &doc, &cols).unwrap();
+        let (sql, args) = insert_stmt(&Dialect::postgres(), "users", &doc, &cols).unwrap();
         assert_eq!(sql, r#"INSERT INTO "users" ("_id", "name", "age") VALUES (?, ?, ?)"#);
         assert_eq!(args.len(), 3);
 
         // Unknown key → clear error, never a silent drop.
         let doc = json::parse(r#"{"_id":"x","nope":1}"#).unwrap();
-        let err = insert_stmt("users", &doc, &cols).unwrap_err();
+        let err = insert_stmt(&Dialect::postgres(), "users", &doc, &cols).unwrap_err();
         assert!(err.contains("nope"), "err={}", err);
 
         // Write-back sets every column; a missing key becomes NULL.
         let next = json::parse(r#"{"_id":"abc","name":"ada"}"#).unwrap();
-        let (sql, args) = update_stmt("users", &Val::str("abc"), &next, &cols).unwrap();
+        let (sql, args) = update_stmt(&Dialect::postgres(), "users", &Val::str("abc"), &next, &cols).unwrap();
         assert_eq!(sql, r#"UPDATE "users" SET "name" = ?, "age" = ? WHERE "_id" = ?"#);
         assert_eq!(args.len(), 3);
         // args: name, age(NULL), id
-        assert_eq!(args[1], to_arg(&Val::Null));
-        assert_eq!(args[2], to_arg(&Val::str("abc")));
+        assert_eq!(args[1], Val::Null);
+        assert_eq!(args[2], Val::str("abc"));
     }
 
     #[test]
@@ -1332,7 +1661,7 @@ mod tests {
     fn builds_pipeline_payload() {
         let stmts = vec![(
             String::from("SELECT * FROM \"t\" WHERE \"a\" = ?"),
-            vec![to_arg(&Val::Num(1.0))],
+            vec![Val::Num(1.0)],
         )];
         let p = build_pipeline(&stmts);
         assert!(p.starts_with("{\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"SELECT"));
@@ -1415,5 +1744,127 @@ mod tests {
         let steps = parse_pipeline(&got).unwrap();
         assert_eq!(steps[0].rows[0][0], Val::Num(7.0));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn dialects_quote_and_limit_differently() {
+        let pg = Dialect::postgres();
+        let my = Dialect::mysql();
+        let sq = Dialect::sqlite();
+        assert_eq!(qi(&pg, "a\"b"), r#""a""b""#);
+        assert_eq!(qi(&my, "a`b"), "`a``b`");
+        assert_eq!(qi(&sq, "t"), r#""t""#);
+        assert_eq!(pg.limit_all(), "ALL");
+        assert_eq!(my.limit_all(), "18446744073709551615");
+        assert_eq!(sq.limit_all(), "-1");
+        assert_eq!(pg.insert_default("t"), r#"INSERT INTO "t" DEFAULT VALUES"#);
+        assert_eq!(
+            my.insert_default("t"),
+            "INSERT INTO `t` () VALUES ()"
+        );
+        assert_eq!(pg.bool_lit(true), "TRUE");
+        assert_eq!(my.bool_lit(true), "1");
+    }
+
+    #[test]
+    fn inlines_literals_for_sql_string_wires() {
+        let pg = Dialect::postgres();
+        assert_eq!(sql_literal(&pg, &Val::Null), "NULL");
+        assert_eq!(sql_literal(&pg, &Val::Bool(false)), "FALSE");
+        assert_eq!(sql_literal(&pg, &Val::Num(42.0)), "42");
+        assert_eq!(sql_literal(&pg, &Val::Num(1.5)), "1.5");
+        assert_eq!(sql_literal(&pg, &Val::str("o'hara")), "'o''hara'");
+        assert_eq!(
+            sql_literal(&pg, &json::parse(r#"{"a":1}"#).unwrap()),
+            "'{\"a\":1}'"
+        );
+
+        // Substitution walks past quoted regions and enforces the count.
+        let out = inline_stmt(
+            &pg,
+            r#"UPDATE "t" SET "a" = ?, "b" = ? WHERE "c?" = ?"#,
+            &[Val::Num(1.0), Val::str("x"), Val::Null],
+        )
+        .unwrap();
+        assert_eq!(out, r#"UPDATE "t" SET "a" = 1, "b" = 'x' WHERE "c?" = NULL"#);
+        let err = inline_stmt(&pg, "SELECT ?", &[]).unwrap_err();
+        assert!(err.contains("1 placeholders but 0"), "err={}", err);
+        let err = inline_stmt(&pg, "SELECT 1", &[Val::Num(1.0)]).unwrap_err();
+        assert!(err.contains("0 placeholders but 1"), "err={}", err);
+    }
+
+    #[test]
+    fn base64_roundtrips() {
+        assert_eq!(b64_encode(""), "");
+        assert_eq!(b64_encode("f"), "Zg==");
+        assert_eq!(b64_encode("fo"), "Zm8=");
+        assert_eq!(b64_encode("foo"), "Zm9v");
+        assert_eq!(b64_encode("user:pa ss"), "dXNlcjpwYSBzcw==");
+        assert_eq!(b64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(b64_decode("Zg==").unwrap(), b"f");
+        assert!(b64_decode("!!").is_err());
+    }
+
+    #[test]
+    fn splits_userinfo_out_of_urls() {
+        let (u, user, pass) = split_userinfo("https://alice:s3cret@db.example.com:8080/path");
+        assert_eq!(u, "https://db.example.com:8080/path");
+        assert_eq!(user, "alice");
+        assert_eq!(pass, "s3cret");
+        let (u, user, pass) = split_userinfo("https://db.example.com/x");
+        assert_eq!(u, "https://db.example.com/x");
+        assert!(user.is_empty() && pass.is_empty());
+    }
+
+    #[test]
+    fn loads_every_target_type() {
+        let text = r#"{
+            "t": {"type":"turso","url":"https://db-org.turso.io","token":"tok"},
+            "n": {"type":"neon","url":"https://ep-x.y.aws.neon.tech/sql","token":"postgresql://u@h/db"},
+            "x": {"type":"neon","url":"https://ws.region.xata.sh/db/main:/sql","token":"xk_1"},
+            "d": {"type":"d1","url":"https://api.cloudflare.com/client/v4/accounts/a/d1/database/b","token":"cf"},
+            "p": {"type":"planetscale","url":"https://user:pw@aws.connect.psdb.cloud"},
+            "l": {"type":"layerbase","url":"https://cloud.layerbase.dev/v1/databases/uuid/","token":"sk_1","dialect":"mysql"}
+        }"#;
+        let c = conn_from_json("t", text).unwrap();
+        assert_eq!(c.provider, Provider::Turso);
+        assert_eq!(c.dialect, Dialect::sqlite());
+        let c = conn_from_json("n", text).unwrap();
+        assert_eq!(c.provider, Provider::Neon);
+        assert_eq!(c.dialect, Dialect::postgres());
+        assert_eq!(c.token, "postgresql://u@h/db");
+        let c = conn_from_json("x", text).unwrap();
+        assert_eq!(c.provider, Provider::Neon);
+        let c = conn_from_json("d", text).unwrap();
+        assert_eq!(c.provider, Provider::D1);
+        let c = conn_from_json("p", text).unwrap();
+        assert_eq!(c.provider, Provider::PlanetScale);
+        assert_eq!(c.user, "user");
+        assert_eq!(c.password, "pw");
+        assert_eq!(c.base, "https://aws.connect.psdb.cloud");
+        let c = conn_from_json("l", text).unwrap();
+        assert_eq!(c.provider, Provider::Layerbase);
+        assert_eq!(c.dialect, Dialect::mysql());
+        assert_eq!(c.base, "https://cloud.layerbase.dev/v1/databases/uuid");
+
+        // Unknown types name the full supported set.
+        let err = conn_from_json("t", r#"{"t":{"type":"mongodb","url":"https://x","token":"y"}}"#)
+            .unwrap_err();
+        assert!(err.contains("mongodb"), "err={}", err);
+        assert!(err.contains("planetscale"), "err={}", err);
+
+        // planetscale needs credentials; layerbase dialects are validated.
+        let err = conn_from_json(
+            "p",
+            r#"{"p":{"type":"planetscale","url":"https://aws.connect.psdb.cloud"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("user and password"), "err={}", err);
+        let err = conn_from_json(
+            "l",
+            r#"{"l":{"type":"layerbase","url":"https://x/v1/databases/i","token":"sk","dialect":"oracle"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("oracle"), "err={}", err);
     }
 }
