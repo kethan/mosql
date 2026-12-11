@@ -128,7 +128,13 @@ mod tests {
             ],
             respond,
         );
-        let mut conn = test_conn(Provider::Layerbase, base, Dialect::postgres());
+        // Production config carries the database path in the base url; exec
+        // only appends /query.
+        let mut conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base),
+            Dialect::postgres(),
+        );
         conn.token = String::from("sk_test");
         let steps = exec(&conn, &[(String::from("SELECT 7 AS n"), Vec::new())]).unwrap();
         h.join().unwrap();
