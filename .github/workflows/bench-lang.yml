@@ -57,10 +57,7 @@ jobs:
             cat "$RUNNER_TEMP/bench-out.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          # API-readable annotations (one per scenario)
-          grep '^BENCH_RESULT' "$RUNNER_TEMP/bench-out.txt" | while IFS=$'\t' read -r _ name a b; do
-            echo "::notice title=bench-lang::$name | A=${a}ms | B=${b}ms"
-          done
-          grep -E 'scenario wins|^A =|^B =' "$RUNNER_TEMP/bench-out.txt" | while IFS= read -r line; do
-            echo "::notice title=bench-lang::${line}"
-          done
+          # ONE annotation with the full results (annotations cap at 10/step;
+          # %0A encodes the line breaks inside a single workflow command)
+          full=$(sed 's/$/%0A/' "$RUNNER_TEMP/bench-out.txt" | tr -d '\n')
+          echo "::notice title=bench-lang full results::${full}"
