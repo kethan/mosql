@@ -186,6 +186,13 @@ jobs:
         run: |
           set +e
           set -o pipefail
+          # libcurl's linker name (libcurl.so) ships in the -dev package; the
+          # runner image carries only the runtime. Probe first — install is
+          # the slow path.
+          if ! printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1
+            sudo apt-get install -y -qq libcurl4-openssl-dev >/dev/null 2>&1
+          fi
           cargo test --features std-panic,remote --lib -- --test-threads=1 > /tmp/remote.log 2>&1
           rc=$?
           cat /tmp/remote.log
