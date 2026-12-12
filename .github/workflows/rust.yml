@@ -257,8 +257,11 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add x86_64-unknown-linux-musl
-          python3 -m pip install --user ziglang==0.17.1
-          ZIGBIN=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          # venv, not pip --user: Ubuntu >= 24.04 is PEP 668
+          # externally-managed and rejects user installs.
+          python3 -m venv /tmp/zigenv
+          /tmp/zigenv/bin/pip install -q ziglang==0.17.1
+          ZIGBIN=$(/tmp/zigenv/bin/python -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
           mkdir -p "$HOME/.local/bin"
           ln -sf "$ZIGBIN" "$HOME/.local/bin/zig"
           export PATH="$HOME/.local/bin:$PATH"
