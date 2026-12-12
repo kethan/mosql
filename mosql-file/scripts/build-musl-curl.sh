@@ -19,6 +19,14 @@
 #
 # Usage: MOSQL_CURL_MUSL=$HOME/musl-curl mosql-file/scripts/build-musl-curl.sh
 set -euo pipefail
+# On CI the job log may be unreadable from restricted clients — surface the
+# exact failing command as an annotation. Locally it goes to stderr.
+trap 'msg="build-musl-curl failed (line $LINENO): $BASH_COMMAND";
+      if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        echo "::error title=build-musl-curl::$msg"
+      else
+        echo "$msg" >&2
+      fi' ERR
 
 CURL_TAG=curl-8_11_1
 OPENSSL_TAG=openssl-3.4.0
