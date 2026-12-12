@@ -241,6 +241,38 @@ jobs:
             echo "::notice title=remote RTT bench::$line"
           fi
 
+      # The static musl asset ships --features remote too; it links its own
+      # static OpenSSL+libcurl (the system dev packages are glibc-built).
+      # The result is fully static, so it runs right here on the glibc runner.
+      - name: Cache musl libcurl
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/musl-curl
+          key: mosql-musl-curl-${{ hashFiles('mosql-file/scripts/build-musl-curl.sh') }}
+
+      - name: Remote feature build (musl static)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          python3 -m pip install --user ziglang==0.17.1
+          ZIGBIN=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$ZIGBIN" "$HOME/.local/bin/zig"
+          export PATH="$HOME/.local/bin:$PATH"
+          scripts/build-musl-curl.sh
+          if ! MOSQL_CURL_MUSL="$HOME/musl-curl" cargo build --release --features remote \
+              --target x86_64-unknown-linux-musl --target-dir target-remote-musl > /tmp/musl.log 2>&1; then
+            syms=$(grep -oE 'undefined reference to `[^`]*' /tmp/musl.log | sort -u | head -8 | tr '\n' ' ')
+            [ -n "$syms" ] && echo "::error title=musl undefined symbols::$syms"
+            echo "::error title=musl remote build failed::$(grep -E '^error' -A4 /tmp/musl.log | head -6 | tr '\n' ' ')"
+            exit 1
+          fi
+          ./target/x86_64-unknown-linux-musl/release/mosql-file --version
+          echo "::notice title=musl remote build::static OpenSSL+libcurl linked and ran"
+
       # Release ships `--features remote` on macOS (both arches) — prove it
       # links here, before a release job discovers it doesn't. Own target
       # dir so the gated default artifact in target/release stays untouched.

@@ -40,11 +40,11 @@ jobs:
             remote: true
           # static Linux: no libc at all, so it runs anywhere x86-64 runs.
           # The whole sys layer is 10 POSIX core calls, so musl is a good fit.
-          # remote stays off: linking would need a vendored musl libcurl.a.
+          # remote on: links the static OpenSSL+libcurl prefix built above.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             asset: mosql-file-linux-x86_64-static
-            remote: false
+            remote: true
           # arm64 Linux builds on the arm64 host: cross-linking a no_std binary
           # needs a cross libc, while the native arm host has one already.
           # NOTE: `-arm` labels only exist for PUBLIC repositories. If this repo
@@ -106,7 +106,7 @@ jobs:
       # the runtime, so the dev package (linker name) may need installing.
       # Probe first — install is the slow path. macOS ships the SDK's curl.
       - name: libcurl (remote builds)
-        if: matrix.remote && runner.os == 'Linux'
+        if: matrix.remote && runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
         shell: bash
         run: |
           if ! printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe >/dev/null 2>&1; then
@@ -114,6 +114,27 @@ jobs:
             sudo apt-get install -y -qq libcurl4-openssl-dev >/dev/null 2>&1
           fi
           printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe
+
+      - uses: actions/cache@v4
+        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.remote
+        with:
+          path: ~/musl-curl
+          key: mosql-musl-curl-${{ hashFiles('mosql-file/scripts/build-musl-curl.sh') }}
+
+      # musl + remote links its own static OpenSSL+libcurl (the apt package
+      # above is glibc-built and unusable here). zig (pinned wheel) is the
+      # cross compiler; build.rs reads MOSQL_CURL_MUSL.
+      - name: musl libcurl (remote builds)
+        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.remote
+        shell: bash
+        run: |
+          python3 -m pip install --user ziglang==0.17.1
+          ZIGBIN=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$ZIGBIN" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MOSQL_CURL_MUSL=$HOME/musl-curl" >> "$GITHUB_ENV"
+          scripts/build-musl-curl.sh
 
       - name: Build release
         shell: bash
@@ -153,14 +174,20 @@ jobs:
           # one target gets its own ceiling; every other target keeps the
           # strict limit.
           limit=350000
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            limit=375000
-          fi
           # remote-feature builds carry the tiny-net object + libcurl binding
           # (~456 KB measured on glibc x86-64). The 350 KB gate stays on the
           # default build, which rust.yml enforces on every push.
           if [ "${{ matrix.remote }}" = "true" ]; then
             limit=500000
+          fi
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            if [ "${{ matrix.remote }}" = "true" ]; then
+              # static musl remote carries its own OpenSSL+libcurl
+              # (~5.7 MB measured — the same order as any static TLS client).
+              limit=6500000
+            else
+              limit=375000
+            fi
           fi
           if [ "$size" -ge "$limit" ]; then
             echo "::error title=size budget::binary exceeds $limit bytes ($size bytes)"; exit 1
@@ -257,7 +284,7 @@ jobs:
             | platform | asset | `serve --target` |
             | --- | --- | --- |
             | Linux x86-64 (glibc) | `mosql-file-linux-x86_64` | ✅ |
-            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` | — |
+            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` | ✅ |
             | Linux arm64 | `mosql-file-linux-aarch64` | ✅ |
             | macOS Apple Silicon | `mosql-file-macos-arm64` | ✅ |
             | macOS Intel | `mosql-file-macos-x86_64` | ✅ |
@@ -272,14 +299,16 @@ jobs:
 
             Every binary is size-gated in CI (350 KB default builds; the
             static musl build has its own slightly higher ceiling; remote
-            feature builds are gated at 500 KB). macOS builds are
+            feature builds at 500 KB, or 6.5 MB for the static musl build
+            that carries its own TLS stack). macOS builds are
             unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
 
             **`--features remote`** — the `serve --target` serverless-DB
             client (Turso · Neon · D1 · PlanetScale · Layerbase) — ships in
-            every asset except the static musl build, which stays
-            default-only: linking it would need a vendored musl
-            `libcurl.a` (a follow-up).
+            every asset. The static musl build links its own OpenSSL and
+            libcurl (≈5.7 MB) and reads the system CA bundle
+            (`/etc/ssl/certs/ca-certificates.crt` — install
+            `ca-certificates` on minimal images).
           files: |
             /tmp/assets/mosql-file-linux-x86_64
             /tmp/assets/mosql-file-linux-x86_64-static
