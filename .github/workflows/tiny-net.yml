@@ -26,6 +26,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -88,6 +90,27 @@ jobs:
           name: tiny-net-build-log-${{ matrix.os }}
           path: /tmp/tiny-net-build.log
           if-no-files-found: ignore
+
+      - name: Commit missing macOS dylibs (bootstrap)
+        if: success() && github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files -- 'tiny-net/dist/*.dylib' | grep -q .; then
+            echo "dylibs already tracked"
+            exit 0
+          fi
+          if ! ls tiny-net/dist/*.dylib >/dev/null 2>&1; then
+            echo "no dylibs produced"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f tiny-net/dist/*.dylib
+          git commit -m "chore(tiny-net): commit macOS dylibs built by CI"
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}" || {
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          }
 
       - name: Upload dist artifact (macOS dylib bootstrap / debugging)
         if: always()
