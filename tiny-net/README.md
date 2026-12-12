@@ -57,8 +57,10 @@ streamCopy("/tmp/x.bin", "/tmp/y.bin");   // 128 KB sequential, native
 
 Rebuild everything with `./build.sh` (needs [zig](https://ziglang.org) 0.17.x;
 curl headers come from the vendored `lib/` symlink setup in that script).
-`.github/workflows/tiny-net.yml` rebuilds the objects on every change to
-`tiny-net/**` and fails if the committed artifacts are stale.
+`.github/workflows/tiny-net.yml` rebuilds the objects **and** the dynamic
+libraries on every change to `tiny-net/**` (ubuntu + macos legs) and fails if
+the committed artifacts are stale. The macOS dylibs are produced by the CI
+macOS leg itself and committed back to the branch on first bootstrap.
 
 ## Notes
 
