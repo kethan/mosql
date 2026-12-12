@@ -128,6 +128,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.remote
         shell: bash
         run: |
+          set -euo pipefail
+          # Every unannotated failure would surface as a bare exit 1 (the
+          # job log is not fetchable from every client) — name the command.
+          trap 'echo "::error title=musl libcurl step failed::$BASH_COMMAND"' ERR
           # venv, not pip --user: Ubuntu >= 24.04 is PEP 668
           # externally-managed and rejects user installs.
           python3 -m venv /tmp/zigenv
@@ -155,7 +159,7 @@ jobs:
             # which sits past any reasonable annotation length. Pull just those
             # out so the real symbols are visible.
             syms=$(grep -oE 'undefined reference to `[^'"'"']*'"'"'' /tmp/bplain.log | sort -u | head -8 | tr '\n' ' ')
-            [ -n "$syms" ] && echo "::error title=undefined symbols (${{ matrix.target }})::$syms"
+            if [ -n "$syms" ]; then echo "::error title=undefined symbols (${{ matrix.target }})::$syms"; fi
             echo "::error title=cargo build failed (${{ matrix.target }})::$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')"
           fi
           exit "$rc"
