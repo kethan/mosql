@@ -74,7 +74,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
   FW_ARGS=""
   if [ -n "$SDK_PATH" ]; then
     echo "sdk: $SDK_PATH"
-    FW_ARGS="-F $SDK_PATH/System/Library/Frameworks"
+    # -L too: framework tbds reexport /usr/lib/libobjc.A.dylib, which lives in
+    # $SDK/usr/lib on disk (the real /usr/lib is the shared cache, unreadable).
+    FW_ARGS="-F $SDK_PATH/System/Library/Frameworks -L $SDK_PATH/usr/lib"
   fi
   "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc $FW_ARGS -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target aarch64-macos -femit-bin=dist/libtiny_net.dylib
   "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc $FW_ARGS -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target x86_64-macos  -femit-bin=dist/libtiny_net_x64.dylib
