@@ -256,6 +256,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Every unannotated failure would surface as a bare exit 1 (the
+          # job log is not fetchable from every client) — name the command.
+          trap 'echo "::error title=musl step failed::$BASH_COMMAND"' ERR
           rustup target add x86_64-unknown-linux-musl
           # venv, not pip --user: Ubuntu >= 24.04 is PEP 668
           # externally-managed and rejects user installs.
@@ -269,7 +272,7 @@ jobs:
           if ! MOSQL_CURL_MUSL="$HOME/musl-curl" cargo build --release --features remote \
               --target x86_64-unknown-linux-musl --target-dir target-remote-musl > /tmp/musl.log 2>&1; then
             syms=$(grep -oE 'undefined reference to `[^`]*' /tmp/musl.log | sort -u | head -8 | tr '\n' ' ')
-            [ -n "$syms" ] && echo "::error title=musl undefined symbols::$syms"
+            if [ -n "$syms" ]; then echo "::error title=musl undefined symbols::$syms"; fi
             echo "::error title=musl remote build failed::$(grep -E '^error' -A4 /tmp/musl.log | head -6 | tr '\n' ' ')"
             exit 1
           fi
