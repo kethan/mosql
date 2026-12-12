@@ -39,13 +39,26 @@ jobs:
           pip install ziglang==0.17.1
 
       - name: Rebuild tiny-net artifacts
-        run: OBJECTS_ONLY=1 ./tiny-net/build.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          if OBJECTS_ONLY=1 ./tiny-net/build.sh 2>&1 | tee /tmp/tiny-net-build.log; then
+            echo "build ok"
+          else
+            rc=$?
+            msg="$(tail -n 12 /tmp/tiny-net-build.log | tr '\t' ' ' | tr '\n' ' ' | cut -c1-1800)"
+            echo "::error title=tiny-net build failed (exit $rc)::${msg}"
+            exit $rc
+          fi
 
       - name: Check committed artifacts are fresh
         shell: bash
         run: |
           set -euo pipefail
-          git diff --exit-code -- tiny-net/dist/
+          if ! diffout="$(git diff -- tiny-net/dist/)"; then
+            echo "::error title=tiny-net artifacts stale (git diff)::$(printf '%s' "$diffout" | tr '\n' ' ' | cut -c1-1800)"
+            exit 1
+          fi
           status="$(git status --porcelain -- tiny-net/dist/ || true)"
           if git ls-files -- 'tiny-net/dist/*.dylib' | grep -q .; then
             # dylibs are committed — the whole dist/ must be clean
@@ -67,6 +80,14 @@ jobs:
               echo "$status"
             fi
           fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-net-build-log-${{ matrix.os }}
+          path: /tmp/tiny-net-build.log
+          if-no-files-found: ignore
 
       - name: Upload dist artifact (macOS dylib bootstrap / debugging)
         if: always()
