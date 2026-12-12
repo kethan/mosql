@@ -63,8 +63,21 @@ rm -f dist/tiny_net.lib   # zig's import lib — only needed to link against the
 # macOS frameworks live in the host SDK: zig can only link them ON macOS.
 # Hard-fail there (a broken build must not pass as "skipped"), skip elsewhere.
 if [ "$(uname -s)" = "Darwin" ]; then
-  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target aarch64-macos -femit-bin=dist/libtiny_net.dylib
-  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target x86_64-macos  -femit-bin=dist/libtiny_net_x64.dylib
+  # CI runners don't export SDKROOT and zig then reports
+  # "unable to find system framework ... searched paths: none".
+  SDK_PATH="${SDKROOT:-}"
+  if [ -z "$SDK_PATH" ] && command -v xcrun >/dev/null 2>&1; then
+    SDK_PATH="$(xcrun --show-sdk-path)"
+    export SDKROOT="$SDK_PATH"
+  fi
+  # string, not an array: macOS ships bash 3.2, where an empty array trips set -u
+  FW_ARGS=""
+  if [ -n "$SDK_PATH" ]; then
+    echo "sdk: $SDK_PATH"
+    FW_ARGS="-F $SDK_PATH/System/Library/Frameworks"
+  fi
+  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc $FW_ARGS -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target aarch64-macos -femit-bin=dist/libtiny_net.dylib
+  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc $FW_ARGS -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target x86_64-macos  -femit-bin=dist/libtiny_net_x64.dylib
 else
   echo "note: mac dylibs need a macOS host (build.sh run there) — skipping"
 fi
