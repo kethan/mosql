@@ -8,7 +8,9 @@ field in each request names a **collection/table** in the target.
 ```
 serve-target/
 ├── mosql-targets.example.json   connection template — copy, fill in, keep out of git
-├── api-tour.sh                  curl tour of every supported op
+├── api-tour.sh                  curl tour of every supported op (prints, no asserts)
+├── e2e-test.sh                  assertive end-to-end test — starts the server, checks
+│                                every op over both doors, cleans up, exit 0 = pass
 └── README.md
 ```
 
@@ -26,6 +28,32 @@ mosql-file serve --target lb-prod --addr 127.0.0.1:8787
 
 # 3. the API is live — from another shell, in this directory:
 ./api-tour.sh notes        # collection must exist in the target
+```
+
+## Test it end to end (laptop)
+
+`e2e-test.sh` is the pass/fail version of the tour: it starts `serve
+--target` itself, asserts every op over both doors (health · preflight ·
+REST create/get/list/patch/delete · `/query` insert-many/find/find-one/
+count/update/delete · rows really gone), then stops the server and removes
+the rows it wrote. **Exit 0 means the whole remote path works against your
+real target.**
+
+```bash
+# from this directory — needs ./mosql-targets.json (see Run above)
+# and the collection pre-created (target mode has no DDL):
+./e2e-test.sh lb-prod notes
+
+# non-default binary/port:
+MOSQL_BIN=/path/to/mosql-file MOSQL_PORT=9000 ./e2e-test.sh lb-prod notes
+```
+
+No credentials at hand? The wiring still gets exercised offline the way CI
+does it — from `mosql-file/`:
+
+```bash
+cargo test --features std-panic,remote --lib          # mock-target tests
+cargo test --features std-panic,remote --lib t_remote_rtt_bench -- --ignored --nocapture
 ```
 
 ## What is served

@@ -1,0 +1,53 @@
+name: tiny-net (objects)
+
+# The five C-ABI objects in tiny-net/dist/ are committed because CI has no
+# Zig toolchain for the release builds — which means an edit to
+# tiny-net/src/*.zig that forgets `./build.sh` would ship stale networking
+# code with a green pipeline. This workflow closes that hole: rebuild the
+# objects with the pinned zig and fail if they differ from what's committed.
+on:
+  push:
+    branches: ["main"]
+    paths: ["tiny-net/**"]
+  pull_request:
+    branches: ["main"]
+    paths: ["tiny-net/**"]
+  workflow_dispatch:
+
+jobs:
+  freshness:
+    name: objects match source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rebuild objects with pinned zig and diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same recipe as the musl libcurl step: the ziglang wheel, pinned,
+          # exposed as `zig` (build.sh picks it up from PATH).
+          python3 -m venv /tmp/zigenv
+          /tmp/zigenv/bin/pip install -q ziglang==0.17.1
+          ZIGBIN=$(/tmp/zigenv/bin/python -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          ln -sf "$ZIGBIN" /tmp/zigenv/bin/zig
+          export PATH="/tmp/zigenv/bin:$PATH"
+          zig version
+
+          cd tiny-net
+          OBJECTS_ONLY=1 ./build.sh
+          cd ..
+
+          # -fstrip means no debug paths are embedded, so the rebuild is
+          # byte-identical on any machine with the pinned zig (verified
+          # locally: fresh build == committed bytes).
+          if ! git diff --exit-code -- tiny-net/dist/; then
+            echo "::error title=tiny-net objects stale::dist/*.o differ from a fresh build of src/ — run ./tiny-net/build.sh and commit the result"
+            exit 1
+          fi
+          stale=$(git status --porcelain -- tiny-net/dist/)
+          if [ -n "$stale" ]; then
+            echo "::error title=tiny-net objects stale::objects missing or untracked in dist/: $stale"
+            exit 1
+          fi
+          echo "::notice title=tiny-net objects::committed .o files match a fresh zig build"

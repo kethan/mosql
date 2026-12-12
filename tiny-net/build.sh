@@ -38,6 +38,13 @@ export LIBRARY_PATH="$PWD/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 "${ZIG[@]}" build-obj src/tiny_net.zig -target x86_64-macos       -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_mac_x64.o
 echo "objects: dist/tiny_net_{linux,linux_arm,win,mac,mac_x64}.o"
 
+# CI freshness check rebuilds only the committed artifacts (no demo binary,
+# no scriptc): OBJECTS_ONLY=1 ./build.sh && git diff --exit-code dist/
+if [ "${OBJECTS_ONLY:-0}" = "1" ]; then
+  echo "objects-only: skipping demo binary and scriptc builds"
+  exit 0
+fi
+
 # --- 2) pure Zig demo binary (host target) ---------------------------------
 case "$(uname -s)" in
   Linux)  "${ZIG[@]}" build-exe src/main.zig -lc -L"$PWD/lib" -lcurl -O ReleaseSmall -fstrip -femit-bin=dist/tiny-net ;;
