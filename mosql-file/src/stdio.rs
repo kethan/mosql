@@ -27,6 +27,15 @@ use crate::sys;
 
 /// Handle one request line; returns the response line (without newline).
 pub fn handle_line(line: &str) -> String {
+    handle_line_target(line, None)
+}
+
+/// [`handle_line`] with an optional remote target: when set, the request
+/// runs against the serverless DB (`remote::execute_target`) instead of the local
+/// store — the wire protocol and response bytes are identical either way.
+pub fn handle_line_target(line: &str, target: Option<&str>) -> String {
+    #[cfg(not(feature = "remote"))]
+    let _ = target;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -37,10 +46,19 @@ pub fn handle_line(line: &str) -> String {
     };
     let id = parsed.as_obj().and_then(|o| o.get("id")).cloned().unwrap_or(Val::Null);
     match build_request(&parsed) {
-        Ok(req) => match store::execute_full(&req) {
-            Ok(outcome) => success_response(&id, &outcome.data, outcome.order.as_deref()),
-            Err(e) => error_response(&id, &e),
-        },
+        Ok(req) => {
+            #[cfg(feature = "remote")]
+            if let Some(t) = target {
+                return match crate::remote::execute_target(t, &req) {
+                    Ok(data) => success_response(&id, &data, None),
+                    Err(e) => error_response(&id, &e),
+                };
+            }
+            match store::execute_full(&req) {
+                Ok(outcome) => success_response(&id, &outcome.data, outcome.order.as_deref()),
+                Err(e) => error_response(&id, &e),
+            }
+        }
         Err(e) => error_response(&id, &e),
     }
 }
@@ -323,5 +341,19 @@ mod tests {
             r#"[{"_id":"east","total":35},{"_id":"west","total":5}]"#
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn query_protocol_dispatches_to_target() {
+        let out = handle_line_target(
+            r#"{"op":"find","file":"people","query":{}}"#,
+            Some("no-such-target"),
+        );
+        assert!(out.contains("\"ok\":false"), "{}", out);
+        assert!(out.contains("mosql-targets.json"), "{}", out);
+        // Without a target the protocol is unchanged.
+        let local = handle_line(r#"{"op":"find","file":"people","query":{}}"#);
+        assert!(!local.contains("mosql-targets.json"), "{}", local);
     }
 }

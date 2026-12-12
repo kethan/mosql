@@ -330,7 +330,20 @@ pub fn scan_source_filtered(
                     continue;
                 }
             }
-            let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+            let v = match json::parse(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    // A crash mid-append leaves a half-written final record
+                    // with no trailing newline: it never completed, so it
+                    // never existed — drop it. A bad line with more data
+                    // after it is real corruption and still fails loudly.
+                    let msg = alloc::format!("line {}: {}", line_no, e);
+                    if lines.next_line()?.is_none() {
+                        continue;
+                    }
+                    return Err(msg);
+                }
+            };
             let doc = normalize_doc(v);
             if header.is_none() {
                 if let Val::Obj(map) = &doc {
@@ -384,7 +397,19 @@ pub fn scan_source_filtered(
                         continue;
                     }
                 }
-                let v = json::parse(line).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let v = match json::parse(line) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Same torn-tail rule as the fast path: an
+                        // unterminated final record at EOF is crash damage.
+                        let msg = alloc::format!("line {}: {}", line_no, e);
+                        let mut peek = alloc::string::String::new();
+                        if !lines.read_line(&mut peek)? {
+                            continue;
+                        }
+                        return Err(msg);
+                    }
+                };
                 let doc = normalize_doc(v);
                 if header.is_none() {
                     if let Val::Obj(map) = &doc {
@@ -1106,12 +1131,44 @@ pub fn save_atomic(path: &str, table: &Table, opts: &WriteOpts) -> Result<(), St
             return Err(e);
         }
     }
+    // The bytes were fsynced by write_file; flush the directory entry too so
+    // the rename survives power loss (a no-op where directories cannot sync).
+    sys::fsync_dir(path);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndjson_torn_tail_is_skipped() {
+        // Crash mid-append: the final record is half-written and has no
+        // newline. It never completed, so it never existed — reads drop it
+        // instead of failing on line2.
+        let table =
+            decode(b"{\"a\":1}\n{\"b\":", Format::Ndjson, &ReadOpts::default()).unwrap();
+        assert_eq!(table.docs.len(), 1);
+        let s = json::serialize(&table.docs[0]);
+        assert!(s.contains("\"a\":1"), "got: {}", s);
+    }
+
+    #[test]
+    fn ndjson_middle_corruption_still_fails_loudly() {
+        // Only the *final* record is treated as a torn tail; garbage with
+        // more data after it is real corruption and keeps its line number.
+        // `.err()` instead of `.unwrap_err()`: Table does not implement Debug.
+        // The relaxed parser accepts bare words (`nope` -> "nope"), so the
+        // corrupt line must be structurally broken: `{"x"` never terminates.
+        let err = decode(
+            b"{\"a\":1}\n{\"x\"\n{\"b\":2}\n",
+            Format::Ndjson,
+            &ReadOpts::default(),
+        )
+        .err()
+        .expect("middle corruption must not decode");
+        assert!(err.contains("line 2"), "unexpected error: {}", err);
+    }
 
     #[test]
     fn csv_handles_quoted_commas_and_escaped_quotes() {
@@ -1689,7 +1746,18 @@ fn scan_ndjson_chunked(
                 if !plan.may_match_bytes(text.as_bytes()) {
                     continue;
                 }
-                let v = json::parse(text).map_err(|e| alloc::format!("line {}: {}", line_no, e))?;
+                let v = match json::parse(text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = alloc::format!("line {}: {}", line_no, e);
+                        // No newline after this line in the final window:
+                        // the torn tail of a crash mid-append — drop it.
+                        if at.is_none() && end == data.len() {
+                            continue;
+                        }
+                        return Err(msg);
+                    }
+                };
                 let doc = normalize_doc(v);
                 if header.is_none() {
                     if let Val::Obj(map) = &doc {

@@ -1,0 +1,121 @@
+# tiny-net artifact freshness — rebuilds the committed C-ABI objects AND the
+# dynamic libraries (dist/libtiny_net*.{so,dll,dylib}) on every change under
+# tiny-net/**, then fails if the checkout no longer matches byte-for-byte.
+#
+# Bootstrap note: the macOS dylibs are first produced by the macos leg of a
+# run and picked up from the run's artifact (they cannot be linked from
+# Linux). Until they are committed, untracked *.dylib files are tolerated;
+# once tracked, both legs enforce them.
+
+name: tiny-net
+
+on:
+  push:
+    paths:
+      - "tiny-net/**"
+  pull_request:
+    paths:
+      - "tiny-net/**"
+  workflow_dispatch:
+
+jobs:
+  freshness:
+    name: freshness (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install zig (pinned wheel)
+        run: |
+          python -m pip install --upgrade pip
+          pip install ziglang==0.17.1
+
+      - name: Rebuild tiny-net artifacts
+        shell: bash
+        run: |
+          set -o pipefail
+          if OBJECTS_ONLY=1 ./tiny-net/build.sh 2>&1 | tee /tmp/tiny-net-build.log; then
+            echo "build ok"
+          else
+            rc=$?
+            msg="$(tail -n 12 /tmp/tiny-net-build.log | tr '\t' ' ' | tr '\n' ' ' | cut -c1-1800)"
+            echo "::error title=tiny-net build failed (exit $rc)::${msg}"
+            exit $rc
+          fi
+
+      - name: Check committed artifacts are fresh
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! diffout="$(git diff -- tiny-net/dist/)"; then
+            echo "::error title=tiny-net artifacts stale (git diff)::$(printf '%s' "$diffout" | tr '\n' ' ' | cut -c1-1800)"
+            exit 1
+          fi
+          status="$(git status --porcelain -- tiny-net/dist/ || true)"
+          if git ls-files -- 'tiny-net/dist/*.dylib' | grep -q .; then
+            # dylibs are committed — the whole dist/ must be clean
+            if [ -n "$status" ]; then
+              echo "$status"
+              echo "::error title=tiny-net artifacts stale::rebuild ./tiny-net/build.sh and commit dist/"
+              exit 1
+            fi
+          else
+            # dylib bootstrap: only *.dylib may be untracked
+            extra="$(printf '%s\n' "$status" | grep -v '^?? tiny-net/dist/.*\.dylib$' || true)"
+            if [ -n "$extra" ]; then
+              echo "$extra"
+              echo "::error title=tiny-net artifacts stale::rebuild ./tiny-net/build.sh and commit dist/"
+              exit 1
+            fi
+            if [ -n "$status" ]; then
+              echo "note: macOS dylibs pending commit (download from this run's artifact):"
+              echo "$status"
+            fi
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-net-build-log-${{ matrix.os }}
+          path: /tmp/tiny-net-build.log
+          if-no-files-found: ignore
+
+      - name: Commit missing macOS dylibs (bootstrap)
+        if: success() && github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files -- 'tiny-net/dist/*.dylib' | grep -q .; then
+            echo "dylibs already tracked"
+            exit 0
+          fi
+          if ! ls tiny-net/dist/*.dylib >/dev/null 2>&1; then
+            echo "no dylibs produced"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f tiny-net/dist/*.dylib
+          git commit -m "chore(tiny-net): commit macOS dylibs built by CI"
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}" || {
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          }
+
+      - name: Upload dist artifact (macOS dylib bootstrap / debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-net-dist-${{ matrix.os }}
+          path: tiny-net/dist/
+          if-no-files-found: error

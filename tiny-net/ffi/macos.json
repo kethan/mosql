@@ -1,0 +1,153 @@
+{
+  "ffi_format": 7,
+  "functions": [
+    {
+      "name": "tn_fs_open_read",
+      "symbol": "tn_fs_open_read",
+      "params": [
+        "string"
+      ],
+      "returns": "i64"
+    },
+    {
+      "name": "tn_fs_open_write",
+      "symbol": "tn_fs_open_write",
+      "params": [
+        "string"
+      ],
+      "returns": "i64"
+    },
+    {
+      "name": "tn_fs_read",
+      "symbol": "tn_fs_read",
+      "params": [
+        "i64",
+        "mutable-bytes"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_fs_write",
+      "symbol": "tn_fs_write",
+      "params": [
+        "i64",
+        "bytes"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_fs_close",
+      "symbol": "tn_fs_close",
+      "params": [
+        "i64"
+      ],
+      "returns": "void"
+    },
+    {
+      "name": "tn_fs_stream_copy",
+      "symbol": "tn_fs_stream_copy",
+      "params": [
+        "string",
+        "string"
+      ],
+      "returns": "i64"
+    },
+    {
+      "name": "tn_http_request",
+      "symbol": "tn_http_request",
+      "params": [
+        "string",
+        "bool",
+        "string",
+        "u32",
+        "string",
+        "string",
+        "bytes",
+        "u32",
+        "mutable-bytes"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_http_last_body_len",
+      "symbol": "tn_http_last_body_len",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_server_listen",
+      "symbol": "tn_server_listen",
+      "params": [
+        "u32"
+      ],
+      "returns": "i64"
+    },
+    {
+      "name": "tn_server_accept",
+      "symbol": "tn_server_accept",
+      "params": [
+        "i64"
+      ],
+      "returns": "i64"
+    },
+    {
+      "name": "tn_server_recv_request",
+      "symbol": "tn_server_recv_request",
+      "params": [
+        "i64",
+        "mutable-bytes",
+        "mutable-bytes",
+        "mutable-bytes",
+        "mutable-bytes"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_server_respond",
+      "symbol": "tn_server_respond",
+      "params": [
+        "i64",
+        "u32",
+        "bytes"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_server_respond_typed",
+      "symbol": "tn_server_respond_typed",
+      "params": [
+        "i64",
+        "u32",
+        "bytes",
+        "string"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_server_send_file",
+      "symbol": "tn_server_send_file",
+      "params": [
+        "i64",
+        "string",
+        "string",
+        "bool"
+      ],
+      "returns": "i32"
+    },
+    {
+      "name": "tn_server_close",
+      "symbol": "tn_server_close",
+      "params": [
+        "i64"
+      ],
+      "returns": "void"
+    }
+  ],
+  "libraries": [
+    "../dist/tiny_net_mac.o"
+  ],
+  "system_libraries": [
+    "CFNetwork",
+    "CoreFoundation"
+  ]
+}

@@ -111,8 +111,17 @@ jobs:
             # Linker and harness failures put the cause after the summary, so
             # include the tail in the annotation itself (the job log is not
             # readable everywhere).
-            msg=$(grep -E '^error' -A3 /tmp/plain.log | head -4 | tr '\n' ' ')
+            # Every error line, not just the first: a multi-error compile
+            # used to hide errors 2..N behind `head -4`, and the job log is
+            # not readable from every environment.
+            msg=$(grep -E '^(error| *--> )' /tmp/plain.log | head -60 | tr '\n' ' ')
             msg="$msg >>> TAIL: $(tail -8 /tmp/plain.log | tr '\n' ' ')"
+            # Panic messages (assert details) live after `failures:` — the
+            # job log is not readable remotely, so fold them in too.
+            msg="$msg >>> FAIL: $(sed -n '/^failures:/,$p' /tmp/plain.log | head -50 | tr '\n' ' ')"
+            # With --nocapture the panic (and its assert message) prints inline
+            # where the test ran, not after `failures:` — grab it directly.
+            msg="$msg >>> PANIC: $(grep -A15 'panicked at' /tmp/plain.log | head -25 | tr '\n' ' ')"
             echo "::error title=cargo test failed (rustc $(rustc -V | cut -d' ' -f2))::$msg"
             # Assertion detail lives in the panic block, not in the summary.
             # `assert_eq!` prints its own "left/right" block a few lines below
@@ -165,6 +174,159 @@ jobs:
             echo "::error title=cargo build --release failed::$msg"
           fi
           exit "$rc"
+
+      # `--target` remote backends (feature `remote`): tiny-net FFI HTTP
+      # client + serverless-DB adapters. Tests are Linux-only — the remote
+      # step needs libcurl and the mock servers. The committed tiny-net
+      # objects cover linux{ x86_64, aarch64 }, macos{ aarch64, x86_64 } and
+      # windows. The release build goes to its own target dir so the 350 KB
+      # gate on target/release (the default, feature-off artifact) stays
+      # untouched.
+      - name: Remote feature (tiny-net FFI + Turso)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          # libcurl's linker name (libcurl.so) ships in the -dev package; the
+          # runner image carries only the runtime. Probe first — install is
+          # the slow path.
+          if ! printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1
+            sudo apt-get install -y -qq libcurl4-openssl-dev >/dev/null 2>&1
+          fi
+          cargo test --features std-panic,remote --lib -- --test-threads=1 > /tmp/remote.log 2>&1
+          rc=$?
+          cat /tmp/remote.log
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/remote.log > /tmp/rplain.log
+            msg=$(grep -E '^(error| *--> )' /tmp/rplain.log | head -60 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/rplain.log | tr '\n' ' ')"
+            msg="$msg >>> PANIC: $(grep -A15 'panicked at' /tmp/rplain.log | head -25 | tr '\n' ' ')"
+            echo "::error title=remote feature tests failed::$msg"
+            exit "$rc"
+          fi
+          cargo build --release --features remote --target-dir target-remote > /tmp/rbuild.log 2>&1
+          brc=$?
+          if [ "$brc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/rbuild.log > /tmp/rbplain.log
+            tail -20 /tmp/rbplain.log
+            msg=$(grep -E '^(error| *--> )' /tmp/rbplain.log | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -8 /tmp/rbplain.log | tr '\n' ' ')"
+            echo "::error title=remote release build failed::$msg"
+            exit "$brc"
+          fi
+          size=$(wc -c < target-remote/release/mosql-file)
+          echo "::notice title=remote release size::$size bytes (feature build, not gated)"
+
+      # The four shapes the RTT analysis counts, timed over a local mock.
+      # Absolute numbers are loopback noise; the annotation surfaces the
+      # ratios (reconnect vs keep-alive, cold vs warm insert) from outside CI.
+      - name: Remote RTT bench (mock)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          cargo test --features std-panic,remote --lib t_remote_rtt_bench -- --ignored --nocapture > /tmp/rbench.log 2>&1
+          rc=$?
+          cat /tmp/rbench.log
+          line=$(grep -o 'REMOTE BENCH.*' /tmp/rbench.log | tail -1)
+          if [ "$rc" -ne 0 ]; then
+            msg=$(grep -E '^(error| *--> )' /tmp/rbench.log | head -30 | tr '\n' ' ')
+            msg="$msg >>> PANIC: $(grep -A10 'panicked at' /tmp/rbench.log | head -15 | tr '\n' ' ')"
+            echo "::error title=remote RTT bench failed::$msg"
+            exit "$rc"
+          fi
+          if [ -n "$line" ]; then
+            echo "::notice title=remote RTT bench::$line"
+          fi
+
+      # The static musl asset ships --features remote too; it links its own
+      # static OpenSSL+libcurl (the system dev packages are glibc-built).
+      # The result is fully static, so it runs right here on the glibc runner.
+      - name: Cache musl libcurl
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/musl-curl
+          key: mosql-musl-curl-${{ hashFiles('mosql-file/scripts/build-musl-curl.sh') }}
+
+      - name: Remote feature build (musl static)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every unannotated failure would surface as a bare exit 1 (the
+          # job log is not fetchable from every client) — name the command.
+          trap 'echo "::error title=musl step failed::$BASH_COMMAND"' ERR
+          rustup target add x86_64-unknown-linux-musl
+          # venv, not pip --user: Ubuntu >= 24.04 is PEP 668
+          # externally-managed and rejects user installs.
+          python3 -m venv /tmp/zigenv
+          /tmp/zigenv/bin/pip install -q ziglang==0.17.1
+          ZIGBIN=$(/tmp/zigenv/bin/python -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$ZIGBIN" "$HOME/.local/bin/zig"
+          export PATH="$HOME/.local/bin:$PATH"
+          scripts/build-musl-curl.sh
+          if ! MOSQL_CURL_MUSL="$HOME/musl-curl" cargo build --release --features remote \
+              --target x86_64-unknown-linux-musl --target-dir target-remote-musl > /tmp/musl.log 2>&1; then
+            # Unconditional tail: any grep under pipefail dies on no-match
+            # and takes the real error down with it.
+            echo "::error title=musl remote build failed::$(tail -40 /tmp/musl.log | tr '\n' ' | ')"
+            exit 1
+          fi
+          ./target-remote-musl/x86_64-unknown-linux-musl/release/mosql-file --version
+          echo "::notice title=musl remote build::static OpenSSL+libcurl linked and ran"
+
+      # Release ships `--features remote` on macOS (both arches) — prove it
+      # links here, before a release job discovers it doesn't. Own target
+      # dir so the gated default artifact in target/release stays untouched.
+      - name: Remote feature build (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          rustup target add x86_64-apple-darwin
+          cargo build --release --features remote --target-dir target-remote-mac 2>&1 | tee /tmp/macarm.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/macarm.log > /tmp/macarm.plain
+            msg=$(grep -E '^(error| *--> |ld: |Undefined symbol)' /tmp/macarm.plain | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -12 /tmp/macarm.plain | tr '\n' ' ')"
+            echo "::error title=macOS remote build failed (arm64)::$msg"
+            exit "$rc"
+          fi
+          cargo build --release --features remote --target x86_64-apple-darwin --target-dir target-remote-mac 2>&1 | tee /tmp/macx64.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/macx64.log > /tmp/macx64.plain
+            msg=$(grep -E '^(error| *--> |ld: |Undefined symbol)' /tmp/macx64.plain | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -12 /tmp/macx64.plain | tr '\n' ' ')"
+            echo "::error title=macOS remote build failed (x86_64)::$msg"
+            exit "$rc"
+          fi
+          echo "::notice title=macOS remote builds::arm64 + x86_64 linked with --features remote"
+
+      # Release ships `--features remote` on Windows too (mingw object +
+      # zig-exported ___chkstk_ms, packaged as tiny_net.lib via llvm-ar) —
+      # prove it links here, before a release job discovers it doesn't.
+      - name: Remote feature build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release --features remote --target-dir target-remote-win 2>&1 | tee /tmp/win.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            msg=$(grep -E '^(error| *--> |LINK :|LNK[0-9])' /tmp/win.log | head -40 | tr '\n' ' ')
+            msg="$msg >>> TAIL: $(tail -15 /tmp/win.log | tr '\n' ' ')"
+            echo "::error title=Windows remote build failed::$msg"
+            exit "$rc"
+          fi
+          echo "::notice title=Windows remote build::linked with --features remote"
 
       # Timings, on a fixed corpus, printed as annotations so they are readable
       # from outside CI. Only Linux: the numbers are only comparable to
@@ -398,6 +560,146 @@ jobs:
           # impossible to mistake for success.
           echo "REST_OK" > /tmp/rest.ok
           say "rest-api.mjs: POST -> PATCH -> GET round-trip ok (${id})"
+
+          # ---- the built-in serve, over real HTTP -----------------------
+          # Everything above is stdio or Node; this is the server that
+          # ships. Two instances of the release binary: plain (the array
+          # contract) and --paginate (the Feathers page object), each with
+          # its own temp CWD so their collections land in /tmp.
+          svcd=$(mktemp -d)
+          ( cd "$svcd" && exec "$bin_abs" serve --addr 127.0.0.1:8792 ) >/tmp/serve1.log 2>&1 &
+          srv1=$!
+          ( cd "$svcd" && exec "$bin_abs" serve --addr 127.0.0.1:8793 --paginate 2 --paginate-max 3 ) >/tmp/serve2.log 2>&1 &
+          srv2=$!
+          trap 'kill $srv1 $srv2 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -sf 127.0.0.1:8792/health >/dev/null 2>&1 \
+              && curl -sf 127.0.0.1:8793/health >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          curl -sf 127.0.0.1:8792/health | grep -q '"ok":true' \
+            || { echo "::error title=smoke FAILED::serve /health"; cat /tmp/serve1.log; exit 1; }
+          curl -sf 127.0.0.1:8792/dashboard | grep -q '<title>mosql-file dashboard' \
+            || { echo "::error title=smoke FAILED::serve /dashboard"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/query -H 'content-type: application/json' \
+            -d '{"op":"insert","file":"e2e.ndjson","doc":{"n":1}}' | grep -q '"ok":true' \
+            || { echo "::error title=smoke FAILED::serve /query insert"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/query -H 'content-type: application/json' \
+            -d '{"op":"find","file":"e2e.ndjson","query":{}}' | grep -q '"n":1' \
+            || { echo "::error title=smoke FAILED::serve /query find"; exit 1; }
+          curl -sf -X POST 127.0.0.1:8792/api/v1/notes -d '{"title":"ship"}' >/tmp/e2e-post.json \
+            || { echo "::error title=smoke FAILED::serve REST POST"; exit 1; }
+          grep -q '"_id"' /tmp/e2e-post.json \
+            || { echo "::error title=smoke FAILED::serve REST POST has no _id"; exit 1; }
+          id=$(sed -E 's/.*"_id":"([^"]+)".*/\1/' /tmp/e2e-post.json)
+          curl -sf -X PATCH "127.0.0.1:8792/api/v1/notes/$id" -d '{"done":true}' | grep -q '"done":true' \
+            || { echo "::error title=smoke FAILED::serve REST PATCH"; exit 1; }
+          curl -sf 127.0.0.1:8792/api/v1/notes | grep -q '^\[' \
+            || { echo "::error title=smoke FAILED::serve list not a plain array"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT 127.0.0.1:8792/api/v1/notes -d '{}') \
+            || { echo "::error title=smoke FAILED::serve unreachable for PUT"; exit 1; }
+          [ "$code" = "405" ] \
+            || { echo "::error title=smoke FAILED::serve PUT collection => $code (want 405)"; exit 1; }
+          curl -s -D - -o /dev/null -X OPTIONS 127.0.0.1:8792/api/v1/notes \
+            | grep -qi 'access-control-allow-origin' \
+            || { echo "::error title=smoke FAILED::serve OPTIONS preflight CORS"; exit 1; }
+          curl -sf -I 127.0.0.1:8792/health | grep -qi '^content-length' \
+            || { echo "::error title=smoke FAILED::serve HEAD /health"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' '127.0.0.1:8792/api/v1/..%2f..%2fetc%2fpasswd') \
+            || { echo "::error title=smoke FAILED::serve unreachable for traversal"; exit 1; }
+          [ "$code" = "400" ] \
+            || { echo "::error title=smoke FAILED::serve traversal => $code (want 400)"; exit 1; }
+          for i in 1 2 3 4 5; do
+            curl -sf -X POST 127.0.0.1:8793/api/v1/nums -d "{\"n\":$i}" >/dev/null \
+              || { echo "::error title=smoke FAILED::paginate seed $i"; exit 1; }
+          done
+          page=$(curl -sf 127.0.0.1:8793/api/v1/nums) \
+            || { echo "::error title=smoke FAILED::paginate default page"; exit 1; }
+          { echo "$page" | grep -q '"total":5' && echo "$page" | grep -q '"limit":2'; } \
+            || { echo "::error title=smoke FAILED::paginate default page: $page"; exit 1; }
+          curl -sf '127.0.0.1:8793/api/v1/nums?$limit=99' | grep -q '"limit":3' \
+            || { echo "::error title=smoke FAILED::paginate max clamp"; exit 1; }
+          curl -sf '127.0.0.1:8793/api/v1/nums?$limit=0' | grep -q '"data":\[\]' \
+            || { echo "::error title=smoke FAILED::paginate count-only"; exit 1; }
+          kill $srv1 $srv2 2>/dev/null || true
+          wait $srv1 $srv2 2>/dev/null || true
+          trap - EXIT
+          rm -rf "$svcd"
+          say "serve: health/dashboard/query/REST/CORS/HEAD/traversal/pagination over real HTTP"
+
+          # ---- serve --target: REST + /query over a serverless-DB wire ----
+          # The remote-feature binary (Remote step, Linux only) points every
+          # route at a python mock speaking the layerbase query wire — an
+          # end-to-end proof of serve -> rest -> remote::execute_target ->
+          # HTTP -> provider -> bytes back, without real cloud credentials.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            bremote="$PWD/target-remote/release/mosql-file"
+            [ -f "$bremote" ] \
+              || { echo "::error title=smoke FAILED::remote-feature binary missing (Remote step)"; exit 1; }
+            tfail() {
+              echo "::error title=smoke FAILED::serve --target $1 | $2 | serve_log=[$(tr '\n' ' ' </tmp/tgt-serve.log 2>/dev/null | head -c 500)] mock_log=[$(tr '\n' ' ' </tmp/tgt-mock.log 2>/dev/null | head -c 300)]"
+              exit 1
+            }
+            tgtd=$(mktemp -d)
+            cat > "$tgtd/mock.py" <<'PYM'
+          import http.server, json, sys
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get('content-length') or 0)
+                  self.rfile.read(n)
+                  body = json.dumps({"columns": ["_id", "n"], "rows": [["r1", 7]], "rowCount": 1}).encode()
+                  self.send_response(200)
+                  self.send_header('content-type', 'application/json')
+                  self.send_header('content-length', str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *a):
+                  pass
+          http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+          PYM
+            python3 "$tgtd/mock.py" 8795 >/tmp/tgt-mock.log 2>&1 &
+            mockpid=$!
+            cat > "$tgtd/mosql-targets.json" <<'JCFG'
+          {"mock":{"type":"layerbase","url":"http://127.0.0.1:8795/v1/databases/db-1","token":"sk_test"}}
+          JCFG
+            # The mock must answer before any route depends on it.
+            for _ in $(seq 1 20); do
+              curl -sf -X POST 127.0.0.1:8795/ -d '{}' -o /dev/null 2>/dev/null && break
+              sleep 0.25
+            done
+            curl -sf -X POST 127.0.0.1:8795/ -d '{}' -o /dev/null 2>/dev/null \
+              || tfail "mock" "python mock never answered on 8795"
+            ( cd "$tgtd" && exec "$bremote" serve --addr 127.0.0.1:8794 --target mock ) >/tmp/tgt-serve.log 2>&1 &
+            tgtsrv=$!
+            trap 'kill $mockpid $tgtsrv 2>/dev/null || true' EXIT
+            for _ in $(seq 1 40); do
+              curl -sf 127.0.0.1:8794/health >/dev/null 2>&1 && break
+              sleep 0.25
+            done
+            curl -sf 127.0.0.1:8794/health | grep -q '"ok":true' \
+              || tfail "health" "server never came up"
+            code=$(curl -s -o /tmp/tgt-list.json -w '%{http_code}' 127.0.0.1:8794/api/v1/people) \
+              || tfail "list" "curl failed"
+            [ "$code" = "200" ] || tfail "list" "HTTP $code body=$(head -c 300 /tmp/tgt-list.json 2>/dev/null)"
+            { grep -q '^\[' /tmp/tgt-list.json && grep -q '"_id":"r1"' /tmp/tgt-list.json; } \
+              || tfail "list" "body=$(head -c 300 /tmp/tgt-list.json)"
+            code=$(curl -s -o /tmp/tgt-get.json -w '%{http_code}' 127.0.0.1:8794/api/v1/people/r1) \
+              || tfail "get" "curl failed"
+            [ "$code" = "200" ] || tfail "get" "HTTP $code body=$(head -c 300 /tmp/tgt-get.json 2>/dev/null)"
+            grep -q '"n":7' /tmp/tgt-get.json \
+              || tfail "get" "body=$(head -c 300 /tmp/tgt-get.json)"
+            code=$(curl -s -o /tmp/tgt-q.json -w '%{http_code}' -X POST 127.0.0.1:8794/query \
+              -H 'content-type: application/json' -d '{"op":"find","file":"people","query":{}}') \
+              || tfail "query" "curl failed"
+            [ "$code" = "200" ] || tfail "query" "HTTP $code body=$(head -c 300 /tmp/tgt-q.json 2>/dev/null)"
+            { grep -q '"ok":true' /tmp/tgt-q.json && grep -q '"r1"' /tmp/tgt-q.json; } \
+              || tfail "query" "body=$(head -c 300 /tmp/tgt-q.json)"
+            kill $tgtsrv $mockpid 2>/dev/null || true
+            wait $tgtsrv $mockpid 2>/dev/null || true
+            trap - EXIT
+            rm -rf "$tgtd"
+            say "serve --target: REST list/get + /query over a layerbase-wire mock"
+          fi
 
           # ---- schema: describe a file without loading it ---------------
           # Two claims get checked: the numbers in the table are right, and the

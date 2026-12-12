@@ -4,7 +4,9 @@
 
 `mosql-file` speaks the MongoDB query language — filters, CRUD, update modifiers and
 aggregation pipelines — directly against flat files: `.ndjson`, `.jsonl`, `.json`,
-`.csv`, `.tsv` and `.txt`. One static binary, no crates, no runtime, no server.
+`.csv`, `.tsv` and `.txt`. One static binary, no crates, no runtime — plus an
+optional built-in HTTP server (`serve`) that hosts a static site and this same
+query API for offline, single-user apps.
 
 ```text
 $ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
@@ -115,6 +117,7 @@ mosql-file --db <dir> collections
 mosql-file --db <dir> drop <collection>
 mosql-file --db <dir> <collection> drop          # same thing
 mosql-file --stdio
+mosql-file serve [--addr ip:port] [--static dir] [--target name]
 ```
 
 On Windows the console is switched to UTF-8 while the command runs (and put
@@ -182,6 +185,53 @@ A leading `@` loads the payload from a file:
 ```bash
 mosql-file users.ndjson find @query.json
 ```
+
+---
+
+## Serving over HTTP: `serve`
+
+`serve` is a third front door: one process hosts a static site **and**
+answers the same JSON protocol as `--stdio` over `POST /query` — the
+backend for an offline, single-user app with no Node and no daemon.
+
+```bash
+cd examples/mosql-file/serve-app     # a complete notes app: UI + data file
+mosql-file serve --static .          # http://127.0.0.1:8787/
+```
+
+```bash
+$ curl -s localhost:8787/health
+{"ok":true,"service":"mosql-file"}
+
+$ curl -s localhost:8787/query -H 'content-type: application/json' \
+    -d '{"id":1,"file":"notes.ndjson","op":"count","query":{}}'
+{"id":1,"ok":true,"data":4}
+```
+
+* **`POST /query`** — any of the 15 ops above, request body = one `--stdio`
+  request (`file` or `db`+`collection` targeting), CORS `*`.
+* **`GET|HEAD /health`** — liveness probe.
+* **`GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]`** —
+  Feathers/uflite-style REST (find · get · create · update · patch · remove)
+  over the same engine: flat `field[$op]` query params, real status codes,
+  Feathers error envelope. Drop-in for a uflite service client. `--paginate`
+  (and `--paginate-max`) switch find to Feathers `{total,limit,skip,data}`
+  page objects.
+* **`GET|HEAD /dashboard`** — the built-in table UI, compiled into the binary.
+* **`GET|HEAD /…`** — static files from `--static`: percent-decoded,
+  `..`-rejected, symlink-jailed, `/dir` → `index.html`.
+* **`--target <name>`** — serve the same `POST /query` + `/api/v1` routes
+  from a serverless DB (Turso · Neon · D1 · PlanetScale · Layerbase)
+  instead of a local file; the connection comes from
+  `./mosql-targets.json`. Needs a `--features remote` build — release
+  binaries ship it. See [`docs/serve-usage.md`](docs/serve-usage.md#target-mode-serve-a-serverless-db).
+* Loopback by default (`--addr 127.0.0.1:8787`), IPv4 literal, no TLS,
+  sequential accept, bodies ≤ 1 MB — a local single-user tool, not an
+  internet-facing server.
+
+Full protocol, op table and curl tour:
+[`docs/serve-usage.md`](docs/serve-usage.md). Runnable example:
+[`examples/mosql-file/serve-app`](../examples/mosql-file/serve-app/).
 
 ---
 
@@ -713,16 +763,17 @@ projected result to the unprojected one for every query shape.
 These were considered and are **out of scope for v1** — the engine, CLI and
 `--stdio` modes are unaffected, and nothing here is a stub in the code:
 
-* **No `--serve` HTTP/REST mode.** An HTTP/1.1 server is the one piece of the
-  larger design that is not implemented. If it lands it will be a
-  single-threaded `accept` loop (no per-connection threads, no worker pool):
-  requests are serialized, which matches the single-process write model, and
-  file mutations are already atomic per file, so no extra lock is needed.
-  Planned shape: `--serve [addr]` defaulting to `127.0.0.1:8080`, `GET /health`,
-  `POST /rpc`, `POST /:collection/:op`, `GET /collections`, with `--token` checked
-  as `Authorization: Bearer <secret>` on every non-health route and request bodies
-  capped (4 MB) so a single client cannot exhaust memory.
-* **No BSON, no S3, no remote storage.** Local paths and `-` (stdin) only.
+* **No auth token or REST-route sugar on `serve`.** The HTTP server itself
+  shipped (see [Serving over HTTP](#serving-over-http-serve)): a
+  single-threaded `accept` loop exactly as planned, `GET /health`,
+  `POST /query`, static files from `--static`, request bodies capped at
+  1 MB. What is deliberately *not* in it: `--token` bearer auth (loopback
+  is the trust boundary), `POST /:collection/:op` REST sugar (one route
+  covers every op), `GET /collections`, and TLS. Reverse-proxy it if it
+  ever leaves the host.
+* **No BSON, no S3.** Local paths and `-` (stdin) only — plus
+  `serve --target` serverless DBs over HTTP (Turso/Neon/D1/PlanetScale/
+  Layerbase) in `--features remote` builds.
 * **No heavy regex engine.** `$regex` is the wildcard/anchored matcher in
   `pattern.rs`; `^ $ . * ? [...]` and the `i` option, nothing more.
 * **No concurrent writers.** Two processes writing the same file last-write-wins.
@@ -743,6 +794,7 @@ mosql-file/
 │   ├── engine.rs       filters, `$expr`, projections, updates, `$group`, top-K
 │   ├── store.rs        target resolution (--db vs file vs stdin) + executor
 │   ├── stdio.rs        persistent JSON-RPC loop
+│   ├── serve.rs        HTTP/1.1 server: POST /query, static files, /health
 │   └── sys.rs          libc (unix) / kernel32 (windows) FFI, allocator, panic
 ├── bench/
 │   ├── gen.py          deterministic 200k/1M-row corpus generator
@@ -767,6 +819,13 @@ with UTF-16 conversion, so paths with non-ASCII characters work.
 * `delete` / `delete-one` with an empty `{}` query exit non-zero unless
   `--allow-delete-all` is given (verified in `cli::tests` and `store::tests`).
 * Mutations are atomic per file; concurrent writers are not coordinated.
+* Writes are **fsynced** before they report success, and the directory entry
+  is flushed after a rename, so a power cut cannot leave a half-written file:
+  you get the old version or the new one, never a truncated one.
+* A **torn final record** (a crash while appending) is skipped on read and
+  rewritten away by the next insert; a bad line anywhere *else* still fails
+  loudly with its line number. This applies to NDJSON — a CSV row cut in half
+  is indistinguishable from a short row, so keep append targets NDJSON.
 * `insert` appends rather than rewrites for `ndjson`, `csv` and `tsv`, so adding
   one row to a large file costs one `write` instead of a full read + rewrite.
   `.json` (an array) and `.txt` (positional) still rewrite, and `--dry-run`

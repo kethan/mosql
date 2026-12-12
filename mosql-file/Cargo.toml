@@ -1,6 +1,6 @@
 [package]
 name = "mosql-file"
-version = "0.3.0"
+version = "0.7.2"
 edition = "2021"
 description = "Zero-dependency MongoDB-compatible CLI & JSON-RPC engine for flat files (NDJSON, JSON, CSV, TSV, TXT) — companion to mosql"
 license = "ISC"
@@ -17,11 +17,24 @@ name = "spec"
 path = "tests/spec.rs"
 required-features = ["std-panic"]
 
+# Spawns the built `mosql-file serve` binary and speaks raw HTTP to it:
+# health, dashboard, /query, REST CRUD + envelopes + Allow, CORS/OPTIONS/
+# HEAD/keep-alive, Feathers pagination, --static path jail, protocol caps.
+[[test]]
+name = "serve_http"
+path = "tests/serve_http.rs"
+required-features = ["std-panic"]
+
 [features]
 # Compile the binary against the standard library instead of the crate's own
 # `#[panic_handler]`. Only needed for `cargo test` (integration tests link std)
 # and for tooling that insists on a std-linked binary.
 std-panic = []
+# Remote serverless-DB backends (`--target <name>`): tiny-net FFI HTTP client
+# + Turso adapter. Off by default: the shipped binary and its 350 KB gate are
+# byte-identical without it. Adds no crates — the C ABI comes from the
+# prebuilt tiny-net object (../tiny-net/dist) plus the system libcurl.
+remote = []
 
 [lib]
 name = "mosql_file"

@@ -27,7 +27,7 @@ Every entry point ships in that one package — import the ones you need:
 | **Memory**     | `import { collection } from "umosql/memory"`                  | In-memory MongoDB-style engine (no SQL, no driver)                                         |
 | **Client**     | `import { createSchemalessClient } from "umosql/client"`      | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
 | **CouchDB**    | `import { couch } from "umosql/couch"`                        | CouchDB / PouchDB over Mango `_find`; paged reads, checked writes                          |
-| **Rust CLI**   | `mosql-file` (separate binary)                                | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime                     |
+| **Rust CLI**   | `mosql-file` (separate binary)                                | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime — plus `serve`: a static site + JSON API in one binary |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
@@ -124,8 +124,10 @@ curl -fsSL -o mosql-file \
 chmod +x mosql-file
 ```
 
-**Two modes.** Point it at a *file* and it queries the file; point it at a
-*directory* (`--db`) and it behaves like a MongoDB-style store.
+**Three modes.** Point it at a *file* and it queries the file; point it at a
+*directory* (`--db`) and it behaves like a MongoDB-style store; run `serve`
+and one binary hosts a static site **and** the same JSON API — the backend
+for an offline, single-user app.
 
 ```bash
 # 1. Query a flat file directly — no import step, no server, no Node
@@ -149,6 +151,15 @@ $ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
 
 $ mosql-file --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
 [{"name":"Ann","age":30}]
+
+# 6. Serve a UI + this API from one binary (offline single-user apps)
+$ mosql-file serve --static ./public
+# → http://127.0.0.1:8787/        the site (index.html, assets)
+#   http://127.0.0.1:8787/query   POST the same JSON as --stdio, all ops
+#   http://127.0.0.1:8787/health  {"ok":true,"service":"mosql-file"}
+#   http://127.0.0.1:8787/dashboard  built-in dashboard: browse/sort/add/delete (works without --static too)
+#   http://127.0.0.1:8787/api/v1/…    Feathers-style REST: GET/POST/PUT/PATCH/DELETE (--paginate → {total,limit,skip,data})
+#   mosql-file serve --target <name>  same API from a serverless DB (Turso/Neon/D1/…; connection in ./mosql-targets.json)
 ```
 
 **Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in
@@ -160,6 +171,8 @@ both modes, auto-detected from the extension.
 | --- | --- |
 | A CSV/TSV/NDJSON/JSON file on disk | `mosql-file <file> <op>` |
 | A directory of collections, no server | `mosql-file --db <dir> …` |
+| A static site + JSON API for an offline app | `mosql-file serve --static <dir>` |
+| A REST API over a serverless DB (Turso/Neon/D1/…) | `mosql-file serve --target <name>` |
 | PostgreSQL / MySQL / SQLite / DuckDB | `umosql` + `umosql/client` |
 | MongoDB, in memory or a server | `umosql/memory`, or the `mongodb` backend |
 | CouchDB / PouchDB | `umosql/couch` |

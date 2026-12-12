@@ -1,0 +1,111 @@
+name: bench-lang
+# Fair same-machine benchmark: Rust release build vs scriptc (TS) build of
+# mosql-file, on identical workloads. (Complementary to bench.yml, which
+# compares mosql-file serve against other HTTP servers.)
+# Triggers: workflow_dispatch once this file lands on main; until then a
+# path-filtered push to this branch runs it (branch-local workflows execute
+# on push, but the dispatch API only sees default-branch workflows).
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/bfafedc4-mosql]
+    paths:
+      - bench/**
+      - .github/workflows/bench-lang.yml
+      - mosql-file/**
+      - mosql-node-file/**
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchains
+        run: |
+          cargo --version
+          rustc --version
+          node --version
+
+      - name: Build Rust mosql-file (release profile, symtab kept for autopsy)
+        run: CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --manifest-path mosql-file/Cargo.toml
+
+      - name: Rust binary autopsy (what is the 348 KB made of?)
+        run: |
+          BIN=mosql-file/target/release/mosql-file
+          {
+            echo "file bytes: $(stat -c%s "$BIN")"
+            size "$BIN"
+            echo
+          } > "$RUNNER_TEMP/autopsy.txt"
+          nm --print-size -C "$BIN" 2>/dev/null > "$RUNNER_TEMP/nm.txt" || nm --print-size "$BIN" > "$RUNNER_TEMP/nm.txt"
+          python3 - "$RUNNER_TEMP/nm.txt" >> "$RUNNER_TEMP/autopsy.txt" <<'PY'
+          import sys, re
+          from collections import defaultdict
+          g = defaultdict(int)
+          n_syms = 0
+          for line in open(sys.argv[1]):
+              p = line.split()
+              if len(p) < 4 or p[2] not in "tTdD":
+                  continue
+              try:
+                  sz = int(p[1], 16)
+              except ValueError:
+                  continue
+              name = " ".join(p[3:])
+              n_syms += 1
+              if "mosql_file" in name:
+                  b = "mosql program code"
+              elif name.startswith("core::") or "::core::" in name or re.search(r"(?:^|[^a-z0-9])4core", name):
+                  b = "core (fmt/mem/traits)"
+              elif name.startswith("alloc::") or "::alloc::" in name or re.search(r"(?:^|[^a-z0-9])5alloc", name):
+                  b = "alloc (heap/collections)"
+              elif "panic" in name:
+                  b = "panic machinery"
+              elif name.startswith("std::"):
+                  b = "std"
+              elif re.search(r"mem(cpy|move|set|cmp)", name):
+                  b = "mem intrinsics"
+              else:
+                  b = "other (builtins/misc)"
+              g[b] += sz
+          for k in sorted(g, key=g.get, reverse=True):
+              print("%9d B  %s" % (g[k], k))
+          print("%9d B  TOTAL text symbols (%d syms)" % (sum(g.values()), n_syms))
+          PY
+          full=$(sed 's/$/%0A/' "$RUNNER_TEMP/autopsy.txt" | tr -d '\n')
+          echo "::notice title=Rust autopsy::${full}"
+          # restore the released shape for the benchmark (strip like Cargo.toml)
+          strip "$BIN"
+
+      - name: Build scriptc mosql-file
+        run: |
+          npm install -g scriptc@0.5.2 --force
+          cd mosql-node-file
+          ./build.sh
+          ls -la mosql-file
+
+      - name: Sanity — both binaries answer --version
+        run: |
+          ./mosql-file/target/release/mosql-file --version
+          ./mosql-node-file/mosql-file --version
+
+      - name: Run benchmark
+        run: |
+          python3 bench/bench.py \
+            mosql-file/target/release/mosql-file \
+            mosql-node-file/mosql-file | tee "$RUNNER_TEMP/bench-out.txt"
+          {
+            echo "### mosql-file: Rust vs scriptc (same runner)"
+            echo '```'
+            cat "$RUNNER_TEMP/bench-out.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # ONE annotation with the full results (annotations cap at 10/step;
+          # %0A encodes the line breaks inside a single workflow command)
+          full=$(sed -n '/^mosql-file benchmark/,$p' "$RUNNER_TEMP/bench-out.txt" | sed 's/$/%0A/' | tr -d '\n')
+          echo "::notice title=bench-lang full results::${full}"
