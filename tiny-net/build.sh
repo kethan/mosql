@@ -38,6 +38,38 @@ export LIBRARY_PATH="$PWD/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 "${ZIG[@]}" build-obj src/tiny_net.zig -target x86_64-macos       -lc -O ReleaseSmall -fstrip -femit-bin=dist/tiny_net_mac_x64.o
 echo "objects: dist/tiny_net_{linux,linux_arm,win,mac,mac_x64}.o"
 
+# --- 1b) dynamic libraries for Node.js / Bun FFI --------------------------
+# tiny-net.js (dual-runtime: Bun.dlopen | koffi) dlopens these; -fstrip
+# keeps them byte-deterministic exactly like the objects above, and the
+# CI freshness check rebuilds them too.
+# The x86_64 linux lib links the system libcurl (TLS lives there, same as
+# the rust glibc build) via the local lib/libcurl.so symlink above. The
+# aarch64 lib can only link an aarch64 libcurl, so it is built when this
+# script runs ON an arm64 host and skipped elsewhere (tiny-net.js reports
+# the missing file with the fix).
+if "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -lcurl -L"$PWD/lib" -O ReleaseSmall -fstrip -target x86_64-linux-gnu -femit-bin=dist/libtiny_net.so; then
+  :
+else
+  echo "warning: skipped dist/libtiny_net.so (no x86_64 libcurl to link)" >&2
+fi
+if "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -lcurl -L"$PWD/lib" -O ReleaseSmall -fstrip -target aarch64-linux-gnu -femit-bin=dist/libtiny_net_arm.so; then
+  :
+else
+  echo "warning: skipped dist/libtiny_net_arm.so — build on an arm64 host for it" >&2
+fi
+"${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -O ReleaseSmall -fstrip -target x86_64-windows-gnu -femit-bin=dist/libtiny_net.dll
+rm -f dist/tiny_net.lib   # zig's import lib — only needed to link against the dll, not to dlopen it
+
+# macOS frameworks live in the host SDK: zig can only link them ON macOS.
+# Hard-fail there (a broken build must not pass as "skipped"), skip elsewhere.
+if [ "$(uname -s)" = "Darwin" ]; then
+  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target aarch64-macos -femit-bin=dist/libtiny_net.dylib
+  "${ZIG[@]}" build-lib src/tiny_net.zig -dynamic -lc -framework CFNetwork -framework CoreFoundation -O ReleaseSmall -fstrip -target x86_64-macos  -femit-bin=dist/libtiny_net_x64.dylib
+else
+  echo "note: mac dylibs need a macOS host (build.sh run there) — skipping"
+fi
+echo "dynamic libs: dist/libtiny_net*.{so,dll,dylib} (node/bun FFI)"
+
 # CI freshness check rebuilds only the committed artifacts (no demo binary,
 # no scriptc): OBJECTS_ONLY=1 ./build.sh && git diff --exit-code dist/
 if [ "${OBJECTS_ONLY:-0}" = "1" ]; then
