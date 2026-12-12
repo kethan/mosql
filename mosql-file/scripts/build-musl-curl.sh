@@ -9,6 +9,8 @@
 # changes the stamp and rebuilds).
 #
 # Idempotent: exits immediately when the stamp matches the pins.
+# PIC is mandatory: rustc links the musl target with -static-pie, so every
+# object in the prefix must be -fPIC (absolute R_X86_64_32S relocs break PIE).
 # CI caches $MOSQL_CURL_MUSL keyed on this script's hash.
 #
 # Requirements: zig (>=0.13), cmake, ninja, make, perl.
@@ -26,7 +28,7 @@ CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 ROOT="${MOSQL_CURL_MUSL:-$HOME/musl-curl}"
 ZIG="${ZIG:-zig}"
 STAMP="$ROOT/.recipe-stamp"
-RECIPE="curl=$CURL_TAG openssl=$OPENSSL_TAG ca=$CA_BUNDLE"
+RECIPE="curl=$CURL_TAG openssl=$OPENSSL_TAG ca=$CA_BUNDLE pic"
 
 if [ "$(cat "$STAMP" 2>/dev/null || true)" = "$RECIPE" ]; then
   echo "musl libcurl up to date: $ROOT"
@@ -90,6 +92,7 @@ echo "building libcurl (static, musl, OpenSSL backend)..."
     -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
     -DCMAKE_C_COMPILER="$WORK/zig-cc-musl" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
     -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
     -DCURL_USE_OPENSSL=ON \
