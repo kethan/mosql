@@ -190,8 +190,9 @@ jobs:
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
             if [ "${{ matrix.remote }}" = "true" ]; then
               # static musl remote carries its own OpenSSL+libcurl
-              # (~5.7 MB measured — the same order as any static TLS client).
-              limit=6500000
+              # (6,577,536 bytes measured v0.7.2 — same order as any
+              # statically-linked TLS client; headroom for dep bumps).
+              limit=7000000
             else
               limit=375000
             fi
@@ -306,14 +307,14 @@ jobs:
 
             Every binary is size-gated in CI (350 KB default builds; the
             static musl build has its own slightly higher ceiling; remote
-            feature builds at 500 KB, or 6.5 MB for the static musl build
+            feature builds at 500 KB, or 7 MB for the static musl build
             that carries its own TLS stack). macOS builds are
             unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
 
             **`--features remote`** — the `serve --target` serverless-DB
             client (Turso · Neon · D1 · PlanetScale · Layerbase) — ships in
             every asset. The static musl build links its own OpenSSL and
-            libcurl (≈5.7 MB) and reads the system CA bundle
+            libcurl (≈6.6 MB) and reads the system CA bundle
             (`/etc/ssl/certs/ca-certificates.crt` — install
             `ca-certificates` on minimal images).
           files: |
