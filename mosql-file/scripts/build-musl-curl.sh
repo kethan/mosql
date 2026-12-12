@@ -28,7 +28,7 @@ CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 ROOT="${MOSQL_CURL_MUSL:-$HOME/musl-curl}"
 ZIG="${ZIG:-zig}"
 STAMP="$ROOT/.recipe-stamp"
-RECIPE="curl=$CURL_TAG openssl=$OPENSSL_TAG ca=$CA_BUNDLE pic"
+RECIPE="curl=$CURL_TAG openssl=$OPENSSL_TAG ca=$CA_BUNDLE pic deps-off"
 
 if [ "$(cat "$STAMP" 2>/dev/null || true)" = "$RECIPE" ]; then
   echo "musl libcurl up to date: $ROOT"
@@ -85,9 +85,12 @@ echo "building libcurl (static, musl, OpenSSL backend)..."
 (
   cd "$WORK"/curl-*
   # The GitHub tag tarball ships no ./configure (it is generated for the
-  # release tarballs), so build with CMake. The DISABLE_FIND_PACKAGE flags
-  # keep any glibc system library from leaking into the musl archive — the
-  # final link (build.rs + a real run in CI) is the backstop.
+  # release tarballs), so build with CMake. Every optional backend is OFF
+  # explicitly: CI runners ship those dev packages, and a found-but-unlinked
+  # dependency only surfaces as undefined refs in the final rustc link
+  # (libssh2 did exactly that). PKGCONFIG off kills system-.pc discovery;
+  # DISABLE_FIND_PACKAGE flags are a second layer — the final link (build.rs
+  # + a real run in CI) is the backstop.
   cmake -S . -B build -G Ninja \
     -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
     -DCMAKE_C_COMPILER="$WORK/zig-cc-musl" \
@@ -108,6 +111,11 @@ echo "building libcurl (static, musl, OpenSSL backend)..."
     -DCMAKE_DISABLE_FIND_PACKAGE_Libidn2=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_LibIdn2=ON \
     -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON \
+    -DCURL_USE_PKGCONFIG=OFF \
+    -DCURL_USE_LIBSSH2=OFF -DCURL_USE_LIBSSH=OFF -DCURL_USE_WOLFSSH=OFF \
+    -DUSE_NGHTTP2=OFF -DCURL_USE_LIBPSL=OFF \
+    -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF \
+    -DCURL_USE_GSASL=OFF -DCURL_USE_GSSAPI=OFF \
     -DCURL_CA_BUNDLE="$CA_BUNDLE" \
     -DCURL_CA_FALLBACK=ON
   ninja -C build || ninja -C build -j1
