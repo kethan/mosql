@@ -243,7 +243,7 @@ memory, or files under ~1,000 rows, it loses — a spawn and a re-read cannot be
 `rows.filter(...)`. Every figure is measured by
 [`bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs) and
 [`bench/vs-compiled.mjs`](mosql-file/bench/vs-compiled.mjs) in CI; the tables are
-in the [mosql-file README](mosql-file/README.md#is-the-cli-faster-than-doing-it-in-your-language).
+in the [mosql-file internals](mosql-file/docs/internals.md#is-the-cli-faster-than-doing-it-in-your-language).
 
 > Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
 > CLI over files on disk? That's `mosql-file`.
