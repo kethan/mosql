@@ -18,6 +18,7 @@
 //! `serve.rs` still serves HTTP and `codec.rs` still reads collections —
 //! this module exists for interop, tests and shared-behaviour work.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
