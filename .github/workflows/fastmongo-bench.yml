@@ -38,6 +38,11 @@ jobs:
         working-directory: mosql-file
         run: cargo build --release
 
+      # DuckDB is a reference point, not a dependency of the product. Pinned
+      # so a new release cannot silently change the comparison numbers.
+      - name: Install duckdb (reference contender)
+        run: pip install --quiet "duckdb==2.0.1"
+
       - name: Benchmark
         run: |
           python3 fastmongo/bench/compare.py --rows "${{ matrix.rows }}" 2>&1 | tee /tmp/bench.txt

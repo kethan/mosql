@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head: fastmongo vs mosql-file vs SQLite.
+"""Head-to-head: fastmongo vs mosql-file vs SQLite vs DuckDB.
 
 Run from the repo root after `cargo build --release` in fastmongo/ and
 mosql-file/:
@@ -16,6 +16,13 @@ What is being compared, and what is *not*:
   sqlite      a B-tree row store; here it runs in-process (Python binding)
               against a table with a PRIMARY KEY. Query timings exclude the
               build.
+  duckdb      a columnar analytics engine, in-process via its Python client,
+              file-backed like sqlite. Included as a reference point, not as
+              a target: DuckDB is multi-threaded and built for multi-GB
+              analytics, fastmongo is single-threaded and built for a
+              50-250 MB working set (SPEC §1). Losing to DuckDB on a full
+              scan is expected; the interesting number is how close a
+              515 KB single-threaded engine gets.
 
 So "faster" splits into two questions the harness answers separately:
   1. per-query latency once data is resident (favours fastmongo by design)
@@ -266,6 +273,57 @@ def main():
     print(f"  file: {os.path.getsize(sq) / 1048576:.1f} MB")
     con.close()
 
+    # -------------------------------------------------------------- duckdb --
+    try:
+        import duckdb
+    except ImportError:
+        print("\n=== duckdb (skipped: pip install duckdb) ===")
+        duckdb = None
+    if duckdb is not None:
+        print("\n=== duckdb (in-process, file-backed, columnar) ===")
+        dk = os.path.join(tmp, "users.duckdb")
+        if os.path.exists(dk):
+            os.remove(dk)
+        dcon = duckdb.connect(dk)
+        threads = dcon.execute("SELECT current_setting('threads')").fetchone()[0]
+        t0 = time.perf_counter()
+        dcon.execute(f"CREATE TABLE users AS SELECT * FROM read_json_auto('{ndjson}')")
+        ld = (time.perf_counter() - t0) * 1000
+        say("load (once, from ndjson)", ld, f"threads={threads}")
+        # Verify before timing, same rule as every other contender.
+        if dcon.execute("SELECT count(*) FROM users WHERE city='Pune'").fetchone()[0] != truth_pune:
+            sys.exit("duckdb count disagrees")
+        if dcon.execute("SELECT count(*) FROM users").fetchone()[0] != truth_all:
+            sys.exit("duckdb count-all disagrees")
+        grouped = dcon.execute("SELECT city, count(*) FROM users GROUP BY city").fetchall()
+        if sum(r[1] for r in grouped) != truth_all:
+            sys.exit(f"duckdb group disagrees: {grouped}")
+
+        def dk_query(sql):
+            dcon.execute(sql).fetchall()
+
+        say("count Pune", timed(lambda: dk_query("SELECT count(*) FROM users WHERE city='Pune'"), args.reps))
+        say("count all", timed(lambda: dk_query("SELECT count(*) FROM users"), args.reps))
+        say("find limit 20", timed(lambda: dk_query("SELECT * FROM users WHERE city='Pune' LIMIT 20"), args.reps))
+        say("find all (materialize)", timed(lambda: dk_query("SELECT * FROM users WHERE city='Pune'"), args.reps))
+        say("aggregate $group", timed(lambda: dk_query("SELECT city, count(*) FROM users GROUP BY city"), args.reps))
+        # Same point-lookup shape as fastmongo's index measurement: a unique
+        # field, one row, with an ART index. DuckDB's index is on-disk and
+        # persistent; fastmongo's is in memory and rebuilt on open -- the
+        # difference is the whole point of this project, so print both.
+        probe_name = f"user{n // 2}"
+        t0 = time.perf_counter()
+        dcon.execute("CREATE INDEX ix_name ON users(name)")
+        ix = (time.perf_counter() - t0) * 1000
+        say("create index on name (once)", ix)
+        got = dcon.execute(f"SELECT count(*) FROM users WHERE name='{probe_name}'").fetchone()[0]
+        if got != 1:
+            sys.exit(f"duckdb point lookup disagrees: {got}")
+        say("point lookup (indexed)", timed(lambda: dk_query(
+            f"SELECT count(*) FROM users WHERE name='{probe_name}'"), args.reps))
+        print(f"  file: {os.path.getsize(dk) / 1048576:.1f} MB, threads: {threads} (default)")
+        dcon.close()
+
     print("\nnotes:")
     print("  * fastmongo pays ingest once above; per-query numbers still include")
     print("    process start, WAL replay and snapshot decode (no daemon).")
@@ -273,6 +331,12 @@ def main():
     print("  * sqlite is in-process here, so it has no process-start cost;")
     print("    fastmongo/mosql-file spawn a binary per query. That is the CLI")
     print("    tax, and it is reported, not hidden.")
+    print("  * duckdb is multi-threaded (threads= above) and columnar; fastmongo")
+    print("    is single-threaded and mask-vectorized. DuckDB is the reference")
+    print("    for what a mature columnar engine achieves on the same data, and")
+    print("    it is expected to win on full scans. It has no MongoDB-style")
+    print("    query language, no WAL/single-file crash-safety contract, and")
+    print("    it is a ~40 MB shared library against a 515 KB static binary.")
 
     if args.keep:
         print(f"\ntemp kept: {tmp}")
