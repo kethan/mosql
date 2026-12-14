@@ -322,6 +322,17 @@ def main():
         say("point lookup (indexed)", timed(lambda: dk_query(
             f"SELECT count(*) FROM users WHERE name='{probe_name}'"), args.reps))
         print(f"  file: {os.path.getsize(dk) / 1048576:.1f} MB, threads: {threads} (default)")
+
+        # The Python client's own round-trip cost. Without this, sub-millisecond
+        # DuckDB numbers read as engine speed when they are partly the binding:
+        # a 0.28 ms `count all` is below the cost of one `execute()` call, so
+        # the honest floor has to be printed next to the results.
+        tiny = duckdb.connect()
+        tiny.execute("CREATE TABLE t(x INT); INSERT INTO t VALUES (1)")
+        floor = timed(lambda: tiny.execute("SELECT count(*) FROM t").fetchall(), 20)
+        tiny.close()
+        say("python execute() floor (1 row)", floor,
+            "<- any number below this is the binding, not DuckDB")
         dcon.close()
 
     print("\nnotes:")
@@ -336,7 +347,11 @@ def main():
     print("    for what a mature columnar engine achieves on the same data, and")
     print("    it is expected to win on full scans. It has no MongoDB-style")
     print("    query language, no WAL/single-file crash-safety contract, and")
-    print("    it is a ~40 MB shared library against a 515 KB static binary.")
+    print("    the installed extension module is 68.8 MB against a 515 KB")
+    print("    static binary (measured, not estimated).")
+    print("  * the python binding adds a ~0.3-0.5 ms floor per execute();")
+    print("    DuckDB numbers at or below it are measuring the binding, and")
+    print("    the measured floor is printed in its section.")
 
     if args.keep:
         print(f"\ntemp kept: {tmp}")
