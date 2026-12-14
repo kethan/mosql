@@ -57,11 +57,15 @@ interop, one-shot queries, or a 300 KB binary.
 
 A 5M-document analytics engine. The single-file, single-writer design targets
 working sets of ~50–250 MB. `SPEC.md` §9 lists what is deliberately deferred
-(zone maps, compression, arrays, `$lookup`, mmap) with the reason for each.
+(zone maps/range indexes, compression, `$lookup`/`$unwind`, mmap) with the
+reason for each.
 
 ## Status
 
-Rev-2 spec + working skeleton (2026-12-08): fault-injection, lock, dependency,
-lint and size gates all green on Linux and macOS. Streaming ingest (§4.2) and
-the 5M benchmark harness (§8.4) are the remaining work; `SPEC.md` §12a tracks
-each item as verified or pending.
+Rev-3 spec, built and green on Linux and macOS: 53 integration + 29 unit + 3
+gate tests, clippy clean, 515 KB stripped. Nested documents (`NESTED.md`),
+arrays of scalars with `$size`/`$all`/`$elemMatch`, and secondary equality
+indexes are implemented; `bench/compare.py` is measured in [`BENCH.md`](BENCH.md)
+against mosql-file, SQLite and DuckDB. Streaming ingest (§4.2) and the 5M
+benchmark harness (§8.4) are the remaining work; `SPEC.md` §12a tracks each
+item as verified or pending.

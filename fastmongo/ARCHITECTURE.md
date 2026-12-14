@@ -163,13 +163,15 @@ to the `bench-results` branch. In-process (open once, then query):
 
 | query | scan | indexed | speedup |
 | --- | ---: | ---: | ---: |
-| point lookup, unique field (`name`) | 3.63 ms | **0.0004 ms** | **9,044×** |
-| group, ~12% selectivity (`city`) | 5.56 ms | 5.54 ms | 1.0× |
-| full count | 6.17 ms | — | no help |
-| `$group` 8 keys | 5.72 ms | — | no help |
+| point lookup, unique field (`name`) | 3.66 ms | **0.0003 ms** | **11,397×** |
+| group, ~12% selectivity (`city`) | 5.51 ms | 5.56 ms | 1.0× |
+| full count | 6.11 ms | — | no help |
+| `$group` 8 keys | 5.65 ms | — | no help |
 
-**The claim holds and then some: ~9,000×, not ~1,000×.** The model assumed
-the index lookup itself was ~1 µs; it is 0.4 µs.
+**The claim holds and then some: ~10,000×, not ~1,000×** (an earlier run of
+the same probe measured 9,044× at 3.63 ms → 0.0004 ms; shared-runner noise
+moves either number ~10–20%). The model assumed the index lookup itself was
+~1 µs; it is 0.3 µs.
 
 **But the second row matters just as much.** An equality index does *nothing*
 for a query matching 12% of the table — 1.0×, because you still touch

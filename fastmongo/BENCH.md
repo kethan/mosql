@@ -1,184 +1,160 @@
-# fastmongo vs mosql-file vs SQLite
+# fastmongo vs mosql-file vs SQLite vs DuckDB
 
-Measured 2026-12-09 on ubuntu-latest, 4 vCPU / 16 GB. Best-of-3, output to
-`/dev/null`, every contender's answer checked against a Python reference
-before anything was timed.
+Measured 2026-12-14 on ubuntu-latest, 4 vCPU / 16 GB. Best-of-3, every
+contender's answer checked against a Python reference before anything was
+timed. DuckDB 2.0.1 (pinned).
 
 Reproduce: `gh workflow run fastmongo-bench.yml`. Results land on the
-`bench-results` branch. Harness: `fastmongo/bench/compare.py`.
+`bench-results` branch as `out/BENCH-<rows>.md`. Harness:
+`fastmongo/bench/compare.py`.
+
+Runner noise is ~10–20% between runs (a shared 4-vCPU VM); earlier tables in
+this file differ from the current ones by that much where nothing changed.
 
 ## The short answer
 
-**The engine beats SQLite. The command-line tool does not.**
+**On the engine, DuckDB is the fastest thing here and SQLite is not close to
+either columnar engine. On the CLI, nobody is fast; a fresh process pays a
+decode.**
 
-fastmongo's mask-scan engine is **15× faster than SQLite** on a filtered
-`count` and **82× faster** on `$match + $group`. But every CLI invocation
-re-reads and re-parses the entire snapshot, costing **≈3.2 s at 1M rows**, so
-at the shell prompt mosql-file — which streams a text file — is **16× faster**
-than fastmongo.
+The honest ranking for in-process queries at 1M rows: **DuckDB > fastmongo >
+SQLite > mosql-file**, with one important caveat below about what DuckDB's
+sub-millisecond numbers actually measure.
 
-Whether fastmongo "beats" anything depends entirely on which question you ask,
-so here are both.
+| query, 1M rows in-process | fastmongo | DuckDB | SQLite | mosql-file |
+| --- | ---: | ---: | ---: | ---: |
+| `count` filtered (12% match) | 5.51 ms | **1.63 ms** | 58.29 ms | 250.08 ms |
+| `count` all | 6.11 ms | **0.34 ms** | 9.27 ms | 108.88 ms |
+| `find` materialize ~125k docs | 120.32 ms | **92.82 ms** | 164.05 ms | 493.95 ms |
+| `$match + $group`, 8 groups | 5.65 ms | **2.93 ms** | 356.79 ms | 1216.44 ms |
+| point lookup, unique field | **0.0003 ms** | 0.70 ms * | 0.03 ms * | — |
 
-## In-process, 1M rows — the engine
+\* **Both "point lookup" numbers for the non-Rust engines are bounded by the
+Python binding**, not by the engine: one `execute()` round trip on this runner
+measured **0.35 ms**. DuckDB's `count all` (0.34 ms) is *below that floor* —
+the engine is faster than we can measure through the Python client, so read
+those cells as "≤ the binding", not as engine times. fastmongo's 0.0003 ms is
+an in-process Rust call with no binding in the path.
 
-| query | fastmongo | mosql-file | SQLite | |
-| --- | --- | --- | --- | --- |
-| `count` filtered | **3.23 ms** | 198.02 ms | 47.98 ms | **fastmongo, 15× vs SQLite** |
-| `count` all | **3.40 ms** | 90.13 ms | 8.62 ms | **fastmongo**, 2.5× |
-| `find` materialize ~125k docs | **63.33 ms** | 385.24 ms | 136.87 ms | **fastmongo**, 2.2× |
-| `$match+$group` 8 groups | **3.42 ms** | 916.46 ms | 279.85 ms | **fastmongo, 82×** |
+## What DuckDB changes in the story
+
+DuckDB is the reference for what a mature columnar engine does on the same
+data, and it wins — as it should. Three things are worth being precise about:
+
+1. **The gap is small, and that is the interesting number.** A 515 KB,
+   single-threaded, `std`-only engine is within **3.4×** of DuckDB on a
+   filtered count and **1.9×** on `$group` at 1M rows — it is nowhere near
+   the 100× gap the size difference alone might suggest.
+2. **DuckDB used 4 threads; fastmongo uses 1.** The comparison favors DuckDB,
+   which is the right direction for a reference point.
+3. **DuckDB is a 68.8 MB extension module** (measured) and has no
+   MongoDB-style query language, no single-file WAL/crash-safety contract, and
+   no `createIndex`/`dropIndex` on a document store. It is a different tool;
+   it is here to calibrate, not to compete on features.
+
+DuckDB loads the ndjson in **389 ms** against fastmongo's **7801 ms** (128k
+docs/s) — but fastmongo's ingest includes per-batch fsync durability and a
+crash-safe WAL, and DuckDB's `CREATE TABLE AS` gives no per-commit durability
+guarantee. Its file is 42.8 MB vs fastmongo's 40.8 MB.
 
 ## Cold, one process per query, 1M rows — the CLI
 
-Final numbers after the optimisation pass:
+| query | fastmongo | mosql-file | SQLite* |
+| --- | ---: | ---: | ---: |
+| `count` filtered | 530.00 ms | **250.08 ms** | 58.29 ms |
+| `count` all | 543.32 ms | **108.88 ms** | 9.27 ms |
+| `find` limit 20 | 552.11 ms | **57.09 ms** | 0.03 ms |
+| `find` all (125k docs) | 845.67 ms | **493.95 ms** | 164.05 ms |
+| `$group` | **570.31 ms** | 1216.44 ms | 356.79 ms |
+| bulk load | 7801 ms (128k docs/s) | none | 1806 ms (554k docs/s) |
 
-| query | fastmongo | mosql-file | SQLite |
-| --- | --- | --- | --- |
-| `count` filtered | **153.04 ms** | 220.21 ms | 46.43 ms* |
-| `count` all | 151.99 ms | **100.00 ms** | 5.57 ms* |
-| `find` limit 20 | 147.74 ms | **46.00 ms** | 0.02 ms* |
-| `find` all (125k docs) | **345.65 ms** | 413.97 ms | 141.71 ms* |
-| `$group` | **152.45 ms** | 1023.35 ms | 294.51 ms* |
-| bulk load | **6402 ms (156k docs/s)** | none | 1566 ms (638k docs/s) |
+\* SQLite and DuckDB run **in-process** here through their Python bindings, so
+they pay no process start. fastmongo and mosql-file spawn a binary per query.
 
-\* SQLite runs **in-process** here through the Python binding, so it pays no
-process start. fastmongo and mosql-file spawn a binary per query. The SQLite
-column is a lower bound for what a daemon-backed store would cost.
+**At the shell prompt fastmongo loses to everyone except on `$group`**,
+because every invocation re-reads and re-decodes the 40.8 MB snapshot
+(~394 ms at 1M rows). Its win is in-process, where the decode is paid once.
 
-**fastmongo beats mosql-file on 3 of 5 query shapes**, and loses on `find
-limit 20` and unfiltered `count` — both of which mosql-file answers by
-stopping early, while fastmongo decodes the whole snapshot first.
+## The index, measured
 
-Bulk load is still 4× behind SQLite (156k vs 638k docs/s), but it is now
-within 6.4 s of a 1M-document load rather than 11 s, and the remaining cost is
-the durability contract rather than waste.
+`createIndex users name` (unique field) then a point lookup, in-process at
+1M rows:
+
+| | scan | indexed | speedup |
+| --- | ---: | ---: | ---: |
+| fastmongo | 3.66 ms | **0.0003 ms** | **11,397×** |
+| fastmongo, 200k rows | 0.73 ms | 0.0003 ms | 2,341× |
+
+And the shape it does **not** help: a `city` query matching 12% of rows
+measures **1.0×** with or without the index — you still touch 125,000 rows.
+An equality index changes the complexity class of point queries, not of
+analytical ones.
+
+DuckDB's ART index: 202 ms to build (vs fastmongo's `createIndex`, which
+rebuilds from columns on open), 0.70 ms per point lookup through the Python
+binding.
 
 ## The crossover
 
 Cold open is **linear in snapshot bytes**:
 
 | rows | snapshot | cold open | µs per KB |
-| --- | --- | --- | --- |
-| 200,000 | 21.9 MB | 506 ms | 23 |
-| 1,000,000 | 109.7 MB | 3151 ms | 29 |
+| ---: | ---: | ---: | ---: |
+| 200,000 | 8.5 MB | 54 ms | 6.4 |
+| 1,000,000 | 40.8 MB | 394 ms | 9.2 |
 
-So fastmongo wins at the CLI only when a session issues **more than ~2
-queries** — beyond that, amortizing the open beats mosql-file's per-query
-re-parse. It never wins a one-shot query at these sizes.
+So fastmongo wins at the CLI only when a session issues **several queries**
+— beyond that, amortising the open beats mosql-file's per-query re-parse,
+and DuckDB's in-process load pays off after a handful of queries too. It
+never wins a one-shot query at these sizes.
 
-## Optimisation pass (2026-12-09)
+## What this means for the product
+
+- **as an embedded engine** (in-process, many queries): fastmongo is the
+  second-fastest of four, behind a multi-threaded analytics engine 137× its
+  size, and 10–60× ahead of SQLite on analytical queries. That is the niche
+  it was built for (SPEC §1).
+- **as a CLI** (one process per query): it loses. A daemon or an mmap/lazy
+  open is the fix, and is v2 work (SPEC §12b).
+- **durability**: fastmongo and SQLite have crash-safety contracts; mosql-file
+  and the Python DuckDB load path here do not fsync per commit.
+
+## Where fastmongo loses, honestly
+
+| | fastmongo | DuckDB | SQLite | cause |
+| --- | ---: | ---: | ---: | --- |
+| file size | 40.8 MB | 42.8 MB | 32.7 MB | per-column null bitmaps, full string dictionary, `_id` indexed twice |
+| ingest | 128k docs/s | 2.6M docs/s | 554k docs/s | JSON parse + per-row validation + fsync per 10k frame. **Misses §8.3's ≥1M docs/s target** |
+| cold open | 394 ms | n/a (in-process load) | ~0 | snapshot decoded into RAM on every open; linear ⇒ **≈2 s at 5M**, inside §6.5's <5 s |
+| analytic scans | 5.51 ms | **1.63 ms** | 58.29 ms | single-threaded vs DuckDB's 4 threads + vectorized execution |
+
+## Optimisation history (2026-12-09) — kept for the record
 
 The first run's 3151 ms cold open was diagnosed by instrumenting `open`
-(`FM_PROFILE=1`) rather than guessing. Four fixes, in the order they mattered:
+(`FM_PROFILE=1`) rather than guessing:
 
 | # | change | effect |
 | --- | --- | --- |
 | 1 | `ingest` never compacted, so every open replayed 1M WAL ops | open **3151 → 680 ms** |
-| 2 | `write_col`/`read_col` did an 8-byte `extend_from_slice` per row | open **680 → 407 ms**, ingest 83k → 116k docs/s |
-| 3 | `pred_mask` set one bit per row instead of accumulating a word | scan path made vectorizable (5.5 → 4.5 ms) |
-| 4 | `rebuild_pk` built a `Json` + `String` per row, and grew by doubling | 75 → 61 ms of open |
-| 5 | **bool columns reported 64× their row count** (capacity vs length) | file 55.9 → 40.9 MB, open −15 ms |
-| 6 | `read_col` rebuilt a `HashMap` per dict column (1M entries for `name`) | dict decode 269 → 59 ms |
-| 7 | `crc32c` was bit-at-a-time (8 rounds/byte) | checksum 8.9 → 2.5 ms per frame |
-| 8 | `commit` replayed (re-decoded) the frame it had just encoded | replay 28.6 → 13.5 ms per frame |
-| 9 | `vacuum` decoded every row to a `Json` just to copy columns | vacuum 2337 → 444 ms |
-
-Measured after the pass, 1M rows:
-
-```
-open: 42,888,114 bytes, read 21.4 ms, decode 133.0 ms (rebuild_pk 61.1 ms)
-col _id     int    rows 1000000    3.9 ms
-col name    dict   rows 1000000   58.6 ms
-col age     int    rows 1000000    3.9 ms
-col city    dict   rows 1000000    2.0 ms
-col role    dict   rows 1000000    2.0 ms
-col active  bool   rows 1000000    0.2 ms
-count scan: 5.2 ms
-```
-
-**Open went 3151 → 186 ms (17×) and the file 55.9 → 40.9 MB.**
-
-The per-column breakdown was what finally cracked it: timing the *total*
-decode hid the fact that one column (`name`, 1M distinct strings) was 76% of
-it, and that `active` was claiming 64,000,000 rows. Guessing at memcpy
-bandwidth had sent the previous two attempts in the wrong direction.
-
-### Ingest: 91k → 162k docs/s
-
-Ingest was profiled the same way, and again the bottleneck was not where I
-expected:
-
-```
-ingest: 1000000 docs
-  parse          1016.4 ms (983,879 docs/s)   <- already at the §8.3 target
-  validate+id     436.6 ms
-  stage            25.6 ms
-  commit         3475.3 ms (287,745 docs/s)   <- the bottleneck
-  compact        1075.2 ms
-  total          6156.7 ms (162,425 docs/s)
-```
-
-The **parser was never the problem** — it runs at ~1M docs/s, which *meets*
-§8.3 on its own. Three things were:
-
-- **`commit` replayed the frame it had just encoded.** `commit_ops` called
-  `wal::replay(frame)` after writing it, so every op was decoded twice.
-  Applying the staged ops directly is the same transition without the round
-  trip (28.6 → 13.5 ms per frame).
-- **`crc32c` was bit-at-a-time** — 8 shift/xor rounds per byte, 8.9 ms to
-  checksum a 1 MB frame. Now a compile-time 256-entry table (8.9 → 2.5 ms).
-- **`vacuum` decoded every row to a `Json` and re-inserted it**, allocating a
-  document per row purely to move bytes between columns. It now copies column
-  slots directly and renumbers dictionaries (2337 → 444 ms).
-
-Ingest is still below the ≥1M docs/s target, but the remaining cost is
-honest: ~1 s of parsing (at target), ~0.44 s of validation, ~3.5 s of
-commit. Commit is now the largest term and is bounded by the durability
-contract — one CRC and one fsync per 10,000-doc frame.
-
-## Where it loses, honestly
-
-| | fastmongo | SQLite | cause |
-| --- | --- | --- | --- |
-| file size | 109.7 MB | 32.7 MB | **3.4× larger.** Per-column null bitmaps on every column, a full string dictionary, and `_id` stored both as a dict id and in the pk index |
-| ingest | 128k docs/s | 667k docs/s | JSON parse + per-row validation + frame per 10k. **Misses §8.3's ≥1M docs/s target** |
-| cold open | 358 ms (was 3151) | ~0 | entire snapshot decoded into RAM on every open. Still linear ⇒ **≈1.8 s at 5M**, now inside §6.5's <5 s |
-| one-shot latency | 3.2 s | 0.03 ms | no daemon, no mmap, no lazy paging |
-
-## vs mosql-file specifically
-
-mosql-file isn't a database — no WAL, no index, no durability. It re-parses
-text per query. That makes the comparison unusually clean:
-
-- **fastmongo is 3–270× faster per query** in-process (worst: `find` at 6×,
-  best: `$group` at 268×).
-- **mosql-file is 1.5–16× faster cold**, because a 16 MB text stream beats a
-  110 MB binary decode when you're starting from nothing.
-- mosql-file stores data as diffable text; fastmongo stores a binary snapshot.
-  That is a product decision, not a performance one.
-
-## What this says about the spec
-
-Two targets are now **measured rather than provisional**, and two are missed:
-
-- ✅ `$match+$group` at 1M rows: **3.42 ms** engine, well inside the 250 ms @5M
-  budget (the probe measured 188 ms at 5M with the older `$group`).
-- ✅ The mask engine beats a B-tree on analytical queries by a wide margin.
-- ❌ **§8.3 ingest ≥1M docs/s**: measured 128k docs/s.
-- ❌ **§6.5 cold open <5 s at 5M**: extrapolates to ≈16 s.
-
-Both misses have the same root cause — the snapshot is decoded eagerly and
-entirely — and the same fix: page-level lazy loading, which is v2 work and is
-now specified in SPEC §12b rather than left implicit.
+| 2 | `write_col`/`read_col` did an 8-byte `extend_from_slice` per row | open **680 → 407 ms** |
+| 3 | `pred_mask` set one bit per row instead of accumulating a word | scan made vectorizable |
+| 4 | `rebuild_pk` built a `Json` + `String` per row | 75 → 61 ms of open |
+| 5 | **bool columns reported 64× their row count** | file 55.9 → 40.9 MB |
+| 6 | `read_col` rebuilt a `HashMap` per dict column | dict decode 269 → 59 ms |
+| 7 | `crc32c` was bit-at-a-time | checksum 8.9 → 2.5 ms per frame |
+| 8 | `commit` replayed the frame it had just encoded | replay 28.6 → 13.5 ms |
+| 9 | `vacuum` decoded every row to a `Json` to copy columns | vacuum 2337 → 444 ms |
 
 ## Reproducing
 
 ```bash
 cd fastmongo && cargo build --release
 cd ../mosql-file && cargo build --release
+pip install duckdb==2.0.1     # reference contender, optional
 cd .. && python3 fastmongo/bench/compare.py --rows 1000000
 ```
 
 The harness exits non-zero if any engine disagrees with the reference or if
-ingest silently drops rows — it caught exactly that bug on its first run.
+ingest silently drops rows — it caught exactly that bug on its first run. It
+also prints the Python `execute()` floor in the DuckDB section, because any
+DuckDB number at or below that floor is the binding, not the engine.

@@ -63,9 +63,13 @@ It is **not**:
 - a replacement for DuckDB, ClickHouse, or Parquet for multi-GB analytics;
 - an in-memory database for 5M+ documents with per-document fsync commits;
 - a multi-writer server (that is the mosql-file HTTP/REST layer's job, if ever);
-- a document store for arbitrarily nested, deeply varying documents (v1
-  stores **flat scalar fields only** — no nested objects and no arrays, §3.2.
-  Both are rejected with a structured error, not silently mangled).
+- a document store for arbitrarily nested, deeply varying documents: nested
+  objects are **flattened to dotted columns** (`NESTED.md`) and arrays of
+  scalars are stored as `Col::Arr` (`v2`). What is *not* supported is arrays
+  of objects, nested arrays inside arrays, mixed-type arrays beyond the first
+  element, and document-to-document schema variation that breaks per-column
+  type stability — all rejected with a structured error, not silently mangled
+  (§3.2, §11b).
 
 The fit is: one file you can copy, one process that owns it, fsync durability
 per transaction, and a query path fast enough that an embedding application
@@ -100,11 +104,14 @@ need `LockFileEx` behind a `cfg` and is explicitly out of scope for rev 2).
 
 ### 3.1 Document model (v1 schema subset)
 
-A document is a JSON object. v1 supports:
+A document is a JSON object. As implemented (rev. 3):
 
 - **scalar fields:** `null`, `bool`, `int` (i64), `float` (f64), `string`;
-- **`_id`:** `int` or `string`, required, unique, immutable;
-- **arrays of scalars:** optional, v2 only (§11).
+- **`_id`:** `string`, `int`, `float`, or `bool` — required, unique, immutable;
+- **nested objects:** flattened to dotted column names (`user.name`), `NESTED.md`;
+- **arrays of scalars:** `Col::Arr` (snapshot format v2), with `$size`,
+  `$all`, `$elemMatch`, and membership operators. Typed by the first element;
+  arrays of objects/nested arrays are refused (§11b).
 
 `_id` must be a **string, int, float, or bool** — a scalar. The pk index is a
 map from a 64-bit hash to a row, and every object, array and null id hashes to
@@ -112,15 +119,16 @@ the same constant, so a non-scalar `_id` cannot round-trip: two different
 nested ids collide and neither can be looked up. Non-scalar ids are rejected at
 insert, at ingest, and before a frame is written (§4.1 R3).
 
-`$set` values obey the same field rule as inserted fields: no nested objects or
-arrays, and never `_id`. A value the store cannot represent is a structured
-error, never a silent null.
+`$set` values obey the same field rule as inserted fields: nested objects are
+flattened to path columns, arrays are stored whole (rebuilding that column),
+and `_id` is never assignable. A value the store cannot represent is a
+structured error, never a silent null.
 
 Rejected with `DbError::UnsupportedField` at **insert time** (never at read
-time): nested objects, arrays (v1), field names longer than 255 bytes,
-documents with more than 255 fields. This is a deliberate scope cut: a
-schemaless column store can *represent* varying schemas, but only per-field
-**type stability** lets the mask engine compare in tight loops. A field whose
+time): non-scalar `_id`, keys containing `.`, field names longer than 255
+bytes, documents with more than 255 fields, arrays of objects or nested
+arrays, and type conflicts with an existing column. Per-field **type
+stability** is what lets the mask engine compare in tight loops: a field whose
 second document has a different type is a **type conflict**:
 
 ```text
@@ -602,11 +610,10 @@ is a release checklist item, budgeted like `mosql-file`'s dispatch-only bench):
 
 | feature | why deferred | what it would buy |
 | --- | --- | --- |
-| **Zone maps + dictionary bitmaps** | v1's 188 ms is inside the stated envelope; an index is a new on-disk structure that must be crash-safe too | 10–100× on selective `$match`; the only way to make 5M docs hit 25 ms |
-| **Arrays** (`$elemMatch`, unwind) | one column layout per scalar element type, null masks per element | the probe's `Row` had to special-case it |
+| **Zone maps / range indexes** | equality indexes exist (definitions persisted, maps rebuilt on open); range/zone maps are a new on-disk structure that must stay crash-safe, and 1.0 only answers equality point lookups with an index | 10–100× on range-selective `$match`; the path to 5M docs at 25 ms |
 | **`$not`, `$nor`** | document-level negation needs per-document state | full MongoDB boolean surface |
 | **Compression** (§3.4) | beyond the product envelope; make every scan a decode | 2–4× footprint |
-| **`$lookup`, `$unwind`, `$facet`** | needs a document mode the engine deliberately lacks | mosql-file already has these over NDJSON |
+| **`$lookup`, `$unwind`, `$facet`** | arrays of scalars are stored and queryable (`Col::Arr`, `$size`/`$all`/`$elemMatch`), but unwinding or joining them needs a document mode the engine deliberately lacks | mosql-file already has these over NDJSON |
 | **Shared readers / lock upgrades** | atomic rename already makes read-only opens safe (§6.1) | concurrent readers |
 | **Windows** | `flock` is POSIX; `LockFileEx` behind `cfg` is mechanical but untested here | platform reach |
 | **mmap** | `find()` streaming is enough inside the envelope; mmap brings SIGBUS-on-truncation questions | zero-copy scans on >RAM data |
@@ -648,53 +655,96 @@ gates are reachable; M4's 450 KB includes the CLI surface the probe lacked.
 
 ---
 
-## 12b. Measured comparison vs mosql-file and SQLite
+## 12b. Measured comparison vs mosql-file, SQLite and DuckDB
 
-Runner: 4 vCPU / 16 GB, ubuntu-latest, best-of-3, output to `/dev/null`.
-Corpus: the `mosql-file/bench/gen.py` generator (5 fields, 8 cities).
-Reproduce: `gh workflow run fastmongo-bench.yml`; results land on the
-`bench-results` branch (`out/BENCH.md`).
+Runner: 4 vCPU / 16 GB, ubuntu-latest. Every contender's answer is checked
+against a Python reference before anything is timed; harness exits non-zero on
+disagreement. Corpus: the `mosql-file/bench/gen.py` generator (5 fields,
+8 cities). Reproduce: `gh workflow run fastmongo-bench.yml`; results land on
+the `bench-results` branch as `out/BENCH-<rows>.md` (latest: run 49287365904).
 
 ### In-process, 1M rows (the engine, no process start)
 
-| query | fastmongo | mosql-file | SQLite | winner |
-| --- | --- | --- | --- | --- |
-| `count` filtered | **3.23 ms** | 198.02 ms | 47.98 ms | fastmongo, 15× vs SQLite |
-| `count` all | **3.40 ms** | 90.13 ms | **8.62 ms** | SQLite (2.5×) |
-| `find` materialize 125k docs | **63.33 ms** | 385.24 ms | **136.87 ms** | fastmongo, 2.2× |
-| `$match+$group` | **3.42 ms** | 916.46 ms | 279.85 ms | fastmongo, **82×** |
+| query | fastmongo | DuckDB 2.0.1 | SQLite | mosql-file |
+| --- | ---: | ---: | ---: | ---: |
+| `count` filtered (12% match) | 5.51 ms | **1.63 ms** | 58.29 ms | 250.08 ms |
+| `count` all | 6.11 ms | **0.34 ms** | 9.27 ms | 108.88 ms |
+| `find` materialize ~125k docs | 120.32 ms | **92.82 ms** | 164.05 ms | 493.95 ms |
+| `$match+$group`, 8 groups | 5.65 ms | **2.93 ms** | 356.79 ms | 1216.44 ms |
+| point lookup, unique field | **0.0003 ms** | 0.70 ms * | 0.03 ms * | — |
 
-### Cold, one binary invocation per query, 1M rows
+\* **The "point lookup" cells for the Python-hosted engines are bounded by
+the binding.** One `execute()` round trip measures **0.35 ms** on this runner,
+and DuckDB's `count all` at 0.34 ms sits *at that floor* — read those cells as
+"≤ the binding", not as engine time. fastmongo's 0.0003 ms is an in-process
+Rust call with no binding in the path.
 
-| query | fastmongo | mosql-file | SQLite |
-| --- | --- | --- | --- |
-| `count` filtered | 3205.71 ms | **198.02 ms** | 47.98 ms |
-| `find` limit 20 | 3187.00 ms | **50.26 ms** | 0.03 ms |
-| `$group` | 3191.22 ms | 916.46 ms | **279.85 ms** |
-| load/ingest | 7805 ms (128k docs/s) | none | 1500 ms |
+### DuckDB is a reference point, not a target (SPEC §1)
 
-**The engine wins. The CLI loses.** fastmongo's mask scan is 15–82× faster
-than SQLite for any query that reads more than a few rows, but every CLI
-invocation pays a **≈3.2 s cold open** that re-reads and re-parses the whole
-109.7 MB snapshot, so at the command line mosql-file (which streams the
-16–82 MB text file) is 16× faster and even beats it on `$group`.
+DuckDB is the calibration for what a mature columnar engine does on the same
+data. It wins the full-scan rows, as it should — and the size of the gap is
+the interesting measurement:
 
-The crossover is the size of the working set, and it is measurable: at
-200K rows cold open is 505 ms, at 1M rows it is 3151 ms — **linear in
-snapshot bytes, ~29 µs/KB**. Cold-open dominates until a session asks more
-than ~2 queries.
+- **Within 3.4× on a filtered count and 1.9× on `$group` at 1M rows**, from a
+  **515 KB single-threaded `std`-only binary** against a **68.8 MB extension
+  module** (measured) that used **4 threads** here.
+- DuckDB loads the ndjson in **389 ms** vs fastmongo's **7801 ms
+  (128k docs/s)**; fastmongo's ingest carries per-10k-frame CRC + fsync and a
+  WAL, DuckDB's `read_json_auto` gives no per-commit durability contract.
+- File size: 42.8 MB (DuckDB) vs 40.8 MB (fastmongo) vs 32.7 MB (SQLite).
+- DuckDB has no MongoDB query language, no `createIndex`/`dropIndex` on a
+  document store, and no single-file WAL/crash-safety contract. It is a
+  different tool; it is here to calibrate, not to compete on features.
+
+### The index vs the scan, measured
+
+`createIndex users name` (unique field), in-process:
+
+| rows | scan | indexed | speedup |
+| ---: | ---: | ---: | ---: |
+| 200,000 | 0.7256 ms | 0.0003 ms | **2,341×** |
+| 1,000,000 | 3.6583 ms | 0.0003 ms | **11,397×** |
+
+A `city` group matching 12% of rows measures **1.0×** with or without the
+index: an equality index changes the complexity class of point lookups, not
+analytical queries. DuckDB's ART index builds in 202 ms and answers a point
+lookup in 0.70 ms through the Python binding.
+
+### Cold, one binary invocation per query, 1M rows — the CLI
+
+| query | fastmongo | mosql-file | SQLite* |
+| --- | ---: | ---: | ---: |
+| `count` filtered | 530.00 ms | **250.08 ms** | 58.29 ms |
+| `count` all | 543.32 ms | **108.88 ms** | 9.27 ms |
+| `find` limit 20 | 552.11 ms | **57.09 ms** | 0.03 ms |
+| `find` all (125k docs) | 845.67 ms | **493.95 ms** | 164.05 ms |
+| `$group` | **570.31 ms** | 1216.44 ms | 356.79 ms |
+| load / ingest | 7801 ms (128k docs/s) | none | 1806 ms (554k docs/s) |
+
+\* SQLite and DuckDB run **in-process** through their Python bindings, so
+they pay no process start; fastmongo and mosql-file spawn a binary per query.
+
+**The engine is competitive. The CLI loses.** At the shell fastmongo only
+beats mosql-file on `$group`, because every invocation re-reads and
+re-decodes the 40.8 MB snapshot before answering.
+
+Cold open is linear in snapshot bytes — 200k: 8.5 MB / 54 ms (6.4 µs/KB);
+1M: 40.8 MB / 394 ms (9.2 µs/KB) — so cold-open dominates until a session
+asks more than a handful of queries. (Open-decode timings vary ~2× between
+runs on shared runners; an earlier CI run measured the same ~41 MB snapshot
+decoding in 152–186 ms.)
 
 ### Where fastmongo is worse, and why
 
-| | fastmongo | SQLite | cause |
-| --- | --- | --- | --- |
-| `count` all | 3.40 ms @1M / 0.64 ms @200K | 8.62 ms @1M / 1.23 ms @200K | fastmongo **wins at 1M** (2.5×) and **loses at 200K** (0.6 ms vs 1.2 ms gap). Unfiltered `count` is the one query where the mask scan has no selectivity to exploit and the per-row null-bitmap read dominates |
-| file size | 109.7 MB | 32.7 MB | **3.4× larger.** Column-encoded snapshot keeps per-column null bitmaps plus a full dictionary, and `_id` is stored as a `u32` dict id in addition to the pk index |
-| ingest | **162k docs/s** (was 91k) | ~638k docs/s | §8.3's ≥1M docs/s is **still not met**, but the parser is *not* the bottleneck — it runs at 984k docs/s on its own. The cost is commit (CRC + fsync per 10k-doc frame, 3.5 s) and validation (0.44 s) |
-| cold open | **186 ms** (was 3151) | ~0 | whole snapshot decoded into RAM on every open. Extrapolates to **≈0.9 s at 5M**: §6.5's <5 s is now met with room |
+| | fastmongo | reference | cause |
+| --- | ---: | ---: | --- |
+| scan throughput | 5.51 ms filtered count | 1.63 ms (DuckDB, 4 threads) | single-threaded mask scan vs multi-threaded vectorized execution |
+| file size | 40.8 MB | 42.8 MB DuckDB / 32.7 MB SQLite | per-column null bitmaps on every column, a full string dictionary, `_id` as dict id plus pk index |
+| ingest | 128k docs/s (1M) / 146k (200k) | 554k SQLite, 2.6M DuckDB bulk load | JSON parse + validation + CRC/fsync frame per 10k; §8.3's ≥1M docs/s **still missed** |
+| cold open | 394 ms | ~0 | entire snapshot decoded into RAM on every open; linear ⇒ ≈2 s at 5M, inside §6.5's <5 s |
 
-Deferred to v2 with reasons: page-level lazy loading (still the fix for cold
-open), snapshot compression, and streaming ingest.
+Deferred to v2 with reasons: page-level lazy loading / daemon (the fix for the
+CLI tax), snapshot compression, streaming ingest.
 
 **Update after the 2026-12-09 optimisation pass:** six defects fixed, all found
 by profiling rather than by guessing. In impact order: `ingest` never
@@ -706,14 +756,9 @@ and `read_col` rebuilt a million-entry `HashMap` per dict column.
 A second pass on ingest found three more of the same kind: `commit` replayed
 the frame it had just encoded (decoding every op twice), `crc32c` was
 bit-at-a-time, and `vacuum` decoded every row to a `Json` merely to copy
-columns. Ingest went **91k → 162k docs/s**.
-
-Totals for the pass: cold open **3151 → 152 ms (21×)**, snapshot **55.9 →
-40.9 MB**, ingest **91k → 162k docs/s**. fastmongo now beats mosql-file cold
-on filtered `count` (153 vs 220 ms), `find all` (346 vs 414 ms) and `$group`
-(152 vs 1023 ms); it loses `find limit 20` and unfiltered `count`. §8.3's
-≥1M ingest is still missed, and the remaining cost is the durability
-contract rather than waste.
+columns. Ingest went **91k → 162k docs/s** on that run; the current CI run
+measures 128k docs/s at 1M rows (run-to-run variance on shared runners).
+**Open went 3151 → 152–394 ms (8–21×) and the snapshot 55.9 → 40.8 MB.**
 
 ## 12a. Implementation status (verified 2026-12-08)
 
