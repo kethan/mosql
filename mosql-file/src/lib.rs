@@ -50,6 +50,11 @@ pub mod sys;
 #[cfg(feature = "remote")]
 pub mod remote;
 
+/// Rust bindings to **all three** tiny-net modules (HTTP client, TCP
+/// server, fs) over the object `build.rs` already links with `remote`.
+#[cfg(feature = "remote")]
+pub mod tinynet;
+
 #[cfg(test)]
 #[path = "columns_tests.rs"]
 mod columns_tests;
