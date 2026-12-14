@@ -1,0 +1,338 @@
+[
+  {
+    "name": "compat/array-containment-eq",
+    "op": "find",
+    "docs": [
+      {
+        "_id": 1,
+        "tags": [
+          "x",
+          "y"
+        ]
+      },
+      {
+        "_id": 2,
+        "tags": [
+          "y"
+        ]
+      }
+    ],
+    "args": {
+      "query": {
+        "tags": "x"
+      }
+    },
+    "issue": "equality does not match array elements; mongo matches {tags:\"x\"} against tags arrays containing \"x\"",
+    "expect": [],
+    "expect_note": "js: no match",
+    "mongo_expect": [
+      {
+        "_id": 1,
+        "tags": [
+          "x",
+          "y"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "compat/type-bracketing-gt",
+    "op": "find",
+    "docs": [
+      {
+        "_id": 1,
+        "a": "10"
+      },
+      {
+        "_id": 2,
+        "a": 5
+      },
+      {
+        "_id": 3,
+        "a": 7
+      }
+    ],
+    "args": {
+      "query": {
+        "a": {
+          "$gt": 6
+        }
+      }
+    },
+    "issue": "JS coerces \"10\" > 6 to true; mongo compares only within a type (string never matches number)",
+    "expect": [
+      {
+        "_id": 1,
+        "a": "10"
+      },
+      {
+        "_id": 3,
+        "a": 7
+      }
+    ],
+    "expect_note": "js: [1,3]",
+    "mongo_expect": [
+      {
+        "_id": 3,
+        "a": 7
+      }
+    ]
+  },
+  {
+    "name": "compat/count-with-skip",
+    "op": "find",
+    "docs": [
+      {
+        "_id": 1,
+        "age": 1
+      },
+      {
+        "_id": 2,
+        "age": 2
+      },
+      {
+        "_id": 3,
+        "age": 3
+      },
+      {
+        "_id": 4,
+        "age": 4
+      },
+      {
+        "_id": 5,
+        "age": 5
+      },
+      {
+        "_id": 6,
+        "age": 6
+      },
+      {
+        "_id": 7,
+        "age": 7
+      },
+      {
+        "_id": 8,
+        "age": 8
+      },
+      {
+        "_id": 9,
+        "age": 9
+      },
+      {
+        "_id": 10,
+        "age": 10
+      },
+      {
+        "_id": 11,
+        "age": 11
+      },
+      {
+        "_id": 12,
+        "age": 12
+      }
+    ],
+    "args": {
+      "query": {},
+      "skip": 10,
+      "limit": 5,
+      "count": true
+    },
+    "issue": "early-exit count() returns skip+limit matches instead of the window size",
+    "expect": [
+      {
+        "count": 12
+      }
+    ],
+    "expect_note": "js: 12",
+    "mongo_expect": [
+      {
+        "count": 2
+      }
+    ]
+  },
+  {
+    "name": "compat/sort-null-asc",
+    "op": "find",
+    "docs": [
+      {
+        "_id": 1,
+        "a": 2
+      },
+      {
+        "_id": 2,
+        "a": null
+      },
+      {
+        "_id": 3,
+        "a": 1
+      }
+    ],
+    "args": {
+      "query": {},
+      "sort": {
+        "a": 1
+      }
+    },
+    "issue": "reference sorts nulls last ascending; mongo sorts null first ascending (last descending)",
+    "expect": [
+      {
+        "_id": 3,
+        "a": 1
+      },
+      {
+        "_id": 1,
+        "a": 2
+      },
+      {
+        "_id": 2,
+        "a": null
+      }
+    ],
+    "expect_note": "js: [3,1,2]",
+    "mongo_expect": [
+      {
+        "_id": 2,
+        "a": null
+      },
+      {
+        "_id": 3,
+        "a": 1
+      },
+      {
+        "_id": 1,
+        "a": 2
+      }
+    ]
+  },
+  {
+    "name": "compat/pull-partial-doc",
+    "op": "updateOne",
+    "docs": [
+      {
+        "_id": 1,
+        "arr": [
+          {
+            "x": 1,
+            "y": 2
+          },
+          {
+            "x": 1
+          }
+        ]
+      }
+    ],
+    "args": {
+      "query": {},
+      "update": {
+        "$pull": {
+          "arr": {
+            "x": 1
+          }
+        }
+      }
+    },
+    "issue": "reference runs a plain object $pull as a selector (removes both); mongo removes only exact document matches",
+    "expect": {
+      "error": "filter is not a function"
+    },
+    "expect_note": "js: arr=[]",
+    "mongo_expect": {
+      "result": {
+        "modifiedCount": 1,
+        "matchedCount": 1,
+        "acknowledged": true
+      },
+      "docs": [
+        {
+          "_id": 1,
+          "arr": [
+            {
+              "x": 1,
+              "y": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "compat/upsert-operator-query",
+    "op": "updateOne",
+    "docs": [],
+    "args": {
+      "query": {
+        "$and": [
+          {
+            "a": 1
+          }
+        ]
+      },
+      "update": {
+        "$set": {
+          "b": 2
+        }
+      },
+      "options": {
+        "upsert": true
+      }
+    },
+    "issue": "reference spreads the raw query into the new doc ($and key leaks); mongo extracts equality fields (a:1). _id omitted: JS auto-int vs mongo ObjectId vs zig hex",
+    "strip_id": true,
+    "expect": {
+      "result": {
+        "modifiedCount": 0,
+        "upsertedCount": 1,
+        "acknowledged": true
+      },
+      "docs": [
+        {
+          "$and": [
+            {
+              "a": 1
+            }
+          ],
+          "b": 2
+        }
+      ]
+    },
+    "expect_note": "js: {$and:[{a:1}],b:2}",
+    "mongo_expect": {
+      "a": 1,
+      "b": 2
+    }
+  },
+  {
+    "name": "compat/project-literal-object",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "c": 9
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$project": {
+            "x": {
+              "b": 1
+            }
+          }
+        }
+      ]
+    },
+    "issue": "reference throws on a literal object in $project; mongo evaluates it as {b:1} (or use $literal)",
+    "expect": {
+      "error": "Unknown expression operator: b"
+    },
+    "expect_note": "js: throws",
+    "mongo_expect": [
+      {
+        "_id": 1,
+        "x": {
+          "b": 1
+        }
+      }
+    ]
+  }
+]

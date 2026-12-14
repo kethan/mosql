@@ -1,0 +1,2237 @@
+[
+  {
+    "name": "agg/match",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$match": {
+            "age": {
+              "$gt": 25
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      }
+    ]
+  },
+  {
+    "name": "agg/project-inclusion",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$project": {
+            "name": 1,
+            "age": 1
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "name": "Alice",
+        "age": 30,
+        "_id": 1
+      },
+      {
+        "name": "Bob",
+        "age": 22,
+        "_id": 2
+      },
+      {
+        "name": "Carol",
+        "age": 35,
+        "_id": 3
+      },
+      {
+        "name": "Dan",
+        "age": 28,
+        "_id": 4
+      },
+      {
+        "name": "Eve",
+        "age": 17,
+        "_id": 5
+      }
+    ]
+  },
+  {
+    "name": "agg/project-exclusion",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$project": {
+            "age": 0
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ]
+  },
+  {
+    "name": "agg/project-computed",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$project": {
+            "name": 1,
+            "plusOne": {
+              "$add": [
+                "$age",
+                1
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "name": "Alice",
+        "plusOne": 31,
+        "_id": 1
+      },
+      {
+        "name": "Bob",
+        "plusOne": 23,
+        "_id": 2
+      },
+      {
+        "name": "Carol",
+        "plusOne": 36,
+        "_id": 3
+      },
+      {
+        "name": "Dan",
+        "plusOne": 29,
+        "_id": 4
+      },
+      {
+        "name": "Eve",
+        "plusOne": 18,
+        "_id": 5
+      }
+    ]
+  },
+  {
+    "name": "agg/add-fields",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$addFields": {
+            "nextYear": {
+              "$add": [
+                "$age",
+                1
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ],
+        "nextYear": 31
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ],
+        "nextYear": 23
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ],
+        "nextYear": 36
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ],
+        "nextYear": 29
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": [],
+        "nextYear": 18
+      }
+    ]
+  },
+  {
+    "name": "agg/unset",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$unset": "email"
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ]
+  },
+  {
+    "name": "agg/group-sum",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$group": {
+            "_id": "$city",
+            "total": {
+              "$sum": "$age"
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": "Delhi",
+        "total": 65
+      },
+      {
+        "_id": "Chennai",
+        "total": 39
+      },
+      {
+        "_id": "Mumbai",
+        "total": 28
+      }
+    ]
+  },
+  {
+    "name": "agg/group-avg-min-max",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$group": {
+            "_id": "$city",
+            "avg": {
+              "$avg": "$age"
+            },
+            "min": {
+              "$min": "$age"
+            },
+            "max": {
+              "$max": "$age"
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": "Delhi",
+        "avg": 32.5,
+        "min": 30,
+        "max": 35
+      },
+      {
+        "_id": "Chennai",
+        "avg": 19.5,
+        "min": 17,
+        "max": 22
+      },
+      {
+        "_id": "Mumbai",
+        "avg": 28,
+        "min": 28,
+        "max": 28
+      }
+    ]
+  },
+  {
+    "name": "agg/group-accumulators",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "g": "x",
+        "v": 1
+      },
+      {
+        "_id": 2,
+        "g": "x",
+        "v": 2
+      },
+      {
+        "_id": 3,
+        "g": "y",
+        "v": 5
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$group": {
+            "_id": "$g",
+            "sum": {
+              "$sum": "$v"
+            },
+            "first": {
+              "$first": "$v"
+            },
+            "last": {
+              "$last": "$v"
+            },
+            "vals": {
+              "$push": "$v"
+            },
+            "uniq": {
+              "$addToSet": "$v"
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": "x",
+        "sum": 3,
+        "first": 1,
+        "last": 2,
+        "vals": [
+          1,
+          2
+        ],
+        "uniq": [
+          1,
+          2
+        ]
+      },
+      {
+        "_id": "y",
+        "sum": 5,
+        "first": 5,
+        "last": 5,
+        "vals": [
+          5
+        ],
+        "uniq": [
+          5
+        ]
+      }
+    ]
+  },
+  {
+    "name": "agg/group-id-null",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$group": {
+            "_id": null,
+            "n": {
+              "$sum": 1
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": null,
+        "n": 5
+      }
+    ]
+  },
+  {
+    "name": "agg/sort-skip-limit",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$sort": {
+            "age": -1
+          }
+        },
+        {
+          "$skip": 1
+        },
+        {
+          "$limit": 2
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      }
+    ]
+  },
+  {
+    "name": "agg/count-stage",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$match": {}
+        },
+        {
+          "$count": "total"
+        }
+      ]
+    },
+    "expect": [
+      {
+        "total": 5
+      }
+    ]
+  },
+  {
+    "name": "agg/unwind",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "tags": [
+          "a",
+          "b"
+        ]
+      },
+      {
+        "_id": 2,
+        "tags": [
+          "c"
+        ]
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$unwind": "$tags"
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "tags": "a"
+      },
+      {
+        "_id": 1,
+        "tags": "b"
+      },
+      {
+        "_id": 2,
+        "tags": "c"
+      }
+    ]
+  },
+  {
+    "name": "agg/unwind-preserve",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "tags": [
+          "a"
+        ]
+      },
+      {
+        "_id": 2,
+        "tags": []
+      },
+      {
+        "_id": 3
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$unwind": {
+            "path": "$tags",
+            "preserveNullAndEmptyArrays": true
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "tags": "a"
+      },
+      {
+        "_id": 2,
+        "tags": null
+      },
+      {
+        "_id": 3,
+        "tags": null
+      }
+    ]
+  },
+  {
+    "name": "agg/unwind-index",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "tags": [
+          "a",
+          "b"
+        ]
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$unwind": {
+            "path": "$tags",
+            "includeArrayIndex": "i"
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 1,
+        "tags": "a",
+        "i": 0
+      },
+      {
+        "_id": 1,
+        "tags": "b",
+        "i": 1
+      }
+    ]
+  },
+  {
+    "name": "agg/bucket",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "age": 10
+      },
+      {
+        "_id": 2,
+        "age": 25
+      },
+      {
+        "_id": 3,
+        "age": 40
+      },
+      {
+        "_id": 4,
+        "age": 99
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$bucket": {
+            "groupBy": "$age",
+            "boundaries": [
+              0,
+              18,
+              30,
+              120
+            ],
+            "default": "other",
+            "output": {
+              "n": {
+                "$sum": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": 0,
+        "count": 1,
+        "n": 1
+      },
+      {
+        "_id": 18,
+        "count": 1,
+        "n": 1
+      },
+      {
+        "_id": 30,
+        "count": 2,
+        "n": 2
+      }
+    ]
+  },
+  {
+    "name": "agg/sort-by-count",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$sortByCount": "$city"
+        }
+      ]
+    },
+    "expect": [
+      {
+        "_id": "Delhi",
+        "count": 2
+      },
+      {
+        "_id": "Chennai",
+        "count": 2
+      },
+      {
+        "_id": "Mumbai",
+        "count": 1
+      }
+    ]
+  },
+  {
+    "name": "agg/project-boolean-expr",
+    "op": "aggregate",
+    "docs": [
+      {
+        "_id": 1,
+        "name": "Alice",
+        "age": 30,
+        "city": "Delhi",
+        "email": "a@x.com",
+        "tags": [
+          "a",
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          },
+          "age": 28
+        },
+        "scores": [
+          85,
+          92,
+          70
+        ]
+      },
+      {
+        "_id": 2,
+        "name": "Bob",
+        "age": 22,
+        "city": "Chennai",
+        "tags": [
+          "b"
+        ],
+        "user": {
+          "profile": {
+            "city": "Berlin"
+          },
+          "age": 35
+        },
+        "scores": [
+          55,
+          61
+        ]
+      },
+      {
+        "_id": 3,
+        "name": "Carol",
+        "age": 35,
+        "city": "Delhi",
+        "phone": null,
+        "tags": [
+          "a",
+          "b",
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Paris"
+          }
+        },
+        "scores": [
+          88,
+          91
+        ]
+      },
+      {
+        "_id": 4,
+        "name": "Dan",
+        "age": 28,
+        "city": "Mumbai",
+        "email": "d@x.com",
+        "tags": [],
+        "user": {
+          "profile": {
+            "city": "Tokyo"
+          },
+          "age": 40
+        },
+        "scores": [
+          45
+        ]
+      },
+      {
+        "_id": 5,
+        "name": "Eve",
+        "age": 17,
+        "city": "Chennai",
+        "tags": [
+          "c"
+        ],
+        "user": {
+          "profile": {
+            "city": "Delhi"
+          }
+        },
+        "scores": []
+      }
+    ],
+    "args": {
+      "pipeline": [
+        {
+          "$project": {
+            "city": 1,
+            "adult": {
+              "$gte": [
+                "$age",
+                18
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "city": "Delhi",
+        "adult": true,
+        "_id": 1
+      },
+      {
+        "city": "Chennai",
+        "adult": true,
+        "_id": 2
+      },
+      {
+        "city": "Delhi",
+        "adult": true,
+        "_id": 3
+      },
+      {
+        "city": "Mumbai",
+        "adult": true,
+        "_id": 4
+      },
+      {
+        "city": "Chennai",
+        "adult": false,
+        "_id": 5
+      }
+    ]
+  }
+]
