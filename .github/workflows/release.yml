@@ -64,8 +64,8 @@ jobs:
             target: x86_64-apple-darwin
             asset: mosql-file-macos-x86_64
             remote: true
-          # remote on: the mingw-built object links under MSVC with the
-          # zig-exported ___chkstk_ms stack probe (see tiny_net.zig).
+          # remote on: the native WinHTTP transport (src/remote/native.rs)
+          # links under MSVC with no extra tooling.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: mosql-file-windows-x86_64.exe

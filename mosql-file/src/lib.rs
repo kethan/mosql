@@ -45,15 +45,11 @@ pub mod stdio;
 pub mod store;
 pub mod sys;
 
-/// `--target <name>` remote serverless-DB backends (tiny-net FFI + Turso).
-/// Compiled only with `--features remote`; the default build is unchanged.
+/// `--target <name>` remote serverless-DB backends (native transport +
+/// Turso). Compiled only with `--features remote`; the default build is
+/// unchanged.
 #[cfg(feature = "remote")]
 pub mod remote;
-
-/// Rust bindings to **all three** tiny-net modules (HTTP client, TCP
-/// server, fs) over the object `build.rs` already links with `remote`.
-#[cfg(feature = "remote")]
-pub mod tinynet;
 
 #[cfg(test)]
 #[path = "columns_tests.rs"]

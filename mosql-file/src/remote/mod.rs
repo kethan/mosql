@@ -1,8 +1,8 @@
 //! `--target <name>` — remote serverless-DB backends (feature `remote`).
 //!
-//! Five providers share one command surface. The HTTP client is tiny-net's
-//! `tn_http_request` C ABI (system libcurl does the TLS); targets live in
-//! `./mosql-targets.json` (secrets never in argv):
+//! Five providers share one command surface. The HTTP client is the
+//! native transport in `./native.rs` (libcurl / CFNetwork / WinHTTP);
+//! targets live in `./mosql-targets.json` (secrets never in argv):
 //!
 //! | `type`        | wire                                       | dialect  |
 //! |---------------|--------------------------------------------|----------|
@@ -57,34 +57,10 @@ use crate::sys;
 
 mod d1;
 mod layerbase;
+mod native;
 mod neon;
 mod planetscale;
 mod turso;
-
-// ---------------------------------------------------------------------------
-// tiny-net FFI — caller-owned buffers, no cross-boundary allocation.
-// ---------------------------------------------------------------------------
-
-extern "C" {
-    fn tn_http_request(
-        method_ptr: *const u8,
-        method_len: usize,
-        is_https: bool,
-        host_ptr: *const u8,
-        host_len: usize,
-        port: u32,
-        path_ptr: *const u8,
-        path_len: usize,
-        headers_ptr: *const u8,
-        headers_len: usize,
-        body_ptr: *const u8,
-        body_len: usize,
-        timeout_ms: u32,
-        out_ptr: *mut u8,
-        out_cap: usize,
-    ) -> i32;
-    fn tn_http_last_body_len() -> i32;
-}
 
 const HTTP_TIMEOUT_MS: u32 = 30_000;
 const RESPONSE_CAP: usize = 8 * 1024 * 1024;
@@ -144,29 +120,17 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
     let mut net_retries: u32 = if retry_safe { 2 } else { 0 };
     loop {
         let mut buf = alloc::vec![0u8; cap];
-        // SAFETY: all pointers are valid for their lengths; the buffer is
-        // exclusively owned for the duration of the call.
-        let status = unsafe {
-            tn_http_request(
-                // curl reads CUSTOMREQUEST as a C string — the literal must
-                // carry its own NUL or curl runs on into .rodata.
-                b"POST\0".as_ptr(),
-                4,
-                u.https,
-                u.host.as_ptr(),
-                u.host.len(),
-                u.port,
-                u.path.as_ptr(),
-                u.path.len(),
-                headers.as_ptr(),
-                headers.len(),
-                body.as_ptr(),
-                body.len(),
-                HTTP_TIMEOUT_MS,
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        };
+        let (status, full) = native::request(
+            "POST",
+            u.https,
+            &u.host,
+            u.port,
+            &u.path,
+            headers,
+            body.as_bytes(),
+            HTTP_TIMEOUT_MS,
+            &mut buf,
+        );
         if status < 0 {
             if status == -3 && net_retries > 0 {
                 net_retries -= 1;
@@ -180,9 +144,8 @@ fn http_post(url: &str, headers: &str, body: &str, retry_safe: bool) -> Result<(
                 -6 => "http client busy (concurrent request)",
                 _ => "no http status",
             };
-            return Err(format!("{} (tiny-net code {})", why, status));
+            return Err(format!("{} (http code {})", why, status));
         }
-        let full = unsafe { tn_http_last_body_len() } as usize;
         if full > cap {
             if !retry_safe || cap >= RESPONSE_CAP {
                 return Err(format!("response too large ({} bytes)", full));

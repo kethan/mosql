@@ -175,14 +175,14 @@ jobs:
           fi
           exit "$rc"
 
-      # `--target` remote backends (feature `remote`): tiny-net FFI HTTP
-      # client + serverless-DB adapters. Tests are Linux-only — the remote
-      # step needs libcurl and the mock servers. The committed tiny-net
-      # objects cover linux{ x86_64, aarch64 }, macos{ aarch64, x86_64 } and
-      # windows. The release build goes to its own target dir so the 350 KB
+      # `--target` remote backends (feature `remote`): native HTTP
+      # transport + serverless-DB adapters. Tests are Linux-only — the remote
+      # step needs libcurl and the mock servers. The transport is libcurl
+      # on linux, CFNetwork on macOS, WinHTTP on windows (native.rs). The
+      # release build goes to its own target dir so the 350 KB
       # gate on target/release (the default, feature-off artifact) stays
       # untouched.
-      - name: Remote feature (tiny-net FFI + Turso)
+      - name: Remote feature (native transport + Turso)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -309,9 +309,9 @@ jobs:
           fi
           echo "::notice title=macOS remote builds::arm64 + x86_64 linked with --features remote"
 
-      # Release ships `--features remote` on Windows too (mingw object +
-      # zig-exported ___chkstk_ms, packaged as tiny_net.lib via llvm-ar) —
-      # prove it links here, before a release job discovers it doesn't.
+      # Release ships `--features remote` on Windows too (native WinHTTP
+      # transport in src/remote/native.rs) — prove it links here, before a
+      # release job discovers it doesn't.
       - name: Remote feature build (Windows)
         if: runner.os == 'Windows'
         shell: bash
