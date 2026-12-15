@@ -1095,6 +1095,11 @@ impl Col {
                 child: Box::new(child.clone_col()),
                 null: null.clone(),
             },
+            Col::ObjArr { start, fields, null } => Col::ObjArr {
+                start: start.clone(),
+                fields: fields.iter().map(|(name, col)| (name.clone(), col.clone_col())).collect(),
+                null: null.clone(),
+            },
         }
     }
 }
