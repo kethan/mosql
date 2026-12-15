@@ -85,3 +85,18 @@ node tinymongo/conformance/gen.mjs && node tinymongo/conformance/run.mjs
    reference; sanity asserts fire if the harness is miswired.
 3. `node tinymongo/conformance/run.mjs` — green.
 4. Commit the regenerated `*.json` together with `gen.mjs`.
+
+## Implementation status
+
+**v1 skeleton — done (2026-12):**
+
+| Piece | State |
+|---|---|
+| Nostd engine (`src/`: arena, JSON, query) | ✅ `zig build test` green: **39/39 find vectors pass**, 1 skipped (`$regex`, not implemented) |
+| Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time |
+| Dynamic lib (`libtinymongo.so`) | ✅ builds with 7 `tm_*` exports; **2.3 KB today** — placeholder: `tm_*` are stubs until the storage layer lands, so the CI size gate measures the ABI surface, not the engine |
+| CLI (`tinymongo`) | ✅ builds, prints usage; 133 KB (std formatting — a nostd CLI path via `vfs` is planned to reach the 15–35 KB target) |
+| Size gate | ✅ CI fails if the shared lib ≥ 40 KB |
+| CI | ✅ `.github/workflows/tinymongo.yml` (ziglang pinned, same as tiny-net) |
+
+**Next:** `update`/`aggregate` vector loaders (JSON exists, cases written), file storage (`.db`/`.ndjson`/`.json` behind `vfs`), then the real `tm_*` bodies.
