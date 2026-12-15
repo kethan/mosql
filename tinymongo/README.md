@@ -117,9 +117,11 @@ Node/Bun will bind to.
 | Nostd engine (`src/`: arena, JSON, query, update, pipeline) | ✅ `zig build test` green: **94/95 vectors pass across all four files** (find 39, update 30, aggregate 18, mongo_compat 7), 1 skipped (`$regex`, not implemented) |
 | Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time. `mongo_compat.json` is compared against `mongo_expect` (mongo semantics win for zig) |
 | File storage (`src/store.zig` + `src/vfs.zig`) | ✅ `.ndjson`/`.json`/`.db` load, insert, updateMany, deleteMany, find, compact; tests round-trip all three formats (`tests/storage.zig`) |
-| Dynamic lib (`libtinymongo.so`) | ✅ 7 real `tm_*` exports over the store (JSON in/out, negative errno codes, `-5` buffer-too-small); **38.8 KB** — raw Linux syscalls in `vfs_posix`, no std.Io, under the 40 KB gate |
-| CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). 186 KB (std) — nostd CLI path (→ 15–35 KB) is next |
+| Dynamic lib (`libtinymongo.so`) | ✅ 7 real `tm_*` exports over the store (JSON in/out, negative errno codes, `-5` buffer-too-small); **35.3 KB** — raw Linux syscalls in `vfs_posix`, no std.Io, no unwind tables, under the 40 KB gate |
+| CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). **35,072 B (34.3 KiB)** — nostd: own `_start`, argv off the kernel stack, raw `write(2)`, hand-rolled number formatting, static `.bss` buffers, LTO. Down from 186 KB, inside the 15–35 KB band |
 | Size gate | ✅ CI fails if the shared lib ≥ 40960 bytes |
 | CI | ✅ `.github/workflows/tinymongo.yml` (ziglang pinned, same as tiny-net) |
 
-**Next:** nostd CLI path (186 KB → 15–35 KB target).
+**Next:** the engine is conformance-locked (every KB is tested
+behavior); further CLI shrinkage would need feature-flagged engine
+variants — not worth it before real bindings land.

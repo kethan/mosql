@@ -4,11 +4,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Core module (nostd) — shared by lib, tests, and (later) the CLI.
+    // Core module (nostd) — shared by lib, tests, and the CLI.
+    // Release builds drop unwind tables: ~4 KB of .eh_frame that the
+    // ABI surface and CLI never use (debug keeps them for stack traces).
+    const ut: ?std.builtin.UnwindTables = if (optimize == .debug) null else .none;
     const tm_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .unwind_tables = ut,
     });
 
     // Shared library: the C ABI surface (libtinymongo.so/.dylib/.dll).
@@ -19,17 +23,22 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
-    // Standalone CLI.
+    // Standalone CLI. single_threaded keeps std.start from pulling in
+    // the signal-stack/TLS machinery (and a page of segment padding) —
+    // part of holding the binary in the 15–35 KB band.
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
         .target = target,
         .optimize = optimize,
+        .single_threaded = true,
+        .unwind_tables = ut,
         .imports = &.{.{ .name = "tinymongo", .module = tm_mod }},
     });
     const exe = b.addExecutable(.{
         .name = "tinymongo",
         .root_module = exe_mod,
     });
+    if (optimize != .debug) exe.lto = .full;
     b.installArtifact(exe);
 
     // Conformance tests: committed vectors from ../conformance.
