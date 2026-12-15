@@ -219,7 +219,7 @@ COMMANDS (shell and -e):
   insert <coll> <doc>              insert one document (JSON)
   find <coll> <filter>             print matching documents
   count <coll> <filter>            print the match count
-  aggregate <coll> <pipeline>      $match / $group / $sort / $limit
+  aggregate <coll> <pipeline>      $match / $group / $unwind / $lookup / $sort / $limit
   updateOne <coll> <filter> <upd>  $set one document
   deleteOne <coll> <filter>        delete one document
   createIndex <coll> <field>       build an equality index and persist it
@@ -355,7 +355,7 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             for _ in 0..reps {
                 let Some(c) = db.coll(coll) else { break };
                 let t = std::time::Instant::now();
-                let n = engine::aggregate(c, &pipe)?.len();
+                let n = engine::aggregate_with_lookup(c, &pipe, |name| db.coll(name))?.len();
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 std::hint::black_box(n);
                 if ms < best {
@@ -521,7 +521,7 @@ fn exec(db: &mut Db, line: &str) -> Result<(), DbError> {
             let Some(c) = db.coll(coll) else {
                 return Ok(());
             };
-            let out = engine::aggregate(c, &stages)?;
+            let out = engine::aggregate_with_lookup(c, &stages, |name| db.coll(name))?;
             for doc in out {
                 let mut s = String::new();
                 json::write_json(&doc, &mut s);
@@ -688,7 +688,7 @@ fn exec_file(db: &mut Db, spec: &str) -> Result<(), DbError> {
     if let Some(stages) = doc.get("aggregate") {
         let compiled: Vec<Stage> = engine::compile_pipeline(stages)?;
         let Some(c) = db.coll(coll) else { return Ok(()) };
-        for out in engine::aggregate(c, &compiled)? {
+        for out in engine::aggregate_with_lookup(c, &compiled, |name| db.coll(name))? {
             let mut s = String::new();
             json::write_json(&out, &mut s);
             println!("{}", s);

@@ -16,7 +16,9 @@
 > - **Arrays** of scalars — `Col::Arr`, snapshot tag 4; object arrays use
 >   snapshot tag 5 / format 3 and list-of-struct child columns.
 > - **Array query operators** — scalar-array membership, `$size`, `$all`,
->   `$elemMatch`, `$ne`; object arrays currently support `$exists`/`$size`.
+>   `$elemMatch`, `$ne`; object `$elemMatch` binds predicates to one element.
+> - **Scoped aggregation** — `$unwind` and same-database equality `$lookup` run
+>   through a sequential materialized executor.
 > - **Secondary equality indexes** — definitions persisted in snapshot format
 >   2+, hash maps rebuilt on open.
 >
@@ -113,9 +115,9 @@ A document is a JSON object. As implemented (rev. 3):
   element.
 - **arrays of objects:** stored as an offset-indexed list-of-structs with
   child columns (snapshot format v3); nested objects flatten within each
-  element. For now, only `$exists` and `$size` are supported on the array
-  column; object `$elemMatch` and dotted element-path filters are deferred.
-  Nested arrays and arrays inside object elements remain refused.
+  element. `$elemMatch` supports scalar field predicates and dotted paths
+  within an element, with all predicates bound to the same element. Nested
+  arrays and arrays inside object elements remain refused.
 
 `_id` must be a **string, int, float, or bool** — a scalar. The pk index is a
 map from a 64-bit hash to a row, and every object, array and null id hashes to
@@ -332,20 +334,26 @@ Predicate masks read null masks on the same pass as values; null bits are
 always false for comparisons, `$exists` is the complement. No doc is decoded
 unless it survives to the caller.
 
-### 5.4 Aggregation pipeline (v1, frozen)
+### 5.4 Aggregation pipeline (v1 subset)
+
+Pipelines without `$unwind`/`$lookup` use the columnar mask/group path below.
+A pipeline containing either expansion/join stage switches to a sequential,
+document-materializing executor so later stages see the expanded rows. This
+path is intentionally scoped and does not claim full MongoDB compatibility.
 
 | stage | execution |
 | --- | --- |
-| `$match` | mask filter, no materialization. **Required: `$match` must be first if present** (v1); a `$match` after `$group` is `Err(UnsupportedPipeline)` rather than a silent full scan |
-| `$group` | `$group._id` = one `String` field; accumulators `$sum` (`1` = count, field = numeric sum), `$avg`, `$min`, `$max` (numeric fields, v1 PROVISIONAL: min/max on strings in v2). One pass over matched rows, **never docs**. Result: one small `Vec<Json>` (one entry per group) |
-| `$sort` | on the **grouped result** (≤ group cardinality) or with `$limit` present, top-k; sorting matched raw rows is `Err(UnsupportedPipeline)` in v1 (that is a `$sort` on a potentially huge set and belongs behind an external sort, v2) |
-| `$limit` | truncate |
-| `$project` | field inclusion only (`1` or a path), on the materialized small result |
+| `$match` | Columnar path: mask filter, required first if present. Materialized path: may occur between stages and evaluates against current documents |
+| `$group` | `$group._id` = one field path; `$sum` (`1` = count or field = numeric sum), `$avg`, `$min`, `$max`. Columnar path folds matched rows; materialized path groups the current document stream |
+| `$sort` | Columnar path sorts grouped output. Materialized path can sort current rows by one field |
+| `$limit` | truncate current results |
+| `$project` | field inclusion (`1`) or a source path; supports dotted source/output paths |
+| `$unwind` | one field path string (`"$items"`) or `{path, preserveNullAndEmptyArrays}`. Expands one output per array element; missing, null, and empty arrays drop by default. Non-array, non-null values are rejected |
+| `$lookup` | equality join within the same opened database: `{from, localField, foreignField, as}`. Supports dotted paths and array-valued local/foreign fields; output is an array of matching foreign documents. Execution is a scoped nested-loop materialized join |
 
-MEASURED on 5M docs: `$match` → 2,036,073 rows = 168–190 ms; `$group` → 8
-groups + `$sort` = **188 ms total**. The 25 ms target is met at **500K docs
-(19 ms, PROVISIONAL until the 1.0 gate runs)** — see §9 for the
-index-driven option that would make 5M fast and is **not** in v1.
+Only one-field `$sort` and simple equality `$lookup` are supported. The 5M
+document benchmark above measures the columnar `$match`/`$group` path, not the
+materialized stages.
 
 ### 5.5 `$group` correctness
 
@@ -634,7 +642,7 @@ is a release checklist item, budgeted like `mosql-file`'s dispatch-only bench):
 | **Object `$elemMatch`** | child-column masks must intersect predicates within one element range, never across elements | correct queries on object arrays |
 | **`$not`, `$nor`** | document-level negation needs per-document state | full MongoDB boolean surface |
 | **Compression** (§3.4) | beyond the product envelope; make every scan a decode | 2–4× footprint |
-| **`$lookup`, `$unwind`, `$facet`** | object arrays can be stored as child columns, but pipeline stages need row expansion/join output materialization and (for `$lookup`) multi-collection semantics | mosql-file already has these over NDJSON |
+| **`$facet`** | independent subpipelines need branching and result-shape semantics beyond the sequential executor | dashboard-style multi-result aggregation |
 | **Shared readers / lock upgrades** | atomic rename already makes read-only opens safe (§6.1) | concurrent readers |
 | **Windows** | `flock` is POSIX; `LockFileEx` behind `cfg` is mechanical but untested here | platform reach |
 | **mmap** | `find()` streaming is enough inside the envelope; mmap brings SIGBUS-on-truncation questions | zero-copy scans on >RAM data |
@@ -905,9 +913,9 @@ express it is a gap; a query that returns the wrong rows is a bug.
 | Index **maps are in memory**, rebuilt on open | a one-lookup session still pays full decode | persisting the index itself means a second on-disk structure to keep correct through crash and compaction. Definitions persist; the structure does not |
 | **One index per query** | multi-field filters use at most one index | a partial plan that is wrong is worse than no plan |
 | Array **content ranges** (`{n:{$gt:3}}` where `n` is an array) match **nothing** | use `$elemMatch` instead | element-wise ordering against a whole array is not defined; guessing would be a wrong answer |
-| `$elemMatch` supports **scalar operators only** | no object `$elemMatch` or same-element object predicates yet | object-array query execution is a separate child-column mask plan |
+| Object `$elemMatch` is scoped to field predicates and dotted child paths | no object equality or nested array predicates | child columns bind matching to one object-element row |
 | **Mixed-type arrays** are typed by the **first element** | `["a", 1]` stores `1` as a child null | one child column, one type. A variant column is a format change |
-| Object arrays support only `$exists`/`$size` for now | no object `$elemMatch` or dotted child-path filters; those predicates do not scan child columns | object-array query execution is a separate child-column mask plan |
+| Object arrays support `$exists`, `$size`, and scoped `$elemMatch` | object equality and nested arrays remain unsupported | flattened child columns preserve element identity without a per-row JSON blob |
 | **Nested arrays** and arrays inside object-array elements are refused | `UnsupportedField` at insert | v3 supports a single list-of-structs level; deeper nesting needs recursive offsets |
 | `$set` of an array rebuilds the **whole column** | O(column) per such update | offsets for later rows all shift |
 | `vacuum` rebuilds array columns **O(children)** | slow compaction on array-heavy data | inherent to repacking offsets |

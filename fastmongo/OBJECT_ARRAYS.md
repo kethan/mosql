@@ -1,8 +1,9 @@
 # Object arrays: storage and compatibility decision
 
-**Status: accepted design; storage implementation in progress.** This decision
-must land before `$unwind` or `$lookup` pipeline work. It is intentionally a
-useful Mongo-style subset, not a promise of full MongoDB compatibility.
+**Status: accepted and implemented.** This document records the storage and
+compatibility contract that underpins object `$elemMatch`, `$unwind`, and
+scoped equality `$lookup`. It is intentionally a useful Mongo-style subset,
+not a promise of full MongoDB compatibility.
 
 ## Supported shape for the first implementation
 
@@ -27,9 +28,9 @@ useful Mongo-style subset, not a promise of full MongoDB compatibility.
   object-element path. A type conflict follows the existing documented
   behavior and is represented as null/absent, not coerced.
 
-The storage milestone supports `$exists` and `$size` over object-array
-columns. Object equality and object `$elemMatch` are a subsequent query change;
-until then, object-array content predicates are intentionally not advertised.
+Object-array columns support `$exists`, `$size`, and field-based `$elemMatch`.
+The latter evaluates every condition against the same object element, including
+dotted paths through nested objects. Whole-object equality remains unsupported.
 
 ## In-memory representation
 
@@ -71,7 +72,7 @@ ordered JSON objects.
   readable by new code; a file that has used object arrays is not readable by
   old binaries. There is no automatic downgrade or data-loss conversion.
 
-## Required storage tests before pipeline stages
+## Storage and query acceptance tests
 
 1. Round-trip scalar array and object array in the same collection and in the
    same document; preserve missing, null, empty, order, and typed values.
@@ -87,5 +88,7 @@ ordered JSON objects.
 6. Test `$elemMatch` element identity against two objects whose different
    elements separately satisfy the two predicates; that query must not match.
 
-Only after these invariants pass should the pipeline add `$unwind`, then a
-scoped equality `$lookup`.
+The storage invariants and element-identity test gate pipeline work. The
+implemented pipeline subset adds `$unwind` followed by same-database equality
+`$lookup` through a document-materializing executor; broader aggregation stages
+remain outside this design.

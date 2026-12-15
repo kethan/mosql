@@ -205,20 +205,25 @@ fn one_pred(op: &str, arg: &Json) -> Result<Pred, DbError> {
             _ => return Err(bad("$all needs an array")),
         },
         "$elemMatch" => {
-            // The operand is a set of operators over ONE element:
-            // `{"$gt": 3}`, not `{"n": {"$gt": 3}}`. Feeding it to
-            // `compile_filter` would reject it as an unknown `$` operator.
-            let ps = operator_preds(arg)?;
-            Pred::ElemMatch(Box::new(Filter::And(
-                ps.into_iter()
-                    .map(|p| {
-                        Filter::Field(FieldCond {
-                            field: String::new(),
-                            preds: vec![p],
-                        })
-                    })
-                    .collect(),
-            )))
+            let fields = match arg {
+                Json::Obj(fields) if !fields.is_empty() => fields,
+                _ => return Err(bad("$elemMatch needs a non-empty object")),
+            };
+            if fields.iter().all(|(name, _)| name.starts_with('$')) {
+                // Scalar-array syntax: {values: {$elemMatch: {$gt: 3}}}.
+                let ps = operator_preds(arg)?;
+                Pred::ElemMatch(Box::new(Filter::And(
+                    ps.into_iter()
+                        .map(|p| Filter::Field(FieldCond { field: String::new(), preds: vec![p] }))
+                        .collect(),
+                )))
+            } else if fields.iter().any(|(name, _)| name.starts_with('$')) {
+                return Err(bad("$elemMatch cannot mix field names and operators"));
+            } else {
+                // Object-array syntax, preserving all field conditions inside
+                // one Filter so every condition is tested against the same element.
+                Pred::ElemMatch(Box::new(compile_filter(arg)?))
+            }
         }
         other => return Err(bad(&format!("unsupported operator {}", other))),
     })
@@ -280,10 +285,9 @@ fn eval_inner(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) ->
             }
             // Missing column: only `$exists:false` matches (SPEC §5.2).
             None => {
-                // Object-array element paths are stored in child columns, not
-                // parent fields. Their predicate semantics arrive with the
-                // object `$elemMatch` query milestone; do not mistake them
-                // for globally absent top-level fields in the meantime.
+                // Dotted paths below an object-array parent are scoped to an
+                // explicit `$elemMatch`; outside that operator, child paths
+                // are not independent collection-level fields.
                 let nested_object_array_path = c.order.iter().any(|name| {
                     cond.field.strip_prefix(name).map(|tail| tail.starts_with('.')) == Some(true)
                         && matches!(c.col(name), Some(Col::ObjArr { .. }))
@@ -449,7 +453,7 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         }
                     }
                 }
-                Col::ObjArr { start: offsets, null, .. } => {
+                Col::ObjArr { start: offsets, fields, null } => {
                     for b in 0..len {
                         let row = base + start + b;
                         if get_bit(null, row) { continue; }
@@ -458,8 +462,10 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                             Pred::Exists(true) => true,
                             Pred::Exists(false) => false,
                             Pred::Size(n) => (hi - lo) as i64 == *n,
-                            // Object equality and object `$elemMatch` are
-                            // intentionally added in the next query milestone.
+                            Pred::ElemMatch(filter) => {
+                                (lo..hi).any(|element| object_filter_matches(fields, element, filter))
+                            }
+                            // Object equality is outside this scoped query milestone.
                             _ => false,
                         };
                         if yes { word |= 1u64 << b; }
@@ -522,16 +528,48 @@ fn elem_match(child: &Col, lo: usize, hi: usize, f: &Filter) -> bool {
     })
 }
 
+/// Evaluate an object `$elemMatch` against one flattened object element row.
+/// All conditions use the same element index, which prevents predicates on
+/// different objects from being combined into a false positive.
+fn object_filter_matches(fields: &[(String, Col)], element: usize, filter: &Filter) -> bool {
+    match filter {
+        Filter::And(parts) => parts.iter().all(|part| object_filter_matches(fields, element, part)),
+        Filter::Or(parts) => parts.iter().any(|part| object_filter_matches(fields, element, part)),
+        Filter::Field(cond) => {
+            let col = fields.iter().find(|(name, _)| name == &cond.field).map(|(_, col)| col);
+            cond.preds.iter().all(|pred| match pred {
+                Pred::Exists(wanted) => {
+                    let exists = col.map(|c| !c.is_null(element)).unwrap_or(false);
+                    exists == *wanted
+                }
+                _ => col
+                    .filter(|c| !c.is_null(element))
+                    .and_then(|c| c.value_json(element))
+                    .map(|value| pred_matches_json(pred, &value))
+                    .unwrap_or(false),
+            })
+        }
+    }
+}
+
 /// Apply a filter to a single value.
 ///
 /// Only the shapes `$elemMatch` accepts are handled: a `$and` of field
 /// conditions whose predicates are all scalar operators.
 fn filter_matches_scalar(f: &Filter, v: &Json) -> bool {
-    let preds = scalar_preds(f);
-    if preds.is_empty() {
+    if !is_scalar_elem_filter(f) {
         return false;
     }
-    preds.iter().all(|p| pred_matches_json(p, v))
+    let preds = scalar_preds(f);
+    !preds.is_empty() && preds.iter().all(|p| pred_matches_json(p, v))
+}
+
+fn is_scalar_elem_filter(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(parts) => parts.iter().all(is_scalar_elem_filter),
+        Filter::Field(cond) => cond.field.is_empty(),
+        Filter::Or(_) => false,
+    }
 }
 
 /// Flatten a filter into predicates that apply to a bare value.
@@ -886,6 +924,8 @@ pub enum Stage {
     Sort { field: String, desc: bool },
     Limit(usize),
     Project(Vec<(String, String)>),
+    Unwind { path: String, preserve_empty: bool },
+    Lookup { from: String, local_field: String, foreign_field: String, as_field: String },
 }
 
 pub fn compile_pipeline(j: &Json) -> Result<Vec<Stage>, DbError> {
@@ -935,11 +975,61 @@ pub fn compile_pipeline(j: &Json) -> Result<Vec<Stage>, DbError> {
                 for (k, v) in kv {
                     match v {
                         Json::Int(1) => fields.push((k.clone(), k.clone())),
-                        Json::Str(s) => fields.push((k.clone(), s.clone())),
+                        Json::Str(s) => fields.push((k.clone(), s.trim_start_matches('$').to_string())),
                         _ => return Err(bad("$project value must be 1 or a field path")),
                     }
                 }
                 out.push(Stage::Project(fields));
+            }
+            "$unwind" => {
+                let (path, preserve_empty) = match body {
+                    Json::Str(path) => (path.as_str(), false),
+                    Json::Obj(fields) => {
+                        let mut path = None;
+                        let mut preserve = false;
+                        for (key, value) in fields {
+                            match (key.as_str(), value) {
+                                ("path", Json::Str(value)) => path = Some(value.as_str()),
+                                ("preserveNullAndEmptyArrays", Json::Bool(value)) => preserve = *value,
+                                _ => return Err(bad("$unwind supports path and preserveNullAndEmptyArrays")),
+                            }
+                        }
+                        (path.ok_or_else(|| bad("$unwind object requires path"))?, preserve)
+                    }
+                    _ => return Err(bad("$unwind needs a field path or options object")),
+                };
+                let path = path.strip_prefix('$').unwrap_or(path);
+                if path.is_empty() || path.split('.').any(str::is_empty) {
+                    return Err(bad("$unwind path must be a non-empty field path"));
+                }
+                out.push(Stage::Unwind { path: path.to_string(), preserve_empty });
+            }
+            "$lookup" => {
+                let fields = match body {
+                    Json::Obj(fields) => fields,
+                    _ => return Err(bad("$lookup needs an object")),
+                };
+                let string_field = |name: &str| -> Result<String, DbError> {
+                    fields.iter().find(|(key, _)| key == name)
+                        .and_then(|(_, value)| value.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| bad(&format!("$lookup requires string {}", name)))
+                };
+                if fields.len() != 4 {
+                    return Err(bad("$lookup requires exactly from, localField, foreignField, and as"));
+                }
+                let from = string_field("from")?;
+                let local_field = string_field("localField")?;
+                let foreign_field = string_field("foreignField")?;
+                let as_field = string_field("as")?;
+                if from.is_empty() || local_field.is_empty() || foreign_field.is_empty() || as_field.is_empty()
+                    || local_field.split('.').any(str::is_empty)
+                    || foreign_field.split('.').any(str::is_empty)
+                    || as_field.split('.').any(str::is_empty)
+                {
+                    return Err(bad("$lookup field names must be non-empty paths"));
+                }
+                out.push(Stage::Lookup { from, local_field, foreign_field, as_field });
             }
             other => return Err(bad(&format!("unsupported stage {}", other))),
         }
@@ -992,6 +1082,26 @@ fn compile_group(body: &Json) -> Result<GroupSpec, DbError> {
 }
 
 pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbError> {
+    aggregate_with_lookup(coll, stages, |_| None)
+}
+
+/// Run a pipeline with a resolver for `$lookup` foreign collections.
+/// `aggregate` remains convenient for pipelines that do not need cross-collection access.
+pub fn aggregate_with_lookup<'a, F>(
+    coll: &'a Collection,
+    stages: &[Stage],
+    lookup: F,
+) -> Result<Vec<Json>, DbError>
+where
+    F: Fn(&str) -> Option<&'a Collection>,
+{
+    if stages.iter().any(|stage| matches!(stage, Stage::Unwind { .. } | Stage::Lookup { .. })) {
+        return aggregate_materialized(coll, stages, &lookup);
+    }
+    aggregate_legacy(coll, stages)
+}
+
+fn aggregate_legacy(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbError> {
     let bad = |m: &str| DbError::UnsupportedPipeline(m.to_string());
     // §5.4: a leading $match drives masks; without one, every live row is in.
     let empty = Filter::And(Vec::new());
@@ -1038,7 +1148,7 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
                 for doc in result {
                     let mut kv = Vec::with_capacity(fields.len());
                     for (out_name, path) in fields {
-                        if let Some(v) = doc.get(path) {
+                        if let Some(v) = json_get_path(&doc, path) {
                             kv.push((out_name.clone(), v.clone()));
                         }
                     }
@@ -1046,9 +1156,249 @@ pub fn aggregate(coll: &Collection, stages: &[Stage]) -> Result<Vec<Json>, DbErr
                 }
                 result = next;
             }
+            Stage::Unwind { .. } | Stage::Lookup { .. } => {
+                return Err(bad("materialized pipeline stage routing failed"));
+            }
         }
     }
     Ok(result)
+}
+
+fn aggregate_materialized<'a, F>(
+    coll: &Collection,
+    stages: &[Stage],
+    lookup: &F,
+) -> Result<Vec<Json>, DbError>
+where
+    F: Fn(&str) -> Option<&'a Collection>,
+{
+    let empty = Filter::And(Vec::new());
+    let mut docs: Vec<Json> = rows(coll, &empty).map(|row| coll.row_json(row)).collect();
+    for stage in stages {
+        match stage {
+            Stage::Match(filter) => docs.retain(|doc| json_filter_matches(doc, filter)),
+            Stage::Unwind { path, preserve_empty } => {
+                let mut expanded = Vec::new();
+                for mut doc in docs {
+                    match json_get_path(&doc, path).cloned() {
+                        Some(Json::Arr(values)) if !values.is_empty() => {
+                            for value in values {
+                                let mut row = doc.clone();
+                                json_set_path(&mut row, path, value);
+                                expanded.push(row);
+                            }
+                        }
+                        Some(Json::Arr(_)) if *preserve_empty => {
+                            json_remove_path(&mut doc, path);
+                            expanded.push(doc);
+                        }
+                        Some(Json::Null) | None if *preserve_empty => expanded.push(doc),
+                        Some(Json::Arr(_)) | Some(Json::Null) | None => {}
+                        Some(_) => return Err(DbError::UnsupportedPipeline(format!("$unwind field {} is not an array", path))),
+                    }
+                }
+                docs = expanded;
+            }
+            Stage::Lookup { from, local_field, foreign_field, as_field } => {
+                let foreign = lookup(from).ok_or_else(|| DbError::UnsupportedPipeline(format!("$lookup collection {} does not exist or no resolver was provided", from)))?;
+                let empty_filter = Filter::And(Vec::new());
+                let foreign_docs: Vec<Json> = rows(foreign, &empty_filter).map(|row| foreign.row_json(row)).collect();
+                for doc in &mut docs {
+                    let local = json_get_path(doc, local_field);
+                    let matches = foreign_docs.iter().filter(|foreign_doc| {
+                        let candidate = json_get_path(foreign_doc, foreign_field);
+                        lookup_values_match(local, candidate)
+                    }).cloned().collect();
+                    json_set_path(doc, as_field, Json::Arr(matches));
+                }
+            }
+            Stage::Group(spec) => docs = group_documents(docs, spec),
+            Stage::Sort { field, desc } => {
+                docs.sort_by(|a, b| {
+                    let order = cmp_json(json_get_path(a, field), json_get_path(b, field));
+                    if *desc { order.reverse() } else { order }
+                });
+            }
+            Stage::Limit(n) => docs.truncate(*n),
+            Stage::Project(fields) => {
+                docs = docs.into_iter().map(|doc| {
+                    let mut projected = Json::Obj(Vec::new());
+                    for (out_name, source) in fields {
+                        if let Some(value) = json_get_path(&doc, source) {
+                            json_set_path(&mut projected, out_name, value.clone());
+                        }
+                    }
+                    projected
+                }).collect();
+            }
+        }
+    }
+    Ok(docs)
+}
+
+fn json_get_path<'a>(value: &'a Json, path: &str) -> Option<&'a Json> {
+    let mut current = value;
+    for part in path.split('.') {
+        current = current.get(part)?;
+    }
+    Some(current)
+}
+
+fn json_set_path(value: &mut Json, path: &str, replacement: Json) {
+    let (head, tail) = match path.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (path, None),
+    };
+    if !matches!(value, Json::Obj(_)) {
+        *value = Json::Obj(Vec::new());
+    }
+    let object = match value {
+        Json::Obj(fields) => fields,
+        _ => return,
+    };
+    let index = object.iter().position(|(key, _)| key == head);
+    if let Some(tail) = tail {
+        let slot = match index {
+            Some(i) => object.get_mut(i).map(|(_, child)| child),
+            None => { object.push((head.to_string(), Json::Obj(Vec::new()))); object.last_mut().map(|(_, child)| child) }
+        };
+        if let Some(slot) = slot { json_set_path(slot, tail, replacement); }
+    } else if let Some(i) = index {
+        if let Some((_, slot)) = object.get_mut(i) { *slot = replacement; }
+    } else {
+        object.push((head.to_string(), replacement));
+    }
+}
+
+fn json_remove_path(value: &mut Json, path: &str) {
+    let (head, tail) = match path.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (path, None),
+    };
+    if let Json::Obj(fields) = value {
+        if let Some(index) = fields.iter().position(|(key, _)| key == head) {
+            if let Some(tail) = tail {
+                if let Some((_, child)) = fields.get_mut(index) { json_remove_path(child, tail); }
+            } else {
+                fields.remove(index);
+            }
+        }
+    }
+}
+
+fn lookup_values_match(local: Option<&Json>, foreign: Option<&Json>) -> bool {
+    let Some(foreign) = foreign else {
+        return match local {
+            None | Some(Json::Null) => true,
+            Some(Json::Arr(items)) => items.iter().any(|item| matches!(item, Json::Null)),
+            _ => false,
+        };
+    };
+    let foreign_values: Vec<&Json> = match foreign {
+        Json::Arr(items) => items.iter().collect(),
+        value => vec![value],
+    };
+    match local {
+        None | Some(Json::Null) => foreign_values.iter().any(|value| matches!(**value, Json::Null)),
+        Some(Json::Arr(items)) => items.iter().any(|left| foreign_values.iter().any(|right| json_equal(left, right))),
+        Some(left) => foreign_values.iter().any(|right| json_equal(left, right)),
+    }
+}
+
+fn json_equal(left: &Json, right: &Json) -> bool {
+    match (left, right) {
+        (Json::Int(a), Json::Float(b)) | (Json::Float(b), Json::Int(a)) => (*a as f64) == *b,
+        _ => left == right,
+    }
+}
+
+fn json_filter_matches(doc: &Json, filter: &Filter) -> bool {
+    match filter {
+        Filter::And(parts) => parts.iter().all(|part| json_filter_matches(doc, part)),
+        Filter::Or(parts) => parts.iter().any(|part| json_filter_matches(doc, part)),
+        Filter::Field(cond) => {
+            let value = json_get_path(doc, &cond.field);
+            cond.preds.iter().all(|pred| json_field_predicate(value, pred))
+        }
+    }
+}
+
+fn json_field_predicate(value: Option<&Json>, pred: &Pred) -> bool {
+    match pred {
+        Pred::Exists(wanted) => value.map(|v| !matches!(v, Json::Null)).unwrap_or(false) == *wanted,
+        Pred::ElemMatch(filter) => match value {
+            Some(Json::Arr(items)) => items.iter().any(|item| match item {
+                Json::Obj(_) => json_filter_matches(item, filter),
+                _ => filter_matches_scalar(filter, item),
+            }),
+            _ => false,
+        },
+        Pred::Size(n) => matches!(value, Some(Json::Arr(items)) if items.len() as i64 == *n),
+        Pred::All(wanted) => matches!(value, Some(Json::Arr(items)) if wanted.iter().all(|w| items.iter().any(|v| val_eq(v, w)))),
+        Pred::Ne(wanted) => match value {
+            Some(Json::Arr(items)) => !items.iter().any(|item| val_eq(item, wanted)),
+            Some(value) => !val_eq(value, wanted),
+            None => true,
+        },
+        Pred::Eq(wanted) => match value {
+            Some(Json::Arr(items)) => items.iter().any(|item| val_eq(item, wanted)),
+            Some(value) => val_eq(value, wanted),
+            None => false,
+        },
+        Pred::In(wanted) => match value {
+            Some(Json::Arr(items)) => items.iter().any(|item| wanted.iter().any(|w| val_eq(item, w))),
+            Some(value) => wanted.iter().any(|w| val_eq(value, w)),
+            None => false,
+        },
+        Pred::Cmp(op, wanted) => match value {
+            Some(Json::Arr(items)) => items.iter().any(|item| json_cmp_pred(item, *op, wanted)),
+            Some(value) => json_cmp_pred(value, *op, wanted),
+            None => false,
+        },
+    }
+}
+
+fn json_cmp_pred(value: &Json, op: CmpOp, wanted: &Val) -> bool {
+    match (value.as_f64(), wanted.as_f64()) {
+        (Some(left), Some(right)) => match op {
+            CmpOp::Eq => left == right,
+            CmpOp::Gt => left > right,
+            CmpOp::Gte => left >= right,
+            CmpOp::Lt => left < right,
+            CmpOp::Lte => left <= right,
+        },
+        _ => false,
+    }
+}
+
+fn group_documents(docs: Vec<Json>, spec: &GroupSpec) -> Vec<Json> {
+    let mut groups: Vec<(Json, Vec<Json>)> = Vec::new();
+    for doc in docs {
+        let key = json_get_path(&doc, &spec.by).cloned().unwrap_or(Json::Null);
+        if let Some((_, rows)) = groups.iter_mut().find(|(known, _)| json_equal(known, &key)) {
+            rows.push(doc);
+        } else {
+            groups.push((key, vec![doc]));
+        }
+    }
+    groups.into_iter().map(|(key, rows)| {
+        let mut output = Json::Obj(vec![("_id".to_string(), key)]);
+        for (name, acc) in &spec.accs {
+            let value = match acc {
+                Acc::Count => Json::Int(rows.len() as i64),
+                Acc::Sum(path) => Json::Float(rows.iter().filter_map(|row| json_get_path(row, path).and_then(Json::as_f64)).sum()),
+                Acc::Avg(path) => {
+                    let nums: Vec<f64> = rows.iter().filter_map(|row| json_get_path(row, path).and_then(Json::as_f64)).collect();
+                    let sum: f64 = nums.iter().sum();
+                    Json::Float(if nums.is_empty() { 0.0 } else { sum / nums.len() as f64 })
+                }
+                Acc::Min(path) => Json::Float(rows.iter().filter_map(|row| json_get_path(row, path).and_then(Json::as_f64)).reduce(f64::min).unwrap_or(f64::INFINITY)),
+                Acc::Max(path) => Json::Float(rows.iter().filter_map(|row| json_get_path(row, path).and_then(Json::as_f64)).reduce(f64::max).unwrap_or(f64::NEG_INFINITY)),
+            };
+            if let Json::Obj(fields) = &mut output { fields.push((name.clone(), value)); }
+        }
+        output
+    }).collect()
 }
 
 fn cmp_json(a: Option<&Json>, b: Option<&Json>) -> std::cmp::Ordering {

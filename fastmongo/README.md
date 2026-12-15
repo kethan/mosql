@@ -57,16 +57,17 @@ interop, one-shot queries, or a 300 KB binary.
 
 A 5M-document analytics engine. The single-file, single-writer design targets
 working sets of ~50–250 MB. `SPEC.md` §9 lists what is deliberately deferred
-(zone maps/range indexes, compression, `$lookup`/`$unwind`, mmap) with the
-reason for each.
+(zone maps/range indexes, compression, `$facet`, mmap) with the reason for each.
 
 ## Status
 
-Rev-3 baseline was green on Linux and macOS (53 integration + 29 unit + 3
-gate tests, clippy clean, 515 KB stripped). Nested documents (`NESTED.md`),
-scalar arrays, and secondary equality indexes are in that baseline. **Object-
-array snapshot format v3 is under implementation**; it is not a release claim
-until its storage, migration, and corruption tests pass. Object `$elemMatch`,
-`$unwind`, and `$lookup` remain later work. `bench/compare.py` is measured in
-[`BENCH.md`](BENCH.md) against mosql-file, SQLite and DuckDB. Streaming ingest
-(§4.2) and the 5M benchmark harness (§8.4) remain tracked in SPEC §12a.
+The object-array snapshot format v3 stores ordered object elements in child
+columns, retains readers for formats 1 and 2, and upgrades old files before
+object-array writes. Object `$elemMatch` evaluates all predicates against the
+same element. The scoped aggregation subset now includes `$unwind` and
+same-database equality `$lookup`; these stages materialize documents, while
+pipelines without them retain the columnar match/group path. Nested arrays,
+`$facet`, and broader MongoDB semantics remain out of scope. `bench/compare.py`
+is measured in [`BENCH.md`](BENCH.md) against mosql-file, SQLite and DuckDB.
+Streaming ingest (§4.2) and the 5M benchmark harness (§8.4) remain tracked in
+SPEC §12a.

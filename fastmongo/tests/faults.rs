@@ -1520,3 +1520,76 @@ fn reopened_dict_columns_have_their_lookup_map() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Object `$elemMatch` binds all nested predicates to one stored element.
+#[test]
+fn object_elem_match_preserves_element_identity() {
+    let d = tmpdir("obj-elem-match");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [
+            r#"{"_id":1,"items":[{"sku":"x","qty":2,"details":{"active":true}},{"sku":"y","qty":9}]}"#,
+            r#"{"_id":2,"items":[{"sku":"x","qty":9}]}"#,
+            r#"{"_id":3,"items":[{"sku":"y","qty":2}]}"#,
+        ] {
+            let mut tx = db.begin();
+            tx.insert("t", doc(body)).expect("stage");
+            tx.commit().expect("commit");
+        }
+        let c = db.coll("t").expect("collection");
+        let filter = fastmongo::engine::compile_filter(&doc(
+            r#"{"items":{"$elemMatch":{"sku":"x","qty":{"$gte":5}}}}"#,
+        )).expect("filter");
+        let rows = fastmongo::engine::find_all(c, &filter);
+        assert_eq!(rows.len(), 1, "conditions must match the same item");
+        assert_eq!(rows[0].get("_id").and_then(Json::as_i64), Some(2));
+
+        let nested = fastmongo::engine::compile_filter(&doc(
+            r#"{"items":{"$elemMatch":{"sku":"x","details.active":true}}}"#,
+        )).expect("nested object-array filter");
+        let nested_rows = fastmongo::engine::find_all(c, &nested);
+        assert_eq!(nested_rows.len(), 1);
+        assert_eq!(nested_rows[0].get("_id").and_then(Json::as_i64), Some(1));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `$unwind` and scoped equality `$lookup` compose with match/project stages.
+#[test]
+fn unwind_match_project_and_equality_lookup_run_in_order() {
+    let d = tmpdir("pipeline-unwind-lookup");
+    let path = d.join("app.fdb");
+    {
+        let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
+        for body in [
+            r#"{"_id":1,"lines":[{"sku":"a","qty":1},{"sku":"b","qty":5}]}"#,
+            r#"{"_id":2,"lines":[{"sku":"a","qty":8}]}"#,
+        ] {
+            let mut tx = db.begin();
+            tx.insert("orders", doc(body)).expect("stage order");
+            tx.commit().expect("commit order");
+        }
+        for body in [
+            r#"{"_id":11,"sku":"a","name":"Alpha"}"#,
+            r#"{"_id":12,"sku":"b","name":"Beta"}"#,
+        ] {
+            let mut tx = db.begin();
+            tx.insert("catalog", doc(body)).expect("stage catalog");
+            tx.commit().expect("commit catalog");
+        }
+        let pipeline = fastmongo::engine::compile_pipeline(&doc(
+            r#"[{"$unwind":"$lines"},{"$match":{"lines.qty":{"$gte":5}}},{"$lookup":{"from":"catalog","localField":"lines.sku","foreignField":"sku","as":"product"}},{"$project":{"order":"$_id","qty":"$lines.qty","product":"$product"}}]"#,
+        )).expect("pipeline");
+        let orders = db.coll("orders").expect("orders");
+        let out = fastmongo::engine::aggregate_with_lookup(orders, &pipeline, |name| db.coll(name))
+            .expect("aggregate");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].get("order").and_then(Json::as_i64), Some(1));
+        assert_eq!(out[0].get("qty").and_then(Json::as_i64), Some(5));
+        let product = out[0].get("product").and_then(|v| match v { Json::Arr(a) => a.first(), _ => None }).expect("joined product");
+        assert_eq!(product.get("name").and_then(Json::as_str), Some("Beta"));
+        assert_eq!(out[1].get("order").and_then(Json::as_i64), Some(2));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
