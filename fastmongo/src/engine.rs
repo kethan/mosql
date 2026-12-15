@@ -280,7 +280,17 @@ fn eval_inner(c: &Collection, f: &Filter, live: &Mask, base: usize, n: usize) ->
             }
             // Missing column: only `$exists:false` matches (SPEC §5.2).
             None => {
-                if cond.preds.iter().all(|p| matches!(p, Pred::Exists(false))) {
+                // Object-array element paths are stored in child columns, not
+                // parent fields. Their predicate semantics arrive with the
+                // object `$elemMatch` query milestone; do not mistake them
+                // for globally absent top-level fields in the meantime.
+                let nested_object_array_path = c.order.iter().any(|name| {
+                    cond.field.strip_prefix(name).map(|tail| tail.starts_with('.')) == Some(true)
+                        && matches!(c.col(name), Some(Col::ObjArr { .. }))
+                });
+                if nested_object_array_path {
+                    Mask::zero()
+                } else if cond.preds.iter().all(|p| matches!(p, Pred::Exists(false))) {
                     *live
                 } else {
                     Mask::zero()
@@ -437,6 +447,22 @@ fn pred_mask(col: &Col, p: &Pred, live: &Mask, base: usize, n: usize) -> Mask {
                         if yes {
                             word |= 1u64 << b;
                         }
+                    }
+                }
+                Col::ObjArr { start: offsets, null, .. } => {
+                    for b in 0..len {
+                        let row = base + start + b;
+                        if get_bit(null, row) { continue; }
+                        let Some((lo, hi)) = arr_range(offsets, row) else { continue };
+                        let yes = match p {
+                            Pred::Exists(true) => true,
+                            Pred::Exists(false) => false,
+                            Pred::Size(n) => (hi - lo) as i64 == *n,
+                            // Object equality and object `$elemMatch` are
+                            // intentionally added in the next query milestone.
+                            _ => false,
+                        };
+                        if yes { word |= 1u64 << b; }
                     }
                 }
             }
@@ -1119,7 +1145,7 @@ fn num_at(col: &Col, row: usize) -> Option<f64> {
         Col::Bool { bits, .. } => Some(u64::from(get_bit(bits, row)) as f64),
         // Not a number, and neither is a string: accumulators and sorts treat
         // an array cell the same way they treat a non-numeric scalar.
-        Col::Dict { .. } | Col::Arr { .. } => None,
+        Col::Dict { .. } | Col::Arr { .. } | Col::ObjArr { .. } => None,
     }
 }
 
@@ -1163,6 +1189,26 @@ mod tests {
             let want = id % 3 == 0;
             assert_eq!(m.bit(r), want, "row {} (chunk bit {})", id, r);
         }
+    }
+
+    #[test]
+    fn object_array_exists_and_size_use_parent_offsets() {
+        let mut c = Collection::new("t");
+        for bytes in [
+            br#"{"_id":1,"items":[{"x":1},{"x":2}]}"#.as_slice(),
+            br#"{"_id":2,"items":[]}"#.as_slice(),
+            br#"{"_id":3,"items":null}"#.as_slice(),
+        ] {
+            c.insert_row(&json::parse(bytes).expect("parse")).expect("insert");
+        }
+        let size_two = compile_filter(&json::parse(br#"{"items":{"$size":2}}"#).expect("parse"))
+            .expect("compile");
+        let ids: Vec<i64> = find_all(&c, &size_two).iter().filter_map(|d| d.get("_id").and_then(Json::as_i64)).collect();
+        assert_eq!(ids, vec![1]);
+        let exists = compile_filter(&json::parse(br#"{"items":{"$exists":true}}"#).expect("parse"))
+            .expect("compile");
+        let ids: Vec<i64> = find_all(&c, &exists).iter().filter_map(|d| d.get("_id").and_then(Json::as_i64)).collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]

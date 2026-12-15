@@ -62,10 +62,11 @@ reason for each.
 
 ## Status
 
-Rev-3 spec, built and green on Linux and macOS: 53 integration + 29 unit + 3
-gate tests, clippy clean, 515 KB stripped. Nested documents (`NESTED.md`),
-arrays of scalars with `$size`/`$all`/`$elemMatch`, and secondary equality
-indexes are implemented; `bench/compare.py` is measured in [`BENCH.md`](BENCH.md)
-against mosql-file, SQLite and DuckDB. Streaming ingest (§4.2) and the 5M
-benchmark harness (§8.4) are the remaining work; `SPEC.md` §12a tracks each
-item as verified or pending.
+Rev-3 baseline was green on Linux and macOS (53 integration + 29 unit + 3
+gate tests, clippy clean, 515 KB stripped). Nested documents (`NESTED.md`),
+scalar arrays, and secondary equality indexes are in that baseline. **Object-
+array snapshot format v3 is under implementation**; it is not a release claim
+until its storage, migration, and corruption tests pass. Object `$elemMatch`,
+`$unwind`, and `$lookup` remain later work. `bench/compare.py` is measured in
+[`BENCH.md`](BENCH.md) against mosql-file, SQLite and DuckDB. Streaming ingest
+(§4.2) and the 5M benchmark harness (§8.4) remain tracked in SPEC §12a.

@@ -9,10 +9,9 @@ use crate::columns::{get_bit, set_bit, Collection, Col, PkIndex};
 /// On-disk snapshot format. 1 added an explicit length to bool columns.
 /// Bumped whenever the column codec changes shape; readers reject anything
 /// they were not built for rather than misinterpreting it.
-/// Snapshot format. 1: columns only. 2: columns + persisted index names.
-/// The codec version (`wal::FORMAT_VERSION`) is a separate axis: it covers
-/// column tags (v2 = arrays), this covers the snapshot envelope.
-pub const SNAPSHOT_FORMAT: u32 = 2;
+/// Snapshot format. 1: columns; 2: persisted index names; 3: object-array
+/// child columns. The outer codec/WAL version is a separate axis.
+pub const SNAPSHOT_FORMAT: u32 = 3;
 use crate::json::Json;
 use crate::lock::{self, FileLock};
 use crate::tx::{OpKind, StagedOp, Transaction};
@@ -47,6 +46,7 @@ pub struct Db {
     pub colls: HashMap<String, Collection>,
     pub path: PathBuf,
     snapshot_end: u64,
+    snapshot_format: u32,
     /// Held for the Db's lifetime: the flock must outlive every write.
     _lock: Option<FileLock>,
     file: File,
@@ -83,13 +83,12 @@ impl Db {
         f.read_exact(&mut header)
             .map_err(|_| DbError::Corrupt("short header".into()))?;
         let (snapshot_end, format) = wal::decode_header(&header)?;
-        // Dual-read: 1 is a pre-index snapshot, 2 adds the index-name block.
-        // 0 stays refused: it encoded bool columns without their true length,
-        // so a 1M-row bool column read back as 64M rows and the rows are not
-        // recoverable from the bytes. Refusing is the only honest option.
+        // Dual-read formats 1/2; format 3 adds object-array child columns.
+        // Format 0 stays refused: it encoded bool columns without their true
+        // length, so the rows are not recoverable from the bytes.
         if !(1..=SNAPSHOT_FORMAT).contains(&format) {
             return Err(DbError::Corrupt(format!(
-                "unsupported snapshot format {} (this build writes {});                  the file predates the bool-length fix and must be rebuilt",
+                "unsupported snapshot format {} (this build reads/writes 1..={})",
                 format, SNAPSHOT_FORMAT
             )));
         }
@@ -144,6 +143,7 @@ impl Db {
             colls,
             path: path.to_path_buf(),
             snapshot_end,
+            snapshot_format: format,
             _lock: lock,
             file: f,
             wal_frames: rep.frames,
@@ -216,18 +216,22 @@ impl Db {
             return Ok(0);
         }
         let t0 = std::time::Instant::now();
+        // Structural validation (SPEC §4.1 R3): every op must be applicable
+        // against the current state *and* earlier ops in this same frame.
+        validate_ops(&self.colls, ops)?;
+        // Older readers reject snapshot format 3 before replaying the WAL.
+        // Make that marker durable before the first object-array WAL payload,
+        // otherwise an old reader could truncate a frame it cannot apply.
+        if self.snapshot_format < 3 && ops.iter().any(|op| json_contains_object_array(&op.payload)) {
+            self.compact()?;
+        }
+        let t_validate = t0.elapsed();
         let frame = wal::encode_frame(self.wal_frames as u64 + 1, ops);
         let t_encode = t0.elapsed();
         if !wal::frame_is_valid(&frame) {
             return Err(DbError::Corrupt("commit: frame failed its own checksum".into()));
         }
         let t_valid = t0.elapsed();
-        // Structural validation (SPEC §4.1 R3): every op must be applicable
-        // against the current state *and* earlier ops in this same frame. This
-        // is the cheap equivalent of a dry-run replay; a full replay needs a
-        // column copy per commit, which the benchmark would notice.
-        validate_ops(&self.colls, ops)?;
-        let t_validate = t0.elapsed();
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&frame)?;
         let t_write = t0.elapsed();
@@ -255,12 +259,12 @@ impl Db {
             // report, and the shape is what matters.
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
-                "  commit[{} ops, first frame] encode {:.1} valid {:.1} validate {:.1} write {:.1} sync {:.1} replay {:.1} ms",
+                "  commit[{} ops, first frame] validate/upgrade {:.1} encode {:.1} valid {:.1} write {:.1} sync {:.1} replay {:.1} ms",
                 ops.len(),
-                ms(t_encode),
+                ms(t_validate),
+                ms(t_encode - t_validate),
                 ms(t_valid - t_encode),
-                ms(t_validate - t_valid),
-                ms(t_write - t_validate),
+                ms(t_write - t_valid),
                 ms(t_sync - t_write),
                 ms(t_replay - t_sync),
             );
@@ -372,6 +376,7 @@ impl Db {
         };
         self.colls = colls;
         self.snapshot_end = snapshot_end;
+        self.snapshot_format = SNAPSHOT_FORMAT;
         self.wal_frames = 0;
         self.wal_valid_bytes = 0;
         self.torn_bytes = 0;
@@ -559,6 +564,17 @@ fn validate_ops(
     Ok(())
 }
 
+fn json_contains_object_array(value: &Json) -> bool {
+    match value {
+        Json::Arr(items) => {
+            items.iter().any(|item| matches!(item, Json::Obj(_)))
+                || items.iter().any(json_contains_object_array)
+        }
+        Json::Obj(fields) => fields.iter().any(|(_, child)| json_contains_object_array(child)),
+        _ => false,
+    }
+}
+
 fn sync_parent(path: &Path) -> Result<(), DbError> {
     let dir = path
         .parent()
@@ -601,10 +617,28 @@ pub(crate) fn apply_insert(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
     Ok(())
 }
 
-/// Can every `$set` pair be stored? No `_id` (immutable), no nested value
-/// (v2). `set_field` only rejects `_id` and quietly stores anything else it
-/// cannot represent as null, so both the pre-write validator and the applier
-/// must run this or a nested `$set` becomes silent data loss.
+fn validate_array_shape(items: &[Json], field: &str) -> Result<(), DbError> {
+    let has_object = items.iter().any(|i| matches!(i, Json::Obj(_)));
+    if has_object {
+        if items.iter().any(|i| !matches!(i, Json::Obj(_))) {
+            return Err(DbError::UnsupportedField(format!(
+                "{}: object arrays cannot mix objects with scalars or nested arrays", field
+            )));
+        }
+        for item in items {
+            let mut flat = Vec::new();
+            crate::columns::flatten_object_element(&mut flat, "", item)?;
+        }
+    } else if items.iter().any(|i| matches!(i, Json::Arr(_))) {
+        return Err(DbError::UnsupportedField(format!("{}: nested arrays are not supported", field)));
+    }
+    Ok(())
+}
+
+/// Can every `$set` pair be stored? `_id` is immutable; nested objects are
+/// flattened, and arrays use the same shape validation as insert. The
+/// pre-write validator and applier must agree or an unsupported value could
+/// become silent null data.
 pub(crate) fn validate_sets(sets: &[Json]) -> Result<(), DbError> {
     for pair in sets.chunks_exact(2) {
         let field = pair
@@ -623,16 +657,18 @@ pub(crate) fn validate_sets(sets: &[Json]) -> Result<(), DbError> {
                 field
             )));
         }
-        // Arrays are storable now, but only as flat lists of scalars: an
-        // object or nested array inside one has no child column type and
-        // would be silently dropped.
-        if let Json::Arr(items) = value {
-            if items.iter().any(|i| matches!(i, Json::Obj(_) | Json::Arr(_))) {
-                return Err(DbError::UnsupportedField(format!(
-                    "{}: arrays of objects/nested arrays are not supported",
-                    field
-                )));
+        // Keep update validation aligned with insert validation, including
+        // arrays nested under an object passed to `$set`.
+        match value {
+            Json::Arr(items) => validate_array_shape(items, field)?,
+            Json::Obj(_) => {
+                let mut flat = Vec::new();
+                crate::columns::flatten(&mut flat, field, value)?;
+                for (path, nested) in flat {
+                    if let Json::Arr(items) = nested { validate_array_shape(&items, &path)?; }
+                }
             }
+            _ => {}
         }
     }
     Ok(())
@@ -683,7 +719,26 @@ pub(crate) fn apply_delete(coll: &mut Collection, doc: &Json) -> Result<(), DbEr
 // payload length is unambiguous; encoders pad short columns with nulls.
 // ---------------------------------------------------------------------------
 
-pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
+fn trim_scalar_column(col: &mut Col, rows: usize) -> Result<(), DbError> {
+    if col.null_mask().len() != rows.saturating_add(63) / 64 {
+        return Err(DbError::Corrupt("child null-mask length disagrees with child rows".into()));
+    }
+    match col {
+        Col::Int { v, .. } => { if v.len() < rows { return Err(DbError::Corrupt("short child int column".into())); } v.truncate(rows); }
+        Col::Float { v, .. } => { if v.len() < rows { return Err(DbError::Corrupt("short child float column".into())); } v.truncate(rows); }
+        Col::Bool { bits, len, .. } => {
+            let words = rows.saturating_add(63) / 64;
+            if *len < rows || bits.len() < words { return Err(DbError::Corrupt("short child bool column".into())); }
+            *len = rows;
+            bits.truncate(words);
+        }
+        Col::Dict { ids, .. } => { if ids.len() < rows { return Err(DbError::Corrupt("short child dict column".into())); } ids.truncate(rows); }
+        Col::Arr { .. } | Col::ObjArr { .. } => return Err(DbError::Corrupt("nested arrays in object-array child column".into())),
+    }
+    Ok(())
+}
+
+pub(crate) fn read_col(b: &[u8], snapshot_format: u32) -> Result<(Col, usize), DbError> {
     let corrupt = |m: &str| DbError::Corrupt(format!("col: {}", m));
     let tag = *b.first().ok_or_else(|| corrupt("empty"))?;
     let mut i = 1usize;
@@ -755,16 +810,20 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
             // Arr is variable width: `rows + 1` offsets, then the child column
             // as its own self-describing record. No `slots` padding here.
             let n_start = u32_at(&mut i)? as usize;
-            if n_start > (1 << 26) || n_start < 2 {
+            if n_start > (1 << 26) || n_start == 0 {
                 return Err(corrupt("arr offsets"));
             }
             let bytes = b.get(i..i + n_start * 4).ok_or_else(|| corrupt("arr bulk"))?;
             i += n_start * 4;
             let start = decode_u32(bytes);
+            if nw != start.len().saturating_sub(1).saturating_add(63) / 64 {
+                return Err(corrupt("arr parent null-mask length"));
+            }
             // The offsets must be a non-decreasing table: if they are not, a
             // later `value_json` would slice nonsense out of the child. This is
             // cheap (it is already in memory) and it is the check that makes a
             // corrupt file an error instead of a wrong answer.
+            if start.first().copied() != Some(0) { return Err(corrupt("arr offsets must start at zero")); }
             let mut prev = 0u32;
             for v in &start {
                 if *v < prev {
@@ -777,14 +836,48 @@ pub(crate) fn read_col(b: &[u8]) -> Result<(Col, usize), DbError> {
                 return Err(corrupt("arr offsets disagree with recorded child length"));
             }
             let rest = b.get(i..).ok_or_else(|| corrupt("arr child"))?;
-            let (child, used) = read_col(rest)?;
+            let (mut child, used) = read_col(rest, snapshot_format)?;
             i += used;
-            // The child is padded to a whole null word in memory, so this is
-            // >= child_len; anything smaller means the bytes are inconsistent.
-            if child.rows() < child_len {
-                return Err(corrupt("arr child shorter than its recorded length"));
-            }
+            trim_scalar_column(&mut child, child_len).map_err(|_| corrupt("invalid arr child length"))?;
             Col::Arr { start, child: Box::new(child), null }
+        }
+        5 => {
+            if snapshot_format < 3 { return Err(corrupt("object-array tag requires snapshot format 3")); }
+            let n_start = u32_at(&mut i)? as usize;
+            if n_start > (1 << 26) || n_start == 0 { return Err(corrupt("object-array offsets")); }
+            let bytes = b.get(i..i + n_start * 4).ok_or_else(|| corrupt("object-array offsets bytes"))?;
+            i += n_start * 4;
+            let start = decode_u32(bytes);
+            if nw != start.len().saturating_sub(1).saturating_add(63) / 64 {
+                return Err(corrupt("object-array parent null-mask length"));
+            }
+            if start.first().copied() != Some(0) { return Err(corrupt("object-array offsets must start at zero")); }
+            let mut prev = 0u32;
+            for offset in &start {
+                if *offset < prev { return Err(corrupt("object-array offsets not monotonic")); }
+                prev = *offset;
+            }
+            let child_rows = u32_at(&mut i)? as usize;
+            if child_rows != prev as usize { return Err(corrupt("object-array offsets disagree with child row count")); }
+            let n_fields = u32_at(&mut i)? as usize;
+            if n_fields > 1_000_000 { return Err(corrupt("absurd object-array field count")); }
+            let mut fields: Vec<(String, Col)> = Vec::with_capacity(n_fields);
+            for _ in 0..n_fields {
+                let name_len = *b.get(i).ok_or_else(|| corrupt("object-array field name length"))? as usize;
+                i += 1;
+                let name = std::str::from_utf8(b.get(i..i + name_len).ok_or_else(|| corrupt("object-array field name"))?)
+                    .map_err(|_| corrupt("object-array field utf-8"))?.to_string();
+                i += name_len;
+                if name.is_empty() || name.split('.').any(|part| part.is_empty()) {
+                    return Err(corrupt("invalid object-array field path"));
+                }
+                if fields.iter().any(|(old, _): &(String, Col)| old == &name) { return Err(corrupt("duplicate object-array field")); }
+                let (mut child, used) = read_col(b.get(i..).ok_or_else(|| corrupt("object-array child"))?, snapshot_format)?;
+                i += used;
+                trim_scalar_column(&mut child, child_rows).map_err(|_| corrupt("invalid object-array child length"))?;
+                fields.push((name, child));
+            }
+            Col::ObjArr { start, fields, null }
         }
         _ => return Err(corrupt("unknown tag")),
     };
@@ -798,9 +891,9 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
         Col::Float { .. } => 1,
         Col::Bool { .. } => 2,
         Col::Dict { .. } => 3,
-        // Tag 4 is new in format v2. A v1 reader rejects it, which is why the
-        // header version moves when any array column is present.
+        // Tags 4 and 5 are scalar/object arrays; format 3 gates object arrays.
         Col::Arr { .. } => 4,
+        Col::ObjArr { .. } => 5,
     });
     let nulls = col.null_mask();
     out.extend_from_slice(&(nulls.len() as u32).to_le_bytes());
@@ -838,6 +931,18 @@ pub(crate) fn write_col(out: &mut Vec<u8>, col: &Col) {
             let child_len = start.last().copied().unwrap_or(0);
             out.extend_from_slice(&child_len.to_le_bytes());
             write_col(out, child);
+        }
+        Col::ObjArr { start, fields, .. } => {
+            out.extend_from_slice(&(start.len() as u32).to_le_bytes());
+            for offset in start { out.extend_from_slice(&offset.to_le_bytes()); }
+            let child_rows = start.last().copied().unwrap_or(0);
+            out.extend_from_slice(&child_rows.to_le_bytes());
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for (name, child) in fields {
+                out.push(name.len().min(255) as u8);
+                out.extend_from_slice(name.as_bytes());
+                write_col(out, child);
+            }
         }
     }
 }
@@ -1145,7 +1250,7 @@ mod bulk_decode_tests {
             &mut buf,
             &crate::columns::Col::Int { v: ints.clone(), null: vec![0b0000_0001] },
         );
-        let (back, used) = read_col(&buf).expect("decode int");
+        let (back, used) = read_col(&buf, SNAPSHOT_FORMAT).expect("decode int");
         assert_eq!(used, buf.len(), "decoder must consume the whole column");
         match back {
             crate::columns::Col::Int { v, null } => {
@@ -1161,7 +1266,7 @@ mod bulk_decode_tests {
             &mut buf,
             &crate::columns::Col::Float { v: floats.clone(), null: vec![0] },
         );
-        let (back, used) = read_col(&buf).expect("decode float");
+        let (back, used) = read_col(&buf, SNAPSHOT_FORMAT).expect("decode float");
         assert_eq!(used, buf.len());
         match back {
             crate::columns::Col::Float { v, .. } => {
@@ -1184,7 +1289,7 @@ mod bulk_decode_tests {
                 null: vec![0],
             },
         );
-        let (back, used) = read_col(&buf).expect("decode dict");
+        let (back, used) = read_col(&buf, SNAPSHOT_FORMAT).expect("decode dict");
         assert_eq!(used, buf.len());
         match back {
             crate::columns::Col::Dict { ids, dict, .. } => {
@@ -1193,6 +1298,75 @@ mod bulk_decode_tests {
             }
             _ => panic!("expected dict column"),
         }
+    }
+
+    #[test]
+    fn object_array_commit_upgrades_snapshot_before_wal_append() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let dir = std::env::temp_dir().join(format!("fastmongo-objarr-{}-{}", std::process::id(), nonce));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("db.fdb");
+        {
+            let mut db = Db::open(&path, Mode::ReadWrite).expect("new db");
+            let mut tx = db.begin();
+            tx.insert("t", crate::json::parse(br#"{"_id":1,"n":7}"#).expect("parse")).expect("stage");
+            tx.commit().expect("ordinary commit");
+            db.compact().expect("snapshot");
+        }
+        // Simulate a legacy format-2 snapshot. Its payload only has scalar
+        // columns and the format-2 index-name block, so it remains readable.
+        {
+            let mut file = OpenOptions::new().read(true).write(true).open(&path).expect("open fixture");
+            let mut header = [0u8; wal::HEADER_LEN];
+            file.read_exact(&mut header).expect("read header");
+            let (end, _) = wal::decode_header(&header).expect("decode header");
+            file.seek(SeekFrom::Start(0)).expect("seek");
+            file.write_all(&wal::encode_header(end, 2)).expect("write legacy marker");
+            file.sync_all().expect("sync");
+        }
+        {
+            let mut db = Db::open(&path, Mode::ReadWrite).expect("open v2");
+            assert_eq!(db.snapshot_format, 2);
+            let mut tx = db.begin();
+            tx.insert("t", crate::json::parse(br#"{"_id":2,"items":[{"x":1}]}"#).expect("parse"))
+                .expect("stage object array");
+            tx.commit().expect("commit upgrades then appends");
+            assert_eq!(db.snapshot_format, 3);
+        }
+        {
+            let mut file = File::open(&path).expect("open final");
+            let mut header = [0u8; wal::HEADER_LEN];
+            file.read_exact(&mut header).expect("read final header");
+            assert_eq!(wal::decode_header(&header).expect("decode final").1, 3);
+        }
+        {
+            let db = Db::open(&path, Mode::ReadOnly).expect("reopen v3 plus WAL");
+            let row = db.coll("t").expect("collection").row_json(1);
+            assert_eq!(row.get("items"), Some(&crate::json::parse(br#"[{"x":1}]"#).expect("parse")));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn object_array_column_round_trips_and_requires_format_three() {
+        let mut coll = Collection::new("t");
+        let doc = crate::json::parse(br#"{"_id":1,"items":[{"n":3,"nested":{"s":"a"}},{"s":"b"}]}"#).expect("parse");
+        coll.insert_row(&doc).expect("insert");
+        let original = coll.col("items").expect("object array").value_json(0).expect("value");
+        let mut bytes = Vec::new();
+        write_col(&mut bytes, coll.col("items").expect("object array"));
+        let (decoded, used) = read_col(&bytes, 3).expect("format 3 decode");
+        assert_eq!(used, bytes.len());
+        assert_eq!(decoded.value_json(0), Some(original));
+        assert!(read_col(&bytes, 2).is_err(), "old snapshot format rejects tag 5");
+
+        let mut corrupt = bytes.clone();
+        // Tag + parent null-word count + null words + offset count; corrupt
+        // the first offset, which must be zero.
+        let first_offset = 1 + 4 + 8 + 4;
+        if let Some(byte) = corrupt.get_mut(first_offset) { *byte = 1; }
+        assert!(read_col(&corrupt, 3).is_err(), "bad offsets are Corrupt");
     }
 
     /// A column shorter than its null mask must pad with zeros, not panic.
@@ -1204,7 +1378,7 @@ mod bulk_decode_tests {
             &mut buf,
             &crate::columns::Col::Int { v: vec![7, 8, 9], null: vec![0] },
         );
-        let (back, _) = read_col(&buf).expect("decode padded");
+        let (back, _) = read_col(&buf, SNAPSHOT_FORMAT).expect("decode padded");
         match back {
             crate::columns::Col::Int { v, .. } => {
                 assert_eq!(v.len(), 64, "padded to one word");

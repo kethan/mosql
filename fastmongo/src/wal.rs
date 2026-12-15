@@ -15,7 +15,8 @@ pub const FRAME_MAGIC: u32 = 0x314d_4654; // "TFM1" LE
 pub const TX_BEGIN: u8 = 0x01;
 pub const TX_COMMIT: u8 = 0xFF;
 pub const HEADER_LEN: usize = 32;
-/// Current on-disk format. v2 adds column tag 4 (`Col::Arr`).
+/// Current WAL/JSON codec. v2 adds column tag 4 (`Col::Arr`); snapshot
+/// format v3 independently adds tag 5 for object arrays.
 /// Readers accept 1..=this; writers always emit this.
 pub const FORMAT_VERSION: u32 = 2;
 
@@ -371,8 +372,8 @@ pub fn encode_snapshot(colls: &[Collection]) -> Vec<u8> {
                 crate::store::write_col(&mut out, col);
             }
         }
-        // v3: the indexed field names. Written last in each collection so a
-        // v2 reader never sees it (it stops after the columns).
+        // Snapshot format 2+: indexed field names. Written last in each
+        // collection so a format-1 reader never sees it (it stops after columns).
         //
         // `index_names` is the authority, NOT `indexes.keys()`. The map is
         // derived state, and `vacuum` produces a fresh Collection whose map is
@@ -392,8 +393,8 @@ pub fn encode_snapshot(colls: &[Collection]) -> Vec<u8> {
 }
 
 /// Decode a snapshot. `format` is the snapshot format from the header: 1 has
-/// no index block, 2 does. Same dual-read rule as the codec -- a v1 file still
-/// opens, and upgrades the next time it is compacted.
+/// no index block, 2 adds persisted index names, and 3 adds object-array tag 5.
+/// Formats 1 and 2 remain readable and upgrade on compaction.
 pub fn decode_snapshot(b: &[u8], format: u32) -> Result<Vec<Collection>, DbError> {
     let corrupt = |m: &str| DbError::Corrupt(format!("snapshot: {}", m));
     let mut i = 0usize;
@@ -446,8 +447,11 @@ pub fn decode_snapshot(b: &[u8], format: u32) -> Result<Vec<Collection>, DbError
                 .to_string();
             i += cl;
             let t_col = std::time::Instant::now();
-            let (col, used) = crate::store::read_col(b.get(i..).unwrap_or_default())?;
+            let (col, used) = crate::store::read_col(b.get(i..).unwrap_or_default(), format)?;
             i += used;
+            if matches!(&col, crate::columns::Col::ObjArr { .. }) && col.rows() != rows {
+                return Err(corrupt("object-array parent row count mismatch"));
+            }
             if std::env::var_os("FM_PROFILE").is_some() {
                 let kind = match &col {
                     crate::columns::Col::Int { .. } => "int",
@@ -455,6 +459,7 @@ pub fn decode_snapshot(b: &[u8], format: u32) -> Result<Vec<Collection>, DbError
                     crate::columns::Col::Bool { .. } => "bool",
                     crate::columns::Col::Dict { .. } => "dict",
                     crate::columns::Col::Arr { .. } => "arr",
+                    crate::columns::Col::ObjArr { .. } => "object-array",
                 };
                 eprintln!(
                     "  col {:<8} {:<6} rows {:>8} {:>7.1} ms",

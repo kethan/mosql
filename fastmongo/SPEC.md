@@ -13,16 +13,16 @@
 >
 > **What this revision adds** (rev. 2 described a flat-scalar engine):
 > - **Nested documents** — flattened to dotted column names (`NESTED.md`).
-> - **Arrays** of scalars — `Col::Arr`, snapshot codec tag 4 (`v2`).
-> - **Array query operators** — membership, `$size`, `$all`, `$elemMatch`,
->   `$ne`, all resolved against the child column.
-> - **Secondary equality indexes** — `createIndex` / `dropIndex` / `indexes`,
->   definitions persisted in the snapshot (`format 2`), hash maps rebuilt on
->   open. This is what removes the full scan for point lookups.
+> - **Arrays** of scalars — `Col::Arr`, snapshot tag 4; object arrays use
+>   snapshot tag 5 / format 3 and list-of-struct child columns.
+> - **Array query operators** — scalar-array membership, `$size`, `$all`,
+>   `$elemMatch`, `$ne`; object arrays currently support `$exists`/`$size`.
+> - **Secondary equality indexes** — definitions persisted in snapshot format
+>   2+, hash maps rebuilt on open.
 >
-> **Format compatibility:** dual-read. Readers accept codec v1 and v2 and
-> snapshot format 1 and 2; writers always emit the newest. A v1 file opens,
-> answers queries, and upgrades on its next compaction — no migration step.
+> **Format compatibility:** readers accept codec v1/v2 and snapshot formats
+> 1–3; writers emit snapshot format 3. An object-array transaction against a
+> format 1/2 database first durably upgrades its snapshot before WAL append.
 >
 > Every number below is either
 > **MEASURED** on a real stable-Rust build (probe crate, ubuntu-latest, 4 vCPU,
@@ -64,12 +64,11 @@ It is **not**:
 - an in-memory database for 5M+ documents with per-document fsync commits;
 - a multi-writer server (that is the mosql-file HTTP/REST layer's job, if ever);
 - a document store for arbitrarily nested, deeply varying documents: nested
-  objects are **flattened to dotted columns** (`NESTED.md`) and arrays of
-  scalars are stored as `Col::Arr` (`v2`). What is *not* supported is arrays
-  of objects, nested arrays inside arrays, mixed-type arrays beyond the first
-  element, and document-to-document schema variation that breaks per-column
-  type stability — all rejected with a structured error, not silently mangled
-  (§3.2, §11b).
+  objects are **flattened to dotted columns** (`NESTED.md`); scalar arrays use
+  `Col::Arr` and one-level object arrays use the format-3 list-of-structs
+  column. Object-array filtering is still limited. Nested arrays, arrays inside
+  object-array elements, and mixed scalar/object arrays are refused; per-column
+  type conflicts keep the existing null/absent behavior (§3.1, §11b).
 
 The fit is: one file you can copy, one process that owns it, fsync durability
 per transaction, and a query path fast enough that an embedding application
@@ -110,8 +109,13 @@ A document is a JSON object. As implemented (rev. 3):
 - **`_id`:** `string`, `int`, `float`, or `bool` — required, unique, immutable;
 - **nested objects:** flattened to dotted column names (`user.name`), `NESTED.md`;
 - **arrays of scalars:** `Col::Arr` (snapshot format v2), with `$size`,
-  `$all`, `$elemMatch`, and membership operators. Typed by the first element;
-  arrays of objects/nested arrays are refused (§11b).
+  `$all`, scalar `$elemMatch`, and membership operators. Typed by the first
+  element.
+- **arrays of objects:** stored as an offset-indexed list-of-structs with
+  child columns (snapshot format v3); nested objects flatten within each
+  element. For now, only `$exists` and `$size` are supported on the array
+  column; object `$elemMatch` and dotted element-path filters are deferred.
+  Nested arrays and arrays inside object elements remain refused.
 
 `_id` must be a **string, int, float, or bool** — a scalar. The pk index is a
 map from a 64-bit hash to a row, and every object, array and null id hashes to
@@ -126,8 +130,8 @@ structured error, never a silent null.
 
 Rejected with `DbError::UnsupportedField` at **insert time** (never at read
 time): non-scalar `_id`, keys containing `.`, field names longer than 255
-bytes, documents with more than 255 fields, arrays of objects or nested
-arrays, and type conflicts with an existing column. Per-field **type
+bytes, documents with more than 255 fields, nested arrays, arrays nested inside
+object-array elements, and mixed object/scalar arrays. Per-field **type
 stability** is what lets the mask engine compare in tight loops: a field whose
 second document has a different type is a **type conflict**:
 
@@ -154,6 +158,13 @@ null mask:
 | `Float` | `Vec<f64>` | `Vec<u64>` |
 | `Bool` | `Vec<u64>` (bit-packed, 1 bit/row) | `Vec<u64>` |
 | `Dict` | `ids: Vec<u32>` + `dict: Vec<String>` + `lookup: HashMap<String, u32>` | `Vec<u64>` |
+
+Variable-width columns use CSR offsets:
+
+- `Arr`: parent null bitmap + `start: Vec<u32>` + one scalar child column.
+- `ObjArr` (snapshot format 3): parent null bitmap + parent-to-element
+  offsets + named scalar child columns, all aligned to the element row space.
+  Nested objects within each element are flattened to child paths.
 
 Plus, per collection:
 
@@ -368,14 +379,19 @@ silently.
 
 ```text
 offset 0     [32 B header]
-             magic "FDB1" | version u32 (= 1) | snapshot_end u64
-             | format u32 (0 = v1 uncompressed) | reserved | crc32c(header[0..28])
+             magic "FDB1" | codec_version u32 (= 2) | snapshot_end u64
+             | snapshot_format u32 (1 = columns, 2 = index names, 3 = object arrays)
+             | reserved | crc32c(header[0..28])
 offset 32    [snapshot: columnar blocks, see 6.5]         snapshot_end
 offset snapshot_end [WAL tail: frames, see 6.4]           EOF
 ```
 
-Header CRC covers **the header only** and is checked first. The `format` field
-is the reserved compression hook (§3.4).
+Header CRC covers **the header only** and is checked first. Codec version and
+snapshot format are separate axes: codec version covers WAL/JSON tags; snapshot
+format gates the snapshot column layout. New writes use snapshot format 3.
+New builds read formats 1–3. A pre-object-array build rejects format 3 at
+header validation before replaying the WAL; an object-array write to a format
+1/2 database first durably compacts it to format 3.
 
 ### 6.3 Compaction (normative, crash-safe)
 
@@ -441,6 +457,10 @@ col      := name_len u8 | name | type u8 | null_words u32 | u64[]
            Float -> rows × f64 (bit pattern)
            Bool  -> words u32 | u64[]
            Dict  -> n_dict u32 | (len u32 | utf8)* | rows × u32
+           Arr   -> (rows+1) u32 offsets | child_rows u32 | scalar child col
+           ObjArr (snapshot 3) -> (rows+1) u32 offsets | child_rows u32
+                        | n_fields u32 | (name_len u8 | name | child col)*
+coll (format >= 2) ends with n_indexes u32 | (name_len u8 | field_name)*
 ```
 
 Slot count is **derived from the null mask** (`words × 64`), so the payload
@@ -611,9 +631,10 @@ is a release checklist item, budgeted like `mosql-file`'s dispatch-only bench):
 | feature | why deferred | what it would buy |
 | --- | --- | --- |
 | **Zone maps / range indexes** | equality indexes exist (definitions persisted, maps rebuilt on open); range/zone maps are a new on-disk structure that must stay crash-safe, and 1.0 only answers equality point lookups with an index | 10–100× on range-selective `$match`; the path to 5M docs at 25 ms |
+| **Object `$elemMatch`** | child-column masks must intersect predicates within one element range, never across elements | correct queries on object arrays |
 | **`$not`, `$nor`** | document-level negation needs per-document state | full MongoDB boolean surface |
 | **Compression** (§3.4) | beyond the product envelope; make every scan a decode | 2–4× footprint |
-| **`$lookup`, `$unwind`, `$facet`** | arrays of scalars are stored and queryable (`Col::Arr`, `$size`/`$all`/`$elemMatch`), but unwinding or joining them needs a document mode the engine deliberately lacks | mosql-file already has these over NDJSON |
+| **`$lookup`, `$unwind`, `$facet`** | object arrays can be stored as child columns, but pipeline stages need row expansion/join output materialization and (for `$lookup`) multi-collection semantics | mosql-file already has these over NDJSON |
 | **Shared readers / lock upgrades** | atomic rename already makes read-only opens safe (§6.1) | concurrent readers |
 | **Windows** | `flock` is POSIX; `LockFileEx` behind `cfg` is mechanical but untested here | platform reach |
 | **mmap** | `find()` streaming is enough inside the envelope; mmap brings SIGBUS-on-truncation questions | zero-copy scans on >RAM data |
@@ -884,9 +905,10 @@ express it is a gap; a query that returns the wrong rows is a bug.
 | Index **maps are in memory**, rebuilt on open | a one-lookup session still pays full decode | persisting the index itself means a second on-disk structure to keep correct through crash and compaction. Definitions persist; the structure does not |
 | **One index per query** | multi-field filters use at most one index | a partial plan that is wrong is worse than no plan |
 | Array **content ranges** (`{n:{$gt:3}}` where `n` is an array) match **nothing** | use `$elemMatch` instead | element-wise ordering against a whole array is not defined; guessing would be a wrong answer |
-| `$elemMatch` supports **scalar operators only** | no `$elemMatch` over objects | arrays of objects are not storable at all |
+| `$elemMatch` supports **scalar operators only** | no object `$elemMatch` or same-element object predicates yet | object-array query execution is a separate child-column mask plan |
 | **Mixed-type arrays** are typed by the **first element** | `["a", 1]` stores `1` as a child null | one child column, one type. A variant column is a format change |
-| Arrays of **objects / nested arrays** are **refused** | `UnsupportedField` at insert | no column type for them |
+| Object arrays support only `$exists`/`$size` for now | no object `$elemMatch` or dotted child-path filters; those predicates do not scan child columns | object-array query execution is a separate child-column mask plan |
+| **Nested arrays** and arrays inside object-array elements are refused | `UnsupportedField` at insert | v3 supports a single list-of-structs level; deeper nesting needs recursive offsets |
 | `$set` of an array rebuilds the **whole column** | O(column) per such update | offsets for later rows all shift |
 | `vacuum` rebuilds array columns **O(children)** | slow compaction on array-heavy data | inherent to repacking offsets |
 | Keys may not contain `.` | nested paths use it | one separator, no escaping |

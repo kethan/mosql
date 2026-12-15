@@ -189,6 +189,10 @@ pub enum Col {
     /// strings, floats and bools all work without new code -- and an empty
     /// array is `start[r] == start[r+1]`, distinct from a null cell.
     Arr { start: Vec<u32>, child: Box<Col>, null: Vec<u64> },
+    /// List-of-structs: parent row `r` owns object elements in
+    /// `start[r]..start[r+1]`; every child field column is aligned to that
+    /// element row space. Field paths are flattened relative to each object.
+    ObjArr { start: Vec<u32>, fields: Vec<(String, Col)>, null: Vec<u64> },
 }
 
 impl Col {
@@ -199,7 +203,7 @@ impl Col {
             Col::Bool { len, .. } => *len,
             Col::Dict { ids, .. } => ids.len(),
             // `start` holds rows+1 offsets, so the row count is len-1.
-            Col::Arr { start, .. } => start.len().saturating_sub(1),
+            Col::Arr { start, .. } | Col::ObjArr { start, .. } => start.len().saturating_sub(1),
         }
     }
     pub fn null_mask(&self) -> &[u64] {
@@ -207,7 +211,7 @@ impl Col {
             Col::Int { null, .. } | Col::Float { null, .. } => null,
             Col::Bool { null, .. } => null,
             Col::Dict { null, .. } => null,
-            Col::Arr { null, .. } => null,
+            Col::Arr { null, .. } | Col::ObjArr { null, .. } => null,
         }
     }
     pub fn is_null(&self, row: usize) -> bool {
@@ -218,14 +222,22 @@ impl Col {
     /// (SPEC §6.5: it is a write/filter-only structure, and it costs one
     /// HashMap entry per distinct string).
     pub(crate) fn ensure_lookup(&mut self) {
-        if let Col::Dict { dict, lookup, .. } = self {
-            if lookup.len() != dict.len() {
-                lookup.clear();
-                lookup.reserve(dict.len());
-                for (i, s) in dict.iter().enumerate() {
-                    lookup.insert(s.clone(), i as u32);
+        match self {
+            Col::Dict { dict, lookup, .. } => {
+                if lookup.len() != dict.len() {
+                    lookup.clear();
+                    lookup.reserve(dict.len());
+                    for (i, s) in dict.iter().enumerate() {
+                        lookup.insert(s.clone(), i as u32);
+                    }
                 }
             }
+            Col::ObjArr { fields, .. } => {
+                for (_, field) in fields {
+                    field.ensure_lookup();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -263,6 +275,9 @@ impl Col {
                 ids.len() * 4 + nulls + dict.iter().map(|s| s.len() + 24).sum::<usize>()
             }
             Col::Arr { start, child, .. } => start.len() * 4 + child.heap_bytes() + nulls,
+            Col::ObjArr { start, fields, .. } => {
+                start.len() * 4 + nulls + fields.iter().map(|(n, c)| n.len() + c.heap_bytes()).sum::<usize>()
+            }
         }
     }
 }
@@ -472,9 +487,8 @@ pub fn field_name_is_valid(name: &str) -> bool {
 /// `("user.name", Str("Ann"))`. The column store is untouched -- nesting is a
 /// *naming* problem, not a layout one, which is why it costs no format change.
 ///
-/// Arrays are still rejected: they are variable-length, the codec pads every
-/// column to a fixed slot count, and that needs a new column type and format
-/// version (see NESTED.md).
+/// Arrays stay as whole values here: the collection insertion path decides
+/// whether a field uses the scalar-array or object-array column variant.
 ///
 /// An empty object contributes no columns, so `{"a": {}}` is indistinguishable
 /// from `{}` after a round trip. That is a documented lossy case.
@@ -520,7 +534,7 @@ pub fn flatten(
         };
         match v {
             Json::Obj(_) => flatten(out, &name, v)?,
-            // Arrays are stored as Col::Arr (format v2).
+            // Arrays are stored as Col::Arr or Col::ObjArr (snapshot format 3).
             Json::Arr(_) => out.push((name, v.clone())),
             scalar => out.push((name, scalar.clone())),
         }
@@ -528,13 +542,47 @@ pub fn flatten(
     Ok(())
 }
 
-/// Validate that a document can be stored, without allocating.
+/// Flatten one object-array element to scalar child fields. Nested objects are
+/// flattened relative to the element; arrays are deliberately unsupported in
+/// this first object-array format.
+pub(crate) fn flatten_object_element(out: &mut Vec<(String, Json)>, prefix: &str, doc: &Json) -> Result<(), crate::DbError> {
+    let kv = match doc {
+        Json::Obj(kv) => kv,
+        _ => return Err(crate::DbError::UnsupportedField("array element must be an object".into())),
+    };
+    if kv.len() > 255 {
+        return Err(crate::DbError::UnsupportedField("object-array element has more than 255 fields".into()));
+    }
+    for (key, value) in kv {
+        if !field_name_is_valid(key) {
+            return Err(crate::DbError::UnsupportedField(format!("{}: invalid object-array field name", key)));
+        }
+        let path = if prefix.is_empty() { key.clone() } else { format!("{}.{}", prefix, key) };
+        if path.len() > 255 {
+            return Err(crate::DbError::UnsupportedField("object-array field path longer than 255 bytes".into()));
+        }
+        match value {
+            Json::Obj(_) => flatten_object_element(out, &path, value)?,
+            Json::Arr(_) => return Err(crate::DbError::UnsupportedField(format!("{}: arrays inside object arrays are not supported", path))),
+            scalar => {
+                if out.iter().any(|(existing, _)| existing == &path) {
+                    return Err(crate::DbError::UnsupportedField(format!("{}: duplicate flattened field", path)));
+                }
+                out.push((path, scalar.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a document can be stored.
 ///
 /// `flatten` is the authority on what "storable" means, but it builds a `Vec`
 /// of column names. `validate_ops` runs once per op on every commit -- a
 /// 10,000-doc ingest frame included -- so paying an allocation per document
 /// there would show up in the ingest benchmark. This walks the same rules and
-/// returns the same errors with no allocation.
+/// returns the same errors with no allocation except while checking object
+/// arrays, whose values are an uncommon schema extension.
 ///
 /// Keep this in step with `flatten`: same conditions, same messages.
 pub fn validate_storable(doc: &Json, prefix: &str) -> Result<(), crate::DbError> {
@@ -573,18 +621,21 @@ pub fn validate_storable(doc: &Json, prefix: &str) -> Result<(), crate::DbError>
                 }
             }
             Json::Arr(items) => {
-                // Arrays are storable, but only as flat lists of scalars: a
-                // nested array or an object inside an array has no column type
-                // and would be silently dropped, so it is refused here.
-                if items.iter().any(|i| matches!(i, Json::Obj(_) | Json::Arr(_))) {
-                    let name = if prefix.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{}.{}", prefix, k)
-                    };
+                let name = if prefix.is_empty() { k.clone() } else { format!("{}.{}", prefix, k) };
+                let has_object = items.iter().any(|i| matches!(i, Json::Obj(_)));
+                if has_object {
+                    if items.iter().any(|i| !matches!(i, Json::Obj(_))) {
+                        return Err(crate::DbError::UnsupportedField(format!(
+                            "{}: object arrays cannot mix objects with scalars or nested arrays", name
+                        )));
+                    }
+                    for item in items {
+                        let mut fields = Vec::new();
+                        flatten_object_element(&mut fields, "", item)?;
+                    }
+                } else if items.iter().any(|i| matches!(i, Json::Arr(_))) {
                     return Err(crate::DbError::UnsupportedField(format!(
-                        "{}: arrays of objects/nested arrays are not supported",
-                        name
+                        "{}: nested arrays are not supported", name
                     )));
                 }
             }
@@ -824,6 +875,11 @@ impl Collection {
             // The child type comes from the first element; a later element of
             // a different type becomes a child null (mixed arrays are typed by
             // their first element, which is a documented v2 limit).
+            Json::Arr(a) if matches!(a.first(), Some(Json::Obj(_))) => Col::ObjArr {
+                start: Vec::new(),
+                fields: Vec::new(),
+                null: Vec::new(),
+            },
             Json::Arr(a) => Col::Arr {
                 start: Vec::new(),
                 child: Box::new(match a.first() {
@@ -867,21 +923,22 @@ impl Collection {
             *slot = value.clone();
         }
 
-        // Element type comes from the first non-empty array in the column.
-        let child = match cells.iter().find_map(|c| match c {
-            Json::Arr(a) => a.first(),
-            _ => None,
-        }) {
-            Some(Json::Int(_)) => Col::Int { v: Vec::new(), null: Vec::new() },
-            Some(Json::Float(_)) => Col::Float { v: Vec::new(), null: Vec::new() },
-            Some(Json::Bool(_)) => Col::Bool { bits: Vec::new(), len: 0, null: Vec::new() },
-            _ => Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() },
+        // Empty arrays are neutral; the first non-empty array establishes the
+        // column's scalar/object shape.
+        let first = cells.iter().find_map(|c| match c { Json::Arr(a) => a.first(), _ => None });
+        let mut fresh = if matches!(first, Some(Json::Obj(_))) {
+            Col::ObjArr { start: vec![0], fields: Vec::new(), null: Vec::new() }
+        } else {
+            let child = first.map(empty_scalar_col).unwrap_or_else(|| Col::Dict {
+                ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new(),
+            });
+            Col::Arr { start: Vec::with_capacity(self.rows + 1), child: Box::new(child), null: Vec::new() }
         };
-        let mut fresh = Col::Arr { start: Vec::with_capacity(self.rows + 1), child: Box::new(child), null: Vec::new() };
         for cell in &cells {
             if matches!(cell, Json::Arr(_)) {
+                let before = fresh.rows();
                 if !fresh.push_json(cell) {
-                    fresh.push_null();
+                    if fresh.rows() == before { fresh.push_null(); }
                     self.type_conflicts += 1;
                 }
             } else {
@@ -909,6 +966,7 @@ impl Collection {
         // Flatten first: nested objects become dotted column names. Every
         // validation rule (field-name shape, `_id` type, array rejection)
         // lives in `flatten`, so there is one definition, not four.
+        crate::columns::validate_storable(doc, "")?;
         let mut kv: Vec<(String, Json)> = Vec::new();
         crate::columns::flatten(&mut kv, "", doc)?;
         for (k, v) in &kv {
@@ -926,6 +984,19 @@ impl Collection {
             return Err(crate::DbError::UnsupportedField("more than 255 fields".into()));
         }
         self.backfill();
+        // Empty arrays have no inherent scalar/object subtype. If earlier
+        // rows contributed only empty scalar-shaped arrays, promote that
+        // column when the first object array arrives; offsets/nulls remain
+        // valid and every prior row is still empty/null.
+        for (name, value) in &kv {
+            let object_array = matches!(value, Json::Arr(items) if items.iter().any(|v| matches!(v, Json::Obj(_))));
+            let promotable = matches!(self.cols.get(name), Some(Col::Arr { child, .. }) if child.rows() == 0);
+            if object_array && promotable {
+                if let Some(Col::Arr { start, null, .. }) = self.cols.remove(name) {
+                    self.cols.insert(name.clone(), Col::ObjArr { start, fields: Vec::new(), null });
+                }
+            }
+        }
         let row = self.rows;
         for name in self.order.clone() {
             let found = kv.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
@@ -936,7 +1007,9 @@ impl Collection {
                 c.ensure_lookup();
                 match found {
                     Some(v) if !matches!(v, Json::Null) => {
+                        let before = c.rows();
                         if !c.push_json(v) {
+                            if c.rows() == before { c.push_null(); }
                             conflict = true;
                         }
                     }
@@ -959,7 +1032,9 @@ impl Collection {
                 while c.rows() < row {
                     c.push_null();
                 }
+                let before = c.rows();
                 if !c.push_json(&v) {
+                    if c.rows() == before { c.push_null(); }
                     self.type_conflicts += 1;
                 }
             }
@@ -1005,7 +1080,10 @@ impl Collection {
                 }
             }
         }
-        if matches!(value, Json::Arr(_)) {
+        if matches!(value, Json::Arr(_))
+            || (matches!(value, Json::Null)
+                && matches!(self.cols.get(field), Some(Col::Arr { .. } | Col::ObjArr { .. })))
+        {
             self.rebuild_array_field(row, field, value)?;
             return Ok(());
         }
@@ -1153,13 +1231,15 @@ impl Collection {
                             let v = child.value_json(i).unwrap_or(Json::Null);
                             match new_child.as_mut() {
                                 Some(c) => {
-                                    if !c.push_json(&v) {
+                                    let before = c.rows();
+                                    if !c.push_json(&v) && c.rows() == before {
                                         c.push_null();
                                     }
                                 }
                                 None => {
                                     let mut c = Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() };
-                                    if !c.push_json(&v) {
+                                    let before = c.rows();
+                                    if !c.push_json(&v) && c.rows() == before {
                                         c.push_null();
                                     }
                                     new_child = Some(c);
@@ -1170,6 +1250,20 @@ impl Collection {
                     }
                     let child = new_child.unwrap_or(Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() });
                     Col::Arr { start: out_start, child: Box::new(child), null }
+                }
+                Col::ObjArr { .. } => {
+                    let mut rebuilt = Col::ObjArr { start: vec![0], fields: Vec::new(), null: Vec::new() };
+                    for src in &keep {
+                        if get_bit(null_src, *src) {
+                            rebuilt.push_null();
+                        } else if let Some(value) = col.value_json(*src) {
+                            let before = rebuilt.rows();
+                            if !rebuilt.push_json(&value) && rebuilt.rows() == before { rebuilt.push_null(); }
+                        } else {
+                            rebuilt.push_null();
+                        }
+                    }
+                    rebuilt
                 }
             };
             out.cols.insert(name.clone(), newcol);
@@ -1201,6 +1295,15 @@ impl Collection {
     }
 }
 
+fn empty_scalar_col(seed: &Json) -> Col {
+    match seed {
+        Json::Int(_) => Col::Int { v: Vec::new(), null: Vec::new() },
+        Json::Float(_) => Col::Float { v: Vec::new(), null: Vec::new() },
+        Json::Bool(_) => Col::Bool { bits: Vec::new(), len: 0, null: Vec::new() },
+        _ => Col::Dict { ids: Vec::new(), dict: Vec::new(), lookup: HashMap::new(), null: Vec::new() },
+    }
+}
+
 impl Col {
     pub(crate) fn push_null(&mut self) {
         let n = self.rows();
@@ -1224,6 +1327,15 @@ impl Col {
             }
             Col::Arr { start, child, null } => {
                 let end = child.rows() as u32;
+                if start.len() < n + 2 {
+                    start.resize(n + 2, end);
+                }
+                start[n] = end;
+                start[n + 1] = end;
+                set_bit(null, n, true);
+            }
+            Col::ObjArr { start, fields: _, null } => {
+                let end = start.last().copied().unwrap_or(0);
                 if start.len() < n + 2 {
                     start.resize(n + 2, end);
                 }
@@ -1301,7 +1413,8 @@ impl Col {
                         // A type mismatch against the child becomes a child
                         // null, not a refused row: mixed arrays are typed by
                         // their first element (documented v2 limit).
-                        if !child.push_json(item) {
+                        let before = child.rows();
+                        if !child.push_json(item) && child.rows() == before {
                             child.push_null();
                         }
                     }
@@ -1320,6 +1433,50 @@ impl Col {
                     if start.len() < n + 2 {
                         start.resize(n + 2, end);
                     }
+                    start[n] = end;
+                    start[n + 1] = end;
+                    set_bit(null, n, true);
+                    false
+                }
+                _ => false,
+            },
+            Col::ObjArr { start, fields, null } => match j {
+                Json::Arr(items) => {
+                    let mut elements: Vec<Vec<(String, Json)>> = Vec::with_capacity(items.len());
+                    for item in items {
+                        let mut flat = Vec::new();
+                        if flatten_object_element(&mut flat, "", item).is_err() { return false; }
+                        elements.push(flat);
+                    }
+                    let begin = start.last().copied().unwrap_or(0);
+                    let mut element_row = begin as usize;
+                    let mut conflict = false;
+                    for flat in &elements {
+                        for (name, col) in fields.iter_mut() {
+                            match flat.iter().find(|(k, _)| k.as_str() == name.as_str()).map(|(_, v)| v) {
+                                Some(Json::Null) | None => col.push_null(),
+                                Some(value) => { if !col.push_json(value) { conflict = true; } }
+                            }
+                        }
+                        for (name, value) in flat {
+                            if matches!(value, Json::Null) || fields.iter().any(|(k, _)| k == name) { continue; }
+                            let mut col = empty_scalar_col(value);
+                            while col.rows() < element_row { col.push_null(); }
+                            let _ = col.push_json(value);
+                            fields.push((name.clone(), col));
+                        }
+                        element_row += 1;
+                    }
+                    let end = element_row as u32;
+                    if start.len() < n + 2 { start.resize(n + 2, begin); }
+                    start[n] = begin;
+                    start[n + 1] = end;
+                    set_bit(null, n, false);
+                    !conflict
+                }
+                Json::Null => {
+                    let end = start.last().copied().unwrap_or(0);
+                    if start.len() < n + 2 { start.resize(n + 2, end); }
                     start[n] = end;
                     start[n + 1] = end;
                     set_bit(null, n, true);
@@ -1410,7 +1567,7 @@ impl Col {
             // An array needs its offsets rewritten and the child buffer
             // resized, which an in-place slot write cannot do. `set_field`
             // rebuilds the column for this case instead.
-            Col::Arr { .. } => false,
+            Col::Arr { .. } | Col::ObjArr { .. } => false,
         }
     }
 
@@ -1438,15 +1595,11 @@ impl Col {
                 }
                 set_bit(null, row, true);
             }
-            Col::Arr { start, null, .. } => {
+            Col::Arr { start, null, .. } | Col::ObjArr { start, null, .. } => {
                 // Point the row at an empty range: null, not a stale slice.
                 let end = start.get(row).copied().unwrap_or(0);
-                if let Some(s) = start.get_mut(row) {
-                    *s = end;
-                }
-                if let Some(s) = start.get_mut(row + 1) {
-                    *s = end;
-                }
+                if let Some(s) = start.get_mut(row) { *s = end; }
+                if let Some(s) = start.get_mut(row + 1) { *s = end; }
                 set_bit(null, row, true);
             }
         }
@@ -1466,6 +1619,23 @@ impl Col {
                 let mut out = Vec::with_capacity(b.saturating_sub(a));
                 for i in a..b {
                     out.push(child.value_json(i)?);
+                }
+                Some(Json::Arr(out))
+            }
+            Col::ObjArr { start, fields, .. } => {
+                let a = start.get(row).copied()? as usize;
+                let b = start.get(row + 1).copied()? as usize;
+                let mut out = Vec::with_capacity(b.saturating_sub(a));
+                for element in a..b {
+                    let mut flat: Vec<(&str, Json)> = Vec::new();
+                    for (name, col) in fields {
+                        if !col.is_null(element) {
+                            if let Some(value) = col.value_json(element) {
+                                flat.push((name.as_str(), value));
+                            }
+                        }
+                    }
+                    out.push(unflatten(&flat));
                 }
                 Some(Json::Arr(out))
             }
@@ -1509,6 +1679,71 @@ mod column_shape_tests {
             assert!(!f.is_null(i), "row {} must not be null", i);
         }
         assert_eq!(c.rows, 100, "collection agrees");
+    }
+
+    #[test]
+    fn object_array_validation_rejects_mixed_and_nested_shapes_atomically() {
+        let mut c = Collection::new("t");
+        let invalid = [
+            br#"{"_id":1,"items":[{"x":1},2]}"#.as_slice(),
+            br#"{"_id":1,"items":[{"x":[1,2]}]}"#.as_slice(),
+            br#"{"_id":1,"items":[[1,2]]}"#.as_slice(),
+        ];
+        for bytes in invalid {
+            let doc = json::parse(bytes).expect("parse");
+            assert!(validate_storable(&doc, "").is_err());
+            assert!(c.insert_row(&doc).is_err());
+            assert_eq!(c.rows, 0, "invalid input must not partially append columns");
+        }
+    }
+
+    #[test]
+    fn object_array_columns_round_trip_promote_empty_and_vacuum() {
+        let mut c = Collection::new("t");
+        c.insert_row(&json::parse(br#"{"_id":1,"items":[],"tags":["pre"]}"#).expect("parse"))
+            .expect("empty array row");
+        c.insert_row(&json::parse(br#"{"_id":2,"items":[{"name":"Ada","profile":{"active":true}},{"name":"Lin","age":7}],"tags":["x","y"]}"#).expect("parse"))
+            .expect("object array promotes prior empties");
+        c.insert_row(&json::parse(br#"{"_id":3,"items":[],"tags":["z"]}"#).expect("parse"))
+            .expect("empty object array");
+        let items = c.col("items").expect("items column");
+        assert!(matches!(items, Col::ObjArr { .. }));
+        assert_eq!(items.value_json(0), Some(json::parse(b"[]").expect("parse")));
+        assert_eq!(items.value_json(1), Some(json::parse(br#"[{"name":"Ada","profile":{"active":true}},{"name":"Lin","age":7}]"#).expect("parse")));
+        assert_eq!(items.value_json(2), Some(json::parse(b"[]").expect("parse")));
+        assert_eq!(c.row_json(1).get("tags"), Some(&json::parse(br#"["x","y"]"#).expect("parse")));
+        if let Some(Col::ObjArr { fields, .. }) = c.cols.get("items") {
+            assert_eq!(fields.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["name", "profile.active", "age"]);
+            assert!(fields.iter().all(|(_, child)| child.rows() == 2));
+        }
+        set_bit(&mut c.deleted, 0, true);
+        c.live = 2;
+        let compacted = c.vacuum();
+        assert_eq!(compacted.row_json(0).get("items"), Some(&json::parse(br#"[{"name":"Ada","profile":{"active":true}},{"name":"Lin","age":7}]"#).expect("parse")));
+        assert_eq!(compacted.row_json(0).get("tags"), Some(&json::parse(br#"["x","y"]"#).expect("parse")));
+        assert_eq!(compacted.row_json(1).get("items"), Some(&json::parse(b"[]").expect("parse")));
+    }
+
+    #[test]
+    fn object_array_set_unset_rebuilds_offsets_without_shifting_neighbours() {
+        let mut c = Collection::new("t");
+        for bytes in [
+            br#"{"_id":1,"items":[{"x":1},{"x":2}]}"#.as_slice(),
+            br#"{"_id":2,"items":[{"x":9}]}"#.as_slice(),
+        ] {
+            c.insert_row(&json::parse(bytes).expect("parse")).expect("insert");
+        }
+        let replacement = json::parse(br#"[{"x":4}]"#).expect("parse");
+        c.set_field(0, "items", &replacement).expect("set array");
+        assert_eq!(c.row_json(0).get("items"), Some(&replacement));
+        assert_eq!(c.row_json(1).get("items"), Some(&json::parse(br#"[{"x":9}]"#).expect("parse")));
+        c.set_field(0, "items", &Json::Null).expect("unset array");
+        assert_eq!(c.row_json(0).get("items"), None);
+        assert_eq!(c.row_json(1).get("items"), Some(&json::parse(br#"[{"x":9}]"#).expect("parse")));
+        let empty = json::parse(b"[]").expect("parse");
+        c.set_field(0, "items", &empty).expect("set empty");
+        assert_eq!(c.row_json(0).get("items"), Some(&empty));
+        assert_eq!(c.row_json(1).get("items"), Some(&json::parse(br#"[{"x":9}]"#).expect("parse")));
     }
 
     /// Vacuum must preserve every surviving row exactly, and drop the rest.
