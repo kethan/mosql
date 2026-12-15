@@ -56,6 +56,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tinymongo-binaries
+          # upload-artifact is an action, not a run step: the job's
+          # working-directory does not apply, so the paths are prefixed.
           path: |
-            zig-out/lib/libtinymongo.so
-            zig-out/bin/tinymongo
+            tinymongo/zig-out/lib/libtinymongo.so
+            tinymongo/zig-out/bin/tinymongo
