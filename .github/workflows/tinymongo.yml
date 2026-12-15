@@ -18,6 +18,9 @@ concurrency:
 jobs:
   zig:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tinymongo
     steps:
       - uses: actions/checkout@v4
 
