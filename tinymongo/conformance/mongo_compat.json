@@ -233,7 +233,17 @@
     },
     "issue": "reference runs a plain object $pull as a selector (removes both); mongo removes only exact document matches",
     "expect": {
-      "error": "filter is not a function"
+      "result": {
+        "modifiedCount": 1,
+        "matchedCount": 1,
+        "acknowledged": true
+      },
+      "docs": [
+        {
+          "_id": 1,
+          "arr": []
+        }
+      ]
     },
     "expect_note": "js: arr=[]",
     "mongo_expect": {
@@ -297,8 +307,17 @@
     },
     "expect_note": "js: {$and:[{a:1}],b:2}",
     "mongo_expect": {
-      "a": 1,
-      "b": 2
+      "result": {
+        "modifiedCount": 0,
+        "upsertedCount": 1,
+        "acknowledged": true
+      },
+      "docs": [
+        {
+          "a": 1,
+          "b": 2
+        }
+      ]
     }
   },
   {

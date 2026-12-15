@@ -2550,7 +2550,106 @@
       }
     },
     "expect": {
-      "error": "filter is not a function"
+      "result": {
+        "modifiedCount": 1,
+        "matchedCount": 1,
+        "acknowledged": true
+      },
+      "docs": [
+        {
+          "_id": 1,
+          "name": "Alice",
+          "age": 30,
+          "city": "Delhi",
+          "email": "a@x.com",
+          "tags": [
+            "a",
+            "b"
+          ],
+          "user": {
+            "profile": {
+              "city": "Paris"
+            },
+            "age": 28
+          },
+          "scores": [
+            85,
+            92,
+            70
+          ]
+        },
+        {
+          "_id": 2,
+          "name": "Bob",
+          "age": 22,
+          "city": "Chennai",
+          "tags": [
+            "b"
+          ],
+          "user": {
+            "profile": {
+              "city": "Berlin"
+            },
+            "age": 35
+          },
+          "scores": [
+            61
+          ]
+        },
+        {
+          "_id": 3,
+          "name": "Carol",
+          "age": 35,
+          "city": "Delhi",
+          "phone": null,
+          "tags": [
+            "a",
+            "b",
+            "c"
+          ],
+          "user": {
+            "profile": {
+              "city": "Paris"
+            }
+          },
+          "scores": [
+            88,
+            91
+          ]
+        },
+        {
+          "_id": 4,
+          "name": "Dan",
+          "age": 28,
+          "city": "Mumbai",
+          "email": "d@x.com",
+          "tags": [],
+          "user": {
+            "profile": {
+              "city": "Tokyo"
+            },
+            "age": 40
+          },
+          "scores": [
+            45
+          ]
+        },
+        {
+          "_id": 5,
+          "name": "Eve",
+          "age": 17,
+          "city": "Chennai",
+          "tags": [
+            "c"
+          ],
+          "user": {
+            "profile": {
+              "city": "Delhi"
+            }
+          },
+          "scores": []
+        }
+      ]
     }
   },
   {

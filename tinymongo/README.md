@@ -92,11 +92,11 @@ node tinymongo/conformance/gen.mjs && node tinymongo/conformance/run.mjs
 
 | Piece | State |
 |---|---|
-| Nostd engine (`src/`: arena, JSON, query) | ✅ `zig build test` green: **39/39 find vectors pass**, 1 skipped (`$regex`, not implemented) |
-| Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time |
+| Nostd engine (`src/`: arena, JSON, query, update, pipeline) | ✅ `zig build test` green: **94/95 vectors pass across all four files** (find 39, update 30, aggregate 18, mongo_compat 7), 1 skipped (`$regex`, not implemented) |
+| Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time. `mongo_compat.json` is compared against `mongo_expect` (mongo semantics win for zig) |
 | Dynamic lib (`libtinymongo.so`) | ✅ builds with 7 `tm_*` exports; **2.3 KB today** — placeholder: `tm_*` are stubs until the storage layer lands, so the CI size gate measures the ABI surface, not the engine |
 | CLI (`tinymongo`) | ✅ builds, prints usage; 133 KB (std formatting — a nostd CLI path via `vfs` is planned to reach the 15–35 KB target) |
 | Size gate | ✅ CI fails if the shared lib ≥ 40 KB |
 | CI | ✅ `.github/workflows/tinymongo.yml` (ziglang pinned, same as tiny-net) |
 
-**Next:** `update`/`aggregate` vector loaders (JSON exists, cases written), file storage (`.db`/`.ndjson`/`.json` behind `vfs`), then the real `tm_*` bodies.
+**Next:** file storage (`.db`/`.ndjson`/`.json` behind `vfs`), then the real `tm_*` bodies, then the nostd CLI path (133 KB → 15–35 KB target).

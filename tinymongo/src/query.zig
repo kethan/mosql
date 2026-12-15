@@ -17,11 +17,11 @@ pub fn eqlBytes(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-fn isDollar(key: []const u8) bool {
+pub fn isDollar(key: []const u8) bool {
     return key.len > 0 and key[0] == '$';
 }
 
-fn asNum(v: *const Value) ?f64 {
+pub fn asNum(v: *const Value) ?f64 {
     return switch (v.*) {
         .int => |i| @floatFromInt(i),
         .float => |f| f,
@@ -125,7 +125,7 @@ pub fn deepEquals(a: *const Value, b: *const Value) bool {
 /// reference's ordering). Null on incomparable type pairs (the corpus is
 /// type-homogeneous; mixed pairs follow Mongo's type bracketing = never
 /// match rather than JS coercion).
-fn compareValues(a: *const Value, b: *const Value) ?i32 {
+pub fn compareValues(a: *const Value, b: *const Value) ?i32 {
     if (asNum(a)) |x| {
         if (asNum(b)) |y| {
             if (x < y) return -1;
@@ -266,6 +266,19 @@ fn truthy(v: ?Value) bool {
     };
 }
 
+/// MongoDB equality: a scalar query matches an array field that
+/// contains the scalar (compat/array-containment-eq). Direct equality
+/// first, then array containment.
+pub fn eqMatch(v: *const Value, want: *const Value) bool {
+    if (deepEquals(want, v)) return true;
+    if (v.* == .arr and want.* != .arr) {
+        for (v.arr) |*it| {
+            if (deepEquals(want, it)) return true;
+        }
+    }
+    return false;
+}
+
 /// Reference semantics: an object condition runs every entry; a non-$
 /// entry answers with whole-object equality (immediate), a $ entry with
 /// the operator. Missing fields arrive as `null` pointers.
@@ -278,18 +291,18 @@ fn evalCond(cond: *const Value, value: ?*const Value, arena: *Arena) bool {
                 } else {
                     // Whole-object literal equality (same answer for
                     // every entry — the reference returns it directly).
-                    return if (value) |v| deepEquals(cond, v) else false;
+                    return if (value) |v| eqMatch(v, cond) else false;
                 }
             }
             return true; // empty condition object matches everything
         },
-        else => return if (value) |v| deepEquals(cond, v) else false,
+        else => return if (value) |v| eqMatch(v, cond) else false,
     }
 }
 
 fn fieldOp(op: []const u8, arg: *const Value, value: ?*const Value, arena: *Arena) bool {
-    if (eqlBytes(op, "$eq")) return if (value) |v| deepEquals(arg, v) else false;
-    if (eqlBytes(op, "$ne")) return !(if (value) |v| deepEquals(arg, v) else false);
+    if (eqlBytes(op, "$eq")) return if (value) |v| eqMatch(v, arg) else false;
+    if (eqlBytes(op, "$ne")) return !(if (value) |v| eqMatch(v, arg) else false);
 
     if (eqlBytes(op, "$gt") or eqlBytes(op, "$gte") or eqlBytes(op, "$lt") or eqlBytes(op, "$lte")) {
         const v = value orelse return false;
@@ -303,13 +316,13 @@ fn fieldOp(op: []const u8, arg: *const Value, value: ?*const Value, arena: *Aren
     if (eqlBytes(op, "$in")) {
         const items = switch (arg.*) { .arr => |a| a, else => return false };
         const v = value orelse return false;
-        for (items) |*x| if (deepEquals(x, v)) return true;
+        for (items) |*x| if (eqMatch(v, x)) return true;
         return false;
     }
     if (eqlBytes(op, "$nin")) {
         const items = switch (arg.*) { .arr => |a| a, else => return false };
         const v = value orelse return false;
-        for (items) |*x| if (deepEquals(x, v)) return false;
+        for (items) |*x| if (eqMatch(v, x)) return false;
         return true;
     }
 
@@ -438,10 +451,14 @@ pub fn evalExpr(e: *const Value, doc: *const Value) ?Value {
             return e.*;
         },
         .obj => |members| {
-            if (members.len != 1) return null;
+            if (members.len == 0) return e.*;
             const op = members[0].key;
+            // Mongo: an object without an operator at the front is a
+            // literal (compat/project-literal-object); the JS reference
+            // throws instead. Multi-key objects are literals too.
+            if (!isDollar(op)) return e.*;
+            if (members.len != 1) return null;
             const raw = &members[0].value;
-            if (!isDollar(op)) return null; // literal objects need $literal
 
             if (eqlBytes(op, "$literal")) return (exprArg(raw, 0) orelse return null).*;
 
@@ -517,8 +534,11 @@ fn cmpForSort(a: ?*const Value, b: ?*const Value) i32 {
     const an = isNullish(a);
     const bn = isNullish(b);
     if (an and bn) return 0;
-    if (an) return 1; // nulls last regardless of direction (as in JS ref)
-    if (bn) return -1;
+    // MongoDB: null is the lowest BSON value — first ascending, last
+    // descending (the JS reference pins nulls last in both directions;
+    // compat/sort-null-asc pins mongo as the zig target).
+    if (an) return -1;
+    if (bn) return 1;
     return compareValues(a.?, b.?) orelse 0;
 }
 
@@ -683,6 +703,182 @@ fn buildTree(pairs: []const Pair, arena: *Arena) error{OutOfMemory}!Value {
     return Value{ .obj = out };
 }
 
+/// Reference setPath: walk/create dot-path intermediates (`{}` unless
+/// the next segment is numeric, which creates `[]`), then assign.
+pub fn setPath(root: *Value, path: []const u8, val: Value, arena: *Arena) error{OutOfMemory}!void {
+    var start: usize = 0;
+    var curr: *Value = root;
+    while (start < path.len) {
+        var end = start;
+        while (end < path.len and path[end] != '.') : (end += 1) {}
+        const seg = path[start..end];
+        const is_last = end == path.len;
+        if (is_last) {
+            switch (curr.*) {
+                .obj => |members| {
+                    for (members) |*m| {
+                        if (eqlBytes(m.key, seg)) {
+                            m.value = val;
+                            return;
+                        }
+                    }
+                    const grown = try arena.allocSlice(Member, members.len + 1);
+                    @memcpy(grown[0..members.len], members);
+                    grown[members.len] = .{ .key = seg, .value = val };
+                    curr.* = Value{ .obj = grown };
+                },
+                .arr => |items| {
+                    const idx = parseUsizeDec(seg) orelse return; // JS: named prop on array (invisible in JSON)
+                    if (idx < items.len) items[idx] = val;
+                },
+                else => return, // JS would throw; corpus never lands here
+            }
+            return;
+        }
+        // Intermediate segment: descend or create.
+        const next = path[end + 1];
+        const want_arr = next >= '0' and next <= '9';
+        var child: ?*Value = null;
+        switch (curr.*) {
+            .obj => |members| {
+                for (members) |*m| {
+                    if (eqlBytes(m.key, seg)) {
+                        child = &m.value;
+                        break;
+                    }
+                }
+                if (child == null) {
+                    const grown = try arena.allocSlice(Member, members.len + 1);
+                    @memcpy(grown[0..members.len], members);
+                    const empty: Value = if (want_arr) Value{ .arr = &.{} } else Value{ .obj = &.{} };
+                    grown[members.len] = .{ .key = seg, .value = empty };
+                    curr.* = Value{ .obj = grown };
+                    child = &grown[members.len].value;
+                }
+            },
+            .arr => |items| {
+                const idx = parseUsizeDec(seg) orelse return;
+                if (idx < items.len) child = &items[idx];
+            },
+            else => return,
+        }
+        const c = child orelse return;
+        // Replace non-object intermediates (JS: typeof check).
+        switch (c.*) {
+            .obj, .arr => {},
+            else => {
+                c.* = if (want_arr) Value{ .arr = &.{} } else Value{ .obj = &.{} };
+            },
+        }
+        curr = c;
+        start = end + 1;
+    }
+}
+
+fn parseUsizeDec(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    var n: usize = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
+
+fn writeInt(buf: []u8, v: anytype) []const u8 {
+    const T = @TypeOf(v);
+    var i: usize = buf.len;
+    var neg = false;
+    var n: u64 = undefined;
+    const info = @typeInfo(T);
+    if (info == .int and info.int.signedness == .signed) {
+        if (v < 0) {
+            neg = true;
+            n = @abs(v);
+        } else n = @intCast(v);
+    } else n = @intCast(v);
+    if (n == 0) {
+        i -= 1;
+        buf[i] = '0';
+    } else {
+        while (n > 0) : (n /= 10) {
+            i -= 1;
+            buf[i] = @intCast('0' + (n % 10));
+        }
+    }
+    if (neg) {
+        i -= 1;
+        buf[i] = '-';
+    }
+    return buf[i..];
+}
+
+fn writeFloatKey(buf: []u8, f: f64) []const u8 {
+    // Identity string for grouping only (not display): normalized bit
+    // pattern — -0 collapses to 0 like JS stringify; corpus keys are
+    // ints/strings anyway.
+    const norm: u64 = @bitCast(if (f == 0) @as(f64, 0) else f);
+    return writeInt(buf, norm);
+}
+
+/// Compact JSON with insertion-ordered keys — the group/set identity
+/// string (JS JSON.stringify equivalent for grouping purposes).
+pub fn keyString(v: *const Value, buf: []u8) error{BufferTooSmall}![]const u8 {
+    var w = KBuf{ .buf = buf };
+    try w.value(v);
+    return w.buf[0..w.len];
+}
+
+const KBuf = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn raw(self: *KBuf, x: []const u8) error{BufferTooSmall}!void {
+        if (self.len + x.len > self.buf.len) return error.BufferTooSmall;
+        @memcpy(self.buf[self.len..][0..x.len], x);
+        self.len += x.len;
+    }
+
+    fn value(self: *KBuf, v: *const Value) error{BufferTooSmall}!void {
+        switch (v.*) {
+            .nil => try self.raw("null"),
+            .boolean => |b| try self.raw(if (b) "true" else "false"),
+            .int => |i| {
+                var tmp: [24]u8 = undefined;
+                try self.raw(writeInt(&tmp, i));
+            },
+            .float => |f| {
+                var tmp: [40]u8 = undefined;
+                try self.raw(writeFloatKey(&tmp, f));
+            },
+            .str => |s| {
+                try self.raw("\"");
+                try self.raw(s);
+                try self.raw("\"");
+            },
+            .arr => |items| {
+                try self.raw("[");
+                for (items, 0..) |*it, i| {
+                    if (i > 0) try self.raw(",");
+                    try self.value(it);
+                }
+                try self.raw("]");
+            },
+            .obj => |members| {
+                try self.raw("{");
+                for (members, 0..) |*m, i| {
+                    if (i > 0) try self.raw(",");
+                    try self.raw("\"");
+                    try self.raw(m.key);
+                    try self.raw("\":");
+                    try self.value(&m.value);
+                }
+                try self.raw("}");
+            },
+        }
+    }
+};
+
 pub fn deepCopy(v: *const Value, arena: *Arena) error{OutOfMemory}!Value {
     switch (v.*) {
         .obj => |members| {
@@ -704,7 +900,7 @@ pub fn deepCopy(v: *const Value, arena: *Arena) error{OutOfMemory}!Value {
 /// Delete `path` from a mutable (arena-owned) copy. Missing paths are
 /// silently ignored, as in the reference. Removing a member rebuilds the
 /// slice — the bump arena never shrinks.
-fn delPath(v: *Value, path: []const u8, arena: *Arena) void {
+pub fn delPath(v: *Value, path: []const u8, arena: *Arena) void {
     var seg_start: usize = 0;
     var cur = v;
     while (true) {

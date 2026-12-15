@@ -1,9 +1,9 @@
 // Conformance loader: runs the committed vectors (../conformance/*.json)
 // against the engine. Tests may use std — only the core is nostd.
 //
-// v1 scope: find.json (query operators, sort/skip/limit, projection,
-// count, distinct). update.json and aggregate.json are generated and
-// gated against the JS reference; their zig runs land with those stages.
+// Runs every committed vector file: find.json (query surface),
+// update.json (writes), aggregate.json (pipeline), mongo_compat.json
+// (compared against mongo_expect — mongo semantics win for zig).
 const std = @import("std"); // forced-rerun
 const tm = @import("tinymongo");
 const json = tm.json;
@@ -156,18 +156,110 @@ fn stripIds(docs: []json.Value, arena: *Arena) ![]json.Value {
     return out;
 }
 
-fn runFindJson(alloc: std.mem.Allocator, engine_buf: []u8) !void {
-    // zig build runs tests with cwd = build root (tinymongo/).
-    const path = "conformance/find.json";
+/// Build the output value for a find/count/distinct row (the harness
+/// shapes: [docs] | [{count:n}] | n | [values]).
+fn findOutput(docs: []const json.Value, args: *const json.Value, op: []const u8, arena: *Arena) !json.Value {
+    const empty = try arena.allocSlice(json.Member, 0);
+    const query_v = member(args, "query") orelse &@as(json.Value, .{ .obj = empty });
+
+    var fargs = tm.query.FindArgs{ .query = query_v };
+    if (member(args, "projection")) |p| fargs.projection = p;
+    if (member(args, "sort")) |srt| fargs.sort = srt;
+    if (member(args, "skip")) |sk| switch (sk.*) {
+        .int => |i| fargs.skip = @intCast(@max(i, 0)),
+        else => return error.BadVector,
+    };
+    if (member(args, "limit")) |l| switch (l.*) {
+        .int => |i| fargs.limit = @intCast(@max(i, 0)),
+        else => return error.BadVector,
+    };
+    if (member(args, "count")) |c| fargs.count = c.* == .boolean and c.boolean;
+    if (std.mem.eql(u8, op, "count")) fargs.count = true;
+    if (std.mem.eql(u8, op, "distinct")) {
+        const field = switch (member(args, "field").?.*) { .str => |str| str, else => return error.BadVector };
+        fargs.distinct = field;
+    }
+
+    const result = try tm.query.find(docs, fargs, arena);
+    return switch (result) {
+        .docs => |d| json.Value{ .arr = d },
+        .values => |v| json.Value{ .arr = v },
+        // op=count returns the bare number; find(...).count() returns
+        // [{count:n}] (harness.runCase output shapes).
+        .count => |c| blk: {
+            if (std.mem.eql(u8, op, "find")) {
+                const m = try arena.allocSlice(json.Member, 1);
+                m[0] = .{ .key = "count", .value = json.Value{ .int = @intCast(c) } };
+                const one = try arena.allocSlice(json.Value, 1);
+                one[0] = json.Value{ .obj = m };
+                break :blk json.Value{ .arr = one };
+            }
+            break :blk json.Value{ .int = @intCast(c) };
+        },
+    };
+}
+
+/// Execute one vector row exactly as conformance/harness.mjs does.
+fn runCase(case: *const json.Value, arena: *Arena) !json.Value {
+    const op = switch (member(case, "op").?.*) { .str => |s| s, else => return error.BadVector };
+    const docs_v = member(case, "docs").?;
+    const docs = switch (docs_v.*) { .arr => |a| a, else => return error.BadVector };
+    const args = member(case, "args").?;
+    const strip_id = if (member(case, "strip_id")) |f| f.* == .boolean and f.boolean else false;
+
+    var out: json.Value = if (std.mem.eql(u8, op, "find") or
+        std.mem.eql(u8, op, "count") or
+        std.mem.eql(u8, op, "distinct"))
+        try findOutput(docs, args, op, arena)
+    else if (std.mem.eql(u8, op, "aggregate"))
+    blk: {
+        const pipe = member(args, "pipeline") orelse return error.BadVector;
+        const res = try tm.pipeline.run(docs, pipe, arena);
+        break :blk json.Value{ .arr = res };
+    } else blk: {
+        const outcome = try tm.update.run(docs, op, args, arena);
+        // Harness: insert* + strip_id -> {docs} only (insertedId is
+        // engine-specific); every other write -> {result, docs}.
+        const is_insert = std.mem.eql(u8, op, "insertOne") or std.mem.eql(u8, op, "insertMany");
+        if (strip_id and is_insert) {
+            const stripped = try stripIds(outcome.docs, arena);
+            const m = try arena.allocSlice(json.Member, 1);
+            m[0] = .{ .key = "docs", .value = json.Value{ .arr = stripped } };
+            break :blk json.Value{ .obj = m };
+        }
+        const docs_out: []json.Value = if (strip_id) try stripIds(outcome.docs, arena) else outcome.docs;
+        const m = try arena.allocSlice(json.Member, 2);
+        m[0] = .{ .key = "result", .value = outcome.result };
+        m[1] = .{ .key = "docs", .value = json.Value{ .arr = docs_out } };
+        break :blk json.Value{ .obj = m };
+    };
+
+    if (strip_id) {
+        switch (out) {
+            .arr => |d| out = json.Value{ .arr = try stripIds(d, arena) },
+            else => {},
+        }
+    }
+    return out;
+}
+
+fn runVectorFile(
+    alloc: std.mem.Allocator,
+    engine_buf: []u8,
+    path: []const u8,
+    expect_key: []const u8,
+    min_ran: usize,
+    allow_skip: bool,
+    label: []const u8,
+) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(128 * 1024 * 1024));
     defer alloc.free(bytes);
 
-    // Parsed vector lives in its own arena (stable for the whole run).
-    const vec_buf = try alloc.alloc(u8, 16 * 1024 * 1024);
+    const vec_buf = try alloc.alloc(u8, 32 * 1024 * 1024);
     defer alloc.free(vec_buf);
     var vec_arena = Arena.init(vec_buf);
     const cases_v = json.parse(bytes, &vec_arena) catch |e| {
-        std.debug.print("vector parse error: {}\n", .{e});
+        std.debug.print("{s} parse error: {}\n", .{ label, e });
         return error.TestFailed;
     };
     const cases = switch (cases_v) { .arr => |a| a, else => return error.TestFailed };
@@ -177,19 +269,19 @@ fn runFindJson(alloc: std.mem.Allocator, engine_buf: []u8) !void {
     var failures: usize = 0;
 
     for (cases) |*case| {
-        const name = switch (member(case, "name").?.*) { .str => |s| s, else => return error.TestFailed };
-        const op = switch (member(case, "op").?.*) { .str => |s| s, else => return error.TestFailed };
-        const docs_v = member(case, "docs").?;
-        const docs = switch (docs_v.*) { .arr => |a| a, else => return error.TestFailed };
+        const name = switch (member(case, "name").?.*) { .str => |s| s, else => return error.BadVector };
         const args = member(case, "args").?;
-        const expect = member(case, "expect").?;
-        const strip_id = if (member(case, "strip_id")) |f| f.* == .boolean and f.boolean else false;
 
         if (hasRegex(args)) {
+            if (!allow_skip) {
+                std.debug.print("FAIL {s}: $regex not supported here\n", .{name});
+                failures += 1;
+                continue;
+            }
             skipped += 1;
             var found = false;
-            for (SKIP_CASES) |s| {
-                if (std.mem.eql(u8, s, name)) found = true;
+            for (SKIP_CASES) |sc| {
+                if (std.mem.eql(u8, sc, name)) found = true;
             }
             if (!found) {
                 std.debug.print("FAIL {s}: $regex case not in SKIP_CASES\n", .{name});
@@ -199,56 +291,11 @@ fn runFindJson(alloc: std.mem.Allocator, engine_buf: []u8) !void {
         }
 
         var e_arena = Arena.init(engine_buf);
-        const query_v = member(args, "query") orelse blk: {
-            const empty = try e_arena.allocSlice(json.Member, 0);
-            break :blk &@as(json.Value, .{ .obj = empty });
-        };
-
-        var fargs = tm.query.FindArgs{ .query = query_v };
-        if (member(args, "projection")) |p| fargs.projection = p;
-        if (member(args, "sort")) |s| fargs.sort = s;
-        if (member(args, "skip")) |s| switch (s.*) {
-            .int => |i| fargs.skip = @intCast(@max(i, 0)),
-            else => return error.TestFailed,
-        };
-        if (member(args, "limit")) |l| switch (l.*) {
-            .int => |i| fargs.limit = @intCast(@max(i, 0)),
-            else => return error.TestFailed,
-        };
-        if (member(args, "count")) |c| fargs.count = c.* == .boolean and c.boolean;
-
-        const on_err = struct {
-            fn handle(nm: []const u8, e: anyerror) error{TestFailed} {
-                std.debug.print("FAIL {s}: engine error {}\n", .{ nm, e });
-                return error.TestFailed;
-            }
-        }.handle;
-        const result: tm.query.FindResult = if (std.mem.eql(u8, op, "count")) blk: {
-            fargs.count = true;
-            break :blk tm.query.find(docs, fargs, &e_arena) catch |e| return on_err(name, e);
-        } else if (std.mem.eql(u8, op, "distinct")) blk: {
-            const field = switch (member(args, "field").?.*) { .str => |s| s, else => return error.TestFailed };
-            fargs.distinct = field;
-            break :blk tm.query.find(docs, fargs, &e_arena) catch |e| return on_err(name, e);
-        } else if (std.mem.eql(u8, op, "find")) blk: {
-            break :blk tm.query.find(docs, fargs, &e_arena) catch |e| return on_err(name, e);
-        } else {
-            std.debug.print("FAIL {s}: unsupported op {s}\n", .{ name, op });
+        const actual = runCase(case, &e_arena) catch |e| {
+            std.debug.print("FAIL {s}: engine error {}\n", .{ name, e });
             return error.TestFailed;
         };
-
-        var actual: json.Value = switch (result) {
-            .docs => |d| json.Value{ .arr = d },
-            .values => |v| json.Value{ .arr = v },
-            .count => |c| json.Value{ .int = @intCast(c) },
-        };
-        if (strip_id) {
-            switch (actual) {
-                .arr => |d| actual = json.Value{ .arr = try stripIds(d, &e_arena) },
-                else => {},
-            }
-        }
-
+        const expect = member(case, expect_key) orelse member(case, "expect").?;
         if (!query.deepEquals(expect, &actual)) {
             fail(name, expect.*, actual);
             failures += 1;
@@ -256,22 +303,49 @@ fn runFindJson(alloc: std.mem.Allocator, engine_buf: []u8) !void {
         ran += 1;
     }
 
-    // The skip list must match reality exactly.
-    if (skipped != SKIP_CASES.len) {
-        std.debug.print("skip mismatch: ran skip on {d} cases, SKIP_CASES has {d}\n", .{ skipped, SKIP_CASES.len });
+    if (allow_skip and skipped != SKIP_CASES.len) {
+        std.debug.print("skip mismatch: {d} skipped, SKIP_CASES has {d}\n", .{ skipped, SKIP_CASES.len });
         return error.TestFailed;
     }
     std.debug.print(
-        "find.json: {d} ran, {d} skipped ($regex), {d} failed\n",
-        .{ ran, skipped, failures },
+        "{s}: {d} ran, {d} skipped, {d} failed\n",
+        .{ label, ran, skipped, failures },
     );
     if (failures > 0) return error.TestFailed;
-    try std.testing.expect(ran >= 35);
+    try std.testing.expect(ran >= min_ran);
+}
+
+fn freshBuf(alloc: std.mem.Allocator) ![]u8 {
+    return try alloc.alloc(u8, 64 * 1024 * 1024);
 }
 
 test "find.json conformance" {
     const alloc = std.testing.allocator;
-    const engine_buf = try alloc.alloc(u8, 64 * 1024 * 1024);
+    const engine_buf = try freshBuf(alloc);
     defer alloc.free(engine_buf);
-    try runFindJson(alloc, engine_buf);
+    try runVectorFile(alloc, engine_buf, "conformance/find.json", "expect", 35, true, "find.json");
 }
+
+test "update.json conformance" {
+    const alloc = std.testing.allocator;
+    const engine_buf = try freshBuf(alloc);
+    defer alloc.free(engine_buf);
+    try runVectorFile(alloc, engine_buf, "conformance/update.json", "expect", 28, false, "update.json");
+}
+
+test "aggregate.json conformance" {
+    const alloc = std.testing.allocator;
+    const engine_buf = try freshBuf(alloc);
+    defer alloc.free(engine_buf);
+    try runVectorFile(alloc, engine_buf, "conformance/aggregate.json", "expect", 16, false, "aggregate.json");
+}
+
+test "mongo_compat.json conformance" {
+    const alloc = std.testing.allocator;
+    const engine_buf = try freshBuf(alloc);
+    defer alloc.free(engine_buf);
+    // Mongo semantics win for zig: compare against mongo_expect.
+    try runVectorFile(alloc, engine_buf, "conformance/mongo_compat.json", "mongo_expect", 7, false, "mongo_compat.json");
+}
+
+

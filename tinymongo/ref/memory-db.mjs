@@ -374,7 +374,7 @@ export const updateOps = {
         }
     }),
 
-    $pull: (f, doc, filter) => Object.entries(f).forEach(([k, cond]) => {
+    $pull: (f, doc, _isInsert, filter) => Object.entries(f).forEach(([k, cond]) => {
         const curr = getPath(doc, k);
         if (Array.isArray(curr)) {
             const matches = isObject(cond) ? filter(cond) : (i) => deepEquals(i, cond);

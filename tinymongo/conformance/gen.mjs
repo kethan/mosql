@@ -211,7 +211,7 @@ const compatCases = [
         docs: [], strip_id: true,
         args: { query: { $and: [{ a: 1 }] }, update: { $set: { b: 2 } }, options: { upsert: true } },
         issue: 'reference spreads the raw query into the new doc ($and key leaks); mongo extracts equality fields (a:1). _id omitted: JS auto-int vs mongo ObjectId vs zig hex',
-        expect_note: 'js: {$and:[{a:1}],b:2}', mongo: { a: 1, b: 2 },
+        expect_note: 'js: {$and:[{a:1}],b:2}', mongo: { result: { modifiedCount: 0, upsertedCount: 1, acknowledged: true }, docs: [{ a: 1, b: 2 }] },
     },
     {
         name: 'compat/project-literal-object', op: 'aggregate',
