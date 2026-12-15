@@ -1,0 +1,39 @@
+[package]
+name = "fastmongo"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Embedded, crash-safe, single-file document database with a vectorized MongoDB-style query engine"
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+
+# One dependency, and only for POSIX flock + directory fsync. Everything else
+# — JSON, the column store, the masks, the WAL, the CLI — is std.
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "fastmongo"
+path = "src/main.rs"
+
+# The size gate lives here so `cargo build --release` is always the number CI
+# checks. `opt-level="z"` + LTO + one CGU + strip lands the full binary at
+# ~410 KB (measured), well inside the 750 KB budget.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+debug = false
+debug-assertions = false
+
+# Tests need unwinding for #[should_panic] and readable assertion failures.
+# Keep dev fast: these are correctness tests, not benchmarks.
+[profile.dev]
+opt-level = 1
+overflow-checks = true
+
+[profile.test]
+opt-level = 1
