@@ -36,9 +36,14 @@ pub fn fromTable(ctx: *anyopaque, vtable: *const VTable) File {
 
 /// Native OS backend. `create` allows materializing a missing file.
 /// Freestanding targets (browser wasm) have no files: NotSupported.
+/// Linux keeps the raw-syscall table (size gate); macOS/BSD go through
+/// libc; Windows through kernel32. Non-selected backends are
+/// comptime-dead, so each platform only links its own code.
 pub fn native(path: []const u8, create: bool) OpenError!File {
     if (builtin.os.tag == .freestanding) return error.NotSupported;
-    return @import("vfs_posix.zig").open(path, create);
+    if (builtin.os.tag == .linux) return @import("vfs_posix.zig").open(path, create);
+    if (builtin.os.tag == .windows) return @import("vfs_windows.zig").open(path, create);
+    return @import("vfs_libc.zig").open(path, create);
 }
 
 // Convenience wrappers over the table.

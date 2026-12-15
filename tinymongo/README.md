@@ -1,7 +1,7 @@
 # tinymongo — conformance corpus
 
-Behavior spec for the tinymongo engine (brainstorm: nostd Zig, 15–35 KB,
-three storage formats). The corpus is generated from the in-memory JS
+Behavior spec for the tinymongo engine (brainstorm: nostd Zig, ~35 KB,
+six storage formats, linux/macos/windows). The corpus is generated from the in-memory JS
 reference and consumed by **two** runners:
 
 - **JS reference** (this repo, Node) — `conformance/run.mjs` gates the
@@ -102,7 +102,12 @@ tinymongo <file> compact
 
 Format is chosen by extension: `.ndjson` (line-delimited JSON), `.json`
 (single array), `.db` (compact `TMY1` records — header + put/delete
-frames). One process owns the file (v1, single-threaded).
+frames), `.csv` / `.tsv` (header row + one record per row; cells are
+type-inferred so numeric selectors work — `"30"` reloads as `30`,
+`"007"` stays a string, quoted fields per RFC 4180, empty cell =
+field absent, `null` cell = `null`), and `.txt` (one line = one
+record: `_id` = line number, `text` = the line; only `text` survives a
+rewrite). One process owns the file (v1, single-threaded).
 
 The C ABI (`tm_open/insert/find/update/delete/compact/close`) operates
 on one caller-provided arena, serializes results to JSON, and is what
@@ -116,11 +121,12 @@ Node/Bun will bind to.
 |---|---|
 | Nostd engine (`src/`: arena, JSON, query, update, pipeline) | ✅ `zig build test` green: **94/95 vectors pass across all four files** (find 39, update 30, aggregate 18, mongo_compat 7), 1 skipped (`$regex`, not implemented) |
 | Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time. `mongo_compat.json` is compared against `mongo_expect` (mongo semantics win for zig) |
-| File storage (`src/store.zig` + `src/vfs.zig`) | ✅ `.ndjson`/`.json`/`.db` load, insert, updateMany, deleteMany, find, compact; tests round-trip all three formats (`tests/storage.zig`) |
-| Dynamic lib (`libtinymongo.so`) | ✅ 7 real `tm_*` exports over the store (JSON in/out, negative errno codes, `-5` buffer-too-small); **35.3 KB** — raw Linux syscalls in `vfs_posix`, no std.Io, no unwind tables, under the 40 KB gate |
-| CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). **35,072 B (34.3 KiB)** — nostd: own `_start`, argv off the kernel stack, raw `write(2)`, hand-rolled number formatting, static `.bss` buffers, LTO. Down from 186 KB, inside the 15–35 KB band |
-| Size gate | ✅ CI fails if the shared lib ≥ 40960 bytes |
-| CI | ✅ `.github/workflows/tinymongo.yml` (ziglang pinned, same as tiny-net) |
+| File storage (`src/store.zig` + `src/vfs.zig`) | ✅ `.ndjson`/`.json`/`.db`/`.csv`/`.tsv`/`.txt` load, insert, updateMany, deleteMany, find, compact; tests round-trip all six formats + CSV type-inference/quoting + txt line-ids (`tests/storage.zig`, 13/13 green) |
+| Dynamic lib (`libtinymongo.so`) | ✅ 7 real `tm_*` exports over the store (JSON in/out, negative errno codes, `-5` buffer-too-small); **38,992 B (38.1 KiB)** — raw Linux syscalls in `vfs_posix`, no std.Io, no unwind tables, under the 40 KB gate |
+| CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). **38,944 B (38.0 KiB)** — nostd: own `_start` (linux/x86_64), argv off the kernel stack, raw `write(2)`, hand-rolled number formatting, static `.bss` buffers, LTO. Down from 186 KB; the csv/tsv/txt parser + writer added ~3.9 KB (band was 15–35 KB, gate is on the lib) |
+| Size gate | ✅ CI fails if the shared lib ≥ 40960 bytes (linux job) |
+| CI | ✅ `.github/workflows/tinymongo.yml` — matrix ubuntu + macos + windows (ziglang pinned, same as tiny-net); tests run on all three, size gate + artifact upload on linux |
+| Cross-platform vfs | ✅ `vfs_posix.zig` (linux raw syscalls), `vfs_libc.zig` (macos/bsd via libc), `vfs_windows.zig` (kernel32); `vfs.native()` comptime-dispatches. CLI: `cli_linux.zig` raw `_start` on linux/x86_64, std `main(Minimal)` everywhere else |
 
 **Next:** the engine is conformance-locked (every KB is tested
 behavior); further CLI shrinkage would need feature-flagged engine

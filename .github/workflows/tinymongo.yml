@@ -17,7 +17,12 @@ concurrency:
 
 jobs:
   zig:
-    runs-on: ubuntu-latest
+    name: zig (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: tinymongo
@@ -29,17 +34,32 @@ jobs:
           python-version: "3.12"
 
       - name: Install zig (pinned, same as tiny-net)
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install ziglang==0.17.1
+          python -m pip install ziglang==0.17.1
 
+      # `python3` exists on the unix runners; windows only has `python`.
       - name: Conformance tests (nostd engine vs committed vectors)
+        if: runner.os != 'Windows'
         run: python3 -m ziglang build test --summary all
 
+      - name: Conformance tests (nostd engine vs committed vectors)
+        if: runner.os == 'Windows'
+        run: python -m ziglang build test --summary all
+
       - name: Build release (dynamic lib + CLI)
+        if: runner.os != 'Windows'
         run: python3 -m ziglang build -Doptimize=ReleaseSmall
 
+      - name: Build release (dynamic lib + CLI)
+        if: runner.os == 'Windows'
+        run: python -m ziglang build -Doptimize=ReleaseSmall
+
+      # The size gate is a linux/x86_64 contract (raw-syscall vfs + LTO);
+      # other platforms compile and run tests but are not byte-gated.
       - name: Size gate (shared lib < 40 KB)
+        if: runner.os == 'Linux'
         run: |
           LIB=zig-out/lib/libtinymongo.so
           SIZE=$(stat -c %s "$LIB")
@@ -50,9 +70,15 @@ jobs:
           fi
 
       - name: CLI smoke (prints usage)
+        if: runner.os != 'Windows'
         run: ./zig-out/bin/tinymongo | head -6
 
+      - name: CLI smoke (prints usage)
+        if: runner.os == 'Windows'
+        run: .\zig-out\bin\tinymongo.exe
+
       - name: Upload binaries
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: tinymongo-binaries

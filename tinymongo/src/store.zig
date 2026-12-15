@@ -1,9 +1,16 @@
-// File-backed collection store (spec §1): three formats behind vfs —
+// File-backed collection store (spec §1): six formats behind vfs —
 //
 //   .ndjson  one JSON doc per line; inserts append, mutations rewrite
 //   .json    the whole file is one JSON array; mutations rewrite
 //   .db      binary log: "TMY1" header + (u32 kind, u32 len, payload)
 //            records; kind 1 = put (upsert by _id), kind 2 = del
+//   .csv     header row + one record per row; cells type-inferred
+//            ("30" -> int, "true" -> bool) so numeric selectors work;
+//            quoted fields per RFC 4180; empty cell = field absent;
+//            "null" cell = null. Nested values are JSON in the cell.
+//   .tsv     same, tab-delimited
+//   .txt     one record per line: _id = line number (1-based),
+//            text = the line; only `text` survives a rewrite
 //
 // Load replays the file into an arena-backed doc list; every mutation
 // persists immediately (append for ndjson/db inserts, full rewrite for
@@ -20,7 +27,7 @@ const vfs = @import("vfs.zig");
 const Value = json.Value;
 const Member = json.Member;
 
-pub const Format = enum { ndjson, json, db };
+pub const Format = enum { ndjson, json, db, csv, tsv, txt };
 
 pub const Error = error{ OutOfMemory, InvalidFormat, BadJson, Io, NotSupported };
 
@@ -103,6 +110,9 @@ pub const Store = struct {
             .ndjson => try self.loadLines(buf),
             .json => try self.loadArray(buf),
             .db => try self.loadDb(buf),
+            .csv => try self.loadDelimited(buf, ','),
+            .tsv => try self.loadDelimited(buf, '\t'),
+            .txt => try self.loadTxt(buf),
         }
     }
 
@@ -163,6 +173,130 @@ pub const Store = struct {
 
     fn pushParsedPut(self: *Store, bytes: []const u8) Error!void {
         try self.pushParsed(bytes);
+    }
+
+    /// .txt: one record per line; `_id` = line number, `text` = line.
+    fn loadTxt(self: *Store, buf: []const u8) Error!void {
+        var start: usize = 0;
+        var line_no: i64 = 0;
+        var i: usize = 0;
+        while (i < buf.len) : (i += 1) {
+            if (buf[i] != '\n') continue;
+            var end = i;
+            if (end > start and buf[end - 1] == '\r') end -= 1;
+            line_no += 1;
+            try self.pushTxtLine(buf[start..end], line_no);
+            start = i + 1;
+        }
+        if (start < buf.len) {
+            var end = buf.len;
+            if (end > start and buf[end - 1] == '\r') end -= 1;
+            line_no += 1;
+            try self.pushTxtLine(buf[start..end], line_no);
+        }
+    }
+
+    fn pushTxtLine(self: *Store, text: []const u8, line_no: i64) Error!void {
+        const ms = self.arena.allocSlice(Member, 2) catch return error.OutOfMemory;
+        ms[0] = .{ .key = "_id", .value = .{ .int = line_no } };
+        ms[1] = .{ .key = "text", .value = .{ .str = text } };
+        try self.push(.{ .obj = ms });
+    }
+
+    /// .csv/.tsv: first record is the header; each later record becomes
+    /// a doc keyed by it.
+    fn loadDelimited(self: *Store, buf: []const u8, delim: u8) Error!void {
+        var pos: usize = 0;
+        var header = try self.nextRecord(buf, &pos, delim);
+        while (pos < buf.len and header.len == 1 and header[0].len == 0)
+            header = try self.nextRecord(buf, &pos, delim); // skip blank lines
+        if (header.len == 1 and header[0].len == 0) return;
+        for (header) |k| if (k.len == 0) return error.InvalidFormat;
+        while (pos < buf.len) {
+            const row = try self.nextRecord(buf, &pos, delim);
+            if (row.len == 1 and row[0].len == 0) continue; // blank line
+            const ms = self.arena.allocSlice(Member, header.len) catch return error.OutOfMemory;
+            var n: usize = 0;
+            for (header, 0..) |key, ci| {
+                if (ci >= row.len or row[ci].len == 0) continue; // absent
+                ms[n] = .{ .key = key, .value = try self.inferCell(row[ci]) };
+                n += 1;
+            }
+            try self.push(.{ .obj = ms[0..n] });
+        }
+    }
+
+    /// Parse one CSV/TSV record at pos (fields point into buf or arena).
+    fn nextRecord(self: *Store, buf: []const u8, pos: *usize, delim: u8) Error![]const []const u8 {
+        if (pos.* >= buf.len) return self.arena.allocSlice([]const u8, 0);
+        var list = self.arena.allocSlice([]const u8, 8) catch return error.OutOfMemory;
+        var n: usize = 0;
+        var done = false;
+        while (!done) {
+            var field: []const u8 = "";
+            if (pos.* < buf.len and buf[pos.*] == '"') {
+                var o: usize = 0;
+                var j: usize = pos.* + 1;
+                var closed = false;
+                while (j < buf.len) {
+                    if (buf[j] == '"') {
+                        if (j + 1 < buf.len and buf[j + 1] == '"') {
+                            if (o >= self.scratch.len) return error.InvalidFormat;
+                            self.scratch[o] = '"';
+                            o += 1;
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    if (o >= self.scratch.len) return error.InvalidFormat;
+                    self.scratch[o] = buf[j];
+                    o += 1;
+                    j += 1;
+                }
+                if (!closed) return error.InvalidFormat;
+                field = self.arena.dupe(self.scratch[0..o]) catch return error.OutOfMemory;
+                pos.* = j;
+                if (pos.* < buf.len and buf[pos.*] != delim and buf[pos.*] != '\n' and buf[pos.*] != '\r')
+                    return error.InvalidFormat; // junk after closing quote
+            } else {
+                var j = pos.*;
+                while (j < buf.len and buf[j] != delim and buf[j] != '\n' and buf[j] != '\r') j += 1;
+                var lo = pos.*;
+                while (lo < j and buf[lo] == ' ') lo += 1;
+                var hi = j;
+                while (hi > lo and buf[hi - 1] == ' ') hi -= 1;
+                field = buf[lo..hi];
+                pos.* = j;
+            }
+            if (n == list.len) {
+                const grown = self.arena.allocSlice([]const u8, list.len * 2) catch return error.OutOfMemory;
+                @memcpy(grown[0..n], list[0..n]);
+                list = grown;
+            }
+            list[n] = field;
+            n += 1;
+            if (pos.* < buf.len and buf[pos.*] == delim) {
+                pos.* += 1;
+            } else {
+                done = true;
+            }
+            if (pos.* < buf.len and buf[pos.*] == '\r') pos.* += 1;
+            if (pos.* < buf.len and buf[pos.*] == '\n') pos.* += 1;
+        }
+        return list[0..n];
+    }
+
+    /// Cell -> Value: try JSON (numbers/bools/null), else keep string.
+    /// Leading-zero ids ("007") stay strings.
+    fn inferCell(self: *Store, s: []const u8) Error!Value {
+        if (s.len > 1 and s[0] == '0' and s[1] >= '0' and s[1] <= '9') return .{ .str = s };
+        return json.parse(s, &self.arena) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{ .str = s },
+        };
     }
 
     // ----- doc list --------------------------------------------------------
@@ -267,8 +401,96 @@ pub const Store = struct {
                     try self.emit(&off, ser);
                 }
             },
+            .csv => try self.emitDelimited(&off, ','),
+            .tsv => try self.emitDelimited(&off, '\t'),
+            .txt => try self.emitTxt(&off),
         }
         vfs.sync(self.file) catch return error.Io;
+    }
+
+    /// Header = first-seen top-level keys across live docs; missing
+    /// cells are written empty (empty reloads as absent — CSV cannot
+    /// distinguish "" from missing; `null` round-trips as `null`).
+    fn emitDelimited(self: *Store, off: *u64, delim: u8) Error!void {
+        if (self.n == 0) return;
+        var keys = self.arena.allocSlice([]const u8, 16) catch return error.OutOfMemory;
+        var kn: usize = 0;
+        for (self.live()) |doc| {
+            const ms = switch (doc) { .obj => |m| m, else => continue };
+            for (ms) |m| {
+                var seen = false;
+                for (keys[0..kn]) |k| {
+                    if (query.eqlBytes(k, m.key)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                if (kn == keys.len) {
+                    const grown = self.arena.allocSlice([]const u8, keys.len * 2) catch return error.OutOfMemory;
+                    @memcpy(grown[0..kn], keys[0..kn]);
+                    keys = grown;
+                }
+                keys[kn] = m.key;
+                kn += 1;
+            }
+        }
+        for (keys[0..kn], 0..) |k, i| {
+            if (i > 0) try self.emit(off, &[_]u8{delim});
+            try self.emitField(off, k, delim);
+        }
+        try self.emit(off, "\n");
+        for (self.live()) |*doc| {
+            for (keys[0..kn], 0..) |k, i| {
+                if (i > 0) try self.emit(off, &[_]u8{delim});
+                if (query.getPath(doc, k)) |v| try self.emitCell(off, v, delim);
+            }
+            try self.emit(off, "\n");
+        }
+    }
+
+    fn emitCell(self: *Store, off: *u64, v: *const Value, delim: u8) Error!void {
+        if (v.* == .str) return self.emitField(off, v.str, delim);
+        const ser = try self.formatDoc(v); // int/float/bool/null/obj/arr as JSON
+        return self.emitField(off, ser, delim);
+    }
+
+    /// RFC 4180: wrap in quotes when the value contains the delimiter,
+    /// a quote, or a newline; double inner quotes.
+    fn emitField(self: *Store, off: *u64, raw: []const u8, delim: u8) Error!void {
+        var need = false;
+        for (raw) |c| {
+            if (c == delim or c == '"' or c == '\n' or c == '\r') {
+                need = true;
+                break;
+            }
+        }
+        if (!need) return self.emit(off, raw);
+        try self.emit(off, "\"");
+        var start: usize = 0;
+        for (raw, 0..) |c, i| {
+            if (c != '"') continue;
+            try self.emit(off, raw[start..i]);
+            try self.emit(off, "\"\"");
+            start = i + 1;
+        }
+        try self.emit(off, raw[start..]);
+            try self.emit(off, "\"");
+    }
+
+    fn emitTxt(self: *Store, off: *u64) Error!void {
+        for (self.live()) |*doc| {
+            if (query.getPath(doc, "text")) |v| {
+                switch (v.*) {
+                    .str => |t| try self.emit(off, t),
+                    else => {
+                        const ser = try self.formatDoc(v);
+                        try self.emit(off, ser);
+                    },
+                }
+            }
+            try self.emit(off, "\n");
+        }
     }
 
     // ----- operations ------------------------------------------------------
@@ -306,7 +528,7 @@ pub const Store = struct {
                 vfs.writeAllAt(self.file, size, rec) catch return error.Io;
                 vfs.sync(self.file) catch return error.Io;
             },
-            .json => try self.rewriteAll(),
+            .json, .csv, .tsv, .txt => try self.rewriteAll(),
         }
     }
 
@@ -413,6 +635,9 @@ fn detectFormat(path: []const u8) ?Format {
     if (endsWith(path, ".ndjson")) return .ndjson;
     if (endsWith(path, ".json")) return .json;
     if (endsWith(path, ".db")) return .db;
+    if (endsWith(path, ".csv")) return .csv;
+    if (endsWith(path, ".tsv")) return .tsv;
+    if (endsWith(path, ".txt")) return .txt;
     return null;
 }
 

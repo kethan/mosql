@@ -16,8 +16,8 @@ fn expectDocs(st: *Store, want: usize) !void {
     try std.testing.expectEqual(want, st.n);
 }
 
-/// Full lifecycle on one format: create, insert, reopen, find, update,
-/// reopen, delete, reopen, compact, reopen.
+// Full lifecycle on one format: create, insert, reopen, find, update,
+// reopen, delete, reopen, compact, reopen.
 fn roundtrip(ext: []const u8) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -125,6 +125,126 @@ test "db roundtrip" {
 
 test "json roundtrip" {
     try roundtrip(".json");
+}
+
+test "csv roundtrip" { try roundtrip(".csv"); }
+test "tsv roundtrip" { try roundtrip(".tsv"); }
+
+// .csv extras: cell type inference (int/bool), leading-zero ids stay
+// strings, and quoted fields containing the delimiter survive.
+test "csv types and quoting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const path = try tmpFilePath(&path_buf, &tmp, "types.csv");
+
+    const mem_a = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(mem_a);
+    {
+        const st = try Store.open(path, mem_a);
+        defer st.close();
+        try st.insert("{\"_id\":1,\"zip\":\"007\",\"note\":\"a,b \\\"c\\\"\",\"age\":30,\"ok\":true}");
+        try expectDocs(st, 1);
+    }
+    const mem_b = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(mem_b);
+    {
+        const st = try Store.open(path, mem_b);
+        defer st.close();
+        try expectDocs(st, 1);
+        // "007" must not become 7
+        {
+            const r = try st.find("{\"selector\":{\"zip\":\"007\"}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+        // numeric selector: age reloaded as int
+        {
+            const r = try st.find("{\"selector\":{\"age\":{\"$gte\":25}}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+        // bool inference
+        {
+            const r = try st.find("{\"selector\":{\"ok\":true}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+        // quoted field with comma + escaped quotes survived the file
+        {
+            const r = try st.find("{\"selector\":{\"note\":\"a,b \\\"c\\\"\"}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+    }
+}
+
+// .txt: ids are line numbers; only `text` is persisted.
+test "txt roundtrip" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const path = try tmpFilePath(&path_buf, &tmp, "lines.txt");
+
+    const mem_a = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(mem_a);
+    {
+        const st = try Store.open(path, mem_a);
+        defer st.close();
+        try st.insert("{\"text\":\"first line\"}");
+        try st.insert("{\"text\":\"second line\"}");
+        try expectDocs(st, 2);
+    }
+    const mem_b = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(mem_b);
+    {
+        const st = try Store.open(path, mem_b);
+        defer st.close();
+        try expectDocs(st, 2);
+        {
+            const r = try st.find("{\"selector\":{\"_id\":2}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+        {
+            const r = try st.find("{\"selector\":{\"text\":\"second line\"}}");
+            switch (r) {
+                .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+                else => return error.UnexpectedResult,
+            }
+        }
+        const u = try st.updateMany("{\"_id\":1}", "{\"$set\":{\"text\":\"changed\"}}", false);
+        try std.testing.expectEqual(@as(usize, 1), u.matched);
+        const gone = try st.deleteMany("{\"_id\":2}");
+        try std.testing.expectEqual(@as(usize, 1), gone);
+        try expectDocs(st, 1);
+    }
+    const mem_c = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(mem_c);
+    {
+        const st = try Store.open(path, mem_c);
+        defer st.close();
+        try expectDocs(st, 1);
+        const r = try st.find("{\"selector\":{\"text\":\"changed\"}}");
+        switch (r) {
+            .docs => |d| try std.testing.expectEqual(@as(usize, 1), d.len),
+            else => return error.UnexpectedResult,
+        }
+        try st.compact();
+        try expectDocs(st, 1);
+    }
 }
 
 test "auto hex id on insert" {

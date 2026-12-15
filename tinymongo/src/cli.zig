@@ -1,9 +1,12 @@
 // tinymongo CLI (spec §5) — file commands over the store.
 //
-// nostd on purpose: argv comes from /proc/self/cmdline, output goes
-// through raw Linux write(2), numbers are hand-rolled — no std.Io
-// (Threaded epoll machinery) and no std.fmt, which is what kept the
-// std-based build at 186 KB. Target band: 15–35 KB.
+// nostd on purpose: output goes through raw write(2), numbers are
+// hand-rolled — no std.Io (Threaded epoll machinery) and no std.fmt,
+// which is what kept the std-based build at 186 KB. Target band:
+// 15–35 KB (linux/x86_64 gate; the entry lives in cli_linux.zig).
+//
+// Portable: linux/x86_64 boots via cli_linux.zig's stack argv; every
+// other OS goes through std's start -> main(Minimal) below.
 //
 // v1 single-threaded; one process owns the file. Exit codes: 0 ok
 // (including bare usage — the CI smoke step relies on it), 1 error.
@@ -12,49 +15,20 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const tm = @import("tinymongo");
 
-// Own entry point: skips std.start entirely (argv/envp parsing we
-// never read, signal-stack attach, stack expansion). The kernel hands
-// us the stack, we call main, we exit_group. x86_64 v1 — the size
-// gate runs there; std.start only exports its own _start when the
-// root doesn't declare one (std/start.zig checks @hasDecl).
-pub fn _start() callconv(.naked) noreturn {
-    if (builtin.cpu.arch != .x86_64)
-        @compileError("tinymongo CLI: custom _start is x86_64-only in v1");
-    asm volatile (
-        \\xorl %%ebp, %%ebp
-        \\movq %%rsp, %%rdi // argc at (%rsp), argv at 8(%rsp)
-        \\andq $-16, %%rsp
-        \\callq *%[m]
-        \\movzbl %%al, %%edi
-        \\movl $231, %%eax // exit_group
-        \\syscall
-        :
-        : [m] "r" (&run),
-    );
-}
-
-/// Kernel stack layout at entry: argc, argv[0..argc], NULL, envp..., NULL.
-/// Split it in place — no /proc read needed.
-fn run(raw_rsp: usize) callconv(.c) u8 {
-    const argc = @as(*const usize, @ptrFromInt(raw_rsp)).*;
-    const argv: [*][*:0]const u8 = @ptrFromInt(raw_rsp + @sizeOf(usize));
-    var i: usize = 0;
-    while (i < argc and i < g_args.len) : (i += 1) {
-        const p = argv[i];
-        var len: usize = 0;
-        while (p[len] != 0) len += 1;
-        g_args[i] = p[0..len];
-    }
-    g_args_n = @min(argc, g_args.len);
-    return main(g_args[0..g_args_n]);
-}
-
-// std.start only exports its own when @hasDecl(root, "_start") is
-// false; `pub fn` satisfies that check but needs explicit @export to
-// reach the ELF symbol table.
-comptime {
-    @export(&_start, .{ .name = "_start" });
-}
+// Windows stdio (only referenced from the comptime-dead-on-linux
+// branch of writeAll, so Linux never links kernel32).
+const winapi = struct {
+    extern "kernel32" fn GetStdHandle(n: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn WriteFile(
+        h: ?*anyopaque,
+        buf: [*]const u8,
+        n: u32,
+        written: *u32,
+        overlapped: ?*anyopaque,
+    ) callconv(.winapi) i32;
+    const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+    const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+};
 
 const usage =
     "usage: tinymongo <file> <command>\n" ++
@@ -66,18 +40,44 @@ const usage =
 
 // ---- raw syscalls ------------------------------------------------
 
-noinline fn writeAll(fd: linux.fd_t, bytes: []const u8) void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const rc: isize = @bitCast(linux.write(fd, bytes.ptr + off, bytes.len - off));
-        if (rc <= 0) return; // reader closed (EPIPE) or hard error: stop
-        off += @intCast(rc);
+noinline fn writeAll(fd: i32, bytes: []const u8) void {
+    if (builtin.os.tag == .linux) {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc: isize = @bitCast(linux.write(@intCast(fd), bytes.ptr + off, bytes.len - off));
+            if (rc <= 0) return; // reader closed (EPIPE) or hard error: stop
+            off += @intCast(rc);
+        }
+    } else if (builtin.os.tag == .windows) {
+        const handle = winapi.GetStdHandle(if (fd == 2) winapi.STD_ERROR_HANDLE else winapi.STD_OUTPUT_HANDLE);
+        var off: usize = 0;
+        while (off < bytes.len) {
+            var put: u32 = 0;
+            if (winapi.WriteFile(handle, bytes.ptr + off, @intCast(bytes.len - off), &put, null) == 0) return;
+            if (put == 0) return;
+            off += put;
+        }
+    } else {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+            if (rc <= 0) return;
+            off += @intCast(rc);
+        }
+    }
+}
+
+noinline fn exit1() noreturn {
+    if (builtin.os.tag == .linux) {
+        linux.exit_group(1);
+    } else {
+        std.process.exit(1); // comptime-else: never analyzed on linux
     }
 }
 
 noinline fn failParts(parts: []const []const u8) noreturn {
     for (parts) |p| writeAll(2, p);
-    linux.exit_group(1);
+    exit1();
 }
 
 noinline fn failOp(op: []const u8, e: anyerror) noreturn {
@@ -85,7 +85,7 @@ noinline fn failOp(op: []const u8, e: anyerror) noreturn {
     writeAll(2, ": ");
     writeAll(2, @errorName(e));
     writeAll(2, "\n");
-    linux.exit_group(1);
+    exit1();
 }
 
 noinline fn eql(a: []const u8, b: []const u8) bool {
@@ -114,16 +114,35 @@ noinline fn putU64(buf: []u8, v: u64) []const u8 {
     return buf[0..n];
 }
 
-// ---- argv (NUL-separated /proc/self/cmdline) ---------------------
+// ---- argv (raw stack on linux/x86_64; iterator elsewhere) --------
 
 var g_args: [8][]const u8 = undefined;
-var g_args_n: usize = 0;
+var g_arg_buf: [4096]u8 = undefined;
 
 // Static backing memory: .bss, so it costs nothing in the binary.
 var g_store_mem: [64 << 20]u8 align(16) = undefined;
 var g_out_mem: [16 << 20]u8 align(16) = undefined;
 
-fn main(args_in: []const []const u8) u8 {
+/// std.start entry for every non-(linux/x86_64) target: Minimal args
+/// -> portable command layer.
+pub fn main(init: std.process.Init.Minimal) u8 {
+    var it = std.process.Args.Iterator.initAllocator(init.args, std.heap.page_allocator) catch return 1;
+    defer it.deinit();
+    var buf_off: usize = 0;
+    var n: usize = 0;
+    while (it.next()) |a| {
+        if (n >= g_args.len) break;
+        const len = @min(a.len, g_arg_buf.len - buf_off);
+        @memcpy(g_arg_buf[buf_off..][0..len], a[0..len]);
+        g_args[n] = g_arg_buf[buf_off..][0..len];
+        buf_off += len;
+        n += 1;
+    }
+    return run(g_args[0..n]);
+}
+
+/// Command layer: file + command + args. Shared by both entries.
+pub fn run(args_in: []const []const u8) u8 {
     const args = args_in;
 
     // Bare invocation prints usage and exits 0 (the CI smoke step).

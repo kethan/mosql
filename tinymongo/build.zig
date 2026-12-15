@@ -25,9 +25,15 @@ pub fn build(b: *std.Build) void {
 
     // Standalone CLI. single_threaded keeps std.start from pulling in
     // the signal-stack/TLS machinery (and a page of segment padding) —
-    // part of holding the binary in the 15–35 KB band.
+    // part of holding the binary in the 15–35 KB band. linux/x86_64
+    // (the gated build) boots through the raw-stack entry; every other
+    // target uses std's start -> main(Minimal) in cli.zig.
+    const exe_root: []const u8 = if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
+        "src/cli_linux.zig"
+    else
+        "src/cli.zig";
     const exe_mod = b.createModule(.{
-        .root_source_file = b.path("src/cli.zig"),
+        .root_source_file = b.path(exe_root),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
@@ -38,7 +44,10 @@ pub fn build(b: *std.Build) void {
         .name = "tinymongo",
         .root_module = exe_mod,
     });
-    if (optimize != .debug) exe.lto = .full;
+    // LTO is a size lever for the linux gate; macos ld64 and the
+    // windows linker reject -flto=full, and nothing gates their size.
+    if (optimize != .debug and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
+        exe.lto = .full;
     b.installArtifact(exe);
 
     // Conformance tests: committed vectors from ../conformance.
