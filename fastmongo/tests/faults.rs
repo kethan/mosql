@@ -872,23 +872,27 @@ fn missing_field_does_not_corrupt_neighbouring_arrays() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// An array of objects or a nested array is still refused.
+/// One-level object arrays round-trip, while nested arrays are rejected.
 #[test]
-fn arrays_of_objects_are_still_refused() {
+fn object_arrays_round_trip_but_nested_arrays_are_refused() {
     let d = tmpdir("arr-obj");
     let path = d.join("app.fdb");
     {
         let mut db = Db::open(&path, Mode::ReadWrite).expect("open");
-        for body in [r#"{"_id":1,"a":[{"b":1}]}"#, r#"{"_id":1,"a":[[1,2]]}"#] {
-            let mut tx = db.begin();
-            tx.insert("t", doc(body)).expect("staged");
-            let err = tx.commit().err().expect("must be refused before the write");
-            assert!(
-                matches!(err, fastmongo::DbError::UnsupportedField(_)),
-                "expected UnsupportedField, got {:?}",
-                err
-            );
-        }
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":1,"a":[{"b":1,"nested":{"c":"x"}},{"b":2}]}"#)).expect("staged");
+        tx.commit().expect("object array commit");
+        let c = db.coll("t").expect("collection");
+        let filter = fastmongo::engine::compile_filter(&doc(r#"{"_id":1}"#)).expect("filter");
+        let rows = fastmongo::engine::find_all(c, &filter);
+        let mut out = String::new();
+        json::write_json(rows.first().expect("row"), &mut out);
+        assert!(out.contains(r#""a":[{"b":1,"nested":{"c":"x"}},{"b":2}]"#), "round-trip: {}", out);
+
+        let mut tx = db.begin();
+        tx.insert("t", doc(r#"{"_id":2,"a":[[1,2]]}"#)).expect("stage nested array");
+        let err = tx.commit().err().expect("nested array must be refused before write");
+        assert!(matches!(err, fastmongo::DbError::UnsupportedField(_)), "got {:?}", err);
     }
     let _ = std::fs::remove_dir_all(&d);
 }
