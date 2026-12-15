@@ -4,6 +4,7 @@ pub const json = @import("json.zig");
 pub const query = @import("query.zig");
 pub const update = @import("update.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const store = @import("store.zig");
 pub const vfs = @import("vfs.zig");
 pub const c_abi = @import("c_abi.zig");
 

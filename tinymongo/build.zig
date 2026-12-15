@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "tinymongo", .module = tm_mod }},
     });
     const exe = b.addExecutable(.{
         .name = "tinymongo",
@@ -40,6 +41,18 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run the conformance suite");
+
+    // Storage roundtrip + C ABI smoke tests (temp files under .zig-cache).
+    const store_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/storage.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tinymongo", .module = tm_mod }},
+    });
+    const store_tests = b.addTest(.{ .root_module = store_test_mod });
+    const run_store_tests = b.addRunArtifact(store_tests);
+
+    const test_step = b.step("test", "Run the conformance + storage suites");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_store_tests.step);
 }

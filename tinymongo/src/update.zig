@@ -37,7 +37,7 @@ fn mkObj(arena: *Arena, entries: []const Member) !Value {
 /// Auto id: max numeric or 16-hex `_id`, plus one, rendered as a
 /// 16-digit hex string (README: zig generates hex ids; strip_id cases
 /// drop it before comparison, and insert results are never compared).
-fn genId(docs: []const Value, arena: *Arena) !Value {
+pub fn genId(docs: []const Value, arena: *Arena) !Value {
     var max: i64 = 0;
     for (docs) |*d| {
         const id = query.getPath(d, "_id") orelse continue;

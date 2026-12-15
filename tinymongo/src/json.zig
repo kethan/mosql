@@ -7,7 +7,7 @@
 //   a later upgrade).
 // * Object/array member counts come from a cheap pre-scan so the bump
 //   arena never needs to grow a buffer.
-const Arena = @import("arena.zig").Arena;
+pub const Arena = @import("arena.zig").Arena;
 
 pub const Value = union(enum) {
     nil: void, // JSON null (missing fields are `null` pointers, not this)
@@ -147,7 +147,13 @@ const Parser = struct {
                 continue;
             }
             switch (c) {
-                '"' => in_str = true,
+                '"' => {
+                    in_str = true;
+                    // A string at depth 1 is a value (array element) or a
+                    // key (object member); without this, compact arrays of
+                    // strings like ["name"] counted as empty.
+                    if (depth == 1) saw_value = true;
+                },
                 // Track BOTH bracket types: a nested array inside an
                 // object must raise depth so its commas are not mistaken
                 // for member separators (and vice versa).
@@ -391,4 +397,218 @@ fn utf8Encode(cp: u21, out: *[4]u8) usize {
         out[3] = 0x80 | @as(u8, @intCast(cp & 0x3F));
         return 4;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Output — JSON serialization for the CLI and the C ABI (nostd: hand
+// -rolled itoa/ftoa, proper string escaping).
+// ---------------------------------------------------------------------------
+
+pub fn formatJson(v: *const Value, buf: []u8) error{BufferTooSmall}![]const u8 {
+    var w = JW{ .buf = buf };
+    try w.value(v);
+    return buf[0..w.len];
+}
+
+const JW = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn raw(self: *JW, x: []const u8) error{BufferTooSmall}!void {
+        if (self.len + x.len > self.buf.len) return error.BufferTooSmall;
+        @memcpy(self.buf[self.len..][0..x.len], x);
+        self.len += x.len;
+    }
+
+    fn value(self: *JW, v: *const Value) error{BufferTooSmall}!void {
+        switch (v.*) {
+            .nil => try self.raw("null"),
+            .boolean => |b| try self.raw(if (b) "true" else "false"),
+            .int => |i| {
+                var tmp: [24]u8 = undefined;
+                try self.raw(itoa(&tmp, i));
+            },
+            .float => |f| {
+                var tmp: [40]u8 = undefined;
+                try self.raw(ftoa(&tmp, f));
+            },
+            .str => |s| try self.quoted(s),
+            .arr => |items| {
+                try self.raw("[");
+                for (items, 0..) |*it, i| {
+                    if (i > 0) try self.raw(",");
+                    try self.value(it);
+                }
+                try self.raw("]");
+            },
+            .obj => |members| {
+                try self.raw("{");
+                for (members, 0..) |*m, i| {
+                    if (i > 0) try self.raw(",");
+                    try self.quoted(m.key);
+                    try self.raw(":");
+                    try self.value(&m.value);
+                }
+                try self.raw("}");
+            },
+        }
+    }
+
+    fn quoted(self: *JW, s: []const u8) error{BufferTooSmall}!void {
+        try self.raw("\"");
+        for (s) |c| {
+            switch (c) {
+                '"' => try self.raw("\\\""),
+                '\\' => try self.raw("\\\\"),
+                '\n' => try self.raw("\\n"),
+                '\r' => try self.raw("\\r"),
+                '\t' => try self.raw("\\t"),
+                else => {
+                    if (c < 0x20) {
+                        const hex = "0123456789abcdef";
+                        var esc: [6]u8 = undefined;
+                        esc[0] = '\\';
+                        esc[1] = 'u';
+                        esc[2] = '0';
+                        esc[3] = '0';
+                        esc[4] = hex[c >> 4];
+                        esc[5] = hex[c & 0xf];
+                        try self.raw(&esc);
+                    } else {
+                        if (self.len + 1 > self.buf.len) return error.BufferTooSmall;
+                        self.buf[self.len] = c;
+                        self.len += 1;
+                    }
+                },
+            }
+        }
+        try self.raw("\"");
+    }
+};
+
+fn itoa(buf: []u8, v: i64) []const u8 {
+    var i: usize = buf.len;
+    var neg = false;
+    var n: u64 = undefined;
+    if (v < 0) {
+        neg = true;
+        n = @abs(v);
+    } else n = @intCast(v);
+    if (n == 0) {
+        i -= 1;
+        buf[i] = '0';
+    } else {
+        while (n > 0) : (n /= 10) {
+            i -= 1;
+            buf[i] = @intCast('0' + (n % 10));
+        }
+    }
+    if (neg) {
+        i -= 1;
+        buf[i] = '-';
+    }
+    return buf[i..];
+}
+
+/// JSON number output. Integral values print as integers; otherwise up
+/// to 12 fractional digits (trimmed); out-of-range magnitudes use
+/// scientific notation. NaN/Infinity serialize as null (as in JS).
+fn ftoa(buf: []u8, f: f64) []const u8 {
+    if (f != f or @abs(f) > 1.7976931348623157e308) return "null";
+    const neg = f < 0;
+    const a = if (neg) -f else f;
+    // Integral and within exact-int range: plain integer.
+    if (a < 9.007199254740992e15 and a == @floor(a)) {
+        const ip: i64 = @intFromFloat(a);
+        var tmp: [24]u8 = undefined;
+        const s = itoa(&tmp, ip);
+        if (!neg) return s;
+        // prepend '-'
+        if (buf.len < s.len + 1) return "null";
+        buf[0] = '-';
+        @memcpy(buf[1..][0..s.len], s);
+        return buf[0 .. s.len + 1];
+    }
+    if (a >= 1e21 or (a > 0 and a < 1e-6)) {
+        // Scientific: d.dddde±dd
+        var tmp: [40]u8 = undefined;
+        var n: usize = 0;
+        var exp: i32 = 0;
+        var m = a;
+        while (m >= 10) : (m /= 10) exp += 1;
+        while (m < 1 and m > 0) : (m *= 10) exp -= 1;
+        // mantissa in [1,10)
+        const mant = m;
+        const ip: i64 = @intFromFloat(@floor(mant));
+        const frac = mant - @floor(mant);
+        var t2: [24]u8 = undefined;
+        const ips = itoa(&t2, ip);
+        if (neg) {
+            tmp[n] = '-';
+            n += 1;
+        }
+        @memcpy(tmp[n..][0..ips.len], ips);
+        n += ips.len;
+        tmp[n] = '.';
+        n += 1;
+        var fr = frac;
+        for (0..12) |_| {
+            fr *= 10;
+            const d: u8 = @intFromFloat(@floor(fr));
+            tmp[n] = '0' + d;
+            n += 1;
+            fr -= @floor(fr);
+        }
+        // trim trailing zeros (keep one digit after '.')
+        while (n > 0 and tmp[n - 1] == '0') n -= 1;
+        if (n > 0 and tmp[n - 1] == '.') n -= 1;
+        tmp[n] = 'e';
+        n += 1;
+        if (exp >= 0) {
+            tmp[n] = '+';
+        } else {
+            tmp[n] = '-';
+        }
+        n += 1;
+        var t3: [8]u8 = undefined;
+        const es = itoa(&t3, @abs(exp));
+        @memcpy(tmp[n..][0..es.len], es);
+        n += es.len;
+        if (buf.len < n) return "null";
+        @memcpy(buf[0..n], tmp[0..n]);
+        return buf[0..n];
+    }
+    // Fixed notation with up to 12 fractional digits, trimmed.
+    var tmp: [48]u8 = undefined;
+    var n: usize = 0;
+    const ip: i64 = @intFromFloat(@floor(a));
+    var t2: [24]u8 = undefined;
+    const ips = itoa(&t2, ip);
+    if (neg) {
+        tmp[n] = '-';
+        n += 1;
+    }
+    @memcpy(tmp[n..][0..ips.len], ips);
+    n += ips.len;
+    const frac = a - @floor(a);
+    if (frac > 0) {
+        tmp[n] = '.';
+        n += 1;
+        var place: usize = 0;
+        var last: usize = 0;
+        var fr = frac;
+        while (place < 12 and fr > 0) {
+            fr *= 10;
+            const d: u8 = @intFromFloat(@floor(fr));
+            tmp[n] = '0' + d;
+            n += 1;
+            if (d != '0') last = n;
+            fr -= @floor(fr);
+            place += 1;
+        }
+        n = last; // trim trailing zeros
+    }
+    if (buf.len < n) return "null";
+    @memcpy(buf[0..n], tmp[0..n]);
+    return buf[0..n];
 }

@@ -6,8 +6,9 @@ reference and consumed by **two** runners:
 
 - **JS reference** (this repo, Node) — `conformance/run.mjs` gates the
   reference against the committed vectors.
-- **zig tinymongo** (future) — reads the same `*.json`, runs each case
-  against its engine, compares with the rules below. No Node needed.
+- **zig tinymongo** — reads the same `*.json`, runs each case against
+  its engine (`zig build test`), compares with the rules below. No Node
+  needed at test time.
 
 ## Layout
 
@@ -86,17 +87,39 @@ node tinymongo/conformance/gen.mjs && node tinymongo/conformance/run.mjs
 3. `node tinymongo/conformance/run.mjs` — green.
 4. Commit the regenerated `*.json` together with `gen.mjs`.
 
+## Usage
+
+```
+zig build -Doptimize=ReleaseSmall        # libtinymongo.so + tinymongo CLI
+zig build test                           # conformance (94/95) + storage tests
+
+tinymongo <file> insert '{"_id":1,"age":30}'
+tinymongo <file> find    '{"selector":{"age":{"$gte":25}},"fields":["_id","age"],"limit":10}'
+tinymongo <file> update  '{"age":30}' '{"$set":{"age":31}}'
+tinymongo <file> delete  '{"age":31}'
+tinymongo <file> compact
+```
+
+Format is chosen by extension: `.ndjson` (line-delimited JSON), `.json`
+(single array), `.db` (compact `TMY1` records — header + put/delete
+frames). One process owns the file (v1, single-threaded).
+
+The C ABI (`tm_open/insert/find/update/delete/compact/close`) operates
+on one caller-provided arena, serializes results to JSON, and is what
+Node/Bun will bind to.
+
 ## Implementation status
 
-**v1 skeleton — done (2026-12):**
+**Storage milestone — done (2026-12):**
 
 | Piece | State |
 |---|---|
 | Nostd engine (`src/`: arena, JSON, query, update, pipeline) | ✅ `zig build test` green: **94/95 vectors pass across all four files** (find 39, update 30, aggregate 18, mongo_compat 7), 1 skipped (`$regex`, not implemented) |
 | Committed vectors | ✅ `conformance/*.json` are the source of truth; zig reads them directly, no node at test time. `mongo_compat.json` is compared against `mongo_expect` (mongo semantics win for zig) |
-| Dynamic lib (`libtinymongo.so`) | ✅ builds with 7 `tm_*` exports; **2.3 KB today** — placeholder: `tm_*` are stubs until the storage layer lands, so the CI size gate measures the ABI surface, not the engine |
-| CLI (`tinymongo`) | ✅ builds, prints usage; 133 KB (std formatting — a nostd CLI path via `vfs` is planned to reach the 15–35 KB target) |
-| Size gate | ✅ CI fails if the shared lib ≥ 40 KB |
+| File storage (`src/store.zig` + `src/vfs.zig`) | ✅ `.ndjson`/`.json`/`.db` load, insert, updateMany, deleteMany, find, compact; tests round-trip all three formats (`tests/storage.zig`) |
+| Dynamic lib (`libtinymongo.so`) | ✅ 7 real `tm_*` exports over the store (JSON in/out, negative errno codes, `-5` buffer-too-small); **38.8 KB** — raw Linux syscalls in `vfs_posix`, no std.Io, under the 40 KB gate |
+| CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). 186 KB (std) — nostd CLI path (→ 15–35 KB) is next |
+| Size gate | ✅ CI fails if the shared lib ≥ 40960 bytes |
 | CI | ✅ `.github/workflows/tinymongo.yml` (ziglang pinned, same as tiny-net) |
 
-**Next:** file storage (`.db`/`.ndjson`/`.json` behind `vfs`), then the real `tm_*` bodies, then the nostd CLI path (133 KB → 15–35 KB target).
+**Next:** nostd CLI path (186 KB → 15–35 KB target).
