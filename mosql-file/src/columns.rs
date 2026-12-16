@@ -70,7 +70,12 @@ impl Projection {
             // A multi-byte delimiter cannot be scanned byte-wise.
             return None;
         }
-        Some(Projection { indices, fields, delimiter_byte, max_index })
+        Some(Projection {
+            indices,
+            fields,
+            delimiter_byte,
+            max_index,
+        })
     }
 
     /// A scratch document holding every queried field, ready to be overwritten.

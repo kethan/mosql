@@ -101,7 +101,8 @@ fn parse_select_arg(text: &str) -> Result<Val, String> {
 
 /// Map a `--in/--out/--format` value to a [`Format`].
 fn parse_format(name: &str) -> Result<Format, String> {
-    Format::from_name(name).ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
+    Format::from_name(name)
+        .ok_or_else(|| alloc::format!("unknown format '{}' (expected ndjson|json|csv|tsv|txt)", name))
 }
 
 fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
@@ -113,8 +114,21 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, String> {
 
 /// Commands accepted in the command slot.
 const COMMANDS: [&str; 15] = [
-    "find", "find-one", "count", "distinct", "insert", "insert-one", "insert-many", "update", "update-one",
-    "delete", "delete-one", "aggregate", "collections", "schema", "serve",
+    "find",
+    "find-one",
+    "count",
+    "distinct",
+    "insert",
+    "insert-one",
+    "insert-many",
+    "update",
+    "update-one",
+    "delete",
+    "delete-one",
+    "aggregate",
+    "collections",
+    "schema",
+    "serve",
 ];
 
 /// A positional that is not a command is the file target (first one) or an
@@ -157,7 +171,9 @@ impl Parsed {
 
     fn set_target(&mut self, target: Target) -> Result<(), String> {
         if self.target.is_some() {
-            return Err(String::from("specify either --db <dir> <collection> or a single file, not both"));
+            return Err(String::from(
+                "specify either --db <dir> <collection> or a single file, not both",
+            ));
         }
         self.target = Some(target);
         Ok(())
@@ -250,7 +266,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "-d" | "--delim" | "--delimiter" => {
                 let v = parsed.take_value("-d", args, &mut i)?;
-                let ch = v.chars().next().ok_or_else(|| String::from("-d requires a delimiter character"))?;
+                let ch = v
+                    .chars()
+                    .next()
+                    .ok_or_else(|| String::from("-d requires a delimiter character"))?;
                 parsed.opts.delimiter = Some(ch);
             }
             "--no-header" => parsed.opts.no_header = true,
@@ -293,7 +312,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         if parsed.target.is_none() {
             match parsed.command.take() {
                 Some(cmd) if cmd == "collections" => {
-                    parsed.target = Some(Target::Db { dir, collection: String::new() });
+                    parsed.target = Some(Target::Db {
+                        dir,
+                        collection: String::new(),
+                    });
                     parsed.command = Some(cmd);
                 }
                 Some(cmd) if cmd == "drop" => {
@@ -361,7 +383,9 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             }
         }
         "distinct" => {
-            let field = pos.next().ok_or_else(|| String::from("distinct requires a field name"))?;
+            let field = pos
+                .next()
+                .ok_or_else(|| String::from("distinct requires a field name"))?;
             req.field = Some(field);
             if let Some(q) = pos.next() {
                 req.query = json::load_arg(&q)?;
@@ -375,8 +399,12 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             req.doc = Some(v);
         }
         "update" | "update-one" => {
-            let q = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
-            let u = pos.next().ok_or_else(|| String::from("update requires <query> <update>"))?;
+            let q = pos
+                .next()
+                .ok_or_else(|| String::from("update requires <query> <update>"))?;
+            let u = pos
+                .next()
+                .ok_or_else(|| String::from("update requires <query> <update>"))?;
             req.query = json::load_arg(&q)?;
             req.update = Some(json::load_arg(&u)?);
         }
@@ -385,7 +413,9 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
             req.query = json::load_arg(&q)?;
         }
         "aggregate" => {
-            let p = pos.next().ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
+            let p = pos
+                .next()
+                .ok_or_else(|| String::from("aggregate requires a pipeline array"))?;
             req.pipeline = Some(json::load_arg(&p)?);
         }
         "schema" => {
@@ -398,7 +428,10 @@ fn build_request(parsed: &mut Parsed) -> Result<Request, String> {
         }
         "collections" => {
             if let Target::File { path } = &target {
-                return Err(alloc::format!("'collections' requires --db <directory> (got '{}')", path));
+                return Err(alloc::format!(
+                    "'collections' requires --db <directory> (got '{}')",
+                    path
+                ));
             }
         }
         "drop" => {
@@ -449,10 +482,7 @@ pub fn run(args: Vec<String>) -> i32 {
         };
     }
     if parsed.command.as_deref() == Some("serve") {
-        let addr = parsed
-            .addr
-            .clone()
-            .unwrap_or_else(|| String::from("127.0.0.1:8787"));
+        let addr = parsed.addr.clone().unwrap_or_else(|| String::from("127.0.0.1:8787"));
         // The server owns the process from here: no request build, no store.
         return match serve::run(&addr, parsed.static_dir.as_deref()) {
             Ok(()) => 0,
@@ -504,12 +534,7 @@ fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i
     let ext = sys::extension(dest);
     let format = match codec::Format::from_extension(&ext) {
         Some(f) => f,
-        None => {
-            return fail(
-                &alloc::format!("--write needs a known extension, got '.{}'", ext),
-                2,
-            )
-        }
+        None => return fail(&alloc::format!("--write needs a known extension, got '.{}'", ext), 2),
     };
     if let Some(explicit) = opts.out_format {
         if explicit != format {
@@ -528,7 +553,10 @@ fn emit(data: &Val, opts: &Options, pretty: bool, order: Option<&[String]>) -> i
     // emits the same bytes `mosql-file ... --out <fmt>` would print, including
     // the CSV/TSV header, so the written file is byte-identical to the piped
     // form of the same command.
-    let emit_opts = Options { out_format: Some(format), ..opts.clone() };
+    let emit_opts = Options {
+        out_format: Some(format),
+        ..opts.clone()
+    };
     let text = match store::render_output_ordered(data, &emit_opts, order) {
         Ok(t) => t,
         Err(e) => return fail(&e, 1),

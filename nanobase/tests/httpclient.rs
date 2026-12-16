@@ -133,7 +133,10 @@ fn serve(mut stream: TcpStream, requests: Arc<AtomicUsize>, close_each: bool) {
         }
         requests.fetch_add(1, Ordering::Relaxed);
 
-        let payload = format!("{{\"method\":\"{method}\",\"body\":{}}}", String::from_utf8_lossy(&body).len());
+        let payload = format!(
+            "{{\"method\":\"{method}\",\"body\":{}}}",
+            String::from_utf8_lossy(&body).len()
+        );
         let reply = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-test: yes\r\n\r\n{payload}",
             payload.len()
@@ -165,7 +168,9 @@ fn the_plain_client_keeps_its_connection() {
     let client = PlainHttpClient::new();
 
     for _ in 0..5 {
-        let reply = client.request(&get(&server.url("/hello"))).expect("a reply");
+        let reply = client
+            .request(&get(&server.url("/hello")))
+            .expect("a reply");
         assert_eq!(reply.status, 200);
         assert_eq!(
             reply
@@ -214,7 +219,9 @@ fn the_plain_client_survives_a_closed_connection() {
     let client = PlainHttpClient::new();
 
     for _ in 0..3 {
-        let reply = client.request(&get(&server.url("/hello"))).expect("a reply");
+        let reply = client
+            .request(&get(&server.url("/hello")))
+            .expect("a reply");
         assert_eq!(reply.status, 200);
     }
     assert_eq!(server.requests(), 3);
@@ -246,7 +253,9 @@ fn the_libcurl_client_keeps_its_connection() {
     let client = CurlFfiHttpClient::new();
 
     for _ in 0..5 {
-        let reply = client.request(&get(&server.url("/hello"))).expect("a reply");
+        let reply = client
+            .request(&get(&server.url("/hello")))
+            .expect("a reply");
         assert_eq!(reply.status, 200);
         assert_eq!(
             reply
@@ -307,7 +316,9 @@ fn the_libcurl_client_does_not_carry_a_body_over() {
     let reply = client.request(&request).expect("a reply");
     assert!(reply.body.starts_with(b"{\"method\":\"POST\",\"body\":7}"));
 
-    let reply = client.request(&get(&server.url("/hello"))).expect("a reply");
+    let reply = client
+        .request(&get(&server.url("/hello")))
+        .expect("a reply");
     assert!(
         reply.body.starts_with(b"{\"method\":\"GET\",\"body\":0}"),
         "the body of the last request was not carried over: {:?}",

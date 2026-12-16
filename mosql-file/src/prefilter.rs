@@ -41,8 +41,7 @@ impl Needle {
         if m <= 2 {
             // Short needles are handled by the anchor search below; a 1-byte
             // needle is just a presence test.
-            return memchr(haystack, needle[0]).is_some()
-                && (m == 1 || memchr(&haystack[1..], needle[1]).is_some());
+            return memchr(haystack, needle[0]).is_some() && (m == 1 || memchr(&haystack[1..], needle[1]).is_some());
         }
         self.anchor_search(haystack, needle)
     }
@@ -58,8 +57,7 @@ impl Needle {
         #[cfg(target_arch = "x86_64")]
         {
             use core::arch::x86_64::{
-                __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-                _mm_set1_epi8,
+                __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
             };
             let a = unsafe { _mm_set1_epi8(needle[0] as i8) };
             let b = unsafe { _mm_set1_epi8(needle[1] as i8) };
@@ -67,9 +65,7 @@ impl Needle {
                 // Mask positions where byte i == needle[0] and byte i+1 == needle[1].
                 let cur: __m128i = unsafe { _mm_loadu_si128(haystack.as_ptr().add(base) as *const __m128i) };
                 let nxt: __m128i = unsafe { _mm_loadu_si128(haystack.as_ptr().add(base + 1) as *const __m128i) };
-                let eq = unsafe {
-                    _mm_and_si128(_mm_cmpeq_epi8(cur, a), _mm_cmpeq_epi8(nxt, b))
-                };
+                let eq = unsafe { _mm_and_si128(_mm_cmpeq_epi8(cur, a), _mm_cmpeq_epi8(nxt, b)) };
                 let mut mask = unsafe { _mm_movemask_epi8(eq) } as u32;
                 while mask != 0 {
                     let at = base + mask.trailing_zeros() as usize;
@@ -205,9 +201,7 @@ fn memchr(haystack: &[u8], needle: u8) -> Option<usize> {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn memchr_sse2(haystack: &[u8], needle: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-    };
+    use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
     let len = haystack.len();
     let ptr = haystack.as_ptr();
     let pat = unsafe { _mm_set1_epi8(needle as i8) };
@@ -291,7 +285,11 @@ fn safe_needle(s: &str, min_len: usize) -> Option<&str> {
 
 /// Build a plan from a query object.
 pub fn compile(query: &Val) -> Plan {
-    let mut plan = Plan { facts: Vec::new(), enabled: true, query: Some(query.clone()) };
+    let mut plan = Plan {
+        facts: Vec::new(),
+        enabled: true,
+        query: Some(query.clone()),
+    };
     collect(query, &mut plan.facts);
     plan
 }
@@ -383,8 +381,8 @@ fn collect_condition(key: &str, cond: &Val, facts: &mut Vec<Fact>) {
                     // Negative/pattern/structural operators give no evidence a
                     // matching line must contain. Numeric bounds are deliberately
                     // ignored: numbers have many spellings.
-                    "$ne" | "$nin" | "$regex" | "$options" | "$exists" | "$type" | "$size" | "$all"
-                    | "$elemMatch" | "$not" | "$mod" => {}
+                    "$ne" | "$nin" | "$regex" | "$options" | "$exists" | "$type" | "$size" | "$all" | "$elemMatch"
+                    | "$not" | "$mod" => {}
                     "$gt" | "$gte" | "$lt" | "$lte" => {}
                     _ => facts.push(Fact::Residual),
                 }
@@ -421,7 +419,7 @@ mod tests {
         for ok in [
             &br#"{"city":"Chennai"}"#[..],
             br#"{"city": "Chennai"}"#,
-            br#"{city: 'Chennai'}"#,          // relaxed input
+            br#"{city: 'Chennai'}"#, // relaxed input
             br#"{"a":1,"city":"Chennai"}"#,
         ] {
             assert!(p.may_match_bytes(ok), "rejected {:?}", core::str::from_utf8(ok));
@@ -503,10 +501,7 @@ mod tests {
             assert_eq!(memchr(&data, needle), expect, "needle {}", needle);
             for cut in [0usize, 1, 15, 16, 17, 199] {
                 let sub = &data[cut..];
-                assert_eq!(
-                    memchr(sub, needle),
-                    sub.iter().position(|&b| b == needle)
-                );
+                assert_eq!(memchr(sub, needle), sub.iter().position(|&b| b == needle));
             }
         }
     }
@@ -550,9 +545,13 @@ mod tests {
                 let doc = parse(d).unwrap();
                 let expected = engine::matches(&doc, &query).unwrap();
                 if !plan.may_match_bytes(d.as_bytes()) {
-                    assert!(!expected, "filter dropped a matching line
+                    assert!(
+                        !expected,
+                        "filter dropped a matching line
   query {}
-  doc   {}", q, d);
+  doc   {}",
+                        q, d
+                    );
                 }
             }
         }
@@ -569,5 +568,3 @@ mod tests {
         assert!(hit(""), "empty needle matches trivially");
     }
 }
-
-

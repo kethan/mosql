@@ -86,12 +86,12 @@ fn parse_addr(s: &str) -> Result<([u8; 4], u16), String> {
     let mut ip = [0u8; 4];
     let mut parts = host.split('.');
     for slot in ip.iter_mut() {
-        let part = parts.next().ok_or_else(|| {
-            alloc::format!("--addr '{}' is not an IPv4 literal like 127.0.0.1", host)
-        })?;
-        *slot = part.parse::<u8>().map_err(|_| {
-            alloc::format!("--addr '{}' is not an IPv4 literal like 127.0.0.1", host)
-        })?;
+        let part = parts
+            .next()
+            .ok_or_else(|| alloc::format!("--addr '{}' is not an IPv4 literal like 127.0.0.1", host))?;
+        *slot = part
+            .parse::<u8>()
+            .map_err(|_| alloc::format!("--addr '{}' is not an IPv4 literal like 127.0.0.1", host))?;
     }
     if parts.next().is_some() {
         return Err(alloc::format!(
@@ -141,7 +141,9 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn ci_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
 }
 
 /// Parse the bytes up to and including `\r\n\r\n`.
@@ -183,9 +185,7 @@ fn parse_head(head: &[u8]) -> Result<Head<'_>, String> {
         let name = &line[..colon];
         let value = line[colon + 1..].trim();
         if ci_eq(name.as_bytes(), b"content-length") {
-            let n: u64 = value
-                .parse()
-                .map_err(|_| String::from("invalid Content-Length"))?;
+            let n: u64 = value.parse().map_err(|_| String::from("invalid Content-Length"))?;
             if let Some(prev) = content_length {
                 if prev != n {
                     return Err(String::from("conflicting Content-Length"));
@@ -280,15 +280,7 @@ fn respond_json(
     cors: bool,
 ) -> Result<(), String> {
     let extra: &[(&str, &str)] = if cors { CORS } else { &[] };
-    respond(
-        stream,
-        status,
-        Some("application/json"),
-        extra,
-        body,
-        keep,
-        head_only,
-    )
+    respond(stream, status, Some("application/json"), extra, body, keep, head_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -515,15 +507,7 @@ fn serve_static(
             )
         }
     };
-    respond(
-        stream,
-        "200 OK",
-        Some(mime_of(&resolved)),
-        &[],
-        &bytes,
-        keep,
-        head_only,
-    )
+    respond(stream, "200 OK", Some(mime_of(&resolved)), &[], &bytes, keep, head_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -619,15 +603,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
         let path = target_path(&target);
         let head_only = method == Method::Head;
         let outcome = match method {
-            Method::Options => respond(
-                &mut stream,
-                "204 No Content",
-                None,
-                CORS,
-                b"",
-                keep,
-                false,
-            ),
+            Method::Options => respond(&mut stream, "204 No Content", None, CORS, b"", keep, false),
             Method::Get | Method::Head => {
                 if path == "/health" {
                     respond_json(
@@ -669,14 +645,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                     };
                     // The whole point: the stdio engine, in-process.
                     let response = stdio::handle_line(text);
-                    respond_json(
-                        &mut stream,
-                        "200 OK",
-                        response.as_bytes(),
-                        keep,
-                        false,
-                        true,
-                    )
+                    respond_json(&mut stream, "200 OK", response.as_bytes(), keep, false, true)
                 } else {
                     respond_json(
                         &mut stream,
@@ -719,11 +688,7 @@ enum ReadMore {
     Eof,
 }
 
-fn read_more(
-    stream: &mut sys::TcpStream,
-    rbuf: &mut Vec<u8>,
-    timeout_ms: i32,
-) -> Result<ReadMore, String> {
+fn read_more(stream: &mut sys::TcpStream, rbuf: &mut Vec<u8>, timeout_ms: i32) -> Result<ReadMore, String> {
     if !stream.wait_readable(timeout_ms)? {
         return Ok(ReadMore::Timeout);
     }

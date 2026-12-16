@@ -40,8 +40,12 @@ impl Connection {
     fn open(host: &str, port: u16) -> ApiResult<Connection> {
         let stream = TcpStream::connect((host, port))
             .map_err(|e| ApiError::internal(format!("cannot reach {host}:{port}: {e}")))?;
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(ApiError::from)?;
-        stream.set_write_timeout(Some(TIMEOUT)).map_err(ApiError::from)?;
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .map_err(ApiError::from)?;
+        stream
+            .set_write_timeout(Some(TIMEOUT))
+            .map_err(ApiError::from)?;
         // Without this the reply waits for the other end to acknowledge
         // the request before it is sent, which is forty milliseconds on
         // a loopback and a very visible number in the measurement.
@@ -80,9 +84,7 @@ impl PlainHttpClient {
     /// Takes a connection to this host out of the pool, if there is one.
     fn take(&self, host: &str, port: u16) -> Option<Connection> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let index = pool
-            .iter()
-            .position(|c| c.host == host && c.port == port)?;
+        let index = pool.iter().position(|c| c.host == host && c.port == port)?;
         Some(pool.remove(index))
     }
 
@@ -246,11 +248,9 @@ fn read_one(
         let mut body = Vec::new();
         loop {
             read_line(reader, line).map_err(Failure::Dead)?;
-            let size = usize::from_str_radix(
-                line.trim().split(';').next().unwrap_or("").trim(),
-                16,
-            )
-            .map_err(|_| Failure::Dead("bad chunk size".to_string()))?;
+            let size =
+                usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16)
+                    .map_err(|_| Failure::Dead("bad chunk size".to_string()))?;
             let mut chunk = vec![0u8; size];
             reader
                 .read_exact(&mut chunk)

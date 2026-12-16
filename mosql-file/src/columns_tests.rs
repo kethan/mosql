@@ -27,12 +27,7 @@ fn temp_file(tag: &str, ext: &str, body: &str) -> (String, std::path::PathBuf) {
     // removes the file while the other is still reading it.
     static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(alloc::format!(
-        "mosql-n-{}-{}-{}",
-        tag,
-        std::process::id(),
-        seq
-    ));
+    let dir = std::env::temp_dir().join(alloc::format!("mosql-n-{}-{}-{}", tag, std::process::id(), seq));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(alloc::format!("data.{}", ext));
     let mut f = std::fs::File::create(&path).unwrap();
@@ -104,13 +99,9 @@ fn bom_does_not_leak_into_first_value() {
 #[test]
 fn bom_header_is_stripped() {
     let (path, raw_path) = temp_file("bom-header", "csv", &alloc::format!("{}{}", BOM, REPRO));
-    let (header, _, _) = codec::scan_file(
-        &path,
-        Format::Csv,
-        &ReadOpts::default(),
-        None,
-        &mut |_d: &Val| Ok(codec::Flow::Continue),
-    )
+    let (header, _, _) = codec::scan_file(&path, Format::Csv, &ReadOpts::default(), None, &mut |_d: &Val| {
+        Ok(codec::Flow::Continue)
+    })
     .unwrap();
     assert_eq!(header.unwrap()[0], "id");
     let _ = std::fs::remove_file(raw_path);
@@ -158,10 +149,13 @@ fn plain_splitter_agrees_with_rfc4180() {
 
     // CRLF, and a chunk with no trailing newline.
     let crlf = "a,b\r\n1,2\r\n";
-    assert_eq!(codec::parse_delimited(crlf, ','), alloc::vec![
-        alloc::vec![String::from("a"), String::from("b")],
-        alloc::vec![String::from("1"), String::from("2")],
-    ]);
+    assert_eq!(
+        codec::parse_delimited(crlf, ','),
+        alloc::vec![
+            alloc::vec![String::from("a"), String::from("b")],
+            alloc::vec![String::from("1"), String::from("2")],
+        ]
+    );
     let no_tail = "a,b\n1,2";
     assert_eq!(codec::parse_delimited(no_tail, ',').len(), 2);
 
@@ -284,8 +278,14 @@ const QUERIES: &[&str] = &[
 fn projection_never_changes_the_answer() {
     for ext_body in [
         ("csv", REPRO),
-        ("tsv", "id\tcity\tstatus\tamount\n1\tBengaluru\tPENDING\t117\n500\tChennai\tCANCELLED\t3600\n"),
-        ("csv", "id,city,status,amount\n1,Bengaluru,PENDING,117\n500,Chennai,CANCELLED,3600\n7,Chennai,OPEN,0\n"),
+        (
+            "tsv",
+            "id\tcity\tstatus\tamount\n1\tBengaluru\tPENDING\t117\n500\tChennai\tCANCELLED\t3600\n",
+        ),
+        (
+            "csv",
+            "id,city,status,amount\n1,Bengaluru,PENDING,117\n500,Chennai,CANCELLED,3600\n7,Chennai,OPEN,0\n",
+        ),
     ] {
         let (ext, body) = ext_body;
         let format = if ext == "tsv" { Format::Tsv } else { Format::Csv };
@@ -336,10 +336,10 @@ fn try_line_agrees_with_the_split_path() {
     let lines = [
         "500,Chennai,CANCELLED,3600",
         "1,Bengaluru,PENDING,117",
-        "1,Chennai",                 // short row
-        "500,Chennai,CANCELLED",     // short by one
-        "500,Chennai,,3600",         // empty middle cell
-        ",Chennai,CANCELLED,3600",   // empty first cell
+        "1,Chennai",                      // short row
+        "500,Chennai,CANCELLED",          // short by one
+        "500,Chennai,,3600",              // empty middle cell
+        ",Chennai,CANCELLED,3600",        // empty first cell
         "500,\"Chennai\",CANCELLED,3600", // quoted
     ];
     for q in QUERIES {
@@ -353,10 +353,7 @@ fn try_line_agrees_with_the_split_path() {
         for line in lines {
             let by_line = proj.try_line(&mut cells, &mut scratch, &want, line, false);
             // The independent path: split the line, then test the whole row.
-            let row: Vec<String> = codec::parse_delimited(line, ',')
-                .into_iter()
-                .next()
-                .unwrap_or_default();
+            let row: Vec<String> = codec::parse_delimited(line, ',').into_iter().next().unwrap_or_default();
             let by_split = proj.matches_row(&mut scratch, &want, &row, false).unwrap();
             match by_line {
                 // `try_line` declined: no claim to check.
@@ -383,16 +380,24 @@ fn try_line_declines_ambiguous_lines() {
     let mut cells: Vec<String> = Vec::new();
 
     // Quoted: cell text is not raw text.
-    assert!(proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,\"3600\"", false).is_none());
+    assert!(proj
+        .try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,\"3600\"", false)
+        .is_none());
     // Short: cannot tell absent from null.
-    assert!(proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X", false).is_none());
+    assert!(proj
+        .try_line(&mut cells, &mut scratch, &want, "1,Chennai,X", false)
+        .is_none());
     // A plain match and a plain miss are both judged.
     assert_eq!(
-        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,3600", false).unwrap().unwrap(),
+        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,3600", false)
+            .unwrap()
+            .unwrap(),
         true
     );
     assert_eq!(
-        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,1", false).unwrap().unwrap(),
+        proj.try_line(&mut cells, &mut scratch, &want, "1,Chennai,X,1", false)
+            .unwrap()
+            .unwrap(),
         false
     );
 }
@@ -404,7 +409,10 @@ fn try_line_declines_ambiguous_lines() {
 fn projection_honours_raw() {
     let (path, raw_path) = temp_file("raw", "csv", REPRO);
     let plan = prefilter::compile(&query(r#"{"amount": 3600}"#));
-    let opts = ReadOpts { raw: true, ..ReadOpts::default() };
+    let opts = ReadOpts {
+        raw: true,
+        ..ReadOpts::default()
+    };
     let mut hits = 0;
     codec::scan_file_filtered(&path, Format::Csv, &opts, None, Some(&plan), &mut |_d: &Val| {
         hits += 1;
@@ -447,11 +455,7 @@ fn projection_handles_short_rows() {
 /// must still be handed to the engine so its own error surfaces.
 #[test]
 fn projection_handles_positional_columns() {
-    let headerless: Vec<String> = alloc::vec![
-        String::from("$1"),
-        String::from("$2"),
-        String::from("$3"),
-    ];
+    let headerless: Vec<String> = alloc::vec![String::from("$1"), String::from("$2"), String::from("$3"),];
     let p = Projection::compile(&query(r#"{"$2": "Chennai"}"#), &headerless, ',').unwrap();
     assert_eq!(p.width(), 1);
 
@@ -508,17 +512,17 @@ fn projection_matches_last_duplicate_column() {
 fn count_delimited_agrees_with_decoding() {
     let cases: &[&str] = &[
         "a,b\n1,2\n3,4\n",
-        "a,b\n1,2\n3,4",              // no trailing newline
-        "a,b\r\n1,2\r\n",           // CRLF
-        "a,b\n\"x\ny\",2\n",       // quoted newline
+        "a,b\n1,2\n3,4",                   // no trailing newline
+        "a,b\r\n1,2\r\n",                  // CRLF
+        "a,b\n\"x\ny\",2\n",               // quoted newline
         "a,b\n\"he said \"\"hi\"\"\",2\n", // escaped quotes
-        "a,b\n\n1,2\n",             // blank line inside
-        "\n\na,b\n1,2\n",          // leading blanks
+        "a,b\n\n1,2\n",                    // blank line inside
+        "\n\na,b\n1,2\n",                  // leading blanks
         "a\n1\n2\n3\n",
-        "a,b,c\n",                     // header only
-        "",                            // empty file
-        "a,b\n1,\n",                 // trailing empty cell
-        "a,b\n , \n",                 // whitespace-only line is a record
+        "a,b,c\n",    // header only
+        "",           // empty file
+        "a,b\n1,\n",  // trailing empty cell
+        "a,b\n , \n", // whitespace-only line is a record
         "a,b\n\"q\",2\n\"r\",3\n",
     ];
     for (i, body) in cases.iter().enumerate() {
@@ -646,9 +650,19 @@ fn find_one_works_across_formats() {
                 ..Request::new(Target::File { path: path.clone() }, "find-one")
             };
             let got = store::execute(&req(r#"{"id": 500}"#)).unwrap();
-            assert_eq!(got.as_obj().unwrap()["city"].as_str(), Some("Chennai"), "{}: first column", label);
+            assert_eq!(
+                got.as_obj().unwrap()["city"].as_str(),
+                Some("Chennai"),
+                "{}: first column",
+                label
+            );
             let got = store::execute(&req(r#"{"city": "Bengaluru"}"#)).unwrap();
-            assert_eq!(got.as_obj().unwrap()["id"].as_f64(), Some(1.0), "{}: middle column", label);
+            assert_eq!(
+                got.as_obj().unwrap()["id"].as_f64(),
+                Some(1.0),
+                "{}: middle column",
+                label
+            );
             let _ = std::fs::remove_file(raw_path);
         }
     }

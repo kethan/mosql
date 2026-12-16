@@ -40,45 +40,38 @@ pub type Factory = fn() -> Result<Box<dyn Backend>, String>;
 pub fn all() -> Vec<(&'static str, Factory)> {
     let mut clients: Vec<(&'static str, Factory)> = Vec::new();
 
-    clients.push((
-        "nanobase CurlHttpClient (child process)",
-        || Ok(Box::new(Nanobase {
+    clients.push(("nanobase CurlHttpClient (child process)", || {
+        Ok(Box::new(Nanobase {
             inner: nanobase::httpclient::CurlHttpClient,
             label: "nanobase CurlHttpClient (child process)",
             tls: true,
-        })),
-    ));
+        }))
+    }));
 
-    clients.push((
-        "nanobase PlainHttpClient (socket, pooled)",
-        || Ok(Box::new(Nanobase {
+    clients.push(("nanobase PlainHttpClient (socket, pooled)", || {
+        Ok(Box::new(Nanobase {
             inner: nanobase::httpclient::PlainHttpClient::new(),
             label: "nanobase PlainHttpClient (socket, pooled)",
             tls: false,
-        })),
-    ));
+        }))
+    }));
 
-    clients.push((
-        "nanobase CurlFfiHttpClient (in-process libcurl)",
-        || Ok(Box::new(Nanobase {
+    clients.push(("nanobase CurlFfiHttpClient (in-process libcurl)", || {
+        Ok(Box::new(Nanobase {
             inner: nanobase::httpclient::CurlFfiHttpClient::new(),
             label: "nanobase CurlFfiHttpClient (in-process libcurl)",
             tls: true,
-        })),
-    ));
+        }))
+    }));
 
-    clients.push((
-        "hand-written client (socket, pooled)",
-        || Ok(Box::new(raw::Pooled::new())),
-    ));
+    clients.push(("hand-written client (socket, pooled)", || {
+        Ok(Box::new(raw::Pooled::new()))
+    }));
 
     #[cfg(feature = "libcurl")]
-    clients.push((
-        "libcurl in-process (nyquest-backend-curl shape)",
-        || {
-            Ok(Box::new(libcurl::Client::new()?))
-        },
-    ));
+    clients.push(("libcurl in-process (nyquest-backend-curl shape)", || {
+        Ok(Box::new(libcurl::Client::new()?))
+    }));
 
     clients
 }

@@ -194,7 +194,10 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(hint: usize) -> Arena {
-        Arena { buf: Vec::with_capacity(hint.max(256)), used: 0 }
+        Arena {
+            buf: Vec::with_capacity(hint.max(256)),
+            used: 0,
+        }
     }
 
     /// Reserve `len` bytes and copy `src` into them.
@@ -358,7 +361,11 @@ impl Val {
 /// Parse strict or relaxed JSON.
 pub fn parse(text: &str) -> Result<Val, String> {
     let mut arena = Arena::new(text.len());
-    let mut p = Parser { s: text.as_bytes(), i: 0, arena: &mut arena as *mut Arena };
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+        arena: &mut arena as *mut Arena,
+    };
     p.skip_ws();
     let v = p.parse_value()?;
     p.skip_ws();
@@ -432,7 +439,7 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.parse_array(),
             Some(b'"') | Some(b'\'') => Ok(Val::Str(
                 // Value strings are copied out: they outlive the arena.
-                self.parse_string()?.into_string()
+                self.parse_string()?.into_string(),
             )),
             Some(b't') | Some(b'T') => self.parse_literal("true", Val::Bool(true)),
             Some(b'f') | Some(b'F') => self.parse_literal("false", Val::Bool(false)),
@@ -554,7 +561,11 @@ impl<'a> Parser<'a> {
                     }
                     // `1` or `true` used as a key still works as text.
                     let t = w.trim();
-                    if t.len() == w.len() { w } else { String::from(t) }
+                    if t.len() == w.len() {
+                        w
+                    } else {
+                        String::from(t)
+                    }
                 }
             };
             self.skip_ws();
@@ -1274,7 +1285,11 @@ fn trunc_f64(x: f64) -> f64 {
         // Truncate toward zero using integer conversion of the absolute value.
         let a = abs_f64(x);
         let truncated = (a as u64) as f64;
-        if x < 0.0 { -truncated } else { truncated }
+        if x < 0.0 {
+            -truncated
+        } else {
+            truncated
+        }
     };
     bounded
 }
@@ -1332,7 +1347,8 @@ pub fn write_string(out: &mut String, s: &str) {
 /// Every JSON CLI argument may start with `@` to load the payload from a file.
 pub fn load_arg(arg: &str) -> Result<Val, String> {
     if let Some(path) = arg.strip_prefix('@') {
-        let bytes = sys::read_file(path).map_err(|e| alloc::format!("{} ({}): {}", "cannot read JSON file", path, e))?;
+        let bytes =
+            sys::read_file(path).map_err(|e| alloc::format!("{} ({}): {}", "cannot read JSON file", path, e))?;
         let text = String::from_utf8_lossy(&bytes);
         parse_labeled(&text, path)
     } else {

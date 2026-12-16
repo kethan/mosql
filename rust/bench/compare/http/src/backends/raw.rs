@@ -55,10 +55,7 @@ impl Backend for Pooled {
             }
         };
 
-        let mut writer = reader
-            .get_ref()
-            .try_clone()
-            .map_err(|e| format!("{e}"))?;
+        let mut writer = reader.get_ref().try_clone().map_err(|e| format!("{e}"))?;
         let request = format!(
             "GET {path} HTTP/1.1\r\nhost: {host}\r\nconnection: keep-alive\r\naccept: */*\r\n\r\n"
         );
@@ -115,12 +112,11 @@ fn read_reply<R: BufRead>(reader: &mut R) -> Result<Parts, String> {
         loop {
             let mut size_line = String::new();
             read_line(reader, &mut size_line)?;
-            let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| "bad chunk size".to_string())?;
+            let size =
+                usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("").trim(), 16)
+                    .map_err(|_| "bad chunk size".to_string())?;
             let mut chunk = vec![0u8; size];
-            reader
-                .read_exact(&mut chunk)
-                .map_err(|e| format!("{e}"))?;
+            reader.read_exact(&mut chunk).map_err(|e| format!("{e}"))?;
             body.extend_from_slice(&chunk);
             let mut crlf = String::new();
             read_line(reader, &mut crlf)?;

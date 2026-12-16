@@ -173,29 +173,23 @@ pub fn of_file(path: &str, format: Format, opts: &ReadOpts, sample: usize) -> Re
     let mut fields: Vec<(String, Field)> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
 
-    let (_, visited, exhausted) = codec::scan_file(
-        path,
-        format,
-        opts,
-        Some(sample),
-        &mut |doc| {
-            if let Val::Obj(obj) = doc {
-                for (k, v) in obj.iter() {
-                    let slot = match index.get(k) {
-                        Some(i) => *i,
-                        None => {
-                            let i = fields.len();
-                            fields.push((k.clone(), Field::new()));
-                            index.insert(k.clone(), i);
-                            i
-                        }
-                    };
-                    fields[slot].1.observe(v);
-                }
+    let (_, visited, exhausted) = codec::scan_file(path, format, opts, Some(sample), &mut |doc| {
+        if let Val::Obj(obj) = doc {
+            for (k, v) in obj.iter() {
+                let slot = match index.get(k) {
+                    Some(i) => *i,
+                    None => {
+                        let i = fields.len();
+                        fields.push((k.clone(), Field::new()));
+                        index.insert(k.clone(), i);
+                        i
+                    }
+                };
+                fields[slot].1.observe(v);
             }
-            Ok(codec::Flow::Continue)
-        },
-    )?;
+        }
+        Ok(codec::Flow::Continue)
+    })?;
 
     // `visited` is what the scanner saw; `exhausted` says it reached EOF
     // rather than stopping at the sample cap.

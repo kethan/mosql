@@ -102,12 +102,11 @@ impl Client {
         }
         let body = Vec::new();
         unsafe {
-            curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, write_body as extern "C" fn(
-                *mut c_char,
-                usize,
-                usize,
-                *mut c_void,
-            ) -> usize);
+            curl_easy_setopt(
+                handle,
+                CURLOPT_WRITEFUNCTION,
+                write_body as extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> usize,
+            );
             curl_easy_setopt(handle, CURLOPT_HTTPGET, 1 as c_long);
             curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 20_000 as c_long);
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
@@ -169,7 +168,11 @@ impl Backend for Client {
                 return Err(format!("curl: {message}"));
             }
             let mut status: c_long = 0;
-            curl_easy_getinfo(self.handle, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
+            curl_easy_getinfo(
+                self.handle,
+                CURLINFO_RESPONSE_CODE,
+                &mut status as *mut c_long,
+            );
             Ok(Reply {
                 status: status as u16,
                 body: self.body.clone(),
