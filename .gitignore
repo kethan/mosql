@@ -24,3 +24,18 @@ dist-ssr
 *.sw?
 .env
 coverage
+
+# The benchmark's Go binaries: `bench/run.py` builds them on every run, so
+# they are outputs, not sources.
+bench/bin/
+
+# The comparison harness's build directories: `rust/bench/compare.sh` builds
+# the "before" and the "after" binaries side by side, so there are two of
+# them, and neither is a source.
+rust/bench/compare/*/target/
+rust/bench/compare/*/target-*/
+rust/bench/compare/*/Cargo.lock
+
+# The toolchain `scripts/fetch-toolchain.py` lays out: a copy of the
+# published Rust components, and the crates they are built against.
+.toolchain/

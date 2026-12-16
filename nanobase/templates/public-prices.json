@@ -1,0 +1,38 @@
+{
+  "meta": {
+    "nanobaseVersion": "1.0.0",
+    "configVersion": 1,
+    "includesData": true,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "public-prices",
+    "type": "local",
+    "description": "A public, read-only catalogue. No auth, no rules, anyone may read: the app that says so is the app that is open."
+  },
+  "config": {
+    "database": { "type": "sqlite" },
+    "storage": { "type": "local" },
+    "acl": { "enabled": false, "rules": [] },
+    "cors": {
+      "enabled": true,
+      "origins": ["*"]
+    }
+  },
+  "schema": {
+    "prices": {
+      "columns": {
+        "sku": { "type": "text", "notNull": true },
+        "name": { "type": "text", "notNull": true },
+        "price": { "type": "real", "notNull": true },
+        "currency": { "type": "text", "default": "EUR" }
+      }
+    }
+  },
+  "data": {
+    "prices": [
+      { "sku": "a-1", "name": "A small thing", "price": 1.5, "currency": "EUR" },
+      { "sku": "a-2", "name": "A larger thing", "price": 12.0, "currency": "EUR" }
+    ]
+  }
+}

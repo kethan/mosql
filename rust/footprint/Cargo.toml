@@ -1,0 +1,37 @@
+# The size of `mosql`, measured.
+#
+# Three binaries: one that does nothing, one that builds a query, and one
+# that also runs the in-memory engine. The difference between them is what
+# the crate costs a consumer, and the numbers in ../README.md come from
+# here — so they can be checked rather than believed.
+#
+#   cargo build --release --manifest-path footprint/Cargo.toml
+#   ls -l footprint/target/release/{base,builder,engine}
+#
+# The release profile is the crate's own: LTO on, one codegen unit, the
+# symbols stripped. The point of the measurement is what a consumer ends up
+# with, and a consumer who links this crate gets this profile's dead code
+# removed.
+[package]
+name = "mosql-footprint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mosql = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The same thing without the link-time optimization and without the
+# stripping, which is what a consumer who has not turned them on gets.
+[profile.nolto]
+inherits = "release"
+lto = false
+strip = "debuginfo"
+debug = false

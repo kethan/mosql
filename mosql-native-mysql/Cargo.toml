@@ -1,0 +1,59 @@
+[package]
+name = "mosql-native-mysql"
+version = "0.1.0"
+edition = "2021"
+description = "The native engine over MySQL: the common core with the mysql_async driver."
+license = "ISC"
+repository = "https://github.com/kethan/mosql"
+readme = "README.md"
+keywords = ["auth", "authentication", "mysql", "mariadb", "native"]
+categories = ["authentication", "database"]
+include = ["src/**", "tests/**", "README.md", "LICENSE*"]
+
+# The common core, and the one driver this variant adds. The driver is
+# MySQL's: `mysql_async` speaks the wire protocol over `tokio`, and the
+# TLS is `rustls`'s. None of them is in the core, and none of them is in
+# the other two variants.
+[dependencies]
+mosql-native = { version = "0.1", path = "../mosql-native" }
+# The value model the driver speaks, and the three dialects.
+mosql-core = { version = "0.1", path = "../mosql-core" }
+# The wire protocol. The compression is `flate2`'s pure-Rust backend, so
+# nothing is linked from the system's zlib, and the TLS is `rustls` with
+# the `ring` provider.
+mysql_async = { version = "0.37", default-features = false, features = [
+    "minimal-rust",
+    "rustls-tls",
+    "tls12",
+    "ring",
+] }
+
+[dev-dependencies]
+# The engine and the JSON it keeps its records in, for the tests.
+better-auth-core = { version = "0.1", path = "../better-auth-core", default-features = false }
+mosql = { version = "0.1", path = "../rust" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+# The MySQL and the MariaDB the tests run against. The containers are
+# the real thing: servers started by Testcontainers, reached over the
+# wire by the very driver the binary uses.
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", default-features = false, features = [
+  "mariadb",
+  "mysql",
+] }
+
+# The driver is a library, so that the integration tests can drive the
+# same code the binary runs; the binary is the program.
+[lib]
+name = "mosql_native_mysql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mosql-native-mysql"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

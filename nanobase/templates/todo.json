@@ -1,0 +1,28 @@
+{
+  "meta": {
+    "nanobaseVersion": "1.0.0",
+    "configVersion": 1,
+    "includesData": false,
+    "includesSecrets": false
+  },
+  "app": {
+    "name": "todo",
+    "type": "local",
+    "description": "A list of things to do. The smallest app there is: one table, no auth, no rules."
+  },
+  "config": {
+    "database": { "type": "sqlite" },
+    "storage": { "type": "local" },
+    "acl": { "enabled": false, "rules": [] },
+    "cors": { "enabled": false }
+  },
+  "schema": {
+    "todos": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "done": { "type": "boolean", "default": false },
+        "due": { "type": "datetime" }
+      }
+    }
+  }
+}

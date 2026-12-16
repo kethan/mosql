@@ -1,0 +1,2 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m     Locking[0m 46 packages to highest compatible versions
