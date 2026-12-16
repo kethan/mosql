@@ -91,6 +91,8 @@ node tinymongo/conformance/gen.mjs && node tinymongo/conformance/run.mjs
 
 ```
 zig build -Doptimize=ReleaseSmall        # libtinymongo.so + tinymongo CLI
+zig build -Doptimize=ReleaseSmall -Dtarget=wasm32-wasi   # tinymongo.wasm
+node tests/wasm-smoke.mjs                # full tm_* lifecycle under node:wasi
 zig build test                           # conformance (94/95) + storage tests
 
 tinymongo <file> insert '{"_id":1,"age":30}'
@@ -126,6 +128,7 @@ Node/Bun will bind to.
 | CLI (`tinymongo`) | ✅ `insert\|find\|update\|delete\|compact` on a real file; usage on bare invocation exits 0 (CI smoke). **38,944 B (38.0 KiB)** — nostd: own `_start` (linux/x86_64), argv off the kernel stack, raw `write(2)`, hand-rolled number formatting, static `.bss` buffers, LTO. Down from 186 KB; the csv/tsv/txt parser + writer added ~3.9 KB (band was 15–35 KB, gate is on the lib) |
 | Size gate | ✅ CI fails if the shared lib ≥ 40960 bytes (linux job) |
 | CI | ✅ `.github/workflows/tinymongo.yml` — matrix ubuntu + macos + windows (ziglang pinned, same as tiny-net); tests run on all three, size gate + artifact upload on linux |
+| wasm module (`tinymongo.wasm`) | ✅ `zig build -Dtarget=wasm32-wasi` → shared wasm with all 7 `tm_*` exports (45 KB); file I/O via raw WASI syscalls in `vfs_wasi.zig` (no wasi-libc — it isn't PIC); host supplies memory/table/PIC globals, calls `__wasm_apply_data_relocs`, then `wasi.initialize()` → `_initialize`; `tests/wasm-smoke.mjs` runs the full lifecycle under node:wasi (ndjson + csv, green) |
 | Cross-platform vfs | ✅ `vfs_posix.zig` (linux raw syscalls), `vfs_libc.zig` (macos/bsd via libc), `vfs_windows.zig` (kernel32); `vfs.native()` comptime-dispatches. CLI: `cli_linux.zig` raw `_start` on linux/x86_64, std `main(Minimal)` everywhere else |
 
 **Next:** the engine is conformance-locked (every KB is tested

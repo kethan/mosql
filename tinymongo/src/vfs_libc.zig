@@ -19,7 +19,11 @@ pub fn open(path: []const u8, create: bool) vfs.OpenError!vfs.File {
     if (path.len >= buf.len) return error.Io;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    const flags: c.O = .{ .ACCMODE = .RDWR, .CREAT = create };
+    // linux/bsd/macos style has ACCMODE; wasi-musl uses read/write bits.
+    const flags: c.O = if (@hasField(c.O, "ACCMODE"))
+        .{ .ACCMODE = .RDWR, .CREAT = create }
+    else
+        .{ .read = true, .write = true, .CREAT = create };
     const fd = c.open(buf[0..path.len :0].ptr, flags, @as(c_int, 0o644));
     if (fd < 0) {
         const e = c._errno().*;

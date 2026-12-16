@@ -14,6 +14,12 @@ pub const c_abi = @import("c_abi.zig");
 // an ABI surface they never call.
 const builtin = @import("builtin");
 comptime {
+    // Reactor convention: hosts (node:wasi) call wasi.initialize() ->
+    // _initialize before the first syscall, which activates the WASI
+    // context. wasm-only, so native exports stay at the 7 tm_* symbols.
+    if (builtin.cpu.arch.isWasm()) {
+        @export(&initialize, .{ .name = "_initialize" });
+    }
     if (builtin.output_mode == .Lib) {
         _ = c_abi.tm_open;
         _ = c_abi.tm_insert;
@@ -24,3 +30,6 @@ comptime {
         _ = c_abi.tm_close;
     }
 }
+
+fn initialize() callconv(.c) void {}
+

@@ -69,6 +69,12 @@ jobs:
             exit 1
           fi
 
+      - name: wasm build + node:wasi smoke
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m ziglang build -Doptimize=ReleaseSmall -Dtarget=wasm32-wasi
+          node tests/wasm-smoke.mjs
+
       - name: CLI smoke (prints usage)
         if: runner.os != 'Windows'
         run: ./zig-out/bin/tinymongo | head -6
@@ -86,4 +92,5 @@ jobs:
           # working-directory does not apply, so the paths are prefixed.
           path: |
             tinymongo/zig-out/lib/libtinymongo.so
+            tinymongo/zig-out/lib/tinymongo.wasm
             tinymongo/zig-out/bin/tinymongo

@@ -43,6 +43,7 @@ pub fn native(path: []const u8, create: bool) OpenError!File {
     if (builtin.os.tag == .freestanding) return error.NotSupported;
     if (builtin.os.tag == .linux) return @import("vfs_posix.zig").open(path, create);
     if (builtin.os.tag == .windows) return @import("vfs_windows.zig").open(path, create);
+    if (builtin.os.tag == .wasi) return @import("vfs_wasi.zig").open(path, create);
     return @import("vfs_libc.zig").open(path, create);
 }
 
