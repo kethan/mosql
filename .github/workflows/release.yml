@@ -96,9 +96,15 @@ jobs:
         run: |
           case "${{ matrix.target }}" in
             *linux-gnu|*linux-musl)
-              echo 'RUSTFLAGS=-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096' >> "$GITHUB_ENV" ;;
+              # .eh_frame removal is load-bearing size work (~50 KB): this
+              # crate is panic=abort and never unwinds — rationale in
+              # mosql-file/.cargo/config.toml.
+              echo 'RUSTFLAGS=-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096 -C link-arg=-Wl,--remove-section=.eh_frame -C link-arg=-Wl,--remove-section=.eh_frame_hdr' >> "$GITHUB_ENV" ;;
             *apple-darwin)
               # ld64 has no page-size knob; dead-strip is the available win.
+              # (macOS unwind info is compact — the ~50 KB .eh_frame prize
+              # is the ELF targets' — and ld64's flag name is not worth a
+              # broken link over.)
               echo 'RUSTFLAGS=-C link-arg=-Wl,-dead_strip' >> "$GITHUB_ENV" ;;
           esac
 
