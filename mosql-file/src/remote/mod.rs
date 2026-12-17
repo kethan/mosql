@@ -1322,9 +1322,11 @@ fn cmd_count(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
         .and_then(num_i64)
         .unwrap_or(0);
     // Same window as file mode: skip-then-limit over the match count.
+    // `.max(0)`: `saturating_sub` on i64 only stops at i64::MIN, and a
+    // skip past the end must answer 0, not a negative count.
     if let Some(s) = req.opts.skip {
         if s > 0 {
-            n = n.saturating_sub(s);
+            n = n.saturating_sub(s).max(0);
         }
     }
     if let Some(l) = req.opts.limit {
