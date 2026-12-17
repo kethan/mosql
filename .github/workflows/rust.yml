@@ -164,6 +164,10 @@ jobs:
           # quoting its timings as "Rust's speed" would be a category error:
           # it is the speed of a size-optimised build. Both are kept.
           if [ "$rc" -eq 0 ]; then
+            # ~50 KB of dead unwind data: panic=abort never unwinds.
+            # rust-lld rejects --remove-section, so post-link objcopy —
+            # rationale in scripts/strip-eh.sh.
+            bash scripts/strip-eh.sh target/release/mosql-file
             RUSTFLAGS="-C opt-level=3 -C codegen-units=1 -C lto=fat" \
               cargo build --release --target-dir target-speed 2>&1 | tail -3
           fi
@@ -189,6 +193,10 @@ jobs:
           set -euo pipefail
           CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target-dir target-size
           cargo build --release --no-default-features --target-dir target-min
+          # Same dead-unwind removal as the gate build, so the section
+          # dump and the minimal number reflect shipped bytes.
+          bash scripts/strip-eh.sh target-size/release/mosql-file
+          bash scripts/strip-eh.sh target-min/release/mosql-file
           # The minimal build must also *pass its tests* (unit tests only —
           # the std-linked integration targets need `std-panic` and are
           # skipped without it).

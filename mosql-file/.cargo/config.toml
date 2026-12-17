@@ -20,16 +20,14 @@ t = "test --features std-panic"
 # `.eh_frame`/`.eh_frame_hdr` (≈50 KB — 14% of the binary) exist for
 # unwinding, and this crate never unwinds: `panic = "abort"`, no std
 # backtrace, no C++ exceptions crossing Rust frames, single-threaded
-# server, nothing calls glibc `backtrace()`. `-C force-unwind-tables=no`
-# does NOT drop them (the target keeps emitting), so the linker removes
-# them outright. Windows SEH (.pdata) is deliberately untouched — its
-# binary does not use this config entry.
+# server, nothing calls glibc `backtrace()`. They cannot be dropped here:
+# `-C force-unwind-tables=no` is a no-op on this target and rust-lld
+# rejects `--remove-section`. CI strips them post-link instead — see
+# `scripts/strip-eh.sh`.
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
   "-C", "link-arg=-Wl,--gc-sections",
   "-C", "link-arg=-Wl,-z,noexecstack",
   "-C", "link-arg=-Wl,-z,max-page-size=4096",
   "-C", "link-arg=-Wl,-z,common-page-size=4096",
-  "-C", "link-arg=-Wl,--remove-section=.eh_frame",
-  "-C", "link-arg=-Wl,--remove-section=.eh_frame_hdr",
 ]
