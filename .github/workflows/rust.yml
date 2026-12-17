@@ -175,6 +175,40 @@ jobs:
           fi
           exit "$rc"
 
+      # Symbol-level size report. The release profile is already at the flag
+      # floor (opt-z, fat LTO, strip, panic=abort) — the remaining levers are
+      # code, so this shows where the bytes actually go. Built in its own
+      # target dir with STRIP=none so the stripped 350 KB gate artifact is
+      # untouched. `--no-default-features` is built alongside: today it should
+      # match the default build (no default features yet); once `serve` becomes
+      # a default-on feature the delta is the real cost of the serve surface.
+      - name: Size report (symbols + no-default delta)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target-dir target-size
+          cargo build --release --no-default-features --target-dir target-min
+          {
+            echo "### mosql-file size report"
+            echo
+            echo "| binary | bytes |"
+            echo "|---|---:|"
+            for b in target/release/mosql-file target-size/release/mosql-file target-min/release/mosql-file; do
+              if [ -f "$b" ]; then echo "| \`$b\` | $(wc -c < "$b") |"; fi
+            done
+            echo
+            echo "Sections (unstripped analysis build):"
+            echo '```'
+            size -A target-size/release/mosql-file | head -30
+            echo '```'
+            echo
+            echo "Top 60 symbols by size (demangled):"
+            echo '```'
+            nm -S --size-sort -t d -C target-size/release/mosql-file | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # `--target` remote backends (feature `remote`): native HTTP
       # transport + serverless-DB adapters. Tests are Linux-only — the remote
       # step needs libcurl and the mock servers. The transport is libcurl
