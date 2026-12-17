@@ -157,6 +157,18 @@ jobs:
         run: |
           set +e
           set -o pipefail
+          # panic=abort never unwinds; dropping unwind tables (.eh_frame) is
+          # the largest remaining size lever the size report surfaced
+          # (~45 KB of frame sections). Setting RUSTFLAGS replaces
+          # .cargo/config.toml's per-target entry, so the x86_64-gnu link
+          # flags (load-bearing for the 350 KB budget) are restated here.
+          # Windows keeps SEH tables — no flag there.
+          case "$RUNNER_OS" in
+            Linux)
+              export RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096 -C force-unwind-tables=no" ;;
+            macOS)
+              export RUSTFLAGS="-C force-unwind-tables=no" ;;
+          esac
           cargo build --release 2>&1 | tee /tmp/build.log
           rc=$?
           # The same source built for speed instead of size. The release
@@ -187,12 +199,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target-dir target-size
-          cargo build --release --no-default-features --target-dir target-min
           # The minimal build must also *pass its tests* (unit tests only —
           # the std-linked integration targets need `std-panic` and are
-          # skipped without it).
+          # skipped without it). Run BEFORE exporting RUSTFLAGS below: test
+          # binaries link std and unwind, so they need their tables.
           cargo test --no-default-features --quiet
+          # Same link flags as the gate build above (RUSTFLAGS replaces
+          # .cargo/config.toml, so restate the x86_64-gnu entry) — the
+          # report must describe the artifact the gate measures.
+          export RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096 -C force-unwind-tables=no"
+          CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target-dir target-size
+          cargo build --release --no-default-features --target-dir target-min
           full=$(wc -c < target/release/mosql-file)
           min=$(wc -c < target-min/release/mosql-file)
           echo "::notice title=size report::default=$full B · no-default-features=$min B · delta=$((full - min)) B"
