@@ -271,8 +271,8 @@ mosql-file users.ndjson find @query.json
 | `--db <dir>` | database directory |
 | `--select <json\|a,b>` | projection, e.g. `'{"a":1,"b":0}'` or `name,age` |
 | `--sort <json>` | `{"age":-1}` / `{"age":"desc"}` / `[["age",-1]]` |
-| `--skip <n>` `--limit <n>` | windowing (applied after sorting) |
-| `--distinct` | dedupe `find`/`find-one` results, count unique docs |
+| `--skip <n>` `--limit <n>` | windowing (after sorting, after `--distinct` dedupe) |
+| `--distinct` | dedupe `find`/`find-one` results (before `--skip/--limit`), count unique docs |
 | `--upsert` | `update`/`update-one`: insert when nothing matches |
 | `--allow-delete-all` | required to delete with an empty `{}` query |
 | `--returning [*\|f1,f2]` | return affected documents alongside counts (bare = all fields) |

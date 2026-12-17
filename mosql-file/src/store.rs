@@ -428,6 +428,12 @@ fn apply_window(state: &Request, mut docs: Vec<Val>) -> Result<Vec<Val>, String>
         let keys = engine::parse_sort(sort)?;
         engine::sort_docs(&mut docs, &keys);
     }
+    // `--distinct` deduplicates *before* the window — SQL SELECT DISTINCT
+    // order (unique set, then OFFSET/LIMIT) — so `--limit n` returns n
+    // unique docs and `find-one --distinct` sees the deduped stream.
+    if state.opts.distinct {
+        dedupe(&mut docs);
+    }
     if let Some(skip) = state.opts.skip {
         if skip > 0 {
             docs = docs.into_iter().skip(skip as usize).collect();
@@ -646,7 +652,12 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
     // A count of everything only needs the number of records, so skip decoding
     // entirely (still format-aware: blank lines are not records).
     if state.op == "count" && engine::is_match_all(query) && !state.opts.distinct {
-        let n = codec::count_records(&path, format)?;
+        let mut n = codec::count_records(&path, format)?;
+        if let Some(skip) = state.opts.skip {
+            if skip > 0 {
+                n = n.saturating_sub(skip as usize);
+            }
+        }
         let n = match state.opts.limit {
             Some(l) if l >= 0 => n.min(l as usize),
             _ => n,
@@ -720,6 +731,13 @@ fn read_op(state: &Request) -> Result<Outcome, String> {
 
     match state.op.as_str() {
         "count" => {
+            // The window over matches is skip-then-limit (README: count
+            // respects --skip/--limit); the scan already stops at skip+limit.
+            if let Some(skip) = state.opts.skip {
+                if skip > 0 {
+                    matched_count = matched_count.saturating_sub(skip as usize);
+                }
+            }
             if let Some(limit) = state.opts.limit {
                 if limit >= 0 && matched_count > limit as usize {
                     matched_count = limit as usize;
@@ -762,10 +780,9 @@ fn finish_windowed(
 ) -> Result<Outcome, String> {
     match state.op.as_str() {
         "count" => {
-            let mut window = apply_window(state, matched)?;
-            if state.opts.distinct {
-                dedupe(&mut window);
-            }
+            // The same window as find (sort → dedupe → skip → limit), so
+            // `count` and `find` can never disagree about which rows count.
+            let window = apply_window(state, matched)?;
             Ok(Outcome::plain(Val::int(window.len() as i64)))
         }
         "distinct" => {
@@ -785,17 +802,13 @@ fn finish_windowed(
         }
         _ => {
             let window = apply_window(state, matched)?;
-            let mut window = window;
-            if state.opts.distinct {
-                dedupe(&mut window);
-            }
             let projected = apply_select(state, window, header)?;
             Ok(Outcome::ordered(Val::Arr(projected), order.or(header_owned)))
         }
     }
 }
 
-fn dedupe(docs: &mut Vec<Val>) {
+pub(crate) fn dedupe(docs: &mut Vec<Val>) {
     let mut seen = alloc::collections::BTreeSet::new();
     let mut kept = Vec::with_capacity(docs.len());
     for doc in docs.drain(..) {

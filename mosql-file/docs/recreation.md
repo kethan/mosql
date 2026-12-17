@@ -186,7 +186,7 @@ mosql-file [<target>] [--db <path>] [--target <name>] [--stdio | serve]
 |---|---|---|
 | `find [query] [select]` | relaxed JSON | all matches (respects `--limit/--skip/--sort/--distinct/--select`) |
 | `find-one [query] [select]` | | first match or `null` |
-| `count [query]` | | `--limit` caps, `--skip` ignored (file mode) |
+| `count [query]` | | walks the same window as `find`: dedupe (with `--distinct`) → `--skip` → `--limit` |
 | `insert <doc…>` | `{"a":1}` or array or bare `a=1` | generates `_id`; `--returning` projects inserted docs |
 | `update <query> <modifiers> [--update <json>]` | | see §7 |
 | `delete <query>` | | refuses empty query without `--allow-delete-all` |
@@ -198,7 +198,7 @@ mosql-file [<target>] [--db <path>] [--target <name>] [--stdio | serve]
 | `compact [--part-size n]` | | rebuild sorted by `_id`, dedupe, drop torn tail, split chunks |
 | `help` / `--help` | | full usage (exit 0) |
 | `--stdio` | | JSON-RPC loop (§9) |
-| `serve [--port n] [--host ip] [--dashboard] [--target name]` | | HTTP server (§10, §11.7) |
+| `serve [--addr ip:port] [--static dir] [--paginate n] [--target name]` | | HTTP server (§10, §11.7) |
 
 ### 5.2 Relaxed JSON (shell-friendly dialect)
 
@@ -251,9 +251,14 @@ so `$`-prefixed fields must keep working.
   alphabetically, numbered before named (`sort_numbered_keys`). Cross-type
   order per §4.1. `--sort "$1"` (a bare string) sorts by that field ASC.
 * `--skip n` / `--limit n`: non-negative; window applies **after** match,
-  **before** projection; `--distinct` dedupes whole docs by serialized
-  value after sort/skip/limit (file mode).
-* `count` ignores `--skip` but `--limit` caps the result (file mode).
+  **before** projection. The order is one pipeline on every engine (file,
+  stdio, REST, `--target`): **sort → dedupe (`--distinct`, whole docs by
+  serialized value) → skip → limit** — SQL `SELECT DISTINCT` order, so
+  `--limit n` returns n unique docs and `find-one --distinct --skip`
+  lands on the same row everywhere.
+* `count` walks that same window (README: count respects
+  `--skip/--limit`): fast path, streaming path, stdin/db loads, REST and
+  remote all apply skip-then-limit over the matches.
 
 ### 6.3 `$expr` expressions
 
@@ -382,9 +387,9 @@ line-for-line.
 
 ## 10. HTTP serve
 
-`mosql-file serve [--port 8787] [--host 127.0.0.1] [--dashboard] [--target name]`
-— a **zero-dependency HTTP/1.1 server** in `serve.rs` (own parser, no TLS,
-no auth; loopback by default).
+`mosql-file serve [--addr 127.0.0.1:8787] [--static dir] [--paginate n]
+[--paginate-max n] [--target name]` — a **zero-dependency HTTP/1.1
+server** in `serve.rs` (own parser, no TLS, no auth; loopback by default).
 
 ### 10.1 Endpoints
 
@@ -392,9 +397,8 @@ no auth; loopback by default).
 |---|---|
 | `POST /query` | the JSON-RPC protocol of §9 as an HTTP body (CORS `*`) — the primary API |
 | `GET/HEAD /health` | `{"status":"ok"}` |
-| `GET /` | redirect → `/dashboard` when `--dashboard`, else 404 |
-| `GET /dashboard` | static SPA (needs `--dashboard`) |
-| `GET /static/*` | bundled dashboard assets |
+| `GET /` | embedded dashboard when `--static` is unset; otherwise the static dir's `index.html` |
+| `GET /dashboard` | built-in table UI (one HTML page compiled into the binary, ~15 KB) — always available |
 | `OPTIONS *` | `204`, `Access-Control-Allow-*` echo |
 | `GET /api/v1/...`, `POST /api/v1/...`, `PATCH/DELETE /api/v1/...` | REST dialect §10.4 (always mounted) |
 | anything else | 404 |
@@ -585,12 +589,13 @@ down; everything else is refused rather than silently fetched:
 
 * `find`: `SELECT * FROM t [WHERE …] [ORDER BY …] [LIMIT n [OFFSET m]]` —
   window pushed down in file-mode order (match → window). `find-one` adds
-  `LIMIT 1` (unless distinct). `--select` projects client-side after fetch
-  (same `engine::project` as file mode). `--distinct` fetches, then dedupes
-  by serialized doc and applies skip/limit client-side (file-mode
-  semantics). Sort spec must be an object (`--sort` errors otherwise).
-* `count`: `SELECT COUNT(*) … WHERE …`; `--limit` caps, `--skip` ignored
-  (file-mode contract); `count --distinct` refused.
+  `LIMIT 1 [OFFSET m]` (unless distinct, where the window runs client-side).
+  `--select` projects client-side after fetch (same `engine::project` as
+  file mode). `--distinct` fetches, then runs the shared pipeline —
+  dedupe (`store::dedupe`, BTreeSet) → skip → limit — client-side, exactly
+  like file mode. Sort spec must be an object (`--sort` errors otherwise).
+* `count`: `SELECT COUNT(*) … WHERE …`, then the same window client-side
+  (skip-then-limit, saturating at 0); `count --distinct` refused.
 * `insert`: docs must be objects; every key must already be a **column of
   the table** (`document key 'x' is not a column of table 't'` — remote mode
   does not alter schemas); `_id` auto-generated like file mode

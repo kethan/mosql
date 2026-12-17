@@ -323,13 +323,6 @@ fn split_userinfo(url: &str) -> (String, String, String) {
     (cleaned, String::from(u), String::from(p))
 }
 
-fn as_str(v: &Val) -> Option<&str> {
-    match v {
-        Val::Str(s) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
 fn load_conn(name: &str) -> Result<Conn, String> {
     let bytes = sys::read_file("mosql-targets.json").map_err(|_| {
         format!(
@@ -356,7 +349,7 @@ fn conn_from_json(name: &str, text: &str) -> Result<Conn, String> {
         _ => return Err(format!("target '{}' must be an object", name)),
     };
     let kind = match eo.get("type") {
-        Some(t) => as_str(t).ok_or_else(|| format!("target '{}' type must be a string", name))?,
+        Some(t) => t.as_str().ok_or_else(|| format!("target '{}' type must be a string", name))?,
         None => "turso",
     };
     let provider = match kind {
@@ -1227,6 +1220,13 @@ fn fetch_docs(conn: &Conn, table: &str, req: &Request, one: bool) -> Result<Vec<
     let distinct = req.opts.distinct;
     if one && !distinct {
         sql.push_str(" LIMIT 1");
+        // File mode applies --skip before taking the first row; SQL needs
+        // the OFFSET here (the non-one window below pushes its own).
+        if let Some(s) = req.opts.skip {
+            if s > 0 {
+                sql.push_str(&format!(" OFFSET {}", s));
+            }
+        }
     }
     if !distinct && !one {
         // Window push-down: SQL applies WHERE → ORDER → LIMIT → OFFSET,
@@ -1252,29 +1252,22 @@ fn fetch_docs(conn: &Conn, table: &str, req: &Request, one: bool) -> Result<Vec<
     let step = one_step(steps)?;
     let mut docs: Vec<Val> = step.rows.iter().map(|r| row_to_doc(&step, r)).collect();
     if distinct {
-        // Dedupe by serialized document (file-mode dedupes whole docs).
-        let mut seen: Vec<String> = Vec::new();
-        let mut out = Vec::new();
-        for d in docs {
-            let key = json::serialize(&d);
-            if !seen.iter().any(|s| *s == key) {
-                seen.push(key);
-                out.push(d);
-            }
+        // Same pipeline as file mode (`store::apply_window`): sort (pushed
+        // to SQL) → dedupe → skip → limit, so `--limit n` yields n unique
+        // docs and `find-one --distinct --skip` lands on the same row as
+        // the file engine. Dedupe is the shared BTreeSet helper — the old
+        // inline Vec + linear scan was O(n²) on large result sets.
+        store::dedupe(&mut docs);
+        let skip = req.opts.skip.unwrap_or(0).max(0) as usize;
+        if skip > 0 {
+            let n = core::cmp::min(skip, docs.len());
+            docs.drain(..n);
         }
-        docs = out;
         if one {
             docs.truncate(1);
-        } else {
-            let skip = req.opts.skip.unwrap_or(0).max(0) as usize;
-            if skip > 0 {
-                let n = core::cmp::min(skip, docs.len());
-                docs.drain(..n);
-            }
-            if let Some(l) = req.opts.limit {
-                if l >= 0 {
-                    docs.truncate(l as usize);
-                }
+        } else if let Some(l) = req.opts.limit {
+            if l >= 0 {
+                docs.truncate(l as usize);
             }
         }
     }
@@ -1318,7 +1311,12 @@ fn cmd_count(conn: &Conn, table: &str, req: &Request) -> Result<Val, String> {
         .and_then(|r| r.first())
         .and_then(num_i64)
         .unwrap_or(0);
-    // File-mode contract: count caps at --limit and ignores --skip.
+    // Same window as file mode: skip-then-limit over the match count.
+    if let Some(s) = req.opts.skip {
+        if s > 0 {
+            n = n.saturating_sub(s);
+        }
+    }
     if let Some(l) = req.opts.limit {
         if l >= 0 && n > l {
             n = l;
@@ -1675,6 +1673,132 @@ mod tests {
         let req3 = crate::stdio::build_request(&Val::Obj(o3)).unwrap();
         let err = exec_conn(&conn, "people", &req3).unwrap_err();
         assert!(err.contains("not supported with --target"), "err={}", err);
+    }
+
+    /// The unified window (sort → dedupe → skip → limit) must behave the
+    /// same against a wire as it does in the file engine: remote `find-one`
+    /// pushes skip into SQL, remote `--distinct` dedupes before the window
+    /// (shared `store::dedupe` — the old inline scan was O(n²)), and remote
+    /// `count` applies skip-then-limit like every file-mode count path.
+    #[test]
+    fn window_matches_file_mode_semantics() {
+        let _g = http_test_guard();
+
+        // find-one --skip 2 → LIMIT 1 OFFSET 2 in the pushed SQL.
+        let respond = r#"{"columns":["_id","n"],"rows":[["r3",3]],"rowCount":1}"#;
+        let (base, h) = mock_one(
+            "/v1/databases/db-1/query",
+            &[
+                ("headers", "Authorization: Bearer sk_test"),
+                ("body", "LIMIT 1 OFFSET 2"),
+            ],
+            respond,
+        );
+        let mut conn = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base),
+            Dialect::postgres(),
+        );
+        conn.token = String::from("sk_test");
+        let mut o = Obj::new();
+        o.insert(String::from("op"), Val::str("find-one"));
+        o.insert(String::from("file"), Val::str("people"));
+        o.insert(String::from("query"), Val::Obj(Obj::new()));
+        o.insert(String::from("skip"), Val::int(2));
+        let req = crate::stdio::build_request(&Val::Obj(o)).unwrap();
+        let doc = exec_conn(&conn, "people", &req).unwrap();
+        assert_eq!(
+            doc.as_obj().and_then(|d| d.get("_id")),
+            Some(&Val::str("r3"))
+        );
+        h.join().unwrap();
+
+        // find --distinct --skip 1 --limit 2: r1 and r3 arrive twice each;
+        // dedupe first → [r1, r2, r3], then the window → [r2, r3].
+        // Window-first would answer [r1, r2]-after-dedupe of the raw head.
+        let respond = r#"{"columns":["_id","g"],"rows":[["r1","a"],["r1","a"],["r2","a"],["r3","b"],["r3","b"]],"rowCount":5}"#;
+        let (base2, h2) = mock_one(
+            "/v1/databases/db-1/query",
+            &[("headers", "Authorization: Bearer sk_test")],
+            respond,
+        );
+        let mut conn2 = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base2),
+            Dialect::postgres(),
+        );
+        conn2.token = String::from("sk_test");
+        let mut o2 = Obj::new();
+        o2.insert(String::from("op"), Val::str("find"));
+        o2.insert(String::from("file"), Val::str("people"));
+        o2.insert(String::from("query"), Val::Obj(Obj::new()));
+        o2.insert(String::from("distinct"), Val::Bool(true));
+        o2.insert(String::from("skip"), Val::int(1));
+        o2.insert(String::from("limit"), Val::int(2));
+        let req2 = crate::stdio::build_request(&Val::Obj(o2)).unwrap();
+        let data = exec_conn(&conn2, "people", &req2).unwrap();
+        let ids: Vec<&str> = data
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                d.as_obj()
+                    .and_then(|x| x.get("_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids, vec!["r2", "r3"], "dedupe must run before skip/limit");
+        h2.join().unwrap();
+
+        // count --skip 2 --limit 10 over COUNT(*)=7 → 5 (skip, then cap).
+        let respond = r#"{"columns":["n"],"rows":[["7"]],"rowCount":1}"#;
+        let (base3, h3) = mock_one(
+            "/v1/databases/db-1/query",
+            &[
+                ("headers", "Authorization: Bearer sk_test"),
+                ("body", "COUNT(*)"),
+            ],
+            respond,
+        );
+        let mut conn3 = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base3),
+            Dialect::postgres(),
+        );
+        conn3.token = String::from("sk_test");
+        let mut o3 = Obj::new();
+        o3.insert(String::from("op"), Val::str("count"));
+        o3.insert(String::from("file"), Val::str("people"));
+        o3.insert(String::from("query"), Val::Obj(Obj::new()));
+        o3.insert(String::from("skip"), Val::int(2));
+        o3.insert(String::from("limit"), Val::int(10));
+        let req3 = crate::stdio::build_request(&Val::Obj(o3)).unwrap();
+        let n = exec_conn(&conn3, "people", &req3).unwrap();
+        assert_eq!(n.as_i64(), Some(5), "count must apply skip then limit");
+        h3.join().unwrap();
+
+        // --skip past the end saturates to 0 instead of underflowing.
+        let (base4, h4) = mock_one(
+            "/v1/databases/db-1/query",
+            &[("headers", "Authorization: Bearer sk_test")],
+            respond,
+        );
+        let mut conn4 = test_conn(
+            Provider::Layerbase,
+            format!("{}/v1/databases/db-1", base4),
+            Dialect::postgres(),
+        );
+        conn4.token = String::from("sk_test");
+        let mut o4 = Obj::new();
+        o4.insert(String::from("op"), Val::str("count"));
+        o4.insert(String::from("file"), Val::str("people"));
+        o4.insert(String::from("query"), Val::Obj(Obj::new()));
+        o4.insert(String::from("skip"), Val::int(10));
+        let req4 = crate::stdio::build_request(&Val::Obj(o4)).unwrap();
+        let n4 = exec_conn(&conn4, "people", &req4).unwrap();
+        assert_eq!(n4.as_i64(), Some(0), "skip past the end saturates to 0");
+        h4.join().unwrap();
     }
 
     #[test]
