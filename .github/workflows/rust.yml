@@ -199,7 +199,7 @@ jobs:
           # Step summaries are not reachable through the API — surface the
           # headline data as annotations so the numbers are machine-readable.
           secs=$(size -A target-size/release/mosql-file \
-            | awk '/^\.text$|^\.rodata$|^\.data$|^\.bss$/ {printf "%s=%s ", $1, $2}')
+            | awk '$1==".text" || $1==".rodata" || $1==".data" || $1==".bss" {printf "%s=%s ", $1, $2}')
           echo "::notice title=sections (analysis build)::$secs"
           top=$(nm -S --size-sort -t d -C target-size/release/mosql-file | tail -10 \
             | awk '{size=$2; $1=""; $2=""; $3=""; sub(/^ +/, ""); printf "%s %s · ", size, $0}' \
