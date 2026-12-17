@@ -43,12 +43,14 @@ Two hard constraints shaped the design:
 | `fn main() {}` with `std` (same release profile) | 299,680 B |
 | `std` + `TcpListener` echo server | 316,064 B |
 | this crate, linked against `std` (`--features std-panic`) | 529,088 B |
-| **this crate, `no_std` + `alloc` (shipped)** | **245,760 B** |
+| **this crate, `no_std` + `alloc` (shipped)** | **298,048 B** |
 
 So "zero dependencies" is enforced literally (`[dependencies]` is empty,
 `Cargo.lock` has one package) and the crate is `#![no_std]` on top of `alloc`:
-JSON, CSV, regex-ish matching, the allocator and the CLI all fit in 240 KB
-(245,760 B on x86_64-linux). Deeper cuts are possible with a nightly
+JSON, CSV, regex-ish matching, the allocator and the CLI all fit in 300 KB
+(298,048 B on x86_64-linux — 249,744 B with `--no-default-features`,
+i.e. without the HTTP serve surface; CI publishes a symbol-level size
+report on every run). Deeper cuts are possible with a nightly
 `-Zbuild-std` + `panic_immediate_abort` build (see
 [`../scripts/smallest.sh`](../scripts/smallest.sh)), which is optional and not
 required by the size gate.
@@ -60,7 +62,7 @@ required by the size gate.
 ```bash
 cd mosql-file
 cargo build --release
-ls -l target/release/mosql-file          # 240 KB on x86_64-linux (245,760 bytes)
+ls -l target/release/mosql-file          # 291 KB on x86_64-linux (298,048 bytes)
 scripts/check-size.sh                    # enforces < 350 KB + zero deps
 ```
 
@@ -85,7 +87,11 @@ the 350 KB budget.
 
 Link-time size knobs (`--gc-sections`, pinned 4 KB page size) live in
 `.cargo/config.toml` and are documented there; they pay for the
-flat-object/arena parser without growing the binary.
+flat-object/arena parser without growing the binary. CI additionally
+strips `.eh_frame`/`.eh_frame_hdr` (~50 KB of unwind data a
+`panic=abort` crate never uses) *after* linking — see
+[`scripts/strip-eh.sh`](../scripts/strip-eh.sh); rust-lld rejects
+`--remove-section`, so no link flag can do it.
 
 ---
 

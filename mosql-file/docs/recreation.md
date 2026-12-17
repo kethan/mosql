@@ -42,11 +42,19 @@ Five surfaces, one engine:
    under feature `std-panic` (backtrace) and in tests. The core is
    `#![no_std]` + `alloc` (`src/lib.rs`, `src/sys.rs` = OS shims).
 2. **Size.** Release profile: `opt-level="z"`, `lto="fat"`,
-   `codegen-units=1`, `panic="abort"`, `strip=true`, no debug info.
-   Measured release binary ≈ **245,760 B**; CI enforces
-   `check-size.sh` ≤ **350 KB**. A recreation should stay in the same
-   ballpark (a Go implementation will be 2–4 MB; that is fine if the *code*
-   stays dependency-free — the gate exists to catch bloat, not to define
+   `codegen-units=1`, `panic="abort"`, `strip=true`, no debug info, and
+   `.eh_frame`/`.eh_frame_hdr` stripped post-link (`scripts/strip-eh.sh`
+   — ~50 KB of unwind data a never-unwinding `panic=abort` binary does
+   not use; rust-lld rejects `--remove-section`, hence the objcopy step).
+   Measured release binary = **298,048 B** (x86_64-linux; `.text` 252,193 ·
+   `.rodata` 35,444) with the serve surface in; `--no-default-features`
+   (minimal CLI + stdio) = **249,744 B** — the serve delta is **48,304 B**.
+   CI enforces `check-size.sh` ≤ **350 KB** (headroom ≈ 52 KB — the gate
+   has been raised once already, 300 → 350, so treat size as a live
+   constraint; every CI run publishes a symbol-level size report as job
+   annotations). A recreation should stay in the same ballpark (a Go
+   implementation will be 2–4 MB; that is fine if the *code* stays
+   dependency-free — the gate exists to catch bloat, not to define
    correctness).
 3. **Portability.** Linux/macOS/Windows x86_64, Linux aarch64, plus a
    `wasm32-wasi` build for the file formats + query language (no serve, no

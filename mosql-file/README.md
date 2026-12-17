@@ -63,8 +63,9 @@ chmod +x mosql-file
 ./mosql-file --version
 ```
 
-Every published binary is under 300 KB, checked per target during the build
-(see `.github/workflows/release.yml`). The macOS builds are unsigned, so
+Every published binary is checked against the 350 KB budget per target
+during the build (see `.github/workflows/release.yml`). The macOS builds
+are unsigned, so
 Gatekeeper needs `xattr -d com.apple.quarantine mosql-file` before the first
 run.
 
@@ -72,8 +73,8 @@ Build from source:
 
 ```bash
 cd mosql-file
-cargo build --release          # 245,760 B on x86_64-linux (serve + REST in)
-cargo build --release --no-default-features  # minimal CLI + stdio (no HTTP server)
+cargo build --release          # 298,048 B on x86_64-linux (serve + REST in)
+cargo build --release --no-default-features  # 249,744 B — minimal CLI + stdio
 scripts/check-size.sh          # enforces zero deps + < 350 KB
 cargo test                     # unit suite
 cargo t                        # + 32 integration tests
