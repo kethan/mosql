@@ -196,6 +196,15 @@ jobs:
           full=$(wc -c < target/release/mosql-file)
           min=$(wc -c < target-min/release/mosql-file)
           echo "::notice title=size report::default=$full B · no-default-features=$min B · delta=$((full - min)) B"
+          # Step summaries are not reachable through the API — surface the
+          # headline data as annotations so the numbers are machine-readable.
+          secs=$(size -A target-size/release/mosql-file \
+            | awk '/^\.text$|^\.rodata$|^\.data$|^\.bss$/ {printf "%s=%s ", $1, $2}')
+          echo "::notice title=sections (analysis build)::$secs"
+          top=$(nm -S --size-sort -t d -C target-size/release/mosql-file | tail -10 \
+            | awk '{size=$2; $1=""; $2=""; $3=""; sub(/^ +/, ""); printf "%s %s · ", size, $0}' \
+            | sed 's/ · $//')
+          echo "::notice title=top 10 symbols::$top"
           {
             echo "### mosql-file size report"
             echo
