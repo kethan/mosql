@@ -23,9 +23,15 @@ required-features = ["std-panic"]
 [[test]]
 name = "serve_http"
 path = "tests/serve_http.rs"
-required-features = ["std-panic"]
+required-features = ["std-panic", "serve"]
 
 [features]
+# HTTP front door: `serve`, the REST dialect, and the embedded dashboard.
+# Default-on so `cargo build --release` and the 350 KB gate are unchanged;
+# `--no-default-features` yields the minimal CLI + stdio binary (the size
+# report in CI prints the delta).
+default = ["serve"]
+serve = []
 # Compile the binary against the standard library instead of the crate's own
 # `#[panic_handler]`. Only needed for `cargo test` (integration tests link std)
 # and for tooling that insists on a std-linked binary.

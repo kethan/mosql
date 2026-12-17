@@ -189,6 +189,13 @@ jobs:
           set -euo pipefail
           CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target-dir target-size
           cargo build --release --no-default-features --target-dir target-min
+          # The minimal build must also *pass its tests* (unit tests only —
+          # the std-linked integration targets need `std-panic` and are
+          # skipped without it).
+          cargo test --no-default-features --quiet
+          full=$(wc -c < target/release/mosql-file)
+          min=$(wc -c < target-min/release/mosql-file)
+          echo "::notice title=size report::default=$full B · no-default-features=$min B · delta=$((full - min)) B"
           {
             echo "### mosql-file size report"
             echo

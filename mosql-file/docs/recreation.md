@@ -56,9 +56,12 @@ Five surfaces, one engine:
 5. **Secrets never in argv, never in logs.** Remote targets live in
    `./mosql-targets.json` (chmod 600), passed as `--target <name>` only.
 
-Feature flags (Cargo): `std-panic` (default on; backtraces), `remote`
-(default off; builds against system libcurl on Linux/macOS/Windows — see
-§11). Release binaries ship both.
+Feature flags (Cargo): **`default = ["serve"]`** — `serve` gates the HTTP
+server, REST dialect and embedded dashboard (§10); `--no-default-features`
+yields the minimal CLI + stdio binary (CI's size report prints the delta).
+`std-panic` is off by default (enables std-linked test builds); `remote` is
+off by default (builds against system libcurl on Linux/macOS/Windows —
+see §11; release binaries for the remote matrix entries ship it on).
 
 ---
 
@@ -77,8 +80,8 @@ Feature flags (Cargo): `std-panic` (default on; backtraces), `remote`
 | `codec.rs` | 1,788 | ndjson / json-array / csv / tsv / txt codecs | |
 | `schema.rs` | 406 | field inference for `schema` command | |
 | `stdio.rs` | 359 | line-delimited JSON-RPC loop | §9 |
-| `serve.rs` | 981 | `no_std` HTTP/1.1 server (own parser), limits, keep-alive, static, dashboard | §10 |
-| `rest.rs` | 1,202 | Feathers/LoopBack `GET/POST/PATCH/DELETE /api/v1/:coll` dialect | §10.4 |
+| `serve.rs` | 981 | `no_std` HTTP/1.1 server (own parser), limits, keep-alive, static, dashboard — feature `serve` (default) | §10 |
+| `rest.rs` | 1,202 | Feathers/LoopBack `GET/POST/PATCH/DELETE /api/v1/:coll` dialect — feature `serve` (default) | §10.4 |
 | `sys.rs` | 2,644 | OS shims: files, sockets, TLS-free I/O, time, pid, atomic rename | the portability layer |
 | `remote/` | ~4,500 | `--target` backends (§11) | behind `feature = "remote"` |
 | `wasm.rs` | 202 | `extern "C"` exports for wasi builds | |

@@ -72,7 +72,8 @@ Build from source:
 
 ```bash
 cd mosql-file
-cargo build --release          # 245,760 B on x86_64-linux
+cargo build --release          # 245,760 B on x86_64-linux (serve + REST in)
+cargo build --release --no-default-features  # minimal CLI + stdio (no HTTP server)
 scripts/check-size.sh          # enforces zero deps + < 350 KB
 cargo test                     # unit suite
 cargo t                        # + 32 integration tests

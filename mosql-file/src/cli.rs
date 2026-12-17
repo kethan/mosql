@@ -15,7 +15,9 @@ use alloc::vec::Vec;
 
 use crate::codec::{self, Format};
 use crate::json::{self, Val};
+#[cfg(feature = "serve")]
 use crate::rest;
+#[cfg(feature = "serve")]
 use crate::serve;
 use crate::stdio;
 use crate::store::{self, Options, Request, Target};
@@ -521,25 +523,44 @@ pub fn run(args: Vec<String>) -> i32 {
         };
     }
     if parsed.command.as_deref() == Some("serve") {
-        let addr = parsed
-            .addr
-            .clone()
-            .unwrap_or_else(|| String::from("127.0.0.1:8787"));
-        // Feathers paginate.default / paginate.max, threaded to REST finds.
-        let paginate = parsed.paginate.map(|default| rest::Pagination {
-            default,
-            max: parsed.paginate_max,
-        });
-        // The server owns the process from here: no request build, no store.
-        // With `--target`, each request executes against the serverless DB.
-        #[cfg(feature = "remote")]
-        let db_target: Option<&str> = parsed.remote_target.as_deref();
-        #[cfg(not(feature = "remote"))]
-        let db_target: Option<&str> = None;
-        return match serve::run(&addr, parsed.static_dir.as_deref(), paginate, db_target) {
-            Ok(()) => 0,
-            Err(e) => fail(&e, 1),
-        };
+        #[cfg(feature = "serve")]
+        {
+            let addr = parsed
+                .addr
+                .clone()
+                .unwrap_or_else(|| String::from("127.0.0.1:8787"));
+            // Feathers paginate.default / paginate.max, threaded to REST finds.
+            let paginate = parsed.paginate.map(|default| rest::Pagination {
+                default,
+                max: parsed.paginate_max,
+            });
+            // The server owns the process from here: no request build, no store.
+            // With `--target`, each request executes against the serverless DB.
+            #[cfg(feature = "remote")]
+            let db_target: Option<&str> = parsed.remote_target.as_deref();
+            #[cfg(not(feature = "remote"))]
+            let db_target: Option<&str> = None;
+            return match serve::run(&addr, parsed.static_dir.as_deref(), paginate, db_target) {
+                Ok(()) => 0,
+                Err(e) => fail(&e, 1),
+            };
+        }
+        #[cfg(not(feature = "serve"))]
+        {
+            // The flags still parse in minimal builds; only the server is
+            // compiled out. Touch them so the fields stay read (no warnings)
+            // and point whoever hit this at the feature that restores it.
+            let _ = (
+                parsed.addr,
+                parsed.static_dir,
+                parsed.paginate,
+                parsed.paginate_max,
+            );
+            return fail(
+                "serve support is not compiled in (build with --features serve)",
+                2,
+            );
+        }
     }
 
     let req = match build_request(&mut parsed) {
