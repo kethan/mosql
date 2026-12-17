@@ -323,6 +323,16 @@ fn split_userinfo(url: &str) -> (String, String, String) {
     (cleaned, String::from(u), String::from(p))
 }
 
+/// `&Val` → `Option<&str>` as a bare function: the adapter submodules import
+/// it with `use super::*` and pass it as a value (`and_then(as_str)`), which
+/// `Val::as_str` also satisfies — kept as its own fn for those call sites.
+fn as_str(v: &Val) -> Option<&str> {
+    match v {
+        Val::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
 fn load_conn(name: &str) -> Result<Conn, String> {
     let bytes = sys::read_file("mosql-targets.json").map_err(|_| {
         format!(
