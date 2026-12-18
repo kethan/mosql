@@ -1,0 +1,538 @@
+// Execution: stream the file, match, window (sort → dedupe → skip →
+// limit), shape the outcome. Policies mirror Rust:
+//  * torn LAST record (no trailing newline) → dropped with a stderr
+//    warning; corruption elsewhere → hard error (recreation.md §formats);
+//  * find-one implies limit = min(limit or 1, 1) (store.rs);
+//  * count applies skip-then-limit (c569f4f);
+//  * --distinct dedupes serialized forms (store::dedupe) / values for
+//    the `distinct` op (projection then dedupe).
+
+const sys = @import("sys.zig");
+const mem = @import("mem.zig");
+const json = @import("json.zig");
+const query = @import("query.zig");
+const Arena = mem.Arena;
+const Val = json.Val;
+
+pub const Op = enum { find, find_one, count, distinct };
+
+pub const Select = struct {
+    mode: enum { include, exclude },
+    keys: []const []const u8,
+};
+
+pub const Options = struct {
+    skip: i64 = 0,
+    limit: ?i64 = null,
+    dedupe: bool = false,
+    sort: []const query.SortKey = &.{},
+    select: ?Select = null,
+    distinct_field: []const u8 = "",
+};
+
+pub const Outcome = struct {
+    data: Val,
+    order: []const []const u8 = &.{}, // payload key order for output
+};
+
+pub const RunError = error{
+    Io,
+    Corrupt,
+    BadQuery,
+    OutOfMemory,
+};
+
+var read_buf: [64 * 1024]u8 = undefined;
+
+pub fn run(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+) RunError!Outcome {
+    const fd_raw = sys.open(path, sys.O_RDONLY, 0);
+    if (fd_raw < 0) return error.Io;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = sys.close(fd);
+
+    const match_all = query.isMatchAll(q);
+
+    // --- streaming state -------------------------------------------
+    var docs = ValVec.init(arena); // collected matches (find/sort/dedupe paths)
+    const count_only = (op == .count);
+    var unique: ?*UniqSet = null; // dedupe set (count --distinct / find --distinct)
+    var values = ValVec.init(arena); // distinct op: collected field values
+    var total: i64 = 0; // matches (or unique count when dedupe)
+    var line_no: usize = 0;
+
+    if (opts.dedupe and count_only) {
+        unique = try UniqSet.init(arena);
+    }
+
+    var line = Arena.Buf{};
+
+    while (true) {
+        const n_raw = sys.read(fd, &read_buf);
+        if (n_raw < 0) return error.Io;
+        const n: usize = @intCast(n_raw);
+        if (n == 0) {
+            // EOF: a leftover partial line is the torn final record.
+            if (line.len > 0) {
+                line_no += 1;
+                _ = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, true, match_all, count_only);
+                line_arena.reset();
+                line.len = 0;
+            }
+            break;
+        }
+        var chunk: usize = 0;
+        while (chunk < n) {
+            var i = chunk;
+            while (i < n and read_buf[i] != '\n') i += 1;
+            if (i >= n) {
+                try line.append(arena, read_buf[chunk..n]);
+                break;
+            }
+            try line.append(arena, read_buf[chunk..i]);
+            line_no += 1;
+            const stop = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, false, match_all, count_only);
+            line_arena.reset(); // scratch, matched data already copied out
+            if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+            line.len = 0;
+            chunk = i + 1;
+        }
+    }
+
+    // Both scan exits return early via finish(); this is EOF fallthrough.
+    return finish(arena, op, q, opts, docs, values, unique, total);
+}
+
+fn window(arena: *Arena, docs_in: []Val, opts: Options) []Val {
+    var docs = docs_in;
+    if (opts.skip > 0) {
+        const s: usize = @intCast(@min(opts.skip, @as(i64, @intCast(docs.len))));
+        docs = docs[s..];
+    }
+    if (opts.limit) |l| {
+        if (l >= 0) {
+            const lim: usize = @intCast(@min(l, @as(i64, @intCast(docs.len))));
+            docs = docs[0..lim];
+        }
+    }
+    _ = arena;
+    return docs;
+}
+
+fn allocVals(arena: *Arena, n: usize) ![]Val {
+    if (n == 0) return &.{};
+    const bytes = try arena.alloc(n * @sizeOf(Val));
+    return @alignCast(@ptrCast(bytes));
+}
+
+/// Copy a line-arena document into the persistent arena with exact
+/// sizing. The arena allocator cannot free, so parse waste (member-list
+/// doublings, scratch buffers) must never accumulate across records —
+/// rust moves each matched doc onto the heap and drops the line buffer;
+/// this is that move. Without it a 2M-row find OOMs at ~4 GB.
+fn deepCopy(a: *Arena, v: json.Val) RunError!json.Val {
+    switch (v) {
+        .str => |s| return .{ .str = a.dupe(s) catch return error.OutOfMemory },
+        // Float carries the source spelling — it points into the line
+        // buffer and must be copied with the value.
+        .float => |f| return .{ .float = .{ .v = f.v, .raw = a.dupe(f.raw) catch return error.OutOfMemory } },
+        .arr => |items| {
+            const out = allocVals(a, items.len) catch return error.OutOfMemory;
+            for (items, 0..) |it, i| out[i] = deepCopy(a, it) catch |e| return e;
+            return .{ .arr = out };
+        },
+        .obj => |ms| {
+            const bytes = a.alloc(ms.len * @sizeOf(json.Member)) catch return error.OutOfMemory;
+            const out: []json.Member = @alignCast(@ptrCast(bytes));
+            for (ms, 0..) |m, i| {
+                out[i] = .{
+                    .key = a.dupe(m.key) catch return error.OutOfMemory,
+                    .val = deepCopy(a, m.val) catch |e| return e,
+                };
+            }
+            return .{ .obj = out };
+        },
+        else => return v,
+    }
+}
+
+/// Geometric-growth value vector — the linear +1 append was O(n^2)
+/// arena traffic and the OOM killer found it at 20k rows.
+const ValVec = struct {
+    items: []Val = &.{},
+    len: usize = 0,
+    arena: *Arena,
+
+    fn init(arena: *Arena) ValVec {
+        return .{ .arena = arena };
+    }
+
+    fn push(self: *ValVec, v: Val) !void {
+        if (self.len == self.items.len) {
+            const nc = @max(self.len * 2, 64);
+            const bytes = try self.arena.alloc(nc * @sizeOf(Val));
+            const sl: []Val = @alignCast(@ptrCast(bytes));
+            if (self.len > 0) @memcpy(sl[0..self.len], self.items);
+            self.items = sl;
+        }
+        self.items[self.len] = v;
+        self.len += 1;
+    }
+
+    fn slice(self: *const ValVec) []Val {
+        return self.items[0..self.len];
+    }
+};
+
+fn handleLine(
+    arena: *Arena,
+    line_arena: *Arena,
+    line: *Arena.Buf,
+    docs: *ValVec,
+    values: *ValVec,
+    unique: *?*UniqSet,
+    total: *i64,
+    op: Op,
+    q: Val,
+    opts: Options,
+    line_no: *usize,
+    is_tail: bool,
+    match_all: bool,
+    count_only: bool,
+) RunError!bool {
+    // count_only now only tells the caller this was a counting op; the
+    // parse itself always lands in the scratch arena (matched data is
+    // deep-copied into `arena` before the caller resets the scratch).
+    _ = count_only;
+    // Every record parses into the scratch arena (the caller resets it
+    // after the line); matched data is deep-copied into the persistent one.
+    const text = trimLine(line.slice());
+    if (text.len == 0) return false; // blank lines: skipped (checkpoint)
+
+    const doc = json.parse(line_arena, text) catch {
+        if (is_tail) {
+            // torn final record: drop with a warning
+            var msg: [128]u8 = undefined;
+            const p = warnTorn(&msg, line_no.*);
+            _ = sys.write(sys.STDERR, p);
+            return false;
+        }
+        return error.Corrupt;
+    };
+
+    if (!match_all) {
+        const ok = query.matches(doc, q) catch return error.BadQuery;
+        if (!ok) return false;
+    }
+
+    switch (op) {
+        .count => {
+            if (opts.dedupe) {
+                if (unique.*) |set| {
+                    if (try set.insertDoc(arena, doc)) total.* += 1;
+                } else total.* += 1;
+            } else {
+                total.* += 1;
+            }
+            return false;
+        },
+        .distinct => {
+            const v = query.getPath(doc, opts.distinct_field) orelse @as(json.Val, .{ .null = {} });
+            try values.push(try deepCopy(arena, v));
+            return false;
+        },
+        .find => {
+            var d = doc;
+            if (opts.select) |sel| d = applySelect(arena, d, sel);
+            try docs.push(try deepCopy(arena, d));
+            // Unsorted + undeduped + a non-negative limit means the window
+            // is file order: stop as soon as skip+limit is satisfied.
+            if (opts.sort.len == 0 and !opts.dedupe) {
+                if (opts.limit) |l| {
+                    if (l >= 0) {
+                        const sk: usize = if (opts.skip > 0) @intCast(opts.skip) else 0;
+                        if (docs.len >= sk + @as(usize, @intCast(l))) return true;
+                    }
+                }
+            }
+            return false;
+        },
+        .find_one => {
+            var d = doc;
+            if (opts.select) |sel| d = applySelect(arena, d, sel);
+            try docs.push(try deepCopy(arena, d));
+            // Without a sort/dedupe the window is file order — once the
+            // skip+limit window has its answer, stop reading (rust's
+            // find-one is LIMIT 1 OFFSET skip; scanning to EOF is waste).
+            if (opts.sort.len == 0 and !opts.dedupe) {
+                const want: usize = blk: {
+                    const sk: usize = if (opts.skip > 0) @intCast(opts.skip) else 0;
+                    const lim: usize = if (opts.limit) |l| (if (l >= 0) @intCast(@min(l, docs.len)) else docs.len) else 1;
+                    break :blk sk + @min(lim, 1);
+                };
+                if (docs.len >= want and want > 0) return true;
+            }
+            return false;
+        },
+    }
+}
+
+/// Shared tail: window + shape the outcome (used by the early-exit path
+/// and the normal end-of-scan fallthrough).
+fn finish(
+    arena: *Arena,
+    op: Op,
+    q: Val,
+    opts: Options,
+    docs_in: ValVec,
+    values_in: ValVec,
+    unique: ?*UniqSet,
+    total: i64,
+) RunError!Outcome {
+    _ = q;
+    _ = unique;
+    var docs = docs_in.slice();
+    const values = values_in.slice();
+    if (op == .count) {
+        var n = total;
+        if (opts.skip > 0) n -= opts.skip;
+        if (n < 0) n = 0;
+        if (opts.limit) |l| {
+            if (l >= 0 and n > l) n = l;
+        }
+        return .{ .data = .{ .int = n } };
+    }
+    if (op == .distinct) {
+        if (opts.sort.len > 0) {
+            const scratch = try allocVals(_arena(arena), values.len);
+            query.sortDocs(values, opts.sort, scratch);
+        }
+        var seen = try UniqSet.init(arena);
+        var out = ValVec.init(arena);
+        for (values) |v| {
+            if (try seen.insertVal(arena, v)) try out.push(v);
+        }
+        const w = window(arena, out.slice(), opts);
+        return .{ .data = .{ .arr = w } };
+    }
+    if (opts.sort.len > 0) {
+        const scratch = try allocVals(arena, docs.len);
+        query.sortDocs(docs, opts.sort, scratch);
+    }
+    if (opts.dedupe) {
+        var seen = try UniqSet.init(arena);
+        var kept = ValVec.init(arena);
+        for (docs) |d| {
+            if (try seen.insertDoc(arena, d)) try kept.push(d);
+        }
+        docs = kept.slice();
+    }
+    docs = window(arena, docs, opts);
+    if (op == .find_one) {
+        if (opts.limit) |l| {
+            if (l >= 0 and l < 1) return .{ .data = .{ .null = {} } };
+        }
+        if (docs.len == 0) return .{ .data = .{ .null = {} } };
+        return .{ .data = docs[0] };
+    }
+    return .{ .data = .{ .arr = docs } };
+}
+
+fn _arena(a: *Arena) *Arena {
+    return a;
+}
+
+fn warnTorn(buf: *[128]u8, line_no: usize) []const u8 {
+    // "mosql-zig: dropping torn final record at line N\n"
+    const prefix = "mosql-zig: dropping torn final record at line ";
+    @memcpy(buf[0..prefix.len], prefix);
+    var i = prefix.len;
+    var tmp: [20]u8 = undefined;
+    const num = mem.itoa(usize, line_no, &tmp);
+    @memcpy(buf[i..][0..num.len], num);
+    i += num.len;
+    buf[i] = '\n';
+    return buf[0 .. i + 1];
+}
+
+fn trimLine(s: []const u8) []const u8 {
+    var a: usize = 0;
+    var b: usize = s.len;
+    while (a < b and (s[a] == ' ' or s[a] == '\t' or s[a] == '\r')) a += 1;
+    while (b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r')) b -= 1;
+    return s[a..b];
+}
+
+fn applySelect(arena: *Arena, doc: Val, sel: Select) Val {
+    switch (doc) {
+        .obj => |members| {
+            var out: []json.Member = &.{};
+            for (members) |m| {
+                const listed = contains(sel.keys, m.key);
+                const keep = switch (sel.mode) {
+                    .include => listed,
+                    .exclude => !listed,
+                };
+                if (keep) {
+                    const grown = tryAppendMember(arena, out, m);
+                    out = grown;
+                }
+            }
+            return .{ .obj = out };
+        },
+        else => return doc,
+    }
+}
+
+fn tryAppendMember(arena: *Arena, list: []json.Member, m: json.Member) []json.Member {
+    const bytes = arena.alloc((list.len + 1) * @sizeOf(json.Member)) catch return list;
+    const out: []json.Member = @alignCast(@ptrCast(bytes));
+    if (list.len > 0) @memcpy(out[0..list.len], list);
+    out[list.len] = m;
+    return out;
+}
+
+fn contains(keys: []const []const u8, k: []const u8) bool {
+    for (keys) |x| {
+        if (x.len == k.len) {
+            var same = true;
+            for (x, k) |a, b| {
+                if (a != b) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return true;
+        }
+    }
+    return false;
+}
+
+// ------------------------------------------------------------- uniq set
+
+/// Exact dedupe on serialized form (find/count --distinct) or on values
+/// (the distinct op): open-addressed FNV-1a, full byte compare on hit.
+pub const UniqSet = struct {
+    hashes: []u64 = &.{},
+    keys: [][]const u8 = &.{},
+    len: usize = 0,
+    cap: usize = 0,
+
+    pub fn init(arena: *Arena) !*UniqSet {
+        const set = try arena.create(UniqSet);
+        set.* = .{};
+        try set.grow(arena, 64);
+        return set;
+    }
+
+    fn grow(self: *UniqSet, arena: *Arena, want: usize) !void {
+        const newcap = @max(want, self.cap * 2);
+        const h = try arena.alloc(newcap * @sizeOf(u64));
+        const k = try arena.alloc(newcap * @sizeOf([]const u8));
+        const hashes: []u64 = @alignCast(@ptrCast(h));
+        const keys: [][]const u8 = @alignCast(@ptrCast(k));
+        @memset(hashes, 0);
+        @memset(keys, &.{});
+        // rehash
+        var i: usize = 0;
+        while (i < self.cap) : (i += 1) {
+            const key = self.keys[i];
+            if (key.len == 0 and self.hashes[i] == 0) continue;
+            var idx = @as(usize, @truncate(self.hashes[i])) & (newcap - 1);
+            while (keys[idx].len != 0 or hashes[idx] != 0) : (idx = (idx + 1) & (newcap - 1)) {
+                // linear probe — slots with empty key AND zero hash are free;
+                // empty-string keys carry a nonzero hash marker below
+            }
+            hashes[idx] = self.hashes[i];
+            keys[idx] = key;
+        }
+        self.hashes = hashes;
+        self.keys = keys;
+        self.cap = newcap;
+    }
+
+    fn slotFor(self: *UniqSet, key: []const u8, h: u64) usize {
+        var idx = @as(usize, @truncate(h)) & (self.cap - 1);
+        while (true) : (idx = (idx + 1) & (self.cap - 1)) {
+            const kh = self.hashes[idx];
+            const k = self.keys[idx];
+            const empty = (kh == 0 and k.len == 0);
+            if (empty) return idx;
+            if (kh == h and k.len == key.len) {
+                var same = true;
+                for (k, key) |a, b| {
+                    if (a != b) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return idx;
+            }
+        }
+    }
+
+    /// Returns true when the key was NEW (inserted).
+    pub fn insertKey(self: *UniqSet, arena: *Arena, key: []const u8) !bool {
+        if (self.len * 4 >= self.cap * 3) try self.grow(arena, self.cap * 2);
+        const h = fnv1a(key) | 1; // never 0 (0 marks empty)
+        const idx = self.slotFor(key, h);
+        if (self.hashes[idx] != 0 or self.keys[idx].len != 0) {
+            // occupied (either real or a prior empty-string entry)
+            if (self.keys[idx].len == key.len and self.hashes[idx] == h) {
+                var same = true;
+                for (self.keys[idx], key) |a, b| {
+                    if (a != b) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return false;
+            }
+            // probe found a slot where hash differs or key differs — but
+            // slotFor only returns empty OR full match, so we never land
+            // on a mismatch: unreachable by construction.
+            unreachable;
+        }
+        self.hashes[idx] = h;
+        self.keys[idx] = key;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn insertDoc(self: *UniqSet, arena: *Arena, doc: Val) !bool {
+        var buf = Arena.Buf{};
+        try json.writeVal(&buf, arena, doc);
+        const key = try arena.dupe(buf.slice());
+        return self.insertKey(arena, key);
+    }
+
+    pub fn insertVal(self: *UniqSet, arena: *Arena, v: Val) !bool {
+        var buf = Arena.Buf{};
+        try json.writeVal(&buf, arena, v);
+        const key = try arena.dupe(buf.slice());
+        return self.insertKey(arena, key);
+    }
+};
+
+fn fnv1a(s: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (s) |c| {
+        h ^= c;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+/// payload_order — first-seen key union across the result array
+/// (store::payload_order), used as the output key order.
+pub fn payloadOrder(data: Val) []const []const u8 {
+    // Built by the CLI in its arena after outcome assembly.
+    _ = data;
+    return &.{};
+}

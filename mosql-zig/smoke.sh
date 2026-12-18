@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Smoke suite for mosql-zig M1 — every expectation hand-derived from the
+# Rust semantics read in engine.rs / store.rs (see BATTLE.md checkpoints).
+set -u
+cd "$(dirname "$0")"
+BIN=zig-out/bin/mosql-zig
+FIX=tests/people.ndjson
+pass=0; fail=0
+
+check() { # check <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then pass=$((pass+1)); else
+    fail=$((fail+1)); echo "FAIL: $1"
+    echo "  expected: $2"
+    echo "  actual:   $3"
+  fi
+}
+
+# --- version/help/usage exit codes ---
+"$BIN" --version >/dev/null; check "version exit" "0" "$?"
+"$BIN" >/dev/null 2>&1; check "no-args exit (usage)" "2" "$?"
+"$BIN" "$FIX" >/dev/null 2>&1; check "missing-cmd exit (usage)" "2" "$?"
+"$BIN" "$FIX" frobnicate >/dev/null 2>&1; check "unknown-cmd exit" "2" "$?"
+"$BIN" "$FIX" find --bogus >/dev/null 2>&1; check "unknown-flag exit" "2" "$?"
+"$BIN" missing.ndjson find >/dev/null 2>&1; check "missing-file exit (runtime)" "1" "$?"
+"$BIN" "$FIX" find 'notjson' >/dev/null 2>&1; check "bad query JSON exit" "2" "$?"
+
+# --- find all: JSON array, one line, first-seen key order ---
+out=$("$BIN" "$FIX" find)
+check "find count" "5" "$(printf '%s' "$out" | grep -o 'name' | wc -l | tr -d ' ')"
+check "find is one line" "1" "$(echo "$out" | wc -l | tr -d ' ')"
+check "find first key" "[" "$(printf '%s' "$out" | head -c1)"
+exp='{"name":"alice","age":30,"tags":["a","b"],"score":9.5,"active":true,"addr":{"city":"Paris"}}'
+check "key order prefix" "$exp" "$(printf '%s' "$out" | tail -c +2 | head -c "${#exp}")"
+
+# --- count ---
+check "count all" "5" "$("$BIN" "$FIX" count)"
+check "count age=30" "2" "$("$BIN" "$FIX" count '{"age":30}')"
+check "count empty query" "5" "$("$BIN" "$FIX" count '{}')"
+check "count null query (match-all)" "5" "$("$BIN" "$FIX" count 'null')"
+
+# --- comparisons & type gating (engine.rs compare_cmp) ---
+check "count age>30" "1" "$("$BIN" "$FIX" count '{"age":{"$gt":30}}')"
+check "count age>=30" "3" "$("$BIN" "$FIX" count '{"age":{"$gte":30}}')"
+check "count age<30" "1" "$("$BIN" "$FIX" count '{"age":{"$lt":30}}')"
+check "count age!=30" "3" "$("$BIN" "$FIX" count '{"age":{"$ne":30}}')"
+# null never satisfies ranges (compare_cmp: None|Null => false)
+check "count age>null never" "0" "$("$BIN" "$FIX" count '{"age":{"$gt":null}}')"
+# cross-type range is false (type gate)
+check "count age>\"x\" false" "0" "$("$BIN" "$FIX" count '{"age":{"$gt":"x"}}')"
+# missing == null for equality (compare_eq)
+check "count missing==null" "5" "$("$BIN" "$FIX" count '{"nope":null}')"
+
+# --- $in / $nin / $exists / $type / $size ---
+check "count name in [alice,eve]" "2" "$("$BIN" "$FIX" count '{"name":{"$in":["alice","eve"]}}')"
+check 'count $nin' '3' "$("$BIN" "$FIX" count '{"name":{"$nin":["alice","eve"]}}')"
+# $exists: explicit null counts as NOT existing (engine quirk)
+check "count age exists" "4" "$("$BIN" "$FIX" count '{"age":{"$exists":true}}')"
+check "count age exists=false" "1" "$("$BIN" "$FIX" count '{"age":{"$exists":false}}')"
+check 'count $type string' "5" "$("$BIN" "$FIX" count '{"name":{"$type":"string"}}')"
+check 'count $type number (null not number)' "4" "$("$BIN" "$FIX" count '{"age":{"$type":"number"}}')"
+check 'count $size tags=0' "1" "$("$BIN" "$FIX" count '{"tags":{"$size":0}}')"
+
+# --- logical operators ---
+check "count \$and" "1" "$("$BIN" "$FIX" count '{"$and":[{"age":30},{"name":"alice"}]}')"
+check "count \$or" "3" "$("$BIN" "$FIX" count '{"$or":[{"age":30},{"age":25}]}')"
+check "count \$nor" "2" "$("$BIN" "$FIX" count '{"$nor":[{"age":30},{"age":25}]}')"
+check "count \$not field" "2" "$("$BIN" "$FIX" count '{"active":{"$not":{"$eq":true}}}')"
+# \$where: rust's exact message, exit 1 (engine Err -> execute Err -> fail 1)
+wmsg=$("$BIN" "$FIX" count '{"$where":"x"}' 2>&1 >/dev/null); wexit=$?
+check "where exit" "1" "$wexit"
+check "where msg" "mosql-zig: \$where is not supported by mosql-file" "$wmsg"
+# unknown top-level op message
+umsg=$("$BIN" "$FIX" count '{"name":{"$bogus":1}}' 2>&1 >/dev/null); uexit=$?
+check "unknown-op exit" "1" "$uexit"
+check "unknown-op msg" "mosql-zig: unknown query operator \$bogus" "$umsg"
+
+# --- dotted paths + array index (get_path) ---
+check "count addr.city=Paris" "1" "$("$BIN" "$FIX" count '{"addr.city":"Paris"}')"
+check "count tags.0=a" "3" "$("$BIN" "$FIX" count '{"tags.0":"a"}')"
+
+# --- sort (rank: num<str<bool<arr<obj<null; missing greater; stable) ---
+s=$("$BIN" "$FIX" find '{}' --sort '{"age":1}' | grep -o '"name":"[a-z]*"' | head -1)
+check "sort age asc first (null last)" '"name":"bob"' "$s"
+s=$("$BIN" "$FIX" find '{}' --sort '{"age":-1}' | grep -o '"name":"[a-z]*"' | head -1)
+check "sort age desc first (null first: rank inverted)" '"name":"eve"' "$s"
+# stable: age=30 group keeps file order alice,dave
+s=$("$BIN" "$FIX" find '{"age":30}' --sort '{"age":1}' | grep -o '"name":"[a-z]*"' | tr '\n' ',')
+check "sort stable for ties" '"name":"alice","name":"dave",' "$s"
+# string sort direction forms
+s=$("$BIN" "$FIX" find '{}' --sort 'name' | grep -o '"name":"[a-z]*"' | head -1)
+check "sort string form asc" '"name":"alice"' "$s"
+
+# --- skip/limit windowing ---
+check "count skip 1" "4" "$("$BIN" "$FIX" count '{}' --skip 1)"
+check "count limit 2" "2" "$("$BIN" "$FIX" count '{}' --limit 2)"
+check "count skip+limit" "2" "$("$BIN" "$FIX" count '{}' --skip 1 --limit 2)"
+check "count skip past end" "0" "$("$BIN" "$FIX" count '{}' --skip 99)"
+check "count limit -1 (ALL)" "5" "$("$BIN" "$FIX" count '{}' --limit -1)"
+# find window: file order, skip 1 drops alice
+f=$("$BIN" "$FIX" find '{}' --skip 1 | grep -o '"name":"[a-z]*"' | head -1)
+check "find skip 1 first=bob" '"name":"bob"' "$f"
+f=$("$BIN" "$FIX" find '{}' --limit 2 | grep -o '"name":"[a-z]*"' | tr '\n' ',')
+check "find limit 2" '"name":"alice","name":"bob",' "$f"
+
+# --- find-one ---
+check "find-one no match" "null" "$("$BIN" "$FIX" find-one '{"age":999}')"
+f=$("$BIN" "$FIX" find-one '{"age":30}' | grep -o '"name":"[a-z]*"')
+check "find-one first match" '"name":"alice"' "$f"
+f=$("$BIN" "$FIX" find-one '{"age":30}' --skip 1 | grep -o '"name":"[a-z]*"')
+check "find-one honors skip" '"name":"dave"' "$f"
+check "find-one --limit 0" "null" "$("$BIN" "$FIX" find-one '{}' --limit 0)"
+
+# --- distinct ---
+d=$("$BIN" "$FIX" distinct active)
+check "distinct active" '[true,false]' "$d"
+d=$("$BIN" "$FIX" distinct age)
+check "distinct age (null included)" '[30,25,35,null]' "$d"
+d=$("$BIN" "$FIX" distinct addr.city '{"age":{"$gt":20}}')
+check "distinct with query" '["Paris","Lyon","Nice","Berlin"]' "$d"
+
+# --- --distinct dedupe on find/count ---
+check "no array-contains (values_equal)" "0" "$("$BIN" "$FIX" count '{"tags":"a"}')"
+printf '{"name":"z","age":1}\n{"name":"z","age":1}\n{"name":"z","age":1}\n{"name":"y","age":2}\n' > /tmp/mz-dup.ndjson
+check "count --distinct dedupes" "2" "$("$BIN" /tmp/mz-dup.ndjson count '{}' --distinct)"
+rm -f /tmp/mz-dup.ndjson
+
+# --- select ---
+s=$("$BIN" "$FIX" find '{"age":30}' --select '{"name":1}' | head -c 60)
+check "select include" '[{"name":"alice"},{"name":"dave"}]' "$s"
+s=$("$BIN" "$FIX" find '{"name":"bob"}' --select 'name,age' | head -c 40)
+check "select comma list" '[{"name":"bob","age":25}]' "$s"
+s=$("$BIN" "$FIX" find '{"name":"bob"}' --select '{"tags":0,"addr":0,"score":0,"active":0,"age":0}' | head -c 30)
+check "select exclude" '[{"name":"bob"}]' "$s"
+s=$("$BIN" "$FIX" find '{"name":"bob"}' --select '{"name":1,"age":0}' 2>&1 >/dev/null); sexit=$?
+check "select mix exit" "2" "$sexit"
+
+# --- output formats ---
+n=$("$BIN" "$FIX" find '{"age":30}' --out ndjson | wc -l | tr -d ' ')
+check "out ndjson lines" "2" "$n"
+p=$("$BIN" "$FIX" find '{"name":"bob"}' --pretty | head -3 | tr '\n' '|')
+check "pretty shape" '[|  {|    "name": "bob",|' "$p"
+
+# --- corrupt/torn policies ---
+printf '{"name":"x","age":1}\n{"name":"y",' > /tmp/mz-torn.ndjson
+t=$("$BIN" /tmp/mz-torn.ndjson count 2>/dev/null); terr=$("$BIN" /tmp/mz-torn.ndjson count 2>&1 >/dev/null)
+check "torn tail count" "1" "$t"
+check "torn tail warns" "mosql-zig: dropping torn final record at line 2" "$terr"
+printf '{"name":"x"}\nNOTJSON\n{"name":"y"}\n' > /tmp/mz-bad.ndjson
+c=$("$BIN" /tmp/mz-bad.ndjson count 2>&1 >/dev/null); cexit=$?
+check "mid corrupt exit" "1" "$cexit"
+check "mid corrupt msg" "mosql-zig: invalid JSON record (not the final line)" "$c"
+rm -f /tmp/mz-torn.ndjson /tmp/mz-bad.ndjson
+
+# --- $expr / $regex staged errors ---
+e=$("$BIN" "$FIX" count '{"$expr":{"$eq":1}}' 2>&1 >/dev/null); eexit=$?
+check "expr exit" "1" "$eexit"
+check "expr msg" "mosql-zig: \$expr is not supported yet (mosql-zig M3)" "$e"
+r=$("$BIN" "$FIX" count '{"name":{"$regex":"a"}}' 2>&1 >/dev/null); rexit=$?
+check "regex exit" "1" "$rexit"
+
+echo
+echo "smoke: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

@@ -1,0 +1,5 @@
+{"name":"alice","age":30,"tags":["a","b"],"score":9.5,"active":true,"addr":{"city":"Paris"}}
+{"name":"bob","age":25,"tags":[],"score":7,"active":false,"addr":{"city":"Lyon"}}
+{"name":"carol","age":35,"tags":["b"],"score":8.25,"active":true,"addr":{"city":"Nice"}}
+{"name":"dave","age":30,"tags":["a","c"],"score":6,"active":true,"addr":{"city":"Berlin"}}
+{"name":"eve","age":null,"tags":["a"],"score":0.5,"active":false,"addr":{"city":"Tokyo"}}
