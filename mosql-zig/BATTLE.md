@@ -13,10 +13,12 @@ Three engines, one repo, one corpus. Measure **binary size**, **peak memory**,
 | HTTPS/TLS | libcurl / CFNetwork / WinHTTP (native per-OS) | **reuse native TLS via tiny-net** (same per-OS strategy) | n/a |
 | Shipped size | default **298,048 B**, minimal **249,744 B** (v0.8.0, `.eh_frame` stripped) | **29,832 B** (round 1, see below) | **38,944 B** local build (CI band 15–35 KB) |
 
-`pomar lang` = the mosql-file query language — **byte-identical semantics**
+**Query-language parity** with mosql-file — **byte-identical semantics**
 (paths, operators, sort rank `Num0<Str1<Bool2<Arr3<Obj4<Null5>` stable,
 skip-then-limit windowing, exit codes 0/1/2, CLI grammar
-`<file> <command> [args] [flags]`).
+`<file> <command> [args] [flags]`). (Note: *pomar* is a programming
+language in Zig's class — it is not a name for this query language; an
+earlier revision of this file wrongly labelled it as such.)
 
 ## Rules
 
