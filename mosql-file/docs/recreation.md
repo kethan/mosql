@@ -12,7 +12,7 @@ HTTP serve protocol (including the REST/Feathers dialect), and the
 is observable and tested; where it says "free", any implementation choice is
 fine. Line references drift — grep the quoted identifiers instead.
 
-**Version this describes:** mosql-file 0.7.2 (feature set as of PR #26).
+**Version this describes:** mosql-file 0.8.0 (feature set as of PR #26).
 
 ---
 
