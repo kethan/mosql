@@ -462,16 +462,20 @@ jobs:
       # under the 10-per-step annotation cap.
       - name: Battle (same machine, rust vs zig)
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        # The job defaults to mosql-file/; this step needs the repo root
+        # (mosql-zig/build.zig) and mosql-file/target for the rust binary.
+        working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error title=battle::failed: $BASH_COMMAND"' ERR
           python3 -m venv "$RUNNER_TEMP/battlezig"
           "$RUNNER_TEMP/battlezig/bin/pip" install --quiet ziglang==0.17.1
           "$RUNNER_TEMP/battlezig/bin/python" -m ziglang build \
             --build-file mosql-zig/build.zig -Doptimize=small \
             --prefix "$RUNNER_TEMP/zigout"
           Z="$RUNNER_TEMP/zigout/bin/mosql-zig"
-          R=target/release/mosql-file
+          R=mosql-file/target/release/mosql-file
           C=/tmp/bench/users.ndjson
           "$Z" --version
           res=/tmp/battle-results.txt
