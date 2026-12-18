@@ -75,31 +75,37 @@ solid.
 
 **Throughput / peak RSS — NDJSON, min of 3:**
 
-| op | mosql-zig | rust (CI runner) | tinymongo |
+| op | mosql-zig (sandbox) | rust (CI runner) | tinymongo |
 | --- | --- | --- | --- |
-| `count {}` | **0.74 s** · **10 MB** | **0.18 s** (that bench times only) | no `count` command |
-| `count {"city":"Pune"}` | **0.80 s** · **10 MB** | **0.34 s** | no `count` command |
-| `find {}` (all 2M docs) | **2.90 s** · 1,126 MB | not benched | **cannot open the file** (`OutOfMemory`) |
-| `find {"age":{"$gt":60}}` | **1.56 s** · 351 MB | not benched | same open failure |
-| `find-one {"name":"user999999"}` | **0.38 s** · **10 MB** | not benched (csv find-one 2 ms) | same |
-| `distinct city` | **1.05 s** · 235 MB | not benched | no `distinct` |
-| `find --sort {"age":-1} --limit 100` | **7.01 s** · 784 MB | not benched | no sort |
+| `count {}` | 0.74 s · **10 MB** | **0.22 s** — rust 3.4x | no `count` command |
+| `count {"city":"Pune"}` | 0.80 s · **10 MB** | **0.49 s** — rust 1.6x | no `count` command |
+| `find {}` (all 2M docs) | **2.90 s** · 1,126 MB | 5.74 s — **zig 2.0x** | **cannot open the file** (`OutOfMemory`) |
+| `find {"age":{"$gt":60}}` | **1.56 s** · 351 MB | 3.41 s — **zig 2.2x** | same open failure |
+| `find-one {"name":"user999999"}` | 0.38 s · **10 MB** | **0.18 s** — rust 2.1x | same |
+| `distinct city` | **1.05 s** · 235 MB | 2.36 s — **zig 2.2x** | no `distinct` |
+| `find --sort {"age":-1} --limit 100` | 7.01 s · 784 MB | **2.85 s** — rust 2.5x | no sort |
+| `aggregate group by city` | — (M3) | 2.38 s | no aggregate |
 
-Rust source: `::notice title=bench::` annotations from the dispatch run of
-`rust.yml` (run 50254880379, Linux job green). mosql-zig source:
-`bench/battle.py` (re-runnable: corpus via `bench/gen.py`, then
-`python3 bench/battle.py` from `mosql-zig/`).
+Rust source: `::notice title=bench::` annotations from dispatch run
+**50273727635** of `rust.yml` (Linux job green; this run also added the
+find/find-one/distinct/sort rows the table previously lacked — the checks
+API keeps only ~10 annotations per step, so the bench now emits two
+grouped notices). mosql-zig source: `bench/battle.py` (re-runnable:
+corpus via `bench/gen.py`, then `python3 bench/battle.py` from
+`mosql-zig/`). Runner noise is real: rust's `count {}` measured 170 ms on
+one dispatch and 217 ms on the next (±28%) — treat cross-machine ratios
+as indicative, not definitive.
 
 **Speed pass (round 1 → round 2), same corpus:**
 
 | op | round 1 | round 2 | gain | gap to rust |
 | --- | ---: | ---: | ---: | ---: |
-| `count {}` | 1.38 s | 0.74 s | 1.9x | 4.1x (was 7.7x) |
-| `count {city:Pune}` | 1.50 s | 0.80 s | 1.9x | 2.3x (was 4.4x) |
-| `find {}` | 3.80 s | 2.90 s | 1.3x | — |
-| `find age>60` | 2.28 s | 1.56 s | 1.5x | — |
-| `find-one` | 0.73 s | 0.38 s | 1.9x | — |
-| `distinct city` | 1.82 s | 1.05 s | 1.7x | — |
+| `count {}` | 1.38 s | 0.74 s | 1.9x | rust 3.4x faster |
+| `count {city:Pune}` | 1.50 s | 0.80 s | 1.9x | rust 1.6x faster |
+| `find {}` | 3.80 s | 2.90 s | 1.3x | **zig 2.0x faster** |
+| `find age>60` | 2.28 s | 1.56 s | 1.5x | **zig 2.2x faster** |
+| `find-one` | 0.73 s | 0.38 s | 1.9x | rust 2.1x faster |
+| `distinct city` | 1.82 s | 1.05 s | 1.7x | **zig 2.2x faster** |
 
 What changed (semantics untouched — acceptance parity is smoke-pinned):
 
@@ -117,10 +123,13 @@ What changed (semantics untouched — acceptance parity is smoke-pinned):
 
 Headlines:
 
-- **count is the streaming showcase**: 10 MB flat on a 172 MB file, and the
-  speed pass halved its time. Rust is still 2.3–4.1x faster — parser
-  throughput remains the gap (checkpoint: documented; next levers are scan
-  and validate tightness in the M3 perf pass).
+- **The board is split**: rust wins the count/find-one parses (1.6–3.4x),
+  **zig wins find, filtered find and distinct (2.0–2.2x)** — the
+  collecting-and-serializing paths, where the arena + deep-copy design
+  pays off. Counts stay the streaming showcase at 10 MB flat.
+- Rust's parser edge on count is the remaining gap (checkpoint:
+  documented; next levers are scan and validate tightness in the M3 perf
+  pass).
 - **tinymongo cannot ingest this corpus at all** — its file open fails with
   `OutOfMemory` before any query runs.
 - `find {}` collecting 2M docs costs 1.1 GB in the arena (rust collects into
@@ -150,3 +159,7 @@ Headlines:
   string fast path: count 0.74/0.80 s (gap to rust 7.7x → 4.1x / 4.4x →
   2.3x), 86/86 smoke including acceptance parity; speed declared
   co-equal with size in the rules.
+- 2026-12-18: rust dispatch bench extended with the battle's
+  find/find-one/distinct/sort rows (10-annotation step cap worked around
+  via grouped notices); full three-way table now has no blanks — zig wins
+  find/filter/distinct, rust wins counts/find-one.
