@@ -275,6 +275,18 @@ jobs:
             echo "::error title=remote release build failed::$msg"
             exit "$brc"
           fi
+          # Strip + EXECUTE: the release workflow ships this same
+          # --features remote link stripped, so prove here that a
+          # transport-linked ELF runs without its .eh_frame. Eager
+          # binding (-z now) resolves libcurl at load time, so a
+          # successful --version means the dynamic symbols survived.
+          bash scripts/strip-eh.sh target-remote/release/mosql-file
+          vrc=0
+          ./target-remote/release/mosql-file --version || vrc=$?
+          if [ "$vrc" -ne 0 ]; then
+            echo "::error title=stripped remote binary failed::$PWD/target-remote/release/mosql-file --version exited $vrc"
+            exit "$vrc"
+          fi
           size=$(wc -c < target-remote/release/mosql-file)
           echo "::notice title=remote release size::$size bytes (feature build, not gated)"
 
@@ -335,8 +347,12 @@ jobs:
             echo "::error title=musl remote build failed::$(tail -40 /tmp/musl.log | tr '\n' ' | ')"
             exit 1
           fi
+          # Strip first, then run: same contract as the release musl asset
+          # (which ships stripped), proving a static curl-linked ELF executes
+          # without its .eh_frame.
+          bash scripts/strip-eh.sh ./target-remote-musl/x86_64-unknown-linux-musl/release/mosql-file
           ./target-remote-musl/x86_64-unknown-linux-musl/release/mosql-file --version
-          echo "::notice title=musl remote build::static OpenSSL+libcurl linked and ran"
+          echo "::notice title=musl remote build::static OpenSSL+libcurl linked, stripped, and ran"
 
       # Release ships `--features remote` on macOS (both arches) — prove it
       # links here, before a release job discovers it doesn't. Own target

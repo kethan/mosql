@@ -165,10 +165,11 @@ jobs:
             if [ -n "$syms" ]; then echo "::error title=undefined symbols (${{ matrix.target }})::$syms"; fi
             echo "::error title=cargo build failed (${{ matrix.target }})::$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')"
           fi
-          # Default-gate artifact only: the ~50 KB dead-unwind removal is
-          # smoke-tested for default features; the curl-linked remote build
-          # ships with its tables (removal there is an untested path).
-          if [ "$rc" -eq 0 ] && [ -z "$FEATURES" ]; then
+          # ~50 KB of dead unwind data (panic=abort never unwinds — see
+          # scripts/strip-eh.sh). Applies to every asset, remote included:
+          # rust.yml's remote steps execution-test the stripped
+          # --features remote binary (--version with eager curl binding).
+          if [ "$rc" -eq 0 ]; then
             bash scripts/strip-eh.sh "target/${{ matrix.target }}/release/mosql-file"
           fi
           exit "$rc"
