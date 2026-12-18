@@ -430,7 +430,10 @@ jobs:
               ms=$(( (b - a) / 1000000 ))
               [ "$ms" -lt "$best" ] && best=$ms
             done
-            echo "::notice title=bench::$label ${best} ms"
+            # The checks API keeps only ~10 annotations per step — buffer
+            # the results and emit grouped notices at the end so nothing
+            # is silently dropped (a 14-op list was truncated to 10).
+            echo "$label ${best} ms" >> /tmp/bench-results.txt
           }
 
           t "csv   count {city:Pune}"        "$BIN" /tmp/bench/big.csv count '{"city":"Pune"}'
@@ -449,6 +452,8 @@ jobs:
           t "ndjson find-one user999999"     "$BIN" /tmp/bench/users.ndjson find-one '{"name":"user999999"}'
           t "ndjson distinct city"           "$BIN" /tmp/bench/users.ndjson distinct city
           t "ndjson find sort+limit100"      "$BIN" /tmp/bench/users.ndjson find '{}' --sort '{"age":-1}' --limit 100
+          echo "::notice title=bench::$(grep '^csv' /tmp/bench-results.txt | paste -sd';' -)"
+          echo "::notice title=bench::$(grep '^ndjson' /tmp/bench-results.txt | paste -sd';' -)"
           exit 0
 
       # Hand the artifact out of CI: the runner images are the only place this
