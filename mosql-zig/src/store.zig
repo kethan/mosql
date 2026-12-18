@@ -192,6 +192,26 @@ pub fn headerOf(a: *Arena, la: *Arena, path: []const u8, fmt: codec.Format, o: O
     return out;
 }
 
+pub fn resolveExistingPub(a: *Arena, dir: []const u8, coll: []const u8) WError!?[]const u8 {
+    return resolveExisting(a, dir, coll);
+}
+
+/// Load every document from an explicit file path ($lookup / schema helper).
+pub fn loadFile(a: *Arena, la: *Arena, path: []const u8, ropts: codec.ReadOpts) WError![]Val {
+    const fmt = codec.fromPath(path) orelse .ndjson;
+    const scan = exec.ScanOpts{ .fmt = fmt, .ropts = ropts };
+    const outcome = exec.run(a, la, path, .all, @as(Val, .{ .null = {} }), .{}, scan) catch |e| switch (e) {
+        error.Io => return error.Io,
+        error.Corrupt => return reject("invalid JSON record (not the final line)"),
+        error.BadQuery => return gmsg(&.{query.err_msg}),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return switch (outcome.data) {
+        .arr => |d| @constCast(d),
+        else => &.{},
+    };
+}
+
 pub fn load(a: *Arena, la: *Arena, t: Target, o: Opts) WError!Loaded {
     const r = try resolve(a, t, o);
     if (!r.exists) {

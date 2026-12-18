@@ -275,6 +275,48 @@ check "missing target exit" "2" "$("$BIN" insert '{"a":1}' 2>/dev/null; echo $?)
 check "missing command exit" "2" "$("$BIN" "$F2/t.csv" 2>/dev/null; echo $?)"
 check "db grammar collection+cmd" "2" "$("$BIN" --db "$F3" users count '{' 2>/dev/null; echo $?)"
 
+
+# --- M3: aggregate + schema --------------------------------------------
+F4=$(mktemp -d)
+trap 'rm -rf "$F2" "$F3" "$F4"' EXIT
+printf '{"name":"alice","city":"Pune","salary":100,"year":2024,"role":"eng","tags":["a","b"]}\n{"name":"bob","city":"Pune","salary":200,"year":2024,"role":"pm","tags":["b"]}\n{"name":"carol","city":"Delhi","salary":150,"year":2023,"role":"eng","tags":[]}\n' > "$F4/emp.ndjson"
+printf '{"id":1,"city":"Pune"}\n{"id":2,"city":"Delhi"}\n' > "$F4/loc.ndjson"
+
+check "agg group sum" '[{"_id":"Pune","total":300,"count":2},{"_id":"Delhi","total":150,"count":1}]' "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$group":{"_id":"$city","total":{"$sum":"$salary"},"count":{"$sum":1}}}]')"
+check "agg match+group+sort+limit" '[{"_id":"pm","total":200,"avg":200,"count":1}]' "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$match":{"year":2024}},{"$group":{"_id":"$role","total":{"$sum":"$salary"},"avg":{"$avg":"$salary"},"count":{"$sum":1}}},{"$sort":{"total":-1}},{"$limit":1}]')"
+check "agg unwind+count" '[{"total":3}]' "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$unwind":"$tags"},{"$count":"total"}]')"
+check "agg sort skip limit" "carol" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$sort":{"salary":"desc"}},{"$skip":1},{"$limit":1}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
+check "agg project computed" "200" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$project":{"_id":0,"name":1,"double":{"$multiply":["$salary",2]}}}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["double"])')"
+check "agg addFields" "50" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$addFields":{"bonus":50}}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["bonus"])')"
+check "agg unset" "0" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$unset":"tags"}]' | python3 -c 'import json,sys; print(1 if "tags" in json.load(sys.stdin)[0] else 0)')"
+check "agg count stage" '[{"n":3}]' "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$count":"n"}]')"
+check "agg cond expr" "[{'_id': 'other', 'n': 1}]" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$group":{"_id":{"$cond":[{"$eq":["$year",2024]},"y","other"]},"n":{"$sum":1}}}]' | python3 -c 'import json,sys; d=json.load(sys.stdin); print([{"_id":d[1]["_id"],"n":d[1]["n"]}])')"
+check "agg concat" "ALICE" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$project":{"n":{"$toUpper":"$name"}}}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["n"])')"
+check "agg ifNull" "x" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$project":{"v":{"$ifNull":["$missing","x"]}}}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["v"])')"
+check "agg size" "2" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$project":{"s":{"$size":"$tags"}}}]' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["s"])')"
+check "agg select flag" "alice" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$limit":1}]' --select name | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
+check "agg empty pipeline stage" "1" "$("$BIN" "$F4/emp.ndjson" aggregate '[{}]' 2>/dev/null; echo $?)"
+check "agg unsupported stage" "1" "$("$BIN" "$F4/emp.ndjson" aggregate '[{"$facet":{}}]' 2>/dev/null; echo $?)"
+check "agg pipeline not array" "1" "$("$BIN" "$F4/emp.ndjson" aggregate '{}' 2>&1 >/dev/null | grep -c 'pipeline must be a JSON array')"
+check "agg needs arg" "2" "$("$BIN" "$F4/emp.ndjson" aggregate 2>/dev/null; echo $?)"
+# lookup needs db
+check "agg lookup" "1" "$("$BIN" --db "$F4" emp aggregate '[{"$lookup":{"from":"loc","localField":"city","foreignField":"city","as":"geo"}}]' --select 'name,geo' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)[0]["geo"]))')"
+check "agg lookup missing" "1" "$("$BIN" --db "$F4" emp aggregate '[{"$lookup":{"from":"nope","localField":"city","foreignField":"city","as":"g"}}]' 2>&1 >/dev/null | grep -c "collection 'nope' not found")"
+
+# schema
+check "schema rows" "3 rows" "$("$BIN" "$F4/emp.ndjson" schema | head -1)"
+check "schema table field" "1" "$("$BIN" "$F4/emp.ndjson" schema | grep -c salary)"
+check "schema json rows" "3" "$("$BIN" "$F4/emp.ndjson" schema --out json | python3 -c 'import json,sys; print(json.load(sys.stdin)["rows"])')"
+check "schema json distinct sorted" "['alice', 'bob', 'carol']" "$("$BIN" "$F4/emp.ndjson" schema --out json | python3 -c 'import json,sys; print(json.load(sys.stdin)["fields"][0]["distinct"])')"
+check "schema min max" "[100, 200]" "$("$BIN" "$F4/emp.ndjson" schema --out json | python3 -c 'import json,sys; f=[x for x in json.load(sys.stdin)["fields"] if x["field"]=="salary"][0]; print([f["min"],f["max"]])')"
+check "schema sample cap" "1 row (sampled)" "$("$BIN" "$F4/emp.ndjson" schema --sample 1 | head -1)"
+check "schema sample 0 exit" "1" "$("$BIN" "$F4/emp.ndjson" schema --sample 0 2>/dev/null; echo $?)"
+check "schema missing exit" "1" "$("$BIN" "$F4/nope.ndjson" schema 2>/dev/null; echo $?)"
+check "schema stdin exit" "1" "$(printf '{}' | "$BIN" - schema 2>/dev/null; echo $?)"
+check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+# dry-run tags object payloads (rust cli behavior)
+check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
+
 echo
 echo "smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

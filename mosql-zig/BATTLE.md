@@ -44,6 +44,10 @@ earlier revision of this file wrongly labelled it as such.)
   `--allow-delete-all`, auto-ids, append fast path + atomic rewrite,
   TXT `$0` sync), stdin (`-`) reads; 140/140 smoke
 - **M3** — aggregate pipeline + schema; conformance suite vs Rust outputs (CI oracle)
+  — **aggregate + schema DONE**: all stages ($match $project $addFields|$set
+  $unset $group $sort $skip $limit $unwind $count $lookup), full expression
+  evaluator, 9 accumulators, schema table/JSON with sample cap; 170/170
+  smoke; **conformance CI oracle next**
 - **M4** — serve + REST (HTTP/1.1 in pure zig)
 - **M5** — remote `--target` + **native HTTPS** (tiny-net's per-OS TLS)
 - **Battle** — harness runs all three, annotates size/memory/rows-per-sec
@@ -198,6 +202,11 @@ Headlines:
 - 2026-12-18: M2 read path landed — codec.zig (formats, coercion,
   RFC-4180, encoders, atomic IO), delimited/TXT/JSON scanners, read flags,
   `--out` flat formats, `--write`; 105/105 smoke.
+- 2026-12-18: **M3 aggregate + schema landed** — agg.zig (evaluator,
+  projection with computed/dotted/exclusion forms, group with hash index,
+  9 accumulators, unwind, $lookup join), schema.zig (presence/type/min-max/
+  distinct/sample, aligned table + JSON), cli dryRun-on-object parity;
+  170/170 smoke, binary 114,072 B.
 - 2026-12-18: **M2 writes landed** — store.zig (resolve/load/persist,
   gen_id, apply_update with all $ops, build_upsert_doc, envelopes),
   cli grammar extended to the full rust positional form (`--db <dir>
