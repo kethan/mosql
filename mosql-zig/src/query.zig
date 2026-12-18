@@ -367,7 +367,7 @@ fn asArr(v: Val) ?[]const Val {
     }
 }
 
-fn matchCondition(actual: ?Val, cond: Val) QError!bool {
+pub fn matchCondition(actual: ?Val, cond: Val) QError!bool {
     // Operator object: any key starting with '$'.
     switch (cond) {
         .obj => |pairs| {

@@ -447,7 +447,13 @@ pub fn writeVal(out: *Arena.Buf, arena: *Arena, v: Val) !void {
         .null => try out.append(arena, "null"),
         .boolean => |b| try out.append(arena, if (b) "true" else "false"),
         .int => |i| try out.appendInt(arena, i),
-        .float => |f| try out.append(arena, f.raw),
+        .float => |f| {
+            if (f.raw.len > 0) {
+                try out.append(arena, f.raw);
+            } else {
+                try writeNumber(out, arena, f.v);
+            }
+        },
         .str => |s| try writeString(out, arena, s),
         .arr => |items| {
             try out.appendByte(arena, '[');
@@ -670,3 +676,141 @@ const W = struct {
         return true;
     }
 };
+
+// ---------------------------------------------------------------------------
+// write_number (json.rs): formatting for computed floats (raw is empty).
+// ---------------------------------------------------------------------------
+
+pub fn writeNumber(out: *Arena.Buf, arena: *Arena, n: f64) error{OutOfMemory}!void {
+    if (!isFinite(n)) {
+        try out.append(arena, "null");
+        return;
+    }
+    if (n == 0.0) {
+        try out.appendByte(arena, '0');
+        return;
+    }
+    const abs_n = if (n < 0.0) -n else n;
+    if (@trunc(n) == n and abs_n < 1e15) {
+        var buf: [24]u8 = undefined;
+        const iv: i64 = @intFromFloat(n);
+        const text = mem.itoa(i64, iv, &buf);
+        try out.append(arena, text);
+        return;
+    }
+    var fb = FmtBuf{};
+    if (abs_n >= 1e-7 and abs_n < 1e21) {
+        fb.fixed(n, 15);
+    } else {
+        fb.scientific(n);
+    }
+    try out.append(arena, fb.slice());
+}
+
+fn isFinite(n: f64) bool {
+    return n == n and n > -std_huge and n < std_huge;
+}
+const std_huge = 1.7976931348623157e308;
+
+const FmtBuf = struct {
+    buf: [48]u8 = undefined,
+    len: usize = 0,
+
+    fn push(self: *FmtBuf, c: u8) void {
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = c;
+            self.len += 1;
+        }
+    }
+
+    fn pushUint(self: *FmtBuf, v: u64) void {
+        var digits: [20]u8 = undefined;
+        var i: usize = digits.len;
+        var n = v;
+        while (true) {
+            i -= 1;
+            digits[i] = '0' + @as(u8, @truncate(n % 10));
+            n /= 10;
+            if (n == 0) break;
+        }
+        while (i < digits.len) : (i += 1) self.push(digits[i]);
+    }
+
+    /// Fixed-point with up to `frac` decimals, trailing zeros trimmed —
+    /// equivalent to `{:.p$}` with trimming (json.rs FmtBuf::fixed).
+    fn fixed(self: *FmtBuf, x: f64, frac_digits: usize) void {
+        if (x < 0.0) self.push('-');
+        const abs = if (x < 0.0) -x else x;
+        var int_part = @trunc(abs);
+        const frac = abs - int_part;
+        const scale: u64 = pow10(frac_digits);
+        var scaled_frac: u64 = @intFromFloat(roundHalfAway(frac * @as(f64, @floatFromInt(scale))));
+        if (scaled_frac >= scale) {
+            scaled_frac = 0;
+            int_part += 1.0;
+        }
+        if (int_part >= 1e18) {
+            self.scientific(x);
+            return;
+        }
+        self.pushUint(@intFromFloat(int_part));
+        var digits: [20]u8 = undefined;
+        var n = scaled_frac;
+        var count: usize = frac_digits;
+        while (count > 0) {
+            count -= 1;
+            digits[count] = '0' + @as(u8, @truncate(n % 10));
+            n /= 10;
+        }
+        var end: usize = frac_digits;
+        while (end > 0 and digits[end - 1] == '0') end -= 1;
+        if (end > 0) {
+            self.push('.');
+            for (digits[0..end]) |d| self.push(d);
+        }
+    }
+
+    fn scientific(self: *FmtBuf, x: f64) void {
+        if (x == 0.0) {
+            self.push('0');
+            return;
+        }
+        var exp: i32 = 0;
+        var m = x;
+        const abs0 = if (m < 0.0) -m else m;
+        _ = abs0;
+        while (absF(m) >= 10.0) {
+            m /= 10.0;
+            exp += 1;
+        }
+        while (absF(m) < 1.0) {
+            m *= 10.0;
+            exp -= 1;
+        }
+        self.fixed(m, 6);
+        self.push('e');
+        if (exp >= 0) self.push('+');
+        const uexp: u64 = if (exp < 0) @as(u64, @intCast(-exp)) else @as(u64, @intCast(exp));
+        self.pushUint(uexp);
+    }
+
+    fn slice(self: *FmtBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn absF(x: f64) f64 {
+    return if (x < 0.0) -x else x;
+}
+
+fn roundHalfAway(x: f64) f64 {
+    if (x >= 0.0) return @trunc(x + 0.5);
+    return @trunc(x - 0.5);
+}
+
+fn pow10(exp: usize) u64 {
+    var v: u64 = 1;
+    var i: usize = 0;
+    while (i < exp) : (i += 1) v *= 10;
+    return v;
+}

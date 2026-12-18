@@ -21,7 +21,7 @@ check() { # check <name> <expected> <actual>
 "$BIN" "$FIX" >/dev/null 2>&1; check "missing-cmd exit (usage)" "2" "$?"
 "$BIN" "$FIX" frobnicate >/dev/null 2>&1; check "unknown-cmd exit" "2" "$?"
 "$BIN" "$FIX" find --bogus >/dev/null 2>&1; check "unknown-flag exit" "2" "$?"
-"$BIN" missing.ndjson find >/dev/null 2>&1; check "missing-file exit (runtime)" "1" "$?"
+"$BIN" missing.ndjson find >/dev/null 2>&1; check "missing-file exit (empty, rust parity)" "0" "$?"
 "$BIN" "$FIX" find 'notjson' >/dev/null 2>&1; check "bad query JSON exit" "2" "$?"
 
 # --- find all: JSON array, one line, first-seen key order ---
@@ -221,10 +221,59 @@ check "txt \$0 raw line" "alpha beta 3.5" "$("$BIN" "$F2/t.txt" find-one '{"$1":
 check "txt -d split" "1" "$("$BIN" "$F2/d.txt" count '{"$2":1}' -d '=')"
 check "json array find" "3" "$("$BIN" "$F2/t.json" find '{}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 check "json scalar wrap" '{"$0":5}' "$("$BIN" "$F2/t.json" find-one '{"$0":5}')"
-check "ndjson scalar wrap" '{"$0":5}' "$("$BIN" <(printf '5\n{"a":1}\n') find-one '{"$0":5}' 2>/dev/null || true)"
+check "ndjson scalar wrap" '{"$0":5}' "$(printf '5\n{"a":1}\n' | "$BIN" - find-one '{"$0":5}')"
 check "out csv header" "name,age,city" "$("$BIN" "$F2/t.csv" find '{}' --out csv | head -1)"
 check "write csv lands" "4" "$(wc -l < "$F2/out.csv" 2>/dev/null || $BIN "$F2/t.csv" find '{}' --write "$F2/out.csv" >/dev/null && wc -l < "$F2/out.csv" | tr -d ' ')"
 check "write no ext exit" "2" "$("$BIN" "$F2/t.csv" find '{}' --write "$F2/noext" 2>/dev/null; echo $?)"
+
+
+# --- M2 writes: db target, insert/update/delete, collections/drop ------
+F3=$(mktemp -d)
+trap 'rm -rf "$F2" "$F3"' EXIT
+
+check "db insert envelope" "insertedCount" "$("$BIN" --db "$F3" users insert '{"name":"alice","age":30}' | python3 -c 'import json,sys; print("insertedCount" in json.load(sys.stdin))' | sed 's/True/insertedCount/')"
+check "db insert id len" "24" "$("$BIN" --db "$F3" users insert '{"name":"bob","age":25}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["insertedIds"][0]))')"
+check "db count" "2" "$("$BIN" --db "$F3" users count '{}')"
+check "db sort" "alice" "$("$BIN" --db "$F3" users find '{}' --sort '{"age":-1}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
+check "db update set+inc" '{"matchedCount":1,"modifiedCount":1,"upsertedCount":0}' "$("$BIN" --db "$F3" users update '{"name":"alice"}' '{"$set":{"age":31},"$inc":{"n":1}}')"
+check "db update persisted" "31" "$("$BIN" --db "$F3" users find-one '{"name":"alice"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["age"])')"
+check "db update-one single" '{"matchedCount":1,"modifiedCount":1,"upsertedCount":0}' "$("$BIN" --db "$F3" users update-one '{}' '{"$set":{"tag":"x"}}')"
+check "db upsert miss" '{"matchedCount":0,"modifiedCount":0,"upsertedCount":1}' "$("$BIN" --db "$F3" users update '{"name":"zed"}' '{"$set":{"age":99}}' --upsert)"
+check "db upsert doc" "zed" "$("$BIN" --db "$F3" users find-one '{"name":"zed"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+check "delete guard exit" "1" "$("$BIN" --db "$F3" users delete '{}' 2>/dev/null; echo $?)"
+check "delete guarded msg" "refusing to delete with an empty query — pass --allow-delete-all to confirm" "$("$BIN" --db "$F3" users delete '{}' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "delete-one" '{"deletedCount":1}' "$("$BIN" --db "$F3" users delete-one '{"name":"zed"}')"
+check "dry-run no persist" "2" "$("$BIN" --db "$F3" users insert '{"name":"ghost","age":1}' --dry-run >/dev/null; "$BIN" --db "$F3" users count '{}')"
+check "dry-run flag in envelope" "dryRun" "$("$BIN" --db "$F3" users insert '{"name":"g2"}' --dry-run | grep -o dryRun)"
+check "returning documents" "1" "$("$BIN" --db "$F3" users insert '{"name":"ann"}' --returning | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["documents"]))')"
+check "collections lists" '["users"]' "$("$BIN" --db "$F3" collections)"
+check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "drop removes" '{"dropped":true}' "$("$BIN" --db "$F3" drop users)"
+check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "file-target collections guard" "2" "$("$BIN" "$F2/t.csv" collections 2>/dev/null; echo $?)"
+# csv collection: no auto _id without header, append, coerced update
+mkdir -p "$F3/csvdb"
+printf 'name,age\nalice,30\n' > "$F3/csvdb/p.csv"
+check "csv insert no auto id" "3" "$("$BIN" --db "$F3/csvdb" p insert '{"name":"bob","age":25}' >/dev/null; wc -l < "$F3/csvdb/p.csv" | tr -d ' ')"
+check "csv no _id column" "name,age" "$(head -1 "$F3/csvdb/p.csv")"
+check "csv coerced update" '{"matchedCount":1,"modifiedCount":1,"upsertedCount":0}' "$("$BIN" --db "$F3/csvdb" p update '{"age":30}' '{"$set":{"age":31}}')"
+check "csv appended row" "bob" "$("$BIN" --db "$F3/csvdb" p find-one '{"name":"bob"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+# txt $0 sync
+mkdir -p "$F3/txtdb"
+printf 'alpha 3\ngamma 4\n' > "$F3/txtdb/t.txt"
+check "txt update syncs \$0" "alpha 30" "$("$BIN" --db "$F3/txtdb" t update '{"$1":"alpha"}' '{"$set":{"$2":30}}' >/dev/null; head -1 "$F3/txtdb/t.txt")"
+check "txt update find" "30" "$("$BIN" --db "$F3/txtdb" t find-one '{"$1":"alpha"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["$2"])')"
+# stdin read + write guard
+check "stdin read" "1" "$(printf '{"a":1}\n' | "$BIN" - count '{}')"
+check "stdin write guard" "cannot write to stdin" "$(printf '{"a":1}\n' | "$BIN" - insert '{"b":2}' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+# insert guards
+check "insert needs doc" "2" "$("$BIN" "$F2/t.csv" insert 2>/dev/null; echo $?)"
+check "insert non-object" "insert documents must be JSON objects" "$("$BIN" "$F2/t.csv" insert '[1,2]' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "update needs two args" "2" "$("$BIN" "$F2/t.csv" update '{}' 2>/dev/null; echo $?)"
+check "extra arg exit" "2" "$("$BIN" "$F2/t.csv" count '{}' extra 2>/dev/null; echo $?)"
+check "missing target exit" "2" "$("$BIN" insert '{"a":1}' 2>/dev/null; echo $?)"
+check "missing command exit" "2" "$("$BIN" "$F2/t.csv" 2>/dev/null; echo $?)"
+check "db grammar collection+cmd" "2" "$("$BIN" --db "$F3" users count '{' 2>/dev/null; echo $?)"
 
 echo
 echo "smoke: $pass passed, $fail failed"

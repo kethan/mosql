@@ -11,36 +11,51 @@ const json = @import("json.zig");
 const query = @import("query.zig");
 const exec = @import("exec.zig");
 const codec = @import("codec.zig");
+const store = @import("store.zig");
 const Arena = mem.Arena;
 
 const VERSION = "mosql-zig 0.1.0";
 
 pub const HELP =
     \\mosql-zig — MongoDB-compatible queries over flat files (pure zig, no std)
-\\
-\\USAGE
-\\  mosql-zig <file> <command> [args...] [flags...]
-\\
-\\COMMANDS
-\\  find [query] [select]        find documents (JSON array on stdout)
-\\  find-one [query] [select]    first matching document (null when none)
-\\  count [query]                number of matching documents
-\\  distinct <field> [query]     distinct values of a field
-\\
-\\FLAGS
-\\  --select <json|a,b>          projection
-\\  --sort <json>                sort spec, e.g. {"age":-1}
-\\  --skip <n> --limit <n>       windowing
-\\  --distinct                   dedupe results (find / count)
-\\  --out <json|ndjson>          output encoding (default json)
-\\  --pretty                     indented output
-\\  --help --version
-\\
-\\EXIT
-\\  0 ok · 1 runtime error · 2 usage error
-\\
-\\M1 scope: NDJSON/JSON files; $regex/$expr land in later milestones.
-\\
+    \\
+    \\USAGE
+    \\  mosql-zig <file> <command> [args...] [flags...]
+    \\  mosql-zig --db <dir> [<collection>] <command> [args...] [flags...]
+    \\
+    \\COMMANDS
+    \\  find [query] [select]        find documents (JSON array on stdout)
+    \\  find-one [query] [select]    first matching document (null when none)
+    \\  count [query]                number of matching documents
+    \\  distinct <field> [query]     distinct values of a field
+    \\  insert <doc|docs>            insert one document or an array of documents
+    \\  update <query> <update>      update matching documents (see --upsert)
+    \\  delete [query]               delete matching documents (see --allow-delete-all)
+    \\  collections                  list collections in --db <dir>
+    \\  drop <collection>            delete a collection file
+    \\
+    \\FLAGS
+    \\  --select <json|a,b>          projection
+    \\  --sort <json>                sort spec, e.g. {"age":-1}
+    \\  --skip <n> --limit <n>       windowing
+    \\  --distinct                   dedupe results (find / count)
+    \\  --out <json|ndjson|csv|tsv>  output encoding (default json)
+    \\  --write <path>               write output to a file (format from extension)
+    \\  --in/--format <fmt>          input / create format
+    \\  -d, --delim <c>              delimiter for csv/tsv/txt
+    \\  --no-header --raw            flat-file read options
+    \\  --auto-id --no-id            _id generation control
+    \\  --dry-run                    compute, do not persist
+    \\  --upsert                     update or insert (update)
+    \\  --allow-delete-all           confirm delete with an empty query
+    \\  --returning [sel]            include affected documents in the result
+    \\  --db <dir> --collection <c>  collection target
+    \\  --pretty                     indented output
+    \\  --help --version
+    \\
+    \\EXIT
+    \\  0 ok · 1 runtime error · 2 usage error
+    \\
 ;
 
 pub fn run(args: []const []const u8) u8 {
@@ -59,8 +74,22 @@ pub fn run(args: []const []const u8) u8 {
     var no_header = false;
     var delimiter: ?u8 = null;
     var write_to: ?[]const u8 = null;
-    var in_fmt: ?codec.Format = null; // --format / --in
+    var in_fmt: ?codec.Format = null; // --in
+    var create_fmt: ?codec.Format = null; // --format
+    var auto_id = false;
+    var no_id = false;
+    var dry_run = false;
+    var allow_delete_all = false;
+    var upsert = false;
+    var returning = false;
+    var returning_raw: []const u8 = "*";
+    var db_dir: ?[]const u8 = null;
+    var collection_flag: ?[]const u8 = null;
+    var stdio = false;
+    var target: ?store.Target = null;
+    var command: ?[]const u8 = null;
     var pos = ArrayList{};
+
     var i: usize = 1; // skip argv[0]
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -74,6 +103,22 @@ pub fn run(args: []const []const u8) u8 {
             dedupe = true;
         } else if (eql(a, "--pretty")) {
             pretty = true;
+        } else if (eql(a, "--raw")) {
+            raw = true;
+        } else if (eql(a, "--no-header")) {
+            no_header = true;
+        } else if (eql(a, "--auto-id")) {
+            auto_id = true;
+        } else if (eql(a, "--no-id")) {
+            no_id = true;
+        } else if (eql(a, "--dry-run")) {
+            dry_run = true;
+        } else if (eql(a, "--allow-delete-all")) {
+            allow_delete_all = true;
+        } else if (eql(a, "--upsert")) {
+            upsert = true;
+        } else if (eql(a, "--stdio")) {
+            stdio = true;
         } else if (eql(a, "--select") or eql(a, "--sort") or eql(a, "--skip") or eql(a, "--limit") or eql(a, "--out")) {
             i += 1;
             if (i >= args.len) return usage(a);
@@ -85,10 +130,6 @@ pub fn run(args: []const []const u8) u8 {
             } else {
                 out_fmt = parseFormat(v) orelse return fail("--out supports json|ndjson|csv|tsv|txt", 2);
             }
-        } else if (eql(a, "--raw")) {
-            raw = true;
-        } else if (eql(a, "--no-header")) {
-            no_header = true;
         } else if (eql(a, "-d") or eql(a, "--delim") or eql(a, "--delimiter")) {
             i += 1;
             if (i >= args.len) return usage(a);
@@ -99,22 +140,196 @@ pub fn run(args: []const []const u8) u8 {
             i += 1;
             if (i >= args.len) return usage(a);
             write_to = args[i];
-        } else if (eql(a, "--format") or eql(a, "--in")) {
+        } else if (eql(a, "--in")) {
             i += 1;
             if (i >= args.len) return usage(a);
             in_fmt = parseFormat(args[i]) orelse return fail("--format supports ndjson|json|csv|tsv|txt", 2);
-        } else if (a.len > 0 and a[0] == '-') {
-            return usage("unknown flag");
+        } else if (eql(a, "--format")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            create_fmt = parseFormat(args[i]) orelse return fail("--format supports ndjson|json|csv|tsv|txt", 2);
+        } else if (eql(a, "--db")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            db_dir = args[i];
+        } else if (eql(a, "--collection") or eql(a, "-c")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            if (db_dir == null) return fail("--collection requires --db <dir> before it", 2);
+            collection_flag = args[i];
+        } else if (eql(a, "--returning")) {
+            returning = true;
+            if (i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-') {
+                i += 1;
+                returning_raw = args[i];
+            } else {
+                returning_raw = "*";
+            }
+        } else if (eql(a, "--sample")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            _ = parseI64(args[i]) orelse return usage("--sample needs a number");
+        } else if (eql(a, "--addr") or eql(a, "--static") or eql(a, "--target")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+        } else if (eql(a, "--paginate") or eql(a, "--paginate-max")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            _ = parseI64(args[i]) orelse return usage("--paginate expects a positive integer");
+        } else if (a.len > 1 and a[0] == '-' and !eql(a, "-")) {
+            var buf: [256]u8 = undefined;
+            var fb = Fb{ .buf = &buf, .len = 0 };
+            fb.append("unknown flag '") catch return usage("unknown flag");
+            fb.append(a) catch return usage("unknown flag");
+            fb.append("' (try --help)") catch return usage("unknown flag");
+            return fail(buf[0..fb.len], 2);
         } else {
-            tryAppend(&pos, &arena, a) catch return oom();
+            // positional
+            if (command == null and !isCommand(a) and target == null and db_dir == null) {
+                target = .{ .file = a };
+            } else if (command == null) {
+                command = a;
+            } else {
+                tryAppend(&pos, &arena, a) catch return oom();
+            }
         }
     }
 
-    if (pos.len < 2) return usage("needs <file> <command>");
-    const file = pos.slice()[0];
-    const cmd = pos.slice()[1];
-    const cmdargs = pos.slice()[2..];
+    // --collection sets the target as soon as --db has been seen.
+    if (collection_flag) |c| {
+        const dir = db_dir.?; // validated at parse time
+        target = .{ .db = .{ .dir = dir, .coll = c } };
+    }
 
+    // `--db <dir> <collection> <command>` — the collection occupies the
+    // command slot when no --collection flag was used. Database-level
+    // commands (collections, drop <name>) are recognised first.
+    if (db_dir != null and target == null) {
+        if (command) |c| {
+            const dir = db_dir.?;
+            if (eql(c, "collections")) {
+                target = .{ .db = .{ .dir = dir, .coll = "" } };
+            } else if (eql(c, "drop")) {
+                if (pos.len == 0) return fail("drop requires a collection name: mosql-file --db <dir> drop <collection>", 2);
+                const name = pos.storage[0];
+                shift(&pos);
+                target = .{ .db = .{ .dir = dir, .coll = name } };
+            } else {
+                target = .{ .db = .{ .dir = dir, .coll = c } };
+                if (pos.len > 0) {
+                    command = pos.storage[0];
+                    shift(&pos);
+                } else {
+                    command = null;
+                }
+            }
+        }
+    }
+
+    if (stdio and target == null) target = .stdin;
+
+    const tgt = target orelse return fail("missing target: pass a file, `-` for stdin, or --db <dir> <collection>", 2);
+    const cmd = command orelse return fail("missing command (find, insert, update, …)", 2);
+
+    // db-level commands need a db target
+    if (tgt == .file) {
+        if (eql(cmd, "collections") or eql(cmd, "drop")) {
+            var buf: [320]u8 = undefined;
+            var fb = Fb{ .buf = &buf, .len = 0 };
+            fb.append("'") catch return oom();
+            fb.append(cmd) catch return oom();
+            fb.append("' requires --db <directory> (got file target '") catch return oom();
+            fb.append(tgt.file) catch return oom();
+            fb.append("')") catch return oom();
+            return fail(buf[0..fb.len], 2);
+        }
+    }
+
+    const cmdargs = pos.slice();
+
+    const sopts = store.Opts{
+        .delim = delimiter,
+        .no_header = no_header,
+        .raw = raw,
+        .in_fmt = in_fmt,
+        .create_fmt = create_fmt,
+        .auto_id = auto_id,
+        .no_id = no_id,
+        .dry_run = dry_run,
+        .allow_delete_all = allow_delete_all,
+        .upsert = upsert,
+        .returning = returning,
+    };
+
+    // returning projection
+    var ret_sel: ?exec.Select = null;
+    if (returning and !eql(returning_raw, "*")) {
+        ret_sel = parseSelect(&arena, returning_raw) catch |e| switch (e) {
+            error.BadSelect => return fail(select_err, 2),
+            error.OutOfMemory => return oom(),
+        };
+    }
+
+    // ---------------------------------------------------------- writes
+    if (eql(cmd, "insert") or eql(cmd, "insert-one") or eql(cmd, "insert-many")) {
+        if (cmdargs.len < 1) return fail("insert requires a document or an array of documents", 2);
+        if (cmdargs.len > 1) return fail("unexpected extra argument for 'insert'", 2);
+        const dv = json.parse(&arena, cmdargs[0]) catch return fail("invalid document JSON", 2);
+        const env = store.insertOp(&arena, &line_arena, tgt, sopts, dv, ret_sel) catch |e| return mapStore(e);
+        return finish(&arena, env, out_fmt, write_to, pretty);
+    }
+    if (eql(cmd, "update") or eql(cmd, "update-one")) {
+        if (cmdargs.len < 2) return fail("update requires <query> <update>", 2);
+        if (cmdargs.len > 2) return fail("unexpected extra argument for 'update'", 2);
+        const qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+        const uv = json.parse(&arena, cmdargs[1]) catch return fail("invalid update JSON", 2);
+        const res = store.updateOp(&arena, &line_arena, tgt, sopts, qv, uv, eql(cmd, "update-one"), ret_sel) catch |e| return mapStore(e);
+        var env = MemberList2{};
+        tryPut(&env, &arena, "matchedCount", .{ .int = @intCast(res.matched) });
+        tryPut(&env, &arena, "modifiedCount", .{ .int = @intCast(res.modified) });
+        tryPut(&env, &arena, "upsertedCount", .{ .int = @intCast(res.upserted) });
+        if (returning) tryPut(&env, &arena, "documents", .{ .arr = res.affected });
+        if (res.dry) tryPut(&env, &arena, "dryRun", .{ .boolean = true });
+        return finish(&arena, .{ .obj = env.items }, out_fmt, write_to, pretty);
+    }
+    if (eql(cmd, "delete") or eql(cmd, "delete-one")) {
+        if (cmdargs.len > 1) return fail("unexpected extra argument for 'delete'", 2);
+        var qv: json.Val = .{ .obj = &.{} };
+        if (cmdargs.len == 1) qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+        const res = store.deleteOp(&arena, &line_arena, tgt, sopts, qv, eql(cmd, "delete-one"), ret_sel) catch |e| return mapStore(e);
+        var env = MemberList2{};
+        tryPut(&env, &arena, "deletedCount", .{ .int = @intCast(res.deleted) });
+        if (returning) tryPut(&env, &arena, "documents", .{ .arr = res.removed });
+        if (res.dry) tryPut(&env, &arena, "dryRun", .{ .boolean = true });
+        return finish(&arena, .{ .obj = env.items }, out_fmt, write_to, pretty);
+    }
+    if (eql(cmd, "collections")) {
+        if (cmdargs.len > 0) return fail("unexpected extra argument for 'collections'", 2);
+        const dir = switch (tgt) {
+            .db => |d| d.dir,
+            else => return fail("'collections' requires --db <directory>", 2),
+        };
+        const list = store.listCollections(&arena, dir) catch |e| return mapStore(e);
+        return finish(&arena, list, out_fmt, write_to, pretty);
+    }
+    if (eql(cmd, "drop")) {
+        if (cmdargs.len > 0) return fail("unexpected extra argument for 'drop'", 2);
+        const dd = switch (tgt) {
+            .db => |d| d,
+            else => return fail("'drop' requires --db <directory>", 2),
+        };
+        const res = store.dropCollection(&arena, dd.dir, dd.coll) catch |e| return mapStore(e);
+        return finish(&arena, res, out_fmt, write_to, pretty);
+    }
+    if (eql(cmd, "aggregate") or eql(cmd, "schema") or eql(cmd, "serve")) {
+        var buf: [128]u8 = undefined;
+        var fb = Fb{ .buf = &buf, .len = 0 };
+        fb.append(cmd) catch return oom();
+        fb.append(" is not implemented yet (later milestone)") catch return oom();
+        return fail(buf[0..fb.len], 2);
+    }
+
+    // ---------------------------------------------------------- reads
     const op: exec.Op = if (eql(cmd, "find"))
         .find
     else if (eql(cmd, "find-one"))
@@ -124,12 +339,26 @@ pub fn run(args: []const []const u8) u8 {
     else if (eql(cmd, "distinct"))
         .distinct
     else
-        return usage("unknown command");
+        return fail("unknown command (try --help)", 2);
+
+    const r = store.resolve(&arena, tgt, sopts) catch |e| return mapStore(e);
 
     // query
     var q: json.Val = .{ .null = {} };
     if (op == .distinct) {
-        if (cmdargs.len < 1) return usage("distinct needs <field>");
+        if (cmdargs.len < 1) return fail("distinct needs <field>", 2);
+        if (cmdargs.len > 2) return fail("unexpected extra argument for 'distinct'", 2);
+    } else if (op == .count) {
+        if (cmdargs.len > 1) return fail("unexpected extra argument for 'count'", 2);
+    } else {
+        if (cmdargs.len > 2) {
+            var buf: [160]u8 = undefined;
+            var fb = Fb{ .buf = &buf, .len = 0 };
+            fb.append("unexpected extra argument for '") catch return oom();
+            fb.append(cmd) catch return oom();
+            fb.append("'") catch return oom();
+            return fail(buf[0..fb.len], 2);
+        }
     }
     const query_pos: usize = if (op == .distinct) 1 else 0;
     if (cmdargs.len > query_pos) {
@@ -143,8 +372,8 @@ pub fn run(args: []const []const u8) u8 {
         if (cmdargs.len > query_pos + 1) break :blk cmdargs[query_pos + 1];
         break :blk select_flag;
     };
-    if (sel_src) |s| {
-        select = parseSelect(&arena, s) catch |e| switch (e) {
+    if (sel_src) |ssrc| {
+        select = parseSelect(&arena, ssrc) catch |e| switch (e) {
             error.BadSelect => return fail(select_err, 2),
             error.OutOfMemory => return oom(),
         };
@@ -153,8 +382,6 @@ pub fn run(args: []const []const u8) u8 {
     // sort
     var sort_keys: []const query.SortKey = &.{};
     if (sort_flag) |sf| {
-        // rust: the flag parses as JSON when it can, else is a Val::Str
-        // ("name", "-age,name") — parse_sort handles all three shapes.
         const spec = json.parse(&arena, sf) catch @as(json.Val, .{ .str = sf }); // argv outlives the run
         sort_keys = query.parseSort(&arena, spec) catch return fail(query.err_msg, 2);
     }
@@ -168,11 +395,21 @@ pub fn run(args: []const []const u8) u8 {
         .distinct_field = if (op == .distinct) cmdargs[0] else "",
     };
 
+    // A missing collection file loads as an empty table (count 0, []).
+    if (!r.exists) {
+        const empty: json.Val = switch (op) {
+            .count => .{ .int = 0 },
+            .find_one => .{ .null = {} },
+            else => .{ .arr = &.{} },
+        };
+        return finish(&arena, empty, out_fmt, write_to, pretty);
+    }
+
     const scan = exec.ScanOpts{
-        .fmt = in_fmt orelse codec.fromPath(file) orelse .ndjson,
+        .fmt = r.fmt,
         .ropts = .{ .raw = raw, .no_header = no_header, .delimiter = delimiter },
     };
-    const outcome = exec.run(&arena, &line_arena, file, op, q, opts, scan) catch |e| switch (e) {
+    const outcome = exec.run(&arena, &line_arena, r.path orelse "-", op, q, opts, scan) catch |e| switch (e) {
         error.Io => return fail("cannot open file", 1),
         error.Corrupt => return fail("invalid JSON record (not the final line)", 1),
         error.BadQuery => {
@@ -184,11 +421,58 @@ pub fn run(args: []const []const u8) u8 {
         error.OutOfMemory => return oom(),
     };
 
-    // payload key order (first-seen union) for output
-    var order = OrderList{};
-    buildOrder(&order, &arena, outcome.data);
+    return finish(&arena, outcome.data, out_fmt, write_to, pretty);
+}
 
-    return emit(&arena, outcome.data, order.slice(), out_fmt, write_to, pretty);
+// ---------------------------------------------------------- write glue
+
+const MemberList2 = struct {
+    items: []json.Member = &.{},
+};
+
+fn tryPut(env: *MemberList2, arena: *Arena, key: []const u8, val: json.Val) void {
+    const bytes = arena.alloc((env.items.len + 1) * @sizeOf(json.Member)) catch return;
+    const out: []json.Member = @ptrCast(@alignCast(bytes));
+    if (env.items.len > 0) @memcpy(out[0..env.items.len], env.items);
+    out[env.items.len] = .{ .key = key, .val = val };
+    env.items = out[0 .. env.items.len + 1];
+}
+
+fn mapStore(e: anyerror) u8 {
+    return switch (e) {
+        error.Reject => fail(store.why, 1),
+        error.Io => fail("cannot open file", 1),
+        error.OutOfMemory => oom(),
+        else => fail("operation failed", 1),
+    };
+}
+
+fn finish(arena: *Arena, data: json.Val, out_fmt: ?codec.Format, write_to: ?[]const u8, pretty: bool) u8 {
+    if (out_fmt) |f| {
+        if (f == .txt) return fail("--out supports json, ndjson, csv and tsv", 1);
+    }
+    var order = OrderList{};
+    buildOrder(&order, arena, data);
+    return emit(arena, data, order.slice(), out_fmt, write_to, pretty);
+}
+
+fn isCommand(s: []const u8) bool {
+    const cmds = [_][]const u8{
+        "find",       "find-one",    "count",     "distinct",      "insert",      "insert-one",
+        "insert-many", "update",     "update-one", "delete",       "delete-one",  "aggregate",
+        "collections", "schema",     "serve",     "drop",
+    };
+    for (cmds) |c| {
+        if (eql(s, c)) return true;
+    }
+    return false;
+}
+
+fn shift(list: *ArrayList) void {
+    if (list.len == 0) return;
+    var j: usize = 1;
+    while (j < list.len) : (j += 1) list.storage[j - 1] = list.storage[j];
+    list.len -= 1;
 }
 
 // ---------------------------------------------------------- select
@@ -290,6 +574,8 @@ fn emit(arena: *Arena, data: json.Val, order: []const []const u8, out_fmt: ?code
         // extension and refuses to disagree with an explicit --out.
         const dest_fmt = codec.fromPath(dest) orelse
             return fail("--write needs a known extension, got no extension", 2);
+        // rust render_output refuses txt for CLI output — including --write.
+        if (dest_fmt == .txt) return fail("--out supports json, ndjson, csv and tsv", 1);
         if (out_fmt) |explicit| {
             if (explicit != dest_fmt) {
                 var buf: [256]u8 = undefined;
@@ -315,7 +601,7 @@ fn concatWriteConflict(buf: *[256]u8, dest: []const u8, explicit: []const u8) []
 }
 
 const Fb = struct {
-    buf: *[256]u8,
+    buf: []u8,
     len: usize,
     fn append(self: *Fb, s: []const u8) error{OutOfMemory}!void {
         if (self.len + s.len > self.buf.len) return error.OutOfMemory;

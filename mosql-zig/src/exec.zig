@@ -15,7 +15,7 @@ const codec = @import("codec.zig");
 const Arena = mem.Arena;
 const Val = json.Val;
 
-pub const Op = enum { find, find_one, count, distinct };
+pub const Op = enum { find, find_one, count, distinct, all };
 
 pub const Select = struct {
     mode: enum { include, exclude },
@@ -114,7 +114,7 @@ fn runNdjson(
     scan: ScanOpts,
 ) RunError!Outcome {
     _ = scan;
-    const fd_raw = sys.open(path, sys.O_RDONLY, 0);
+    const fd_raw = if (codec.eql(path, "-")) @as(isize, 0) else sys.open(path, sys.O_RDONLY, 0);
     if (fd_raw < 0) return error.Io;
     const fd: i32 = @intCast(fd_raw);
     defer _ = sys.close(fd);
@@ -183,7 +183,7 @@ fn runDelimited(
     opts: Options,
     scan: ScanOpts,
 ) RunError!Outcome {
-    const fd_raw = sys.open(path, sys.O_RDONLY, 0);
+    const fd_raw = if (codec.eql(path, "-")) @as(isize, 0) else sys.open(path, sys.O_RDONLY, 0);
     if (fd_raw < 0) return error.Io;
     const fd: i32 = @intCast(fd_raw);
     defer _ = sys.close(fd);
@@ -649,6 +649,10 @@ fn handleDoc(
             try values.push(try deepCopy(arena, v));
             return false;
         },
+        .all => {
+            try docs.push(try deepCopy(arena, doc));
+            return false;
+        },
         .find => {
             var d = doc;
             if (opts.select) |sel| d = applySelect(arena, d, sel);
@@ -771,7 +775,7 @@ fn trimLine(s: []const u8) []const u8 {
     return s[a..b];
 }
 
-fn applySelect(arena: *Arena, doc: Val, sel: Select) Val {
+pub fn applySelect(arena: *Arena, doc: Val, sel: Select) Val {
     switch (doc) {
         .obj => |members| {
             var out: []json.Member = &.{};

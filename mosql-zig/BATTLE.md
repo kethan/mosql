@@ -37,11 +37,12 @@ earlier revision of this file wrongly labelled it as such.)
 - **M1** — NDJSON + JSON + query subset: `find` / `find-one` / `count` /
   `distinct`, `--sort/--skip/--limit/--select/--distinct`, exit codes ✅
   (86/86 smoke assertions, `./smoke.sh`)
-- **M2** — CSV/TSV/TXT formats, `--db`, insert/update/delete (durable writes)
-  — **formats read path DONE** (csv/tsv/txt/json via extension, coercion,
-  quoted/newline cells, `--raw`/`--no-header`/`-d`, `--out csv|tsv|txt`,
-  `--write <dest>`, atomic tmp+rename; 105/105 smoke); **writes + `--db`
-  next**
+- **M2** — **DONE**: csv/tsv/txt/json read path (coercion, quoted/newline
+  cells, `--raw`/`--no-header`/`-d`, `--out csv|tsv`, `--write`), full write
+  path (`insert*/update*/delete*`, `--db`/`--collection` grammar,
+  `collections`/`drop`, `--upsert`/`--dry-run`/`--returning`/
+  `--allow-delete-all`, auto-ids, append fast path + atomic rewrite,
+  TXT `$0` sync), stdin (`-`) reads; 140/140 smoke
 - **M3** — aggregate pipeline + schema; conformance suite vs Rust outputs (CI oracle)
 - **M4** — serve + REST (HTTP/1.1 in pure zig)
 - **M5** — remote `--target` + **native HTTPS** (tiny-net's per-OS TLS)
@@ -197,3 +198,9 @@ Headlines:
 - 2026-12-18: M2 read path landed — codec.zig (formats, coercion,
   RFC-4180, encoders, atomic IO), delimited/TXT/JSON scanners, read flags,
   `--out` flat formats, `--write`; 105/105 smoke.
+- 2026-12-18: **M2 writes landed** — store.zig (resolve/load/persist,
+  gen_id, apply_update with all $ops, build_upsert_doc, envelopes),
+  cli grammar extended to the full rust positional form (`--db <dir>
+  [<coll>] <cmd>`, collections/drop, returning/dry-run/upsert flags),
+  stdin reads, dirent64 reclen fix, computed-float write_number;
+  **140/140 smoke, binary 79,824 B** (rust 298,048 — 3.7x smaller).

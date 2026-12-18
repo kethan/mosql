@@ -161,7 +161,7 @@ pub fn tail_byte(path: []const u8) ?u8 {
     const fd = open(path, O_RDONLY, 0);
     if (fd < 0) return null;
     defer _ = close(@intCast(fd));
-    const off = lseek(fd, -1, whenceEnd());
+    const off = lseek(@intCast(fd), -1, whenceEnd());
     if (off < 0) return null;
     var b: [1]u8 = undefined;
     if (read(@intCast(fd), &b) != 1) return null;
@@ -182,11 +182,11 @@ pub fn list_dir(path: []const u8, cb: *const fn (name: []const u8) bool) bool {
     defer _ = close(@intCast(fd));
     var buf: [8192]u8 align(8) = undefined;
     while (true) {
-        const n = sys3(NR_GETDENTS64, fdArg(fd), @intFromPtr(&buf), buf.len);
+        const n = sys3(NR_GETDENTS64, fdArg(@intCast(fd)), @intFromPtr(&buf), buf.len);
         if (n <= 0) return n == 0;
         var off: usize = 0;
         while (off < @as(usize, @intCast(n))) {
-            const reclen = @as(u16, @bitCast(@as(u16, buf[off] | (@as(u16, buf[off + 1]) << 8))));
+            const reclen = @as(u16, buf[off + 16]) | (@as(u16, buf[off + 17]) << 8);
             if (reclen == 0) return false;
             // dirent64: d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name...
             const name_ptr = buf[off + 19 ..].ptr;
