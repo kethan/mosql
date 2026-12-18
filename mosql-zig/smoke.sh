@@ -319,6 +319,64 @@ check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$
 # dry-run tags object payloads (rust cli behavior)
 check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
 
+
+# --- M4: serve (HTTP/REST) --------------------------------------------
+if command -v curl >/dev/null 2>&1; then
+    SD=$(mktemp -d)
+    trap 'rm -rf "$F2" "$F3" "$F4" "$SD"' EXIT
+    printf '{"_id":"u1","name":"ann","age":30}\n{"_id":"u2","name":"bob","age":15}\n' > "$SD/users.ndjson"
+    mkdir -p "$SD/www"
+    echo '<html>static-ok</html>' > "$SD/www/index.html"
+    PORT=$((8810 + $$ % 100))
+    ABIN="$(pwd)/$BIN"
+    (cd "$SD" && exec "$ABIN" serve --addr "127.0.0.1:$PORT") > "$SD/srv.log" 2>&1 &
+    SRVPID=$!
+    sleep 0.5
+    check "serve health" '{"ok":true,"service":"mosql-file"}' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/health")"
+    check "serve query" '2' "$(curl -gs --max-time 2 -X POST "http://127.0.0.1:$PORT/query" -d '{"op":"count","file":"users.ndjson","query":{}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"])')"
+    check "serve query bad op" 'false' "$(curl -gs --max-time 2 -X POST "http://127.0.0.1:$PORT/query" -d '{"id":7,"op":"find"}' | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["ok"]).lower())')"
+    check "serve rest find" '2' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+    check "serve rest filter" '1' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users?age[\$gte]=18" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+    check "serve rest sort" 'ann' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users?\$sort[age]=-1" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
+    check "serve rest select" "[{'name': 'ann'}, {'name': 'bob'}]" "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users?\$select[]=name" | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+    check "serve rest get" 'ann' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users/u1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+    check "serve rest create" '201' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/v1/users" -d '{"name":"cyd","age":40}')"
+    check "serve rest patch" '16' "$(curl -gs --max-time 2 -X PATCH "http://127.0.0.1:$PORT/api/v1/users/u2" -d '{"age":16}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["age"])')"
+    check "serve rest delete" '200' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$PORT/api/v1/users/u2")"
+    check "serve rest 404" '404' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/v1/users/nope")"
+    check "serve rest 405" '405' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' -X PUT "http://127.0.0.1:$PORT/api/v1/users")"
+    check "serve options" '204' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' -X OPTIONS "http://127.0.0.1:$PORT/query")"
+    check "serve dashboard" '200' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/dashboard")"
+    check "serve root dashboard" '200' "$(curl -gs --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")"
+    check "serve traversal" '404' "$(curl -gs --max-time 2 --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/../users.ndjson")"
+    check "serve limit param" '1' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users?\$limit=1" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+    kill "$SRVPID" 2>/dev/null || true
+    # static dir + jail
+    PORT2=$((PORT + 1))
+    (cd "$SD" && exec "$ABIN" serve --addr "127.0.0.1:$PORT2" --static "$SD/www") > "$SD/srv2.log" 2>&1 &
+    SRV2=$!
+    sleep 0.5
+    check "serve static index" '<html>static-ok</html>' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT2/")"
+    check "serve static 404" '404' "$(curl -gs --max-time 2 --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT2/../users.ndjson")"
+    kill "$SRV2" 2>/dev/null || true
+    # addr errors (exit 1, rust wording)
+    check "serve bad host" "1" "$("$BIN" serve --addr localhost:80 2>/dev/null; echo $?)"
+    check "serve bad host msg" "mosql-serve: --addr 'localhost' is not an IPv4 literal like 127.0.0.1" "$("$BIN" serve --addr localhost:80 2>&1 | head -1)"
+    check "serve zero port" "1" "$("$BIN" serve --addr 127.0.0.1:0 2>/dev/null; echo $?)"
+    # Feathers pagination mode
+    PORT3=$((PORT + 2))
+    (cd "$SD" && exec "$ABIN" serve --addr "127.0.0.1:$PORT3" --paginate 1 --paginate-max 2) > "$SD/srv3.log" 2>&1 &
+    SRV3=$!
+    sleep 0.5
+    check "serve paginate page" '[2, 1, 0]' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT3/api/v1/users" | python3 -c 'import json,sys; d=json.load(sys.stdin); print([d["total"],d["limit"],d["skip"]])')"
+    check "serve paginate max cap" '2' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT3/api/v1/users?\$limit=99" | python3 -c 'import json,sys; print(json.load(sys.stdin)["limit"])')"
+    kill "$SRV3" 2>/dev/null || true
+    check "serve paginate-max needs paginate" "2" "$("$BIN" serve --paginate-max 5 >/dev/null 2>&1; echo $?)"
+    check "serve paginate err msg" "mosql-file: --paginate-max requires --paginate <n>" "$("$BIN" serve --paginate-max 5 2>&1 | head -1)"
+else
+    echo "note: curl not found — serve checks skipped"
+fi
+
 echo
 echo "smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

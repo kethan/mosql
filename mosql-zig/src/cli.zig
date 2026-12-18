@@ -14,6 +14,8 @@ const codec = @import("codec.zig");
 const store = @import("store.zig");
 const agg = @import("agg.zig");
 const schema = @import("schema.zig");
+const rest = @import("rest.zig");
+const serve_mod = @import("serve.zig");
 const Arena = mem.Arena;
 
 const VERSION = "mosql-file 0.8.0";
@@ -24,6 +26,7 @@ pub const HELP =
     \\USAGE
     \\  mosql-file <file | -> <command> [args...] [flags...]
     \\  mosql-file --db <dir> <collection> <command> [args...] [flags...]
+  \\  mosql-file serve [--addr ip:port] [--static dir] [--paginate n]
     \\
     \\COMMANDS
     \\  find [query] [select]        find documents (JSON array on stdout)
@@ -92,6 +95,10 @@ pub fn run(args: []const []const u8) u8 {
     var collection_flag: ?[]const u8 = null;
     var stdio = false;
     var sample_flag: ?i64 = null;
+    var addr_flag: ?[]const u8 = null;
+    var static_flag: ?[]const u8 = null;
+    var paginate_flag: ?i64 = null;
+    var paginate_max_flag: ?i64 = null;
     var target: ?store.Target = null;
     var command: ?[]const u8 = null;
     var pos = ArrayList{};
@@ -175,13 +182,34 @@ pub fn run(args: []const []const u8) u8 {
             i += 1;
             if (i >= args.len) return usage(a);
             sample_flag = parseI64(args[i]) orelse return usage("--sample needs a number");
-        } else if (eql(a, "--addr") or eql(a, "--static") or eql(a, "--target")) {
+        } else if (eql(a, "--addr") or eql(a, "--static")) {
             i += 1;
             if (i >= args.len) return usage(a);
+            if (eql(a, "--addr")) addr_flag = args[i] else static_flag = args[i];
+        } else if (eql(a, "--target")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            if (args[i].len == 0) return fail("--target requires a name", 2);
         } else if (eql(a, "--paginate") or eql(a, "--paginate-max")) {
             i += 1;
             if (i >= args.len) return usage(a);
-            _ = parseI64(args[i]) orelse return usage("--paginate expects a positive integer");
+            const pnum = parseI64(args[i]) orelse {
+                var buf: [192]u8 = undefined;
+                var fb = Fb{ .buf = &buf, .len = 0 };
+                fb.append(a) catch return usage("expects an integer");
+                fb.append(" expects an integer, got '") catch return usage("expects an integer");
+                fb.append(args[i]) catch return usage("expects an integer");
+                fb.append("'") catch return usage("expects an integer");
+                return fail(buf[0..fb.len], 2);
+            };
+            if (pnum < 1) {
+                var buf: [128]u8 = undefined;
+                var fb = Fb{ .buf = &buf, .len = 0 };
+                fb.append(a) catch return usage("expects a positive integer");
+                fb.append(" expects a positive integer") catch return usage("expects a positive integer");
+                return fail(buf[0..fb.len], 2);
+            }
+            if (eql(a, "--paginate")) paginate_flag = pnum else paginate_max_flag = pnum;
         } else if (a.len > 1 and a[0] == '-' and !eql(a, "-")) {
             var buf: [256]u8 = undefined;
             var fb = Fb{ .buf = &buf, .len = 0 };
@@ -199,6 +227,11 @@ pub fn run(args: []const []const u8) u8 {
                 tryAppend(&pos, &arena, a) catch return oom();
             }
         }
+    }
+
+    // `--paginate-max` without a default would silently never apply.
+    if (paginate_max_flag != null and paginate_flag == null) {
+        return fail("--paginate-max requires --paginate <n>", 2);
     }
 
     // --collection sets the target as soon as --db has been seen.
@@ -233,6 +266,20 @@ pub fn run(args: []const []const u8) u8 {
     }
 
     if (stdio and target == null) target = .stdin;
+
+    // `serve` owns the process from here: no target, no store (rust runs it
+    // before build_request too).
+    if (command) |c| {
+        if (eql(c, "serve")) {
+            if (pos.len > 0) return fail("unexpected extra argument for 'serve'", 2);
+            const addr = addr_flag orelse "127.0.0.1:8787";
+            const pg: ?rest.Pagination = if (paginate_flag) |d|
+                .{ .default = d, .max = paginate_max_flag }
+            else
+                null;
+            serve_mod.run(addr, static_flag, pg);
+        }
+    }
 
     const tgt = target orelse return fail("missing target: pass a file, `-` for stdin, or --db <dir> <collection>", 2);
     const cmd = command orelse return fail("missing command (find, insert, update, …)", 2);

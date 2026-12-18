@@ -49,6 +49,10 @@ earlier revision of this file wrongly labelled it as such.)
   evaluator, 9 accumulators, schema table/JSON with sample cap; 170/170
   smoke; **conformance CI oracle next**
 - **M4** — serve + REST (HTTP/1.1 in pure zig)
+  — **DONE**: sequential-accept HTTP server (raw socket/poll syscalls),
+  POST /query in-process, /health, embedded dashboard (15,283 B), static
+  realpath jail, CORS, keep-alive; Feathers/uflite REST with flat-query
+  coercion and --paginate page objects; 199/199 smoke
 - **M5** — remote `--target` + **native HTTPS** (tiny-net's per-OS TLS)
 - **Battle** — harness runs all three, annotates size/memory/rows-per-sec
 
@@ -202,6 +206,12 @@ Headlines:
 - 2026-12-18: M2 read path landed — codec.zig (formats, coercion,
   RFC-4180, encoders, atomic IO), delimited/TXT/JSON scanners, read flags,
   `--out` flat formats, `--write`; 105/105 smoke.
+- 2026-12-18: **M4 serve landed** — serve.zig (HTTP/1.1 parse/respond,
+  static jail via /proc/self/fd realpath, embedded dashboard, CORS,
+  keep-alive + timeouts), rest.zig (Feathers route table, qs parser with
+  bracket-path set, coercion), stdio.zig (/query op protocol), text.zig
+  (no-std helpers); split conn/line arenas fixed a live-doc corruption;
+  199/199 smoke, binary 173,944 B.
 - 2026-12-18: **M3 aggregate + schema landed** — agg.zig (evaluator,
   projection with computed/dotted/exclusion forms, group with hash index,
   9 accumulators, unwind, $lookup join), schema.zig (presence/type/min-max/

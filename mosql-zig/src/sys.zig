@@ -62,6 +62,22 @@ inline fn sys3(nr: usize, a1: usize, a2: usize, a3: usize) isize {
     );
 }
 
+inline fn sys4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
+    return asm volatile ("syscall"
+        : [r] "={rax}" (-> isize),
+        : [n] "{rax}" (nr), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4),
+        : .{ .rcx = true, .r11 = true, .memory = true }
+    );
+}
+
+inline fn sys5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) isize {
+    return asm volatile ("syscall"
+        : [r] "={rax}" (-> isize),
+        : [n] "{rax}" (nr), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5),
+        : .{ .rcx = true, .r11 = true, .memory = true }
+    );
+}
+
 fn fdArg(fd: i32) usize {
     return @bitCast(@as(i64, fd));
 }
@@ -251,4 +267,91 @@ pub fn whenceEnd() usize {
 pub fn errno(rc: isize) ?isize {
     if (rc < 0 and rc >= -4095) return -rc;
     return null;
+}
+
+// ------------------------------------------------- sockets & poll (M4 serve)
+// x86_64 Linux: socket(41) connect(42) accept(43) bind(49) listen(50)
+// setsockopt(54) poll(7) readlink(89).
+const NR_POLL: usize = 7;
+const NR_SOCKET: usize = 41;
+const NR_CONNECT: usize = 42;
+const NR_ACCEPT: usize = 43;
+const NR_BIND: usize = 49;
+const NR_LISTEN: usize = 50;
+const NR_SETSOCKOPT: usize = 54;
+const NR_READLINK: usize = 89;
+
+pub const AF_INET: usize = 2;
+pub const SOCK_STREAM: usize = 1;
+pub const IPPROTO_TCP: usize = 6;
+pub const SOL_SOCKET: usize = 1;
+pub const SO_RCVTIMEO: usize = 20;
+pub const POLLIN: i16 = 1;
+
+/// A 16-byte `struct sockaddr_in` built from an IPv4 literal + port.
+pub fn sockaddrIn(ip: [4]u8, port: u16) [16]u8 {
+    var a: [16]u8 = undefined;
+    a[0] = 2; // AF_INET (u16 LE)
+    a[1] = 0;
+    a[2] = @intCast(port >> 8); // u16 big-endian
+    a[3] = @intCast(port & 0xff);
+    a[4] = ip[0];
+    a[5] = ip[1];
+    a[6] = ip[2];
+    a[7] = ip[3];
+    @memset(a[8..16], 0);
+    return a;
+}
+
+/// socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); -1 on failure.
+pub fn socket() i32 {
+    const rc = sys3(NR_SOCKET, AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (rc < 0) return -1;
+    return @intCast(rc);
+}
+
+pub fn bind(fd: i32, addr: *const [16]u8) bool {
+    return sys3(NR_BIND, fdArg(fd), @intFromPtr(addr), 16) == 0;
+}
+
+pub fn listen(fd: i32, backlog: usize) bool {
+    return sys2(NR_LISTEN, fdArg(fd), backlog) == 0;
+}
+
+/// accept() without recording the peer address; -1 on failure.
+pub fn accept(fd: i32) i32 {
+    const rc = sys3(NR_ACCEPT, fdArg(fd), 0, 0);
+    if (rc < 0) return -1;
+    return @intCast(rc);
+}
+
+/// connect() for M5 (same sockaddr layout as bind).
+pub fn connect(fd: i32, addr: *const [16]u8) bool {
+    return sys3(NR_CONNECT, fdArg(fd), @intFromPtr(addr), 16) == 0;
+}
+
+/// SO_RCVTIMEO in milliseconds — read()/poll() return EAGAIN past it.
+pub fn setRcvTimeout(fd: i32, ms: i64) bool {
+    var tv: [2]i64 = .{ @divFloor(ms, 1000), @mod(ms, 1000) * 1000 };
+    return sys5(NR_SETSOCKOPT, fdArg(fd), SOL_SOCKET, SO_RCVTIMEO, @intFromPtr(&tv), 16) == 0;
+}
+
+const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
+
+/// Wait until fd is readable or the timeout elapses. true = readable.
+pub fn waitReadable(fd: i32, timeout_ms: i32) bool {
+    var p = PollFd{ .fd = fd, .events = POLLIN, .revents = 0 };
+    while (true) {
+        const rc = sys3(NR_POLL, @intFromPtr(&p), 1, @bitCast(@as(i64, timeout_ms)));
+        if (rc < 0) {
+            if (errno(@intCast(rc)) == @as(isize, 4)) continue; // EINTR
+            return false;
+        }
+        return rc > 0 and (p.revents & POLLIN) != 0;
+    }
+}
+
+/// readlink(2) into buf; returns the byte length, -1 on failure.
+pub fn readlink(path: []const u8, buf: []u8) isize {
+    return sys3(NR_READLINK, @intFromPtr(path.ptr), @intFromPtr(buf.ptr), buf.len);
 }
