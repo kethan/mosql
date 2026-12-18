@@ -38,6 +38,10 @@ earlier revision of this file wrongly labelled it as such.)
   `distinct`, `--sort/--skip/--limit/--select/--distinct`, exit codes ✅
   (86/86 smoke assertions, `./smoke.sh`)
 - **M2** — CSV/TSV/TXT formats, `--db`, insert/update/delete (durable writes)
+  — **formats read path DONE** (csv/tsv/txt/json via extension, coercion,
+  quoted/newline cells, `--raw`/`--no-header`/`-d`, `--out csv|tsv|txt`,
+  `--write <dest>`, atomic tmp+rename; 105/105 smoke); **writes + `--db`
+  next**
 - **M3** — aggregate pipeline + schema; conformance suite vs Rust outputs (CI oracle)
 - **M4** — serve + REST (HTTP/1.1 in pure zig)
 - **M5** — remote `--target` + **native HTTPS** (tiny-net's per-OS TLS)
@@ -54,6 +58,30 @@ earlier revision of this file wrongly labelled it as such.)
 | 5 | String collation | **resolved** — byte-wise (`std::cmp::Ord` on str). Ported. |
 | 6 | `count --distinct` memory strategy | **resolved** — Rust dedupes via `BTreeSet` of serialized docs (streaming set, O(unique)); zig mirrors with the same serialize-into-key set. |
 | 7 | Arena lifetime for collected docs | **resolved** — matched docs are deep-copied out of the per-line scratch arena with exact sizing (rust moves the doc and drops the line buffer; an arena can't free, so the copy is the equivalent move). |
+
+## Same-machine battle (2026-12-18, dispatch run 50293652763)
+
+The cross-machine caveat is gone: one GitHub runner, both binaries built
+there, the same corpus, **shared argv** (the CLI is a drop-in, so the
+commands are literally identical), min-of-3 each. Emitted by the
+`Battle (same machine, rust vs zig)` step as one grouped annotation.
+
+| op | rust | mosql-zig | winner |
+| --- | ---: | ---: | --- |
+| `count {}` | **179 ms** | 468 ms | rust 2.6x |
+| `count {"city":"Pune"}` | **387 ms** | 590 ms | rust 1.5x |
+| `find {}` (all 2M) | 4545 ms | **2320 ms** | **zig 2.0x** |
+| `find {"age":{"$gt":60}}` | 2620 ms | **1202 ms** | **zig 2.2x** |
+| `find-one {"name":"user999999"}` | **151 ms** | 294 ms | rust 1.9x |
+| `distinct city` | 1833 ms | **902 ms** | **zig 2.0x** |
+| `find --sort {"age":-1} --limit 100` | **2231 ms** | 7673 ms | rust 3.4x |
+
+The board holds under same-machine conditions: **zig wins every
+collect-and-serialize op (find, filtered find, distinct) at ~2x; rust
+wins pure-parse ops (counts, find-one) and sort.** The sort gap has a
+named cause: rust's scanner does bounded top-K for `--limit`
+(`81d2be8`), while zig sorts the full match set and windows after —
+an M3 perf checkpoint, not a mystery.
 
 ## Round 2 results (2026-12-18, after the first speed pass)
 
@@ -163,3 +191,9 @@ Headlines:
   find/find-one/distinct/sort rows (10-annotation step cap worked around
   via grouped notices); full three-way table now has no blanks — zig wins
   find/filter/distinct, rust wins counts/find-one.
+- 2026-12-18: **same-machine battle run** (50293652763): zig wins find
+  2.0x / filter 2.2x / distinct 2.0x; rust wins count 1.5-2.6x,
+  find-one 1.9x, sort 3.4x (rust top-K vs zig full sort — M3 checkpoint).
+- 2026-12-18: M2 read path landed — codec.zig (formats, coercion,
+  RFC-4180, encoders, atomic IO), delimited/TXT/JSON scanners, read flags,
+  `--out` flat formats, `--write`; 105/105 smoke.

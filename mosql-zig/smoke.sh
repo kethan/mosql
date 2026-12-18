@@ -195,6 +195,37 @@ printf '{"ok":1}\n' >> "$PDIR/deep.ndjson"
 check "parity[deep] accept same" "$b" "$a"
 check "parity[deep] rejected" "1" "$a"
 
+
+# --- M2 formats: csv/tsv/txt/json ------------------------------------
+F2=$(mktemp -d)
+trap 'rm -rf "$F2"' EXIT
+printf 'name,age,city\nalice,30,Paris\n"bob, jr",25,Lyon\ncarol,35,Nice\n' > "$F2/t.csv"
+printf 'name\nalice\nbob\n' > "$F2/t.tsv"
+printf 'alpha beta 3.5\ngamma true\n' > "$F2/t.txt"
+printf '[{"a":1},{"a":2},5]\n' > "$F2/t.json"
+printf 'a,b\n1,2\n3,4\n' > "$F2/nh.csv"
+printf 'x=1\ny=2\n' > "$F2/d.txt"
+
+check "csv find all" "3" "$("$BIN" "$F2/t.csv" find '{}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+check "csv quoted cell" 'bob, jr' "$("$BIN" "$F2/t.csv" find-one '{"name":"bob, jr"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+check "csv count age>26" "2" "$("$BIN" "$F2/t.csv" count '{"age":{"$gt":26}}')"
+check "csv coerced int" "1" "$("$BIN" "$F2/t.csv" count '{"age":30}')"
+check "csv sort desc" "carol" "$("$BIN" "$F2/t.csv" find '{}' --sort '{"age":-1}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
+check "csv distinct" '["Paris","Lyon","Nice"]' "$("$BIN" "$F2/t.csv" distinct city)"
+check "csv raw str match" "1" "$("$BIN" "$F2/t.csv" count '{"age":"30"}' --raw)"
+check "csv no-header keys" '$1' "$("$BIN" "$F2/nh.csv" find '{}' --no-header | python3 -c 'import json,sys; print(list(json.load(sys.stdin)[0])[0])')"
+check "tsv find" "2" "$("$BIN" "$F2/t.tsv" find '{}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+check "tsv count" "1" "$("$BIN" "$F2/t.tsv" count '{"name":"alice"}')"
+check "txt positional" "1" "$("$BIN" "$F2/t.txt" count '{"$3":3.5}')"
+check "txt \$0 raw line" "alpha beta 3.5" "$("$BIN" "$F2/t.txt" find-one '{"$1":"alpha"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["$0"])')"
+check "txt -d split" "1" "$("$BIN" "$F2/d.txt" count '{"$2":1}' -d '=')"
+check "json array find" "3" "$("$BIN" "$F2/t.json" find '{}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+check "json scalar wrap" '{"$0":5}' "$("$BIN" "$F2/t.json" find-one '{"$0":5}')"
+check "ndjson scalar wrap" '{"$0":5}' "$("$BIN" <(printf '5\n{"a":1}\n') find-one '{"$0":5}' 2>/dev/null || true)"
+check "out csv header" "name,age,city" "$("$BIN" "$F2/t.csv" find '{}' --out csv | head -1)"
+check "write csv lands" "4" "$(wc -l < "$F2/out.csv" 2>/dev/null || $BIN "$F2/t.csv" find '{}' --write "$F2/out.csv" >/dev/null && wc -l < "$F2/out.csv" | tr -d ' ')"
+check "write no ext exit" "2" "$("$BIN" "$F2/t.csv" find '{}' --write "$F2/noext" 2>/dev/null; echo $?)"
+
 echo
 echo "smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

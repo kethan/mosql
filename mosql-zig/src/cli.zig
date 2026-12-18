@@ -10,6 +10,7 @@ const mem = @import("mem.zig");
 const json = @import("json.zig");
 const query = @import("query.zig");
 const exec = @import("exec.zig");
+const codec = @import("codec.zig");
 const Arena = mem.Arena;
 
 const VERSION = "mosql-zig 0.1.0";
@@ -52,8 +53,13 @@ pub fn run(args: []const []const u8) u8 {
     var skip: i64 = 0;
     var limit: ?i64 = null;
     var dedupe = false;
-    var out_ndjson = false;
+    var out_fmt: ?codec.Format = null; // --out (null = json)
     var pretty = false;
+    var raw = false;
+    var no_header = false;
+    var delimiter: ?u8 = null;
+    var write_to: ?[]const u8 = null;
+    var in_fmt: ?codec.Format = null; // --format / --in
     var pos = ArrayList{};
     var i: usize = 1; // skip argv[0]
     while (i < args.len) : (i += 1) {
@@ -77,8 +83,26 @@ pub fn run(args: []const []const u8) u8 {
             } else if (eql(a, "--limit")) {
                 limit = parseI64(v) orelse return usage("--limit needs a number");
             } else {
-                if (eql(v, "json")) {} else if (eql(v, "ndjson")) out_ndjson = true else return fail("--out supports json|ndjson in M1", 2);
+                out_fmt = parseFormat(v) orelse return fail("--out supports json|ndjson|csv|tsv|txt", 2);
             }
+        } else if (eql(a, "--raw")) {
+            raw = true;
+        } else if (eql(a, "--no-header")) {
+            no_header = true;
+        } else if (eql(a, "-d") or eql(a, "--delim") or eql(a, "--delimiter")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            const v = args[i];
+            if (v.len != 1) return fail("--delimiter needs a single character", 2);
+            delimiter = v[0];
+        } else if (eql(a, "--write")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            write_to = args[i];
+        } else if (eql(a, "--format") or eql(a, "--in")) {
+            i += 1;
+            if (i >= args.len) return usage(a);
+            in_fmt = parseFormat(args[i]) orelse return fail("--format supports ndjson|json|csv|tsv|txt", 2);
         } else if (a.len > 0 and a[0] == '-') {
             return usage("unknown flag");
         } else {
@@ -144,7 +168,11 @@ pub fn run(args: []const []const u8) u8 {
         .distinct_field = if (op == .distinct) cmdargs[0] else "",
     };
 
-    const outcome = exec.run(&arena, &line_arena, file, op, q, opts) catch |e| switch (e) {
+    const scan = exec.ScanOpts{
+        .fmt = in_fmt orelse codec.fromPath(file) orelse .ndjson,
+        .ropts = .{ .raw = raw, .no_header = no_header, .delimiter = delimiter },
+    };
+    const outcome = exec.run(&arena, &line_arena, file, op, q, opts, scan) catch |e| switch (e) {
         error.Io => return fail("cannot open file", 1),
         error.Corrupt => return fail("invalid JSON record (not the final line)", 1),
         error.BadQuery => {
@@ -160,7 +188,7 @@ pub fn run(args: []const []const u8) u8 {
     var order = OrderList{};
     buildOrder(&order, &arena, outcome.data);
 
-    return emit(&arena, outcome.data, order.slice(), out_ndjson, pretty);
+    return emit(&arena, outcome.data, order.slice(), out_fmt, write_to, pretty);
 }
 
 // ---------------------------------------------------------- select
@@ -247,7 +275,105 @@ fn hasDot(s: []const u8) bool {
 
 // ----------------------------------------------------------- output
 
-fn emit(arena: *Arena, data: json.Val, order: []const []const u8, ndjson: bool, pretty: bool) u8 {
+fn parseFormat(v: []const u8) ?codec.Format {
+    if (eql(v, "ndjson")) return .ndjson;
+    if (eql(v, "json")) return .json;
+    if (eql(v, "csv")) return .csv;
+    if (eql(v, "tsv")) return .tsv;
+    if (eql(v, "txt")) return .txt;
+    return null;
+}
+
+fn emit(arena: *Arena, data: json.Val, order: []const []const u8, out_fmt: ?codec.Format, write_to: ?[]const u8, pretty: bool) u8 {
+    if (write_to) |dest| {
+        // rust emit(): --write takes its format from the destination's
+        // extension and refuses to disagree with an explicit --out.
+        const dest_fmt = codec.fromPath(dest) orelse
+            return fail("--write needs a known extension, got no extension", 2);
+        if (out_fmt) |explicit| {
+            if (explicit != dest_fmt) {
+                var buf: [256]u8 = undefined;
+                const msg = concatWriteConflict(&buf, dest, codec.name(explicit));
+                return fail(msg, 2);
+            }
+        }
+        const text = renderFmt(arena, data, order, dest_fmt, pretty);
+        codec.saveAtomic(dest, text) catch return fail("cannot write destination", 1);
+        return 0;
+    }
+    return renderStdout(arena, data, order, out_fmt, pretty);
+}
+
+fn concatWriteConflict(buf: *[256]u8, dest: []const u8, explicit: []const u8) []const u8 {
+    var fbs = Fb{ .buf = buf, .len = 0 };
+    fbs.append("--write '") catch return "--write/--out conflict";
+    fbs.append(dest) catch return "--write/--out conflict";
+    fbs.append("' disagrees with --out ") catch return "--write/--out conflict";
+    fbs.append(explicit) catch return "--write/--out conflict";
+    fbs.append(": drop one of them") catch return "--write/--out conflict";
+    return buf[0..fbs.len];
+}
+
+const Fb = struct {
+    buf: *[256]u8,
+    len: usize,
+    fn append(self: *Fb, s: []const u8) error{OutOfMemory}!void {
+        if (self.len + s.len > self.buf.len) return error.OutOfMemory;
+        @memcpy(self.buf[self.len..][0..s.len], s);
+        self.len += s.len;
+    }
+};
+
+/// The exact bytes a command prints (or writes with --write).
+fn renderFmt(arena: *Arena, data: json.Val, order: []const []const u8, fmt: codec.Format, pretty: bool) []const u8 {
+    switch (fmt) {
+        .json, .ndjson => {
+            var out = Arena.Buf{};
+            if (fmt == .json and pretty) {
+                writePretty(&out, arena, data, order, 0) catch return "";
+                out.appendByte(arena, '\n') catch return "";
+            } else if (fmt == .ndjson) {
+                switch (data) {
+                    .arr => |items| {
+                        for (items) |item| {
+                            writeInOrder(&out, arena, item, order) catch return "";
+                            out.appendByte(arena, '\n') catch return "";
+                        }
+                    },
+                    else => {
+                        writeInOrder(&out, arena, data, order) catch return "";
+                        out.appendByte(arena, '\n') catch return "";
+                    },
+                }
+            } else {
+                writeInOrder(&out, arena, data, order) catch return "";
+                out.appendByte(arena, '\n') catch return "";
+            }
+            const cp = arena.dupe(out.slice()) catch return "";
+            return cp;
+        },
+        .csv, .tsv, .txt => {
+            // Flat output: only an array of documents makes rows; anything
+            // else (a count, find-one null) falls back to compact JSON.
+            if (data != .arr) {
+                var out = Arena.Buf{};
+                writeInOrder(&out, arena, data, order) catch return "";
+                out.appendByte(arena, '\n') catch return "";
+                const cp = arena.dupe(out.slice()) catch return "";
+                return cp;
+            }
+            return codec.encode(arena, data.arr, fmt, &.{}, .{});
+        },
+    }
+}
+
+fn renderStdout(arena: *Arena, data: json.Val, order: []const []const u8, out_fmt: ?codec.Format, pretty: bool) u8 {
+    const text = renderFmt(arena, data, order, out_fmt orelse .json, pretty);
+    _ = sys.write(sys.STDOUT, text);
+    return 0;
+}
+
+fn emitOld(arena: *Arena, data: json.Val, order: []const []const u8, ndjson: bool, pretty: bool) u8 {
     var out = Arena.Buf{};
     if (pretty) {
         writePretty(&out, arena, data, order, 0) catch return oom();

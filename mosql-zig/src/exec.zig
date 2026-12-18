@@ -11,6 +11,7 @@ const sys = @import("sys.zig");
 const mem = @import("mem.zig");
 const json = @import("json.zig");
 const query = @import("query.zig");
+const codec = @import("codec.zig");
 const Arena = mem.Arena;
 const Val = json.Val;
 
@@ -44,6 +45,11 @@ pub const RunError = error{
 
 var read_buf: [64 * 1024]u8 = undefined;
 
+pub const ScanOpts = struct {
+    fmt: codec.Format = .ndjson,
+    ropts: codec.ReadOpts = .{},
+};
+
 pub fn run(
     arena: *Arena,
     line_arena: *Arena,
@@ -51,7 +57,63 @@ pub fn run(
     op: Op,
     q: Val,
     opts: Options,
+    scan: ScanOpts,
 ) RunError!Outcome {
+    switch (scan.fmt) {
+        .ndjson => return runNdjson(arena, line_arena, path, op, q, opts, scan),
+        .json => return runJson(arena, line_arena, path, op, q, opts, scan),
+        .csv, .tsv, .txt => return runDelimited(arena, line_arena, path, op, q, opts, scan),
+    }
+}
+
+/// `.json` is one value (array of docs, or a single doc): parse it whole.
+fn runJson(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+    scan: ScanOpts,
+) RunError!Outcome {
+    _ = line_arena;
+    _ = scan;
+    const text = codec.readFile(arena, path) catch return error.Io;
+    const v = json.parse(arena, text) catch return error.Corrupt;
+    var docs = ValVec.init(arena);
+    var values = ValVec.init(arena);
+    var unique: ?*UniqSet = null;
+    if (opts.dedupe and op == .count) unique = try UniqSet.init(arena);
+    var total: i64 = 0;
+    const match_all = query.isMatchAll(q);
+
+    var items: []Val = &.{};
+    switch (v) {
+        .arr => |xs| items = xs,
+        else => {
+            const one = try allocVals(arena, 1);
+            one[0] = v;
+            items = one;
+        },
+    }
+    for (items) |raw_doc| {
+        const doc = normalizeDoc(arena, raw_doc);
+        const stop = try handleDoc(arena, doc, &docs, &values, &unique, &total, op, q, opts, match_all, true);
+        if (stop) break;
+    }
+    return finish(arena, op, q, opts, docs, values, unique, total);
+}
+
+fn runNdjson(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+    scan: ScanOpts,
+) RunError!Outcome {
+    _ = scan;
     const fd_raw = sys.open(path, sys.O_RDONLY, 0);
     if (fd_raw < 0) return error.Io;
     const fd: i32 = @intCast(fd_raw);
@@ -109,6 +171,299 @@ pub fn run(
     return finish(arena, op, q, opts, docs, values, unique, total);
 }
 
+/// CSV/TSV/TXT: physical lines frame records (a quoted cell may span
+/// lines), rows become docs with coerced cells, then the shared consumer
+/// runs. TXT keeps the raw line in `$0` plus `$1..$n` split cells.
+fn runDelimited(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+    scan: ScanOpts,
+) RunError!Outcome {
+    const fd_raw = sys.open(path, sys.O_RDONLY, 0);
+    if (fd_raw < 0) return error.Io;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = sys.close(fd);
+
+    const match_all = query.isMatchAll(q);
+    const count_fast = (op == .count) and match_all and !opts.dedupe;
+    const delim: u8 = switch (scan.fmt) {
+        .csv => scan.ropts.delimiter orelse ',',
+        else => '\t', // tsv and txt default to tab; txt with -d splits on it
+    };
+
+    var docs = ValVec.init(arena);
+    var values = ValVec.init(arena);
+    var unique: ?*UniqSet = null;
+    if (opts.dedupe and op == .count) unique = try UniqSet.init(arena);
+    var total: i64 = 0;
+
+    var line = Arena.Buf{};
+    var chunk = Arena.Buf{}; // the current csv/tsv record (may span lines)
+    var field_names: []const []const u8 = &.{};
+    var have_header = false;
+    var first_record = true;
+
+    const flush_record = struct {
+        fn call(
+            a: *Arena,
+            la: *Arena,
+            chunkp: *Arena.Buf,
+            fmt: codec.Format,
+            ropts: codec.ReadOpts,
+            delim2: u8,
+            firstp: *bool,
+            havep: *bool,
+            field_namesp: *[]const []const u8,
+            op2: Op,
+            q2: Val,
+            opts2: Options,
+            match_all2: bool,
+            count_fast2: bool,
+            docsp: *ValVec,
+            valuesp: *ValVec,
+            uniquep: *?*UniqSet,
+            totalp: *i64,
+        ) RunError!bool {
+            _ = fmt;
+            const text = chunkp.slice();
+            if (text.len == 0) return false;
+            const rows = codec.parseDelimited(la, text, delim2);
+            chunkp.len = 0;
+            var ri: usize = 0;
+            if (firstp.*) {
+                firstp.* = false;
+                if (rows.len > 0) {
+                    // The header outlives the scratch arena (the caller
+                    // resets it after every record) — dup into `a` or the
+                    // names alias the next line's bytes.
+                    if (!ropts.no_header) {
+                        var names = StrList.init(a);
+                        for (rows[0]) |cell| {
+                            names.push(a.dupe(cell) catch return error.OutOfMemory);
+                        }
+                        field_namesp.* = names.slice();
+                        ri = 1;
+                    } else {
+                        // headerless: $1..$width from the widest first record
+                        var width: usize = 0;
+                        for (rows) |r| {
+                            if (r.len > width) width = r.len;
+                        }
+                        var names = StrList.init(a);
+                        var k: usize = 1;
+                        while (k <= width) : (k += 1) {
+                            names.push(keyNum(a, k));
+                        }
+                        field_namesp.* = names.slice();
+                    }
+                    havep.* = true;
+                }
+            }
+            while (ri < rows.len) : (ri += 1) {
+                const row = rows[ri];
+                if (row.len == 1 and row[0].len == 0) continue; // blank row
+                if (count_fast2) {
+                    totalp.* += 1;
+                    continue;
+                }
+                var members = KeyScratch.init(la); // member list (scratch)
+                var mi: usize = 0;
+                while (mi < row.len) : (mi += 1) {
+                    const key: []const u8 = if (mi < field_namesp.*.len)
+                        field_namesp.*[mi]
+                    else
+                        keyNum(la, mi + 1);
+                    const val = codec.coerceCell(la, row[mi], ropts.raw);
+                    members.pushMember(.{ .key = key, .val = val });
+                }
+                const bytes = la.alloc(members.len * @sizeOf(json.Member)) catch return error.OutOfMemory;
+                const ms: []json.Member = @alignCast(@ptrCast(bytes));
+                for (0..members.len) |i| ms[i] = members.items[i];
+                const doc: Val = .{ .obj = ms };
+                const stop = try handleDoc(a, doc, docsp, valuesp, uniquep, totalp, op2, q2, opts2, match_all2, false);
+                if (stop) return true;
+            }
+            return false;
+        }
+    }.call;
+
+    while (true) {
+        const n_raw = sys.read(fd, &read_buf);
+        if (n_raw < 0) return error.Io;
+        const n: usize = @intCast(n_raw);
+        if (n == 0) {
+            // EOF: whatever framing state remains is the final record.
+            if (scan.fmt == .txt) {
+                if (line.len > 0) {
+                    const stop = try txtLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, match_all, scan.ropts, count_fast);
+                    line_arena.reset();
+                    if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+                    line.len = 0;
+                }
+            } else if (chunk.len > 0) {
+                const stop = try flush_record(arena, line_arena, &chunk, scan.fmt, scan.ropts, delim, &first_record, &have_header, &field_names, op, q, opts, match_all, count_fast, &docs, &values, &unique, &total);
+                line_arena.reset();
+                if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+            }
+            break;
+        }
+        var ci: usize = 0;
+        while (ci < n) {
+            var i = ci;
+            while (i < n and read_buf[i] != '\n') i += 1;
+            if (i >= n) {
+                if (scan.fmt == .txt) {
+                    try line.append(arena, read_buf[ci..n]);
+                } else {
+                    try chunk.append(arena, read_buf[ci..n]);
+                }
+                break;
+            }
+            // one physical line: read_buf[ci..i] (no newline)
+            if (scan.fmt == .txt) {
+                try line.append(arena, read_buf[ci..i]);
+                const stop = try txtLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, match_all, scan.ropts, count_fast);
+                line_arena.reset();
+                if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+                line.len = 0;
+            } else {
+                if (chunk.len > 0) try chunk.append(arena, "\n");
+                try chunk.append(arena, read_buf[ci..i]);
+                if (codec.quotesBalanced(chunk.slice())) {
+                    const stop = try flush_record(arena, line_arena, &chunk, scan.fmt, scan.ropts, delim, &first_record, &have_header, &field_names, op, q, opts, match_all, count_fast, &docs, &values, &unique, &total);
+                    line_arena.reset();
+                    if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+                }
+            }
+            ci = i + 1;
+        }
+    }
+    return finish(arena, op, q, opts, docs, values, unique, total);
+}
+
+/// TXT record: `{"$0": raw line}` + `$1..$n` from the split (whitespace
+/// or the `-d` delimiter), values coerced like csv.
+fn txtLine(
+    arena: *Arena,
+    line_arena: *Arena,
+    line: *Arena.Buf,
+    docs: *ValVec,
+    values: *ValVec,
+    unique: *?*UniqSet,
+    total: *i64,
+    op: Op,
+    q: Val,
+    opts: Options,
+    match_all: bool,
+    ropts: codec.ReadOpts,
+    count_fast: bool,
+) RunError!bool {
+    const raw = line.slice();
+    if (raw.len == 0) return false;
+    var text: []const u8 = raw;
+    while (text.len > 0 and (text[text.len - 1] == '\r' or text[text.len - 1] == '\n')) text = text[0 .. text.len - 1];
+    while (text.len > 0 and (text[0] == '\r' or text[0] == '\n')) text = text[1..];
+    if (text.len == 0) return false;
+    if (count_fast) {
+        total.* += 1;
+        return false;
+    }
+    var members = KeyScratch.init(line_arena);
+    members.pushMember(.{ .key = "$0", .val = .{ .str = text } });
+    // split: explicit delimiter, else whitespace runs
+    var idx: usize = 1;
+    if (ropts.delimiter) |d| {
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i <= text.len) {
+            if (i == text.len or text[i] == d) {
+                const cell = text[start..i];
+                members.pushMember(.{ .key = keyNum(line_arena, idx), .val = codec.coerceCell(line_arena, cell, ropts.raw) });
+                idx += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+    } else {
+        var i: usize = 0;
+        while (i < text.len) {
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+            if (i >= text.len) break;
+            const start = i;
+            while (i < text.len and !(text[i] == ' ' or text[i] == '\t')) i += 1;
+            members.pushMember(.{ .key = keyNum(line_arena, idx), .val = codec.coerceCell(line_arena, text[start..i], ropts.raw) });
+            idx += 1;
+        }
+    }
+    const bytes = line_arena.alloc(members.len * @sizeOf(json.Member)) catch return error.OutOfMemory;
+    const ms: []json.Member = @alignCast(@ptrCast(bytes));
+    for (0..members.len) |i| ms[i] = members.items[i];
+    const doc: Val = .{ .obj = ms };
+    return handleDoc(arena, doc, docs, values, unique, total, op, q, opts, match_all, false);
+}
+
+/// `$1..$n` positional key for a column index.
+fn keyNum(a: *Arena, n: usize) []const u8 {
+    var buf = Arena.Buf{};
+    buf.appendByte(a, '$') catch return "$";
+    buf.appendInt(a, @intCast(n)) catch return "$";
+    const cp = a.dupe(buf.slice()) catch return "$";
+    return cp;
+}
+
+const StrList = struct {
+    items: []const []const u8 = &.{},
+    len: usize = 0,
+    arena: *Arena,
+
+    fn init(a: *Arena) StrList {
+        return .{ .arena = a };
+    }
+
+    fn push(self: *StrList, v: []const u8) void {
+        if (self.len == self.items.len) {
+            const nc = @max(self.len * 2, 8);
+            const bytes = self.arena.alloc(nc * @sizeOf([]const u8)) catch return;
+            const sl: [][]const u8 = @alignCast(@ptrCast(bytes));
+            if (self.len > 0) @memcpy(sl[0..self.len], self.items[0..self.len]);
+            self.items = sl;
+        }
+        const mut: [][]const u8 = @constCast(self.items);
+        mut[self.len] = v;
+        self.len += 1;
+    }
+
+    fn slice(self: *StrList) []const []const u8 {
+        return self.items[0..self.len];
+    }
+};
+
+const KeyScratch = struct {
+    items: []json.Member = &.{},
+    len: usize = 0,
+    arena: *Arena,
+
+    fn init(a: *Arena) KeyScratch {
+        return .{ .arena = a };
+    }
+
+    fn pushMember(self: *KeyScratch, m: json.Member) void {
+        if (self.len == self.items.len) {
+            const nc = @max(self.len * 2, 8);
+            const bytes = self.arena.alloc(nc * @sizeOf(json.Member)) catch return;
+            const sl: []json.Member = @alignCast(@ptrCast(bytes));
+            if (self.len > 0) @memcpy(sl[0..self.len], self.items);
+            self.items = sl;
+        }
+        self.items[self.len] = m;
+        self.len += 1;
+    }
+};
+
 fn window(arena: *Arena, docs_in: []Val, opts: Options) []Val {
     var docs = docs_in;
     if (opts.skip > 0) {
@@ -129,6 +484,21 @@ fn allocVals(arena: *Arena, n: usize) ![]Val {
     if (n == 0) return &.{};
     const bytes = try arena.alloc(n * @sizeOf(Val));
     return @alignCast(@ptrCast(bytes));
+}
+
+/// Non-objects become `{"$0": v}` — rust's normalize_doc, so a bare
+/// scalar line is never silently dropped from output or queries.
+fn normalizeDoc(a: *Arena, v: Val) Val {
+    switch (v) {
+        .obj => return v,
+        else => {
+            const members = [_]json.Member{.{ .key = "$0", .val = v }};
+            const bytes = a.alloc(members.len * @sizeOf(json.Member)) catch return v;
+            const out: []json.Member = @alignCast(@ptrCast(bytes));
+            @memcpy(out, members[0..]);
+            return .{ .obj = out };
+        },
+    }
 }
 
 /// One corrupt-policy decision for both the tree parse and the
@@ -233,10 +603,31 @@ fn handleLine(
         return false;
     }
 
-    const doc = json.parseScratch(line_arena, text) catch {
+    const raw_doc = json.parseScratch(line_arena, text) catch {
         return parseFail(is_tail, line_no);
     };
+    const doc = normalizeDoc(line_arena, raw_doc);
 
+    return handleDoc(arena, doc, docs, values, unique, total, op, q, opts, match_all, count_only);
+}
+
+/// Match + collect for an already-parsed document (shared by the ndjson
+/// reader and the delimited/TXT row builders). `doc` lives in scratch —
+/// anything that outlives the line is deep-copied here.
+fn handleDoc(
+    arena: *Arena,
+    doc: Val,
+    docs: *ValVec,
+    values: *ValVec,
+    unique: *?*UniqSet,
+    total: *i64,
+    op: Op,
+    q: Val,
+    opts: Options,
+    match_all: bool,
+    count_only: bool,
+) RunError!bool {
+    _ = count_only;
     if (!match_all) {
         const ok = query.matches(doc, q) catch return error.BadQuery;
         if (!ok) return false;
