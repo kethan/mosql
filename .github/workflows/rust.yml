@@ -442,6 +442,13 @@ jobs:
           t "ndjson count {city:Pune}"       "$BIN" /tmp/bench/users.ndjson count '{"city":"Pune"}'
           t "ndjson count {}"                "$BIN" /tmp/bench/users.ndjson count '{}'
           t "ndjson group by city"           "$BIN" /tmp/bench/users.ndjson aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
+          # The battle's find/distinct/sort rows: same ops, same corpus as
+          # mosql-zig/bench/battle.py so the comparison table has no blanks.
+          t "ndjson find {}"                 "$BIN" /tmp/bench/users.ndjson find '{}'
+          t "ndjson find age>60"             "$BIN" /tmp/bench/users.ndjson find '{"age":{"$gt":60}}'
+          t "ndjson find-one user999999"     "$BIN" /tmp/bench/users.ndjson find-one '{"name":"user999999"}'
+          t "ndjson distinct city"           "$BIN" /tmp/bench/users.ndjson distinct city
+          t "ndjson find sort+limit100"      "$BIN" /tmp/bench/users.ndjson find '{}' --sort '{"age":-1}' --limit 100
           exit 0
 
       # Hand the artifact out of CI: the runner images are the only place this
