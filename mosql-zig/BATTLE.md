@@ -26,6 +26,8 @@ earlier revision of this file wrongly labelled it as such.)
   (Rust: `opt-z`+LTO+strip; Zig: `ReleaseSmall`+strip+LTO).
 - Size = stripped artifact bytes. Memory = peak RSS on the 2M-row corpus.
   Throughput = min-of-3 rows/s for `find`, `count`, `distinct`.
+- **Speed is co-equal with size** — rows/s against the rust oracle is a
+  first-class metric, not a footnote. Every round reports the gap.
 - Parity is a metric: every divergence is either a bug in B or a documented
   checkpoint (list below) — never silently different.
 
@@ -34,7 +36,7 @@ earlier revision of this file wrongly labelled it as such.)
 - **M0** — pure no-std scaffold: `_start`, syscalls, arena, build, size gate ✅
 - **M1** — NDJSON + JSON + query subset: `find` / `find-one` / `count` /
   `distinct`, `--sort/--skip/--limit/--select/--distinct`, exit codes ✅
-  (72/72 smoke assertions, `./smoke.sh`)
+  (86/86 smoke assertions, `./smoke.sh`)
 - **M2** — CSV/TSV/TXT formats, `--db`, insert/update/delete (durable writes)
 - **M3** — aggregate pipeline + schema; conformance suite vs Rust outputs (CI oracle)
 - **M4** — serve + REST (HTTP/1.1 in pure zig)
@@ -53,7 +55,7 @@ earlier revision of this file wrongly labelled it as such.)
 | 6 | `count --distinct` memory strategy | **resolved** — Rust dedupes via `BTreeSet` of serialized docs (streaming set, O(unique)); zig mirrors with the same serialize-into-key set. |
 | 7 | Arena lifetime for collected docs | **resolved** — matched docs are deep-copied out of the per-line scratch arena with exact sizing (rust moves the doc and drops the line buffer; an arena can't free, so the copy is the equivalent move). |
 
-## Round 1 results (2026-12-18)
+## Round 2 results (2026-12-18, after the first speed pass)
 
 Same corpus on all contenders: `bench/gen.py /tmp/bench 2000000`
 (2,000,000 rows, 172 MB NDJSON) — the exact generator and file mosql-file's
@@ -75,24 +77,50 @@ solid.
 
 | op | mosql-zig | rust (CI runner) | tinymongo |
 | --- | --- | --- | --- |
-| `count {}` | 1.38 s · **10 MB** | **0.18 s** (that bench times only) | no `count` command |
-| `count {"city":"Pune"}` | 1.50 s · **10 MB** | **0.34 s** | no `count` command |
-| `find {}` (all 2M docs) | 3.80 s · 1,126 MB | not benched | **cannot open the file** (`OutOfMemory`) |
-| `find {"age":{"$gt":60}}` | 2.28 s · 351 MB | not benched | same open failure |
-| `find-one {"name":"user999999"}` | 0.73 s · **10 MB** | not benched (csv find-one 2 ms) | same |
-| `distinct city` | 1.82 s · 235 MB | not benched | no `distinct` |
-| `find --sort {"age":-1} --limit 100` | 7.88 s · 784 MB | not benched | no sort |
+| `count {}` | **0.74 s** · **10 MB** | **0.18 s** (that bench times only) | no `count` command |
+| `count {"city":"Pune"}` | **0.80 s** · **10 MB** | **0.34 s** | no `count` command |
+| `find {}` (all 2M docs) | **2.90 s** · 1,126 MB | not benched | **cannot open the file** (`OutOfMemory`) |
+| `find {"age":{"$gt":60}}` | **1.56 s** · 351 MB | not benched | same open failure |
+| `find-one {"name":"user999999"}` | **0.38 s** · **10 MB** | not benched (csv find-one 2 ms) | same |
+| `distinct city` | **1.05 s** · 235 MB | not benched | no `distinct` |
+| `find --sort {"age":-1} --limit 100` | **7.01 s** · 784 MB | not benched | no sort |
 
 Rust source: `::notice title=bench::` annotations from the dispatch run of
 `rust.yml` (run 50254880379, Linux job green). mosql-zig source:
 `bench/battle.py` (re-runnable: corpus via `bench/gen.py`, then
 `python3 bench/battle.py` from `mosql-zig/`).
 
+**Speed pass (round 1 → round 2), same corpus:**
+
+| op | round 1 | round 2 | gain | gap to rust |
+| --- | ---: | ---: | ---: | ---: |
+| `count {}` | 1.38 s | 0.74 s | 1.9x | 4.1x (was 7.7x) |
+| `count {city:Pune}` | 1.50 s | 0.80 s | 1.9x | 2.3x (was 4.4x) |
+| `find {}` | 3.80 s | 2.90 s | 1.3x | — |
+| `find age>60` | 2.28 s | 1.56 s | 1.5x | — |
+| `find-one` | 0.73 s | 0.38 s | 1.9x | — |
+| `distinct city` | 1.82 s | 1.05 s | 1.7x | — |
+
+What changed (semantics untouched — acceptance parity is smoke-pinned):
+
+1. **`count {}` no longer builds a tree** — an alloc-free validator walk
+   with byte-identical acceptance to the parser (same grammar, same depth
+   cap, same trailing-junk rule); 14 new smoke checks run malformed inputs
+   through both paths and require the same exit codes.
+2. **Scratch parse aliases instead of copying** — keys/strings/float
+   spellings are slices into the line buffer (re-copied by `deepCopy` on
+   the way into the persistent arena): per-record allocs drop from ~18 to
+   ~1, and the per-record cost of the line reset is now trivial.
+3. **String fast path** — no-escape strings are one span scan + one slice
+   (or one dupe), not a byte-by-byte buf append; integer spans are never
+   copied at all.
+
 Headlines:
 
-- **count is the streaming showcase**: 10 MB flat on a 172 MB file. Rust is
-  ~5–7x faster at it — the gap is parser throughput, not the pipeline
-  (checkpoint: documented, attack in the M3 perf pass).
+- **count is the streaming showcase**: 10 MB flat on a 172 MB file, and the
+  speed pass halved its time. Rust is still 2.3–4.1x faster — parser
+  throughput remains the gap (checkpoint: documented; next levers are scan
+  and validate tightness in the M3 perf pass).
 - **tinymongo cannot ingest this corpus at all** — its file open fails with
   `OutOfMemory` before any query runs.
 - `find {}` collecting 2M docs costs 1.1 GB in the arena (rust collects into
@@ -116,5 +144,9 @@ Headlines:
 
 ## Status log
 
-- 2026-12-18: battle declared; M0+M1 implemented; 72/72 smoke; round-1
-  numbers above; three OOM classes found and fixed; commit ac90688.
+- 2026-12-18: battle declared; M0+M1 implemented; three OOM classes found
+  and fixed; commit ac90688 (round-1 numbers: count 1.38/1.50 s).
+- 2026-12-18: speed pass — validator fast path, aliased scratch parse,
+  string fast path: count 0.74/0.80 s (gap to rust 7.7x → 4.1x / 4.4x →
+  2.3x), 86/86 smoke including acceptance parity; speed declared
+  co-equal with size in the rules.

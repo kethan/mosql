@@ -38,7 +38,7 @@ pub const ParseError = error{
 const MAX_DEPTH = 128;
 
 pub fn parse(arena: *Arena, text: []const u8) ParseError!Val {
-    var p = P{ .arena = arena, .s = text, .i = 0 };
+    var p = P{ .arena = arena, .s = text, .i = 0, .alias = false };
     p.skipWs();
     const v = try p.value(0);
     p.skipWs();
@@ -46,10 +46,37 @@ pub fn parse(arena: *Arena, text: []const u8) ParseError!Val {
     return v;
 }
 
+/// Scratch-mode parse: strings, keys and float spellings are slices into
+/// `text` instead of arena copies. Safe exactly as long as every reader
+/// (matcher, serializer, deepCopy) runs before the line buffer is reset —
+/// which is how exec drives it. Cuts the per-record alloc count from
+/// ~18 to ~1 (the member/val lists), and the string work from
+/// byte-by-byte buf appends to one span slice.
+pub fn parseScratch(arena: *Arena, text: []const u8) ParseError!Val {
+    var p = P{ .arena = arena, .s = text, .i = 0, .alias = true };
+    p.skipWs();
+    const v = try p.value(0);
+    p.skipWs();
+    if (p.i != p.s.len) return error.UnexpectedChar;
+    return v;
+}
+
+/// Alloc-free structural validation with byte-identical acceptance to
+/// `parse` (same grammar, same depth cap, same trailing-junk rule) — the
+/// `count {}` fast path: no tree, no arena traffic, just the walk.
+pub fn validate(text: []const u8) bool {
+    var w = W{ .s = text, .i = 0 };
+    w.skipWs();
+    if (!w.value(0)) return false;
+    w.skipWs();
+    return w.i == w.s.len;
+}
+
 const P = struct {
     arena: *Arena,
     s: []const u8,
     i: usize,
+    alias: bool = false,
 
     fn skipWs(self: *P) void {
         while (self.i < self.s.len) : (self.i += 1) {
@@ -141,6 +168,28 @@ const P = struct {
 
     fn string(self: *P) ParseError![]const u8 {
         self.i += 1; // opening quote
+        const start = self.i;
+        // Fast path: scan for the closing quote or an escape. No escapes
+        // means one span slice (alias) or one dupe — not a byte-by-byte
+        // buf append per character.
+        while (self.i < self.s.len) {
+            const c = self.s[self.i];
+            if (c == '"') {
+                const span = self.s[start..self.i];
+                self.i += 1;
+                if (self.alias) return span;
+                return try self.arena.dupe(span);
+            }
+            if (c == '\\') break;
+            self.i += 1;
+        }
+        if (self.i >= self.s.len) return error.UnexpectedEnd;
+        // Escaped (or unterminated): materialize via the buf path.
+        return self.stringSlow(start);
+    }
+
+    fn stringSlow(self: *P, start: usize) ParseError![]const u8 {
+        self.i = start;
         var out = Arena.Buf{};
         while (true) {
             if (self.i >= self.s.len) return error.UnexpectedEnd;
@@ -265,16 +314,15 @@ const P = struct {
             dec_exp += if (eneg) -ev else ev;
         }
 
-        // Dup the source span: the caller's line buffer is reused for the
-        // next record, and float output reprints `raw` verbatim.
-        const raw = try self.arena.dupe(self.s[start..self.i]);
+        const span = self.s[start..self.i];
         if (!is_float) {
-            // exact integer path
+            // exact integer path — the source span is never stored, so
+            // never copied.
             var acc: i64 = 0;
             var k: usize = if (neg) 1 else 0;
             var overflow = false;
-            while (k < raw.len) : (k += 1) {
-                const d: i64 = raw[k] - '0';
+            while (k < span.len) : (k += 1) {
+                const d: i64 = span[k] - '0';
                 const I64_MAX: i64 = 0x7FFF_FFFF_FFFF_FFFF;
                 if (acc > @divFloor(I64_MAX - d, 10)) {
                     overflow = true;
@@ -296,6 +344,10 @@ const P = struct {
             e += 1;
         }
         if (neg) v = -v;
+        // Float output reprints `raw` verbatim and the line buffer is
+        // reused: copy it, unless scratch mode may alias into the line
+        // (deepCopy re-copies on the way into the persistent arena).
+        const raw = if (self.alias) span else try self.arena.dupe(span);
         return .{ .float = .{ .v = v, .raw = raw } };
     }
 };
@@ -443,3 +495,178 @@ pub fn writeString(out: *Arena.Buf, arena: *Arena, s: []const u8) !void {
     }
     try out.appendByte(arena, '"');
 }
+
+
+/// Mechanical mirror of `P`'s grammar: every accept/reject decision is the
+/// same expression with the Val construction removed. Kept side by side
+/// with `parse` on purpose — the smoke suite pins their acceptance to each
+/// other on malformed inputs.
+const W = struct {
+    s: []const u8,
+    i: usize,
+
+    fn skipWs(self: *W) void {
+        while (self.i < self.s.len) : (self.i += 1) {
+            const c = self.s[self.i];
+            if (c != ' ' and c != '\t' and c != '\n' and c != '\r') return;
+        }
+    }
+
+    fn peek(self: *W) ?u8 {
+        if (self.i >= self.s.len) return null;
+        return self.s[self.i];
+    }
+
+    fn value(self: *W, depth: usize) bool {
+        if (depth > MAX_DEPTH) return false;
+        const c = self.peek() orelse return false;
+        switch (c) {
+            '{' => return self.object(depth),
+            '[' => return self.array(depth),
+            '"' => return self.string(),
+            't' => return self.keyword("true"),
+            'f' => return self.keyword("false"),
+            'n' => return self.keyword("null"),
+            '-', '0'...'9' => return self.number(),
+            else => return false,
+        }
+    }
+
+    fn keyword(self: *W, kw: []const u8) bool {
+        if (self.i + kw.len > self.s.len) return false;
+        if (!stdEql(self.s[self.i..][0..kw.len], kw)) return false;
+        self.i += kw.len;
+        return true;
+    }
+
+    fn object(self: *W, depth: usize) bool {
+        self.i += 1; // '{'
+        self.skipWs();
+        if (self.peek() == '}') {
+            self.i += 1;
+            return true;
+        }
+        while (true) {
+            self.skipWs();
+            if (self.peek() != '"') return false;
+            if (!self.string()) return false;
+            self.skipWs();
+            if (self.peek() != ':') return false;
+            self.i += 1;
+            self.skipWs();
+            if (!self.value(depth + 1)) return false;
+            self.skipWs();
+            const n = self.peek() orelse return false;
+            if (n == ',') {
+                self.i += 1;
+                continue;
+            } else if (n == '}') {
+                self.i += 1;
+                return true;
+            } else return false;
+        }
+    }
+
+    fn array(self: *W, depth: usize) bool {
+        self.i += 1; // '['
+        self.skipWs();
+        if (self.peek() == ']') {
+            self.i += 1;
+            return true;
+        }
+        while (true) {
+            self.skipWs();
+            if (!self.value(depth + 1)) return false;
+            self.skipWs();
+            const n = self.peek() orelse return false;
+            if (n == ',') {
+                self.i += 1;
+                continue;
+            } else if (n == ']') {
+                self.i += 1;
+                return true;
+            } else return false;
+        }
+    }
+
+    fn string(self: *W) bool {
+        self.i += 1; // opening quote
+        while (self.i < self.s.len) {
+            const c = self.s[self.i];
+            if (c == '"') {
+                self.i += 1;
+                return true;
+            }
+            if (c == '\\') {
+                self.i += 1;
+                if (self.i >= self.s.len) return false;
+                const e = self.s[self.i];
+                self.i += 1;
+                switch (e) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+                    'u' => {
+                        const cp = self.hex4() orelse return false;
+                        if (cp >= 0xD800 and cp <= 0xDBFF) {
+                            if (self.i + 1 < self.s.len and self.s[self.i] == '\\' and self.s[self.i + 1] == 'u') {
+                                self.i += 2;
+                                const lo = self.hex4() orelse return false;
+                                if (lo < 0xDC00 or lo > 0xDFFF) return false;
+                            } else return false;
+                        } else if (cp >= 0xDC00 and cp <= 0xDFFF) return false;
+                    },
+                    else => return false,
+                }
+                continue;
+            }
+            self.i += 1;
+        }
+        return false; // unterminated
+    }
+
+    fn hex4(self: *W) ?u32 {
+        if (self.i + 4 > self.s.len) return null;
+        var v: u32 = 0;
+        for (0..4) |_| {
+            const c = self.s[self.i];
+            self.i += 1;
+            const d: u32 = switch (c) {
+                '0'...'9' => c - '0',
+                'a'...'f' => c - 'a' + 10,
+                'A'...'F' => c - 'A' + 10,
+                else => return null,
+            };
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+
+    fn number(self: *W) bool {
+        if (self.peek() == '-') self.i += 1;
+        var any = false;
+        while (self.i < self.s.len and isDigit(self.s[self.i])) {
+            any = true;
+            self.i += 1;
+        }
+        if (!any) return false;
+        if (self.i < self.s.len and self.s[self.i] == '.') {
+            self.i += 1;
+            any = false;
+            while (self.i < self.s.len and isDigit(self.s[self.i])) {
+                any = true;
+                self.i += 1;
+            }
+            if (!any) return false;
+        }
+        if (self.i < self.s.len and (self.s[self.i] == 'e' or self.s[self.i] == 'E')) {
+            self.i += 1;
+            if (self.i < self.s.len and (self.s[self.i] == '+' or self.s[self.i] == '-')) self.i += 1;
+            var any_e = false;
+            while (self.i < self.s.len and isDigit(self.s[self.i])) {
+                any_e = true;
+                self.i += 1;
+            }
+            if (!any_e) return false;
+        }
+        return true;
+    }
+};

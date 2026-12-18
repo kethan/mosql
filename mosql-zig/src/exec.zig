@@ -131,6 +131,19 @@ fn allocVals(arena: *Arena, n: usize) ![]Val {
     return @alignCast(@ptrCast(bytes));
 }
 
+/// One corrupt-policy decision for both the tree parse and the
+/// validation-only fast path: a torn final record is dropped with a
+/// warning, anything else aborts (checkpoint #4).
+fn parseFail(is_tail: bool, line_no: *usize) RunError!bool {
+    if (is_tail) {
+        var msg: [128]u8 = undefined;
+        const p = warnTorn(&msg, line_no.*);
+        _ = sys.write(sys.STDERR, p);
+        return false;
+    }
+    return error.Corrupt;
+}
+
 /// Copy a line-arena document into the persistent arena with exact
 /// sizing. The arena allocator cannot free, so parse waste (member-list
 /// doublings, scratch buffers) must never accumulate across records —
@@ -206,24 +219,22 @@ fn handleLine(
     match_all: bool,
     count_only: bool,
 ) RunError!bool {
-    // count_only now only tells the caller this was a counting op; the
-    // parse itself always lands in the scratch arena (matched data is
-    // deep-copied into `arena` before the caller resets the scratch).
-    _ = count_only;
     // Every record parses into the scratch arena (the caller resets it
     // after the line); matched data is deep-copied into the persistent one.
     const text = trimLine(line.slice());
     if (text.len == 0) return false; // blank lines: skipped (checkpoint)
 
-    const doc = json.parse(line_arena, text) catch {
-        if (is_tail) {
-            // torn final record: drop with a warning
-            var msg: [128]u8 = undefined;
-            const p = warnTorn(&msg, line_no.*);
-            _ = sys.write(sys.STDERR, p);
-            return false;
-        }
-        return error.Corrupt;
+    // `count {}` with no dedupe: validation only — no tree, no allocs.
+    // Acceptance is byte-identical to parse (same grammar, depth cap and
+    // trailing-junk rule); the smoke suite pins the two against each other.
+    if (count_only and match_all and !opts.dedupe) {
+        if (!json.validate(text)) return parseFail(is_tail, line_no);
+        total.* += 1;
+        return false;
+    }
+
+    const doc = json.parseScratch(line_arena, text) catch {
+        return parseFail(is_tail, line_no);
     };
 
     if (!match_all) {

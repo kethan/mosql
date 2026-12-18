@@ -158,6 +158,43 @@ check "expr msg" "mosql-zig: \$expr is not supported yet (mosql-zig M3)" "$e"
 r=$("$BIN" "$FIX" count '{"name":{"$regex":"a"}}' 2>&1 >/dev/null); rexit=$?
 check "regex exit" "1" "$rexit"
 
+
+# --- validate() vs parse() acceptance parity -------------------------
+# `count {}` walks the alloc-free validator; every other op builds a tree.
+# For any input the two paths must accept/reject identically (exit codes).
+PDIR=$(mktemp -d)
+trap 'rm -rf "$PDIR"' EXIT
+mkdir -p "$PDIR"
+i=0
+while IFS= read -r bad; do
+  i=$((i+1))
+  f="$PDIR/p$i.ndjson"
+  printf '%s\n{"ok":1}\n' "$bad" > "$f"
+  "$BIN" "$f" count '{}' >/dev/null 2>&1; a=$?
+  "$BIN" "$f" count '{"zz":1}' >/dev/null 2>&1; b=$?
+  check "parity[$i] accept same" "$b" "$a"
+done <<'CASES'
+{"a":1} x
+{"a":"\q"}
+{"a":1
+0123
+{"a":"\ud800"}
+tru
+1e
+{"a":"xy"}
+nul
+1.2.3
+{"a":}
+[1,]
+CASES
+# depth cap: 130 nested arrays must be rejected by BOTH paths
+python3 -c "print('['*130 + ']'*130)" > "$PDIR/deep.ndjson"
+printf '{"ok":1}\n' >> "$PDIR/deep.ndjson"
+"$BIN" "$PDIR/deep.ndjson" count '{}' >/dev/null 2>&1; a=$?
+"$BIN" "$PDIR/deep.ndjson" count '{"zz":1}' >/dev/null 2>&1; b=$?
+check "parity[deep] accept same" "$b" "$a"
+check "parity[deep] rejected" "1" "$a"
+
 echo
 echo "smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
