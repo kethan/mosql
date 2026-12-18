@@ -456,6 +456,50 @@ jobs:
           echo "::notice title=bench::$(grep '^ndjson' /tmp/bench-results.txt | paste -sd';' -)"
           exit 0
 
+      # The head-to-head on ONE machine: both binaries, same corpus, same
+      # argv (the CLI is a drop-in, so the commands are literally shared),
+      # min-of-3 each. Emitted as a single grouped annotation to stay
+      # under the 10-per-step annotation cap.
+      - name: Battle (same machine, rust vs zig)
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/battlezig"
+          "$RUNNER_TEMP/battlezig/bin/pip" install --quiet ziglang==0.17.1
+          "$RUNNER_TEMP/battlezig/bin/python" -m ziglang build \
+            --build-file mosql-zig/build.zig -Doptimize=small \
+            --prefix "$RUNNER_TEMP/zigout"
+          Z="$RUNNER_TEMP/zigout/bin/mosql-zig"
+          R=target/release/mosql-file
+          C=/tmp/bench/users.ndjson
+          "$Z" --version
+          res=/tmp/battle-results.txt
+          : > "$res"
+          pair() {
+            local label="$1"; shift
+            local rb=999999 zb=999999 ms a b i
+            for i in 1 2 3; do
+              a=$(date +%s%N); "$R" "$@" >/dev/null 2>&1 || true; b=$(date +%s%N)
+              ms=$(( (b - a) / 1000000 ))
+              if [ "$ms" -lt "$rb" ]; then rb=$ms; fi
+            done
+            for i in 1 2 3; do
+              a=$(date +%s%N); "$Z" "$@" >/dev/null 2>&1 || true; b=$(date +%s%N)
+              ms=$(( (b - a) / 1000000 ))
+              if [ "$ms" -lt "$zb" ]; then zb=$ms; fi
+            done
+            echo "$label rust=${rb}ms zig=${zb}ms" >> "$res"
+          }
+          pair "count {}"        "$C" count '{}'
+          pair "count city"      "$C" count '{"city":"Pune"}'
+          pair "find all"        "$C" find '{}'
+          pair "find age>60"     "$C" find '{"age":{"$gt":60}}'
+          pair "find-one"        "$C" find-one '{"name":"user999999"}'
+          pair "distinct city"   "$C" distinct city
+          pair "find sort limit" "$C" find '{}' --sort '{"age":-1}' --limit 100
+          echo "::notice title=battle::$(tr '\n' ';' < "$res")"
+
       # Hand the artifact out of CI: the runner images are the only place this
       # crate is ever compiled, so this is how a release build gets benchmarked
       # or smoke-tested without a local Rust toolchain.
