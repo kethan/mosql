@@ -68,11 +68,11 @@ check "count \$not field" "2" "$("$BIN" "$FIX" count '{"active":{"$not":{"$eq":t
 # \$where: rust's exact message, exit 1 (engine Err -> execute Err -> fail 1)
 wmsg=$("$BIN" "$FIX" count '{"$where":"x"}' 2>&1 >/dev/null); wexit=$?
 check "where exit" "1" "$wexit"
-check "where msg" "mosql-zig: \$where is not supported by mosql-file" "$wmsg"
+check "where msg" "mosql-file: \$where is not supported by mosql-file" "$wmsg"
 # unknown top-level op message
 umsg=$("$BIN" "$FIX" count '{"name":{"$bogus":1}}' 2>&1 >/dev/null); uexit=$?
 check "unknown-op exit" "1" "$uexit"
-check "unknown-op msg" "mosql-zig: unknown query operator \$bogus" "$umsg"
+check "unknown-op msg" "mosql-file: unknown query operator \$bogus" "$umsg"
 
 # --- dotted paths + array index (get_path) ---
 check "count addr.city=Paris" "1" "$("$BIN" "$FIX" count '{"addr.city":"Paris"}')"
@@ -144,17 +144,19 @@ check "pretty shape" '[|  {|    "name": "bob",|' "$p"
 printf '{"name":"x","age":1}\n{"name":"y",' > /tmp/mz-torn.ndjson
 t=$("$BIN" /tmp/mz-torn.ndjson count 2>/dev/null); terr=$("$BIN" /tmp/mz-torn.ndjson count 2>&1 >/dev/null)
 check "torn tail count" "1" "$t"
-check "torn tail warns" "mosql-zig: dropping torn final record at line 2" "$terr"
+check "torn tail warns" "mosql-file: dropping torn final record at line 2" "$terr"
 printf '{"name":"x"}\nNOTJSON\n{"name":"y"}\n' > /tmp/mz-bad.ndjson
 c=$("$BIN" /tmp/mz-bad.ndjson count 2>&1 >/dev/null); cexit=$?
 check "mid corrupt exit" "1" "$cexit"
-check "mid corrupt msg" "mosql-zig: invalid JSON record (not the final line)" "$c"
+check "mid corrupt msg" "mosql-file: invalid JSON record (not the final line)" "$c"
 rm -f /tmp/mz-torn.ndjson /tmp/mz-bad.ndjson
 
 # --- $expr / $regex staged errors ---
 e=$("$BIN" "$FIX" count '{"$expr":{"$eq":1}}' 2>&1 >/dev/null); eexit=$?
 check "expr exit" "1" "$eexit"
-check "expr msg" "mosql-zig: \$expr is not supported yet (mosql-zig M3)" "$e"
+check "expr cond" "4" "$("$BIN" "$FIX" count '{"$expr":{"$gt":["$age",25]}}')"
+check "expr missing op" "1" "$("$BIN" "$FIX" count '{"$expr":{}}' 2>&1 >/dev/null | grep -c 'requires an operator')"
+check "expr not object" "1" "$("$BIN" "$FIX" count '{"$expr":5}' 2>&1 >/dev/null | grep -c 'requires an object')"
 r=$("$BIN" "$FIX" count '{"name":{"$regex":"a"}}' 2>&1 >/dev/null); rexit=$?
 check "regex exit" "1" "$rexit"
 
@@ -241,15 +243,15 @@ check "db update-one single" '{"matchedCount":1,"modifiedCount":1,"upsertedCount
 check "db upsert miss" '{"matchedCount":0,"modifiedCount":0,"upsertedCount":1}' "$("$BIN" --db "$F3" users update '{"name":"zed"}' '{"$set":{"age":99}}' --upsert)"
 check "db upsert doc" "zed" "$("$BIN" --db "$F3" users find-one '{"name":"zed"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 check "delete guard exit" "1" "$("$BIN" --db "$F3" users delete '{}' 2>/dev/null; echo $?)"
-check "delete guarded msg" "refusing to delete with an empty query — pass --allow-delete-all to confirm" "$("$BIN" --db "$F3" users delete '{}' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "delete guarded msg" "refusing to delete with an empty query — pass --allow-delete-all to confirm" "$("$BIN" --db "$F3" users delete '{}' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 check "delete-one" '{"deletedCount":1}' "$("$BIN" --db "$F3" users delete-one '{"name":"zed"}')"
 check "dry-run no persist" "2" "$("$BIN" --db "$F3" users insert '{"name":"ghost","age":1}' --dry-run >/dev/null; "$BIN" --db "$F3" users count '{}')"
 check "dry-run flag in envelope" "dryRun" "$("$BIN" --db "$F3" users insert '{"name":"g2"}' --dry-run | grep -o dryRun)"
 check "returning documents" "1" "$("$BIN" --db "$F3" users insert '{"name":"ann"}' --returning | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["documents"]))')"
 check "collections lists" '["users"]' "$("$BIN" --db "$F3" collections)"
-check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 check "drop removes" '{"dropped":true}' "$("$BIN" --db "$F3" drop users)"
-check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 check "file-target collections guard" "2" "$("$BIN" "$F2/t.csv" collections 2>/dev/null; echo $?)"
 # csv collection: no auto _id without header, append, coerced update
 mkdir -p "$F3/csvdb"
@@ -265,10 +267,10 @@ check "txt update syncs \$0" "alpha 30" "$("$BIN" --db "$F3/txtdb" t update '{"$
 check "txt update find" "30" "$("$BIN" --db "$F3/txtdb" t find-one '{"$1":"alpha"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["$2"])')"
 # stdin read + write guard
 check "stdin read" "1" "$(printf '{"a":1}\n' | "$BIN" - count '{}')"
-check "stdin write guard" "cannot write to stdin" "$(printf '{"a":1}\n' | "$BIN" - insert '{"b":2}' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "stdin write guard" "cannot write to stdin" "$(printf '{"a":1}\n' | "$BIN" - insert '{"b":2}' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 # insert guards
 check "insert needs doc" "2" "$("$BIN" "$F2/t.csv" insert 2>/dev/null; echo $?)"
-check "insert non-object" "insert documents must be JSON objects" "$("$BIN" "$F2/t.csv" insert '[1,2]' 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "insert non-object" "insert documents must be JSON objects" "$("$BIN" "$F2/t.csv" insert '[1,2]' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 check "update needs two args" "2" "$("$BIN" "$F2/t.csv" update '{}' 2>/dev/null; echo $?)"
 check "extra arg exit" "2" "$("$BIN" "$F2/t.csv" count '{}' extra 2>/dev/null; echo $?)"
 check "missing target exit" "2" "$("$BIN" insert '{"a":1}' 2>/dev/null; echo $?)"
@@ -313,7 +315,7 @@ check "schema sample cap" "1 row (sampled)" "$("$BIN" "$F4/emp.ndjson" schema --
 check "schema sample 0 exit" "1" "$("$BIN" "$F4/emp.ndjson" schema --sample 0 2>/dev/null; echo $?)"
 check "schema missing exit" "1" "$("$BIN" "$F4/nope.ndjson" schema 2>/dev/null; echo $?)"
 check "schema stdin exit" "1" "$(printf '{}' | "$BIN" - schema 2>/dev/null; echo $?)"
-check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mosql-zig: //')"
+check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mosql-file: //')"
 # dry-run tags object payloads (rust cli behavior)
 check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
 

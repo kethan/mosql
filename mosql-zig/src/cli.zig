@@ -1,6 +1,6 @@
 // Command-line grammar and dispatch — mirrors mosql-file's cli.rs:
 //
-//   mosql-zig <file> <command> [args...] [flags...]
+//   mosql-file <file | -> <command> [args...] [flags...]
 //   mosql-zig --help | --version
 //
 // exit codes: 0 ok · 1 runtime (engine/IO) · 2 usage (flags, JSON parse)
@@ -16,14 +16,14 @@ const agg = @import("agg.zig");
 const schema = @import("schema.zig");
 const Arena = mem.Arena;
 
-const VERSION = "mosql-zig 0.1.0";
+const VERSION = "mosql-file 0.8.0";
 
 pub const HELP =
-    \\mosql-zig — MongoDB-compatible queries over flat files (pure zig, no std)
+    \\mosql-file — MongoDB-compatible queries over flat files
     \\
     \\USAGE
-    \\  mosql-zig <file> <command> [args...] [flags...]
-    \\  mosql-zig --db <dir> [<collection>] <command> [args...] [flags...]
+    \\  mosql-file <file | -> <command> [args...] [flags...]
+    \\  mosql-file --db <dir> <collection> <command> [args...] [flags...]
     \\
     \\COMMANDS
     \\  find [query] [select]        find documents (JSON array on stdout)
@@ -1009,7 +1009,7 @@ fn usage(what: []const u8) u8 {
 
 fn fail(message: []const u8, code: u8) u8 {
     var buf: [320]u8 = undefined;
-    const prefix = "mosql-zig: ";
+    const prefix = "mosql-file: ";
     var i: usize = 0;
     @memcpy(buf[0..prefix.len], prefix);
     i = prefix.len;

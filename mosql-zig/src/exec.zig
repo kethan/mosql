@@ -756,7 +756,7 @@ fn _arena(a: *Arena) *Arena {
 
 fn warnTorn(buf: *[128]u8, line_no: usize) []const u8 {
     // "mosql-zig: dropping torn final record at line N\n"
-    const prefix = "mosql-zig: dropping torn final record at line ";
+    const prefix = "mosql-file: dropping torn final record at line ";
     @memcpy(buf[0..prefix.len], prefix);
     var i = prefix.len;
     var tmp: [20]u8 = undefined;

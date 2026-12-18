@@ -343,8 +343,12 @@ pub fn matches(doc: Val, query: Val) QError!bool {
                 break :blk good;
             } else if (eqlBytes(key, "$not")) blk: {
                 break :blk !(try matches(doc, cond));
-            } else if (eqlBytes(key, "$expr")) {
-                return failMsg("$expr is not supported yet (mosql-zig M3)");
+            } else if (eqlBytes(key, "$expr")) blk: {
+                const agg = @import("agg.zig");
+                break :blk agg.evalExprCond(doc, cond) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Msg => return failMsg(agg.err_msg),
+                };
             } else if (eqlBytes(key, "$where")) {
                 return failMsg("$where is not supported by mosql-file");
             } else {

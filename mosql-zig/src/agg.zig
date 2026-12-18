@@ -305,6 +305,55 @@ pub fn evalValue(a: *Arena, doc: Val, expr: Val) AError!Val {
     }
 }
 
+/// eval_expr_cond (engine.rs): the boolean form used by `$expr`.
+/// Two-arg form for query.zig (no caller arena): temps live in gpa().
+pub fn evalExprCond(doc: Val, expr: Val) AError!bool {
+    return evalExprCondA(gpa(), doc, expr);
+}
+
+fn evalExprCondA(a: *Arena, doc: Val, expr: Val) AError!bool {
+    if (expr != .obj) return fail("$expr requires an object");
+    if (expr.obj.len == 0) return fail("$expr requires an operator");
+    const key = expr.obj[0].key;
+    const arg = expr.obj[0].val;
+    if (codec.eql(key, "$eq") or codec.eql(key, "$ne") or codec.eql(key, "$gt") or
+        codec.eql(key, "$gte") or codec.eql(key, "$lt") or codec.eql(key, "$lte"))
+    {
+        const pair = try twoArgs(arg);
+        const l = try evalValue(a, doc, pair[0]);
+        const r = try evalValue(a, doc, pair[1]);
+        const eq = query.valuesEqual(l, r);
+        const ord = query.compareValues(l, r);
+        return if (codec.eql(key, "$eq"))
+            eq
+        else if (codec.eql(key, "$ne"))
+            !eq
+        else if (codec.eql(key, "$gt"))
+            ord > 0
+        else if (codec.eql(key, "$gte"))
+            ord >= 0
+        else if (codec.eql(key, "$lt"))
+            ord < 0
+        else
+            ord <= 0;
+    }
+    if (codec.eql(key, "$and") or codec.eql(key, "$or")) {
+        switch (arg) {
+            .arr => |items| {
+                var acc = codec.eql(key, "$and");
+                for (items) |item| {
+                    const v = try evalExprCondA(a, doc, item);
+                    if (codec.eql(key, "$and")) acc = acc and v else acc = acc or v;
+                }
+                return acc;
+            },
+            else => return gmsg(&.{ key, " requires an array" }),
+        }
+    }
+    if (codec.eql(key, "$not")) return !(try evalExprCondA(a, doc, arg));
+    return truthy(try evalValue(a, doc, expr));
+}
+
 fn lowerAscii(s: []const u8) []const u8 {
     // ASCII-only lowercasing (rust to_lowercase is unicode; our corpus is
     // ASCII — documented parity checkpoint for non-ASCII paths).
