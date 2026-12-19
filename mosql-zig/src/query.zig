@@ -738,6 +738,44 @@ fn trim(s: []const u8) []const u8 {
 
 /// cmp_docs — missing sorts GREATER than present (rust (None,Some)=Greater),
 /// desc inverts per key, stable.
+/// A sort key with its dotted path split ONCE. Re-splitting inside the
+/// comparator (Split iterator + static-buffer write per call) dominated
+/// the 2M-row `--sort` (20 M comparisons x ~100 ns).
+const SplitKey = struct {
+    storage: [MAX_SEGS][]const u8 = undefined,
+    len: usize = 0,
+    fn segs(self: *const SplitKey) []const []const u8 {
+        return self.storage[0..self.len];
+    }
+};
+
+const MAX_SORT_KEYS = 8;
+var sort_key_buf: [MAX_SORT_KEYS]SplitKey = undefined;
+
+fn cmpDocsPre(a: Val, b: Val, keys: []const SortKey, pre: []const SplitKey) i8 {
+    for (keys, 0..) |k, ki| {
+        const segs = pre[ki].segs();
+        const av = getSegments(a, segs);
+        const bv = getSegments(b, segs);
+        var ord: i8 = undefined;
+        if (av == null and bv == null) {
+            ord = 0;
+        } else if (av == null) {
+            ord = 1;
+        } else if (bv == null) {
+            ord = -1;
+        } else {
+            ord = compareValues(av.?, bv.?);
+        }
+        if (ord != 0) {
+            return if (k.desc) -ord else ord;
+        }
+    }
+    return 0;
+}
+
+/// Per-comparison fallback for pathological >8-key sorts (keeps the old
+/// split-in-place behavior; normal sorts use cmpDocsPre).
 pub fn cmpDocs(a: Val, b: Val, keys: []const SortKey) i8 {
     for (keys) |k| {
         const segs = splitSegs(k.field);
@@ -783,6 +821,18 @@ fn splitSegs(path: []const u8) []const []const u8 {
 /// Stable bottom-up merge sort (rust docs.sort_by is stable).
 pub fn sortDocs(docs: []Val, keys: []const SortKey, scratch: []Val) void {
     if (docs.len < 2 or keys.len == 0) return;
+    const use_pre = keys.len <= MAX_SORT_KEYS;
+    if (use_pre) {
+        for (keys, 0..) |k, ki| {
+            sort_key_buf[ki] = .{};
+            var it = Split.init(k.field, '.');
+            while (it.next()) |seg| {
+                if (sort_key_buf[ki].len >= MAX_SEGS) break;
+                sort_key_buf[ki].storage[sort_key_buf[ki].len] = seg;
+                sort_key_buf[ki].len += 1;
+            }
+        }
+    }
     var src = docs;
     var dst = scratch;
     var width: usize = 1;
@@ -796,7 +846,11 @@ pub fn sortDocs(docs: []Val, keys: []const SortKey, scratch: []Val) void {
             var o = i;
             while (l < mid and r < end) {
                 // <= on equal keeps stability (take from left run first)
-                if (cmpDocs(src[l], src[r], keys) <= 0) {
+                const le = if (use_pre)
+                    cmpDocsPre(src[l], src[r], keys, sort_key_buf[0..keys.len])
+                else
+                    cmpDocs(src[l], src[r], keys);
+                if (le <= 0) {
                     dst[o] = src[l];
                     l += 1;
                 } else {
