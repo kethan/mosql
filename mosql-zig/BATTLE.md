@@ -129,6 +129,26 @@ scan were fixed (streamed stdout, geometric arena growth — a 100k-row
 `find` used to die at 3.8 GB RSS) and the sort comparator stopped
 re-splitting field paths per comparison.
 
+### Peak memory (run 50512726029, `bench/rss.py` VmHWM, same corpus)
+
+| op | rust | mosql-zig | leaner |
+| --- | ---: | ---: | --- |
+| `count {}` | 166 MB | **8.4 MB** | **zig 20x** |
+| `count {"city":"Pune"}` | 166 MB | **8.6 MB** | **zig 19x** |
+| `find {}` (all 2M) | **1.36 GB** | 1.79 GB | rust 1.3x |
+| `find {"age":{"$gt":60}}` | **514 MB** | 524 MB | ~tie |
+| `find-one` | 166 MB | **8.5 MB** | **zig 19x** |
+| `distinct city` | **166 MB** | 388 MB | rust 2.3x |
+| `find --sort --limit 100` | **167 MB** | 1.84 GB | rust 11x |
+
+Two shapes: **rust carries a constant ~166 MB floor on every op** (even
+`count {}`) while zig's floor is ~8 MB — zig is 19-20x leaner on the
+small ops. On collect ops zig peaks higher because it holds the matched
+docs in the arena (rust streams and drops); `distinct` and
+`--sort --limit` are the extremes — rust never materialises the match
+set there (bounded top-K + streaming value set, `81d2be8`), which is
+the same named checkpoint as the sort timing gap.
+
 ## Round 2 results (2026-12-18, after the first speed pass)
 
 Same corpus on all contenders: `bench/gen.py /tmp/bench 2000000`
