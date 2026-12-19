@@ -224,15 +224,12 @@ pub fn handleLine(a: *Arena, la: *Arena, line: []const u8, target: ?[]const u8) 
     // target threads into execute (remote --target).
     const trimmed = trim(line);
     if (trimmed.len == 0) return "";
-    const parsed = json.parse(a, trimmed) catch |e| {
-        var buf: [160]u8 = undefined;
-        const p = "invalid JSON request: ";
-        if (p.len + @errorName(e).len <= buf.len) {
-            @memcpy(buf[0..p.len], p);
-            @memcpy(buf[p.len..][0..@errorName(e).len], @errorName(e));
-            return errorResp(a, .{ .null = {} }, buf[0 .. p.len + @errorName(e).len]);
-        }
-        return errorResp(a, .{ .null = {} }, "invalid JSON request");
+    const parsed = json.parse(a, trimmed) catch {
+        // rust: `invalid JSON request: {json::parse err}` — byte+message.
+        var mb = Arena.Buf{};
+        mb.append(a, "invalid JSON request: ") catch return errorResp(a, .{ .null = {} }, "invalid JSON request");
+        mb.append(a, json.perrText(a)) catch return errorResp(a, .{ .null = {} }, "invalid JSON request");
+        return errorResp(a, .{ .null = {} }, mb.slice());
     };
     const id = blk: {
         const obj = switch (parsed) {
@@ -305,7 +302,7 @@ pub fn selectOfVal(a: *Arena, sv: Val) error{ Msg, OutOfMemory }! ?exec.Select {
             if (eql(t, "*")) return null;
             if (t[0] == '{') {
                 const v = json.parse(a, t) catch {
-                    fail("invalid select JSON");
+                    fail(json.perrText(a));
                     return error.Msg;
                 };
                 const sfo = try selectFromObj(a, v);
@@ -572,7 +569,7 @@ fn readOp(a: *Arena, la: *Arena, req: Request, t: store.Target, so: store.Opts) 
             return error.Msg;
         },
         error.Corrupt => {
-            fail("invalid JSON record (not the final line)");
+            fail(exec.corrupt_msg);
             return error.Msg;
         },
         error.BadQuery => {

@@ -35,7 +35,6 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
-const MAX_DEPTH = 128;
 
 /// Public array builder — push reallocates in the arena (argument
 /// lists are tiny; O(n^2) copies never matter).
@@ -56,12 +55,26 @@ pub const Arr = struct {
     }
 };
 
+// Last parse failure, rust-parity: `invalid JSON at byte <i>: <msg>`.
+// Single-threaded CLI/server; read immediately after a failed parse.
+pub var perr_i: usize = 0;
+pub var perr_msg: []const u8 = "";
+
+pub fn perrText(a: *Arena) []const u8 {
+    var b = Arena.Buf{};
+    b.append(a, "invalid JSON at byte ") catch return "invalid JSON";
+    b.appendInt(a, @intCast(perr_i)) catch return "invalid JSON";
+    b.append(a, ": ") catch return "invalid JSON";
+    b.append(a, perr_msg) catch return "invalid JSON";
+    return b.slice();
+}
+
 pub fn parse(arena: *Arena, text: []const u8) ParseError!Val {
     var p = P{ .arena = arena, .s = text, .i = 0, .alias = false };
     p.skipWs();
-    const v = try p.value(0);
+    const v = try p.value();
     p.skipWs();
-    if (p.i != p.s.len) return error.UnexpectedChar;
+    if (p.i != p.s.len) return p.bail("trailing characters after JSON value", error.UnexpectedChar);
     return v;
 }
 
@@ -74,21 +87,10 @@ pub fn parse(arena: *Arena, text: []const u8) ParseError!Val {
 pub fn parseScratch(arena: *Arena, text: []const u8) ParseError!Val {
     var p = P{ .arena = arena, .s = text, .i = 0, .alias = true };
     p.skipWs();
-    const v = try p.value(0);
+    const v = try p.value();
     p.skipWs();
-    if (p.i != p.s.len) return error.UnexpectedChar;
+    if (p.i != p.s.len) return p.bail("trailing characters after JSON value", error.UnexpectedChar);
     return v;
-}
-
-/// Alloc-free structural validation with byte-identical acceptance to
-/// `parse` (same grammar, same depth cap, same trailing-junk rule) — the
-/// `count {}` fast path: no tree, no arena traffic, just the walk.
-pub fn validate(text: []const u8) bool {
-    var w = W{ .s = text, .i = 0 };
-    w.skipWs();
-    if (!w.value(0)) return false;
-    w.skipWs();
-    return w.i == w.s.len;
 }
 
 const P = struct {
@@ -109,83 +111,140 @@ const P = struct {
         return self.s[self.i];
     }
 
-    fn value(self: *P, depth: usize) ParseError!Val {
-        if (depth > MAX_DEPTH) return error.DepthExceeded;
-        const c = self.peek() orelse return error.UnexpectedEnd;
+    /// Record a rust-parity diagnostic (byte + message) and return `e`.
+    fn bail(self: *P, msg: []const u8, e: ParseError) ParseError {
+        perr_i = self.i;
+        perr_msg = msg;
+        return e;
+    }
+
+    /// Relaxed bare word (rust parse_bare_word): keys and fallback values.
+    fn bareWord(self: *P) []const u8 {
+        const start = self.i;
+        while (self.i < self.s.len) : (self.i += 1) {
+            const c = self.s[self.i];
+            const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or c == '_' or c == '$' or c == '-' or
+                c == '.' or c == '+' or c >= 0x80;
+            if (!ok) break;
+        }
+        return self.s[start..self.i];
+    }
+
+    fn value(self: *P) ParseError!Val {
+        const c = self.peek() orelse return self.bail("unexpected end of input", error.UnexpectedEnd);
         switch (c) {
-            '{' => return self.object(depth),
-            '[' => return self.array(depth),
-            '"' => return .{ .str = try self.string() },
-            't' => return self.keyword("true", .{ .boolean = true }),
-            'f' => return self.keyword("false", .{ .boolean = false }),
-            'n' => return self.keyword("null", .{ .null = {} }),
-            '-', '0'...'9' => return self.number(),
-            else => return error.UnexpectedChar,
+            '{' => return self.object(),
+            '[' => return self.array(),
+            '"', '\'' => return .{ .str = try self.string() },
+            't', 'T' => return self.keyword("true", .{ .boolean = true }),
+            'f', 'F' => return self.keyword("false", .{ .boolean = false }),
+            'n', 'N' => return self.keyword("null", .{ .null = {} }),
+            '-', '+', '.', '0'...'9' => return self.number(),
+            else => {
+                // Relaxed: a bare word is a string; an empty one is an error.
+                const w = self.bareWord();
+                if (w.len == 0) return self.bail("unexpected character", error.UnexpectedChar);
+                if (self.alias) return .{ .str = w };
+                return .{ .str = try self.arena.dupe(w) };
+            },
         }
     }
 
     fn keyword(self: *P, kw: []const u8, v: Val) ParseError!Val {
-        if (self.i + kw.len > self.s.len) return error.UnexpectedEnd;
-        if (!stdEql(self.s[self.i..][0..kw.len], kw)) return error.UnexpectedChar;
-        self.i += kw.len;
-        return v;
+        const start = self.i;
+        var matched = true;
+        for (kw) |expected| {
+            if (self.i >= self.s.len) {
+                matched = false;
+                break;
+            }
+            const ch = self.s[self.i];
+            const lo: u8 = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+            const ex: u8 = if (expected >= 'A' and expected <= 'Z') expected + 32 else expected;
+            if (lo != ex) {
+                matched = false;
+                break;
+            }
+            self.i += 1;
+        }
+        if (matched) return v;
+        // Not the literal: rust falls back to a bare word (string).
+        self.i = start;
+        const w = self.bareWord();
+        if (w.len == 0) return self.bail("invalid literal", error.UnexpectedChar);
+        if (self.alias) return .{ .str = w };
+        return .{ .str = try self.arena.dupe(w) };
     }
 
-    fn object(self: *P, depth: usize) ParseError!Val {
+    fn object(self: *P) ParseError!Val {
         self.i += 1; // '{'
         var list = MemberList.init(self.arena);
-        self.skipWs();
-        if (self.peek() == '}') {
-            self.i += 1;
-            return .{ .obj = list.slice() };
-        }
         while (true) {
             self.skipWs();
-            if (self.peek() != '"') return error.UnexpectedChar;
-            const key = try self.string();
+            const p0 = self.peek() orelse return self.bail("unterminated object", error.UnexpectedEnd);
+            if (p0 == '}') {
+                self.i += 1;
+                return .{ .obj = list.slice() };
+            }
+            const key = switch (p0) {
+                '"', '\'' => try self.string(),
+                else => blk: {
+                    const w = self.bareWord();
+                    if (w.len == 0) return self.bail("expected object key", error.UnexpectedChar);
+                    if (self.alias) break :blk w;
+                    break :blk self.arena.dupe(w) catch return error.OutOfMemory;
+                },
+            };
             self.skipWs();
-            if (self.peek() != ':') return error.UnexpectedChar;
-            self.i += 1;
+            const sep = self.peek() orelse return self.bail("expected ':' after object key", error.UnexpectedEnd);
+            if (sep == ':') {
+                self.i += 1;
+            } else if (sep == '=') {
+                self.i += 1;
+                if (self.peek() == '>' or self.peek() == '=') self.i += 1;
+            } else return self.bail("expected ':' after object key", error.UnexpectedChar);
             self.skipWs();
-            const v = try self.value(depth + 1);
+            const v = try self.value();
             try list.push(.{ .key = key, .val = v });
             self.skipWs();
-            const n = self.peek() orelse return error.UnexpectedEnd;
+            const n = self.peek() orelse return self.bail("expected ',' or '}' in object", error.UnexpectedEnd);
             if (n == ',') {
                 self.i += 1;
                 continue;
             } else if (n == '}') {
                 self.i += 1;
                 return .{ .obj = list.slice() };
-            } else return error.UnexpectedChar;
+            } else return self.bail("expected ',' or '}' in object", error.UnexpectedChar);
         }
     }
 
-    fn array(self: *P, depth: usize) ParseError!Val {
+    fn array(self: *P) ParseError!Val {
         self.i += 1; // '['
         var list = ValList.init(self.arena);
-        self.skipWs();
-        if (self.peek() == ']') {
-            self.i += 1;
-            return .{ .arr = list.slice() };
-        }
         while (true) {
             self.skipWs();
-            const v = try self.value(depth + 1);
+            const p0 = self.peek() orelse return self.bail("unterminated array", error.UnexpectedEnd);
+            if (p0 == ']') {
+                self.i += 1;
+                return .{ .arr = list.slice() };
+            }
+            const v = try self.value();
             try list.push(v);
             self.skipWs();
-            const n = self.peek() orelse return error.UnexpectedEnd;
+            const n = self.peek() orelse return self.bail("expected ',' or ']' in array", error.UnexpectedEnd);
             if (n == ',') {
                 self.i += 1;
                 continue;
             } else if (n == ']') {
                 self.i += 1;
                 return .{ .arr = list.slice() };
-            } else return error.UnexpectedChar;
+            } else return self.bail("expected ',' or ']' in array", error.UnexpectedChar);
         }
     }
 
     fn string(self: *P) ParseError![]const u8 {
+        const q = self.s[self.i]; // '"' or "'"
         self.i += 1; // opening quote
         const start = self.i;
         // Fast path: scan for the closing quote or an escape. No escapes
@@ -193,7 +252,7 @@ const P = struct {
         // buf append per character.
         while (self.i < self.s.len) {
             const c = self.s[self.i];
-            if (c == '"') {
+            if (c == q) {
                 const span = self.s[start..self.i];
                 self.i += 1;
                 if (self.alias) return span;
@@ -202,18 +261,18 @@ const P = struct {
             if (c == '\\') break;
             self.i += 1;
         }
-        if (self.i >= self.s.len) return error.UnexpectedEnd;
+        if (self.i >= self.s.len) return self.bail("unterminated string", error.UnexpectedEnd);
         // Escaped (or unterminated): materialize via the buf path.
-        return self.stringSlow(start);
+        return self.stringSlow(start, q);
     }
 
-    fn stringSlow(self: *P, start: usize) ParseError![]const u8 {
+    fn stringSlow(self: *P, start: usize, q: u8) ParseError![]const u8 {
         self.i = start;
         var out = Arena.Buf{};
         while (true) {
-            if (self.i >= self.s.len) return error.UnexpectedEnd;
+            if (self.i >= self.s.len) return self.bail("unterminated string", error.UnexpectedEnd);
             const c = self.s[self.i];
-            if (c == '"') {
+            if (c == q) {
                 self.i += 1;
                 const bytes = out.slice();
                 const dup = try self.arena.dupe(bytes);
@@ -221,11 +280,12 @@ const P = struct {
             }
             if (c == '\\') {
                 self.i += 1;
-                if (self.i >= self.s.len) return error.UnexpectedEnd;
+                if (self.i >= self.s.len) return self.bail("unterminated escape", error.UnexpectedEnd);
                 const e = self.s[self.i];
                 self.i += 1;
                 switch (e) {
                     '"' => try out.appendByte(self.arena, '"'),
+                    '\'' => try out.appendByte(self.arena, '\''),
                     '\\' => try out.appendByte(self.arena, '\\'),
                     '/' => try out.appendByte(self.arena, '/'),
                     'b' => try out.appendByte(self.arena, 0x08),
@@ -233,24 +293,41 @@ const P = struct {
                     'n' => try out.appendByte(self.arena, '\n'),
                     'r' => try out.appendByte(self.arena, '\r'),
                     't' => try out.appendByte(self.arena, '\t'),
+                    '0' => try out.appendByte(self.arena, 0),
                     'u' => {
                         const cp = try self.hex4();
-                        var code: u21 = @intCast(cp);
-                        if (cp >= 0xD800 and cp <= 0xDBFF) {
-                            // surrogate pair
+                        // rust: bad surrogates degrade to U+FFFD, never error.
+                        var code: u21 = undefined;
+                        if (cp >= 0xD800 and cp < 0xDC00) {
+                            var low: u32 = 0;
                             if (self.i + 1 < self.s.len and self.s[self.i] == '\\' and self.s[self.i + 1] == 'u') {
                                 self.i += 2;
-                                const lo = try self.hex4();
-                                if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidEscape;
-                                code = 0x10000 + (@as(u21, @intCast(cp - 0xD800)) << 10) + @as(u21, @intCast(lo - 0xDC00));
-                            } else return error.InvalidEscape;
-                        } else if (cp >= 0xDC00 and cp <= 0xDFFF) return error.InvalidEscape;
+                                low = try self.hex4();
+                            }
+                            if (low >= 0xDC00 and low < 0xE000) {
+                                code = 0x10000 + (@as(u21, @intCast(cp - 0xD800)) << 10) + @as(u21, @intCast(low - 0xDC00));
+                            } else code = 0xFFFD;
+                        } else if (cp >= 0xDC00 and cp < 0xE000) {
+                            code = 0xFFFD;
+                        } else {
+                            code = @intCast(cp);
+                        }
                         var utf8: [4]u8 = undefined;
                         const n = utf8Encode(code, &utf8);
                         try out.append(self.arena, utf8[0..n]);
                     },
-                    else => return error.InvalidEscape,
-                }
+                    else => {
+                        // rust: unknown escape keeps the escaped byte (as a
+                        // latin-1 codepoint when >= 0x80).
+                        if (e < 0x80) {
+                            try out.appendByte(self.arena, e);
+                        } else {
+                            var utf8: [4]u8 = undefined;
+                            const n = utf8Encode(@as(u21, e), &utf8);
+                            try out.append(self.arena, utf8[0..n]);
+                        }
+                    },
+                                }
                 continue;
             }
             try out.appendByte(self.arena, c);
@@ -259,21 +336,21 @@ const P = struct {
     }
 
     fn hex4(self: *P) ParseError!u32 {
-        if (self.i + 4 > self.s.len) return error.UnexpectedEnd;
-        var v: u32 = 0;
-        for (0..4) |_| {
-            const c = self.s[self.i];
-            self.i += 1;
-            const d: u32 = switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'f' => c - 'a' + 10,
-                'A'...'F' => c - 'A' + 10,
-                else => return error.InvalidEscape,
-            };
-            v = (v << 4) | d;
-        }
-        return v;
+    var v: u32 = 0;
+    for (0..4) |_| {
+        if (self.i >= self.s.len) return self.bail("truncated \\u escape", error.UnexpectedEnd);
+        const c = self.s[self.i];
+        self.i += 1;
+        const d: u32 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return self.bail("invalid \\u escape", error.InvalidEscape),
+        };
+        v = (v << 4) | d;
     }
+    return v;
+}
 
     fn number(self: *P) ParseError!Val {
         const start = self.i;
@@ -296,7 +373,7 @@ const P = struct {
             } else dec_exp += 1;
             self.i += 1;
         }
-        if (!any) return error.InvalidNumber;
+        if (!any) return self.bail("invalid number", error.InvalidNumber);
 
         if (self.i < self.s.len and self.s[self.i] == '.') {
             is_float = true;
@@ -312,7 +389,7 @@ const P = struct {
                 }
                 self.i += 1;
             }
-            if (!any) return error.InvalidNumber;
+            if (!any) return self.bail("invalid number", error.InvalidNumber);
         }
         if (self.i < self.s.len and (self.s[self.i] == 'e' or self.s[self.i] == 'E')) {
             is_float = true;
@@ -329,7 +406,7 @@ const P = struct {
                 if (ev < 100000) ev = ev * 10 + (self.s[self.i] - '0');
                 self.i += 1;
             }
-            if (!any_e) return error.InvalidNumber;
+            if (!any_e) return self.bail("invalid number", error.InvalidNumber);
             dec_exp += if (eneg) -ev else ev;
         }
 
@@ -526,180 +603,6 @@ pub fn writeString(out: *Arena.Buf, arena: *Arena, s: []const u8) !void {
 /// same expression with the Val construction removed. Kept side by side
 /// with `parse` on purpose — the smoke suite pins their acceptance to each
 /// other on malformed inputs.
-const W = struct {
-    s: []const u8,
-    i: usize,
-
-    fn skipWs(self: *W) void {
-        while (self.i < self.s.len) : (self.i += 1) {
-            const c = self.s[self.i];
-            if (c != ' ' and c != '\t' and c != '\n' and c != '\r') return;
-        }
-    }
-
-    fn peek(self: *W) ?u8 {
-        if (self.i >= self.s.len) return null;
-        return self.s[self.i];
-    }
-
-    fn value(self: *W, depth: usize) bool {
-        if (depth > MAX_DEPTH) return false;
-        const c = self.peek() orelse return false;
-        switch (c) {
-            '{' => return self.object(depth),
-            '[' => return self.array(depth),
-            '"' => return self.string(),
-            't' => return self.keyword("true"),
-            'f' => return self.keyword("false"),
-            'n' => return self.keyword("null"),
-            '-', '0'...'9' => return self.number(),
-            else => return false,
-        }
-    }
-
-    fn keyword(self: *W, kw: []const u8) bool {
-        if (self.i + kw.len > self.s.len) return false;
-        if (!stdEql(self.s[self.i..][0..kw.len], kw)) return false;
-        self.i += kw.len;
-        return true;
-    }
-
-    fn object(self: *W, depth: usize) bool {
-        self.i += 1; // '{'
-        self.skipWs();
-        if (self.peek() == '}') {
-            self.i += 1;
-            return true;
-        }
-        while (true) {
-            self.skipWs();
-            if (self.peek() != '"') return false;
-            if (!self.string()) return false;
-            self.skipWs();
-            if (self.peek() != ':') return false;
-            self.i += 1;
-            self.skipWs();
-            if (!self.value(depth + 1)) return false;
-            self.skipWs();
-            const n = self.peek() orelse return false;
-            if (n == ',') {
-                self.i += 1;
-                continue;
-            } else if (n == '}') {
-                self.i += 1;
-                return true;
-            } else return false;
-        }
-    }
-
-    fn array(self: *W, depth: usize) bool {
-        self.i += 1; // '['
-        self.skipWs();
-        if (self.peek() == ']') {
-            self.i += 1;
-            return true;
-        }
-        while (true) {
-            self.skipWs();
-            if (!self.value(depth + 1)) return false;
-            self.skipWs();
-            const n = self.peek() orelse return false;
-            if (n == ',') {
-                self.i += 1;
-                continue;
-            } else if (n == ']') {
-                self.i += 1;
-                return true;
-            } else return false;
-        }
-    }
-
-    fn string(self: *W) bool {
-        self.i += 1; // opening quote
-        while (self.i < self.s.len) {
-            const c = self.s[self.i];
-            if (c == '"') {
-                self.i += 1;
-                return true;
-            }
-            if (c == '\\') {
-                self.i += 1;
-                if (self.i >= self.s.len) return false;
-                const e = self.s[self.i];
-                self.i += 1;
-                switch (e) {
-                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
-                    'u' => {
-                        const cp = self.hex4() orelse return false;
-                        if (cp >= 0xD800 and cp <= 0xDBFF) {
-                            if (self.i + 1 < self.s.len and self.s[self.i] == '\\' and self.s[self.i + 1] == 'u') {
-                                self.i += 2;
-                                const lo = self.hex4() orelse return false;
-                                if (lo < 0xDC00 or lo > 0xDFFF) return false;
-                            } else return false;
-                        } else if (cp >= 0xDC00 and cp <= 0xDFFF) return false;
-                    },
-                    else => return false,
-                }
-                continue;
-            }
-            self.i += 1;
-        }
-        return false; // unterminated
-    }
-
-    fn hex4(self: *W) ?u32 {
-        if (self.i + 4 > self.s.len) return null;
-        var v: u32 = 0;
-        for (0..4) |_| {
-            const c = self.s[self.i];
-            self.i += 1;
-            const d: u32 = switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'f' => c - 'a' + 10,
-                'A'...'F' => c - 'A' + 10,
-                else => return null,
-            };
-            v = (v << 4) | d;
-        }
-        return v;
-    }
-
-    fn number(self: *W) bool {
-        if (self.peek() == '-') self.i += 1;
-        var any = false;
-        while (self.i < self.s.len and isDigit(self.s[self.i])) {
-            any = true;
-            self.i += 1;
-        }
-        if (!any) return false;
-        if (self.i < self.s.len and self.s[self.i] == '.') {
-            self.i += 1;
-            any = false;
-            while (self.i < self.s.len and isDigit(self.s[self.i])) {
-                any = true;
-                self.i += 1;
-            }
-            if (!any) return false;
-        }
-        if (self.i < self.s.len and (self.s[self.i] == 'e' or self.s[self.i] == 'E')) {
-            self.i += 1;
-            if (self.i < self.s.len and (self.s[self.i] == '+' or self.s[self.i] == '-')) self.i += 1;
-            var any_e = false;
-            while (self.i < self.s.len and isDigit(self.s[self.i])) {
-                any_e = true;
-                self.i += 1;
-            }
-            if (!any_e) return false;
-        }
-        return true;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// write_number (json.rs): formatting for computed floats (raw is empty).
-// ---------------------------------------------------------------------------
-
 pub fn writeNumber(out: *Arena.Buf, arena: *Arena, n: f64) error{OutOfMemory}!void {
     if (!isFinite(n)) {
         try out.append(arena, "null");

@@ -942,7 +942,8 @@ pub fn aggregate(
     var current: []Val = try allocSlice(a, Val, docs.len);
     @memcpy(current, docs);
     for (stages) |stage| {
-        if (stage != .obj or stage.obj.len == 0) return fail("empty pipeline stage");
+        if (stage != .obj) return fail("each pipeline stage must be an object");
+        if (stage.obj.len == 0) return fail("empty pipeline stage");
         const op = stage.obj[0].key;
         const arg = stage.obj[0].val;
         if (codec.eql(op, "$match")) {

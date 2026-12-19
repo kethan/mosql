@@ -202,7 +202,7 @@ pub fn loadFile(a: *Arena, la: *Arena, path: []const u8, ropts: codec.ReadOpts) 
     const scan = exec.ScanOpts{ .fmt = fmt, .ropts = ropts };
     const outcome = exec.run(a, la, path, .all, @as(Val, .{ .null = {} }), .{}, scan) catch |e| switch (e) {
         error.Io => return error.Io,
-        error.Corrupt => return reject("invalid JSON record (not the final line)"),
+        error.Corrupt => return reject(exec.corrupt_msg),
         error.BadQuery => return gmsg(&.{query.err_msg}),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -220,7 +220,7 @@ pub fn load(a: *Arena, la: *Arena, t: Target, o: Opts) WError!Loaded {
     const scan = exec.ScanOpts{ .fmt = r.fmt, .ropts = .{ .delimiter = o.delim, .no_header = o.no_header, .raw = o.raw } };
     const outcome = exec.run(a, la, r.path orelse "-", .all, @as(Val, .{ .null = {} }), .{}, scan) catch |e| switch (e) {
         error.Io => return error.Io,
-        error.Corrupt => return reject("invalid JSON record (not the final line)"),
+        error.Corrupt => return reject(exec.corrupt_msg),
         error.BadQuery => return gmsg(&.{query.err_msg}),
         error.OutOfMemory => return error.OutOfMemory,
     };

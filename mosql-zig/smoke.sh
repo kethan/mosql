@@ -22,7 +22,9 @@ check() { # check <name> <expected> <actual>
 "$BIN" "$FIX" frobnicate >/dev/null 2>&1; check "unknown-cmd exit" "2" "$?"
 "$BIN" "$FIX" find --bogus >/dev/null 2>&1; check "unknown-flag exit" "2" "$?"
 "$BIN" missing.ndjson find >/dev/null 2>&1; check "missing-file exit (empty, rust parity)" "0" "$?"
-"$BIN" "$FIX" find 'notjson' >/dev/null 2>&1; check "bad query JSON exit" "2" "$?"
+# rust relaxed-parses `notjson` as a bare-word string; matches() then
+# rejects it: `query must be a JSON object`, exit 1.
+"$BIN" "$FIX" find 'notjson' >/dev/null 2>&1; check "bad query type exit" "1" "$?"
 
 # --- find all: JSON array, one line, first-seen key order ---
 out=$("$BIN" "$FIX" find)
@@ -140,16 +142,28 @@ check "out ndjson lines" "2" "$n"
 p=$("$BIN" "$FIX" find '{"name":"bob"}' --pretty | head -3 | tr '\n' '|')
 check "pretty shape" '[|  {|    "name": "bob",|' "$p"
 
-# --- corrupt/torn policies ---
+# --- corrupt/torn policies (rust codec.rs oracle) ---
+# count match-all = count_records: counts non-blank lines, never parses,
+# never errors — the torn final line is counted, no warning is printed.
 printf '{"name":"x","age":1}\n{"name":"y",' > /tmp/mz-torn.ndjson
 t=$("$BIN" /tmp/mz-torn.ndjson count 2>/dev/null); terr=$("$BIN" /tmp/mz-torn.ndjson count 2>&1 >/dev/null)
-check "torn tail count" "1" "$t"
-check "torn tail warns" "mosql-file: dropping torn final record at line 2" "$terr"
-printf '{"name":"x"}\nNOTJSON\n{"name":"y"}\n' > /tmp/mz-bad.ndjson
-c=$("$BIN" /tmp/mz-bad.ndjson count 2>&1 >/dev/null); cexit=$?
+check "torn tail count counts it" "2" "$t"
+check "torn tail count silent" "" "$terr"
+# scans drop the torn final record, silently (rust peeks: EOF = torn).
+f=$("$BIN" /tmp/mz-torn.ndjson find '{}' 2>/dev/null); ferr=$("$BIN" /tmp/mz-torn.ndjson find '{}' 2>&1 >/dev/null)
+check "torn tail find drops it" '[{"name":"x","age":1}]' "$f"
+check "torn tail find silent" "" "$ferr"
+# structurally broken mid-file line: rust reports `line {n}: {parse err}`.
+printf '{"a":1}\n{"x"\n{"a":2}\n' > /tmp/mz-bad.ndjson
+c=$("$BIN" /tmp/mz-bad.ndjson find '{}' 2>&1 >/dev/null); cexit=$?
 check "mid corrupt exit" "1" "$cexit"
-check "mid corrupt msg" "mosql-file: invalid JSON record (not the final line)" "$c"
-rm -f /tmp/mz-torn.ndjson /tmp/mz-bad.ndjson
+check "mid corrupt msg" "mosql-file: line 2: invalid JSON at byte 4: expected ':' after object key" "$c"
+# ...while count match-all still counts the garbage lines (no parse).
+check "mid corrupt count" "3" "$("$BIN" /tmp/mz-bad.ndjson count)"
+# bare-word lines are valid rust JSON (relaxed parser): counted and scanned.
+printf '{"a":1}\nNOTJSON\n{"a":2}\n' > /tmp/mz-word.ndjson
+check "bare word count" "3" "$("$BIN" /tmp/mz-word.ndjson count)"
+rm -f /tmp/mz-torn.ndjson /tmp/mz-bad.ndjson /tmp/mz-word.ndjson
 
 # --- $expr / $regex staged errors ---
 e=$("$BIN" "$FIX" count '{"$expr":{"$eq":1}}' 2>&1 >/dev/null); eexit=$?
@@ -161,9 +175,10 @@ r=$("$BIN" "$FIX" count '{"name":{"$regex":"a"}}' 2>&1 >/dev/null); rexit=$?
 check "regex exit" "1" "$rexit"
 
 
-# --- validate() vs parse() acceptance parity -------------------------
-# `count {}` walks the alloc-free validator; every other op builds a tree.
-# For any input the two paths must accept/reject identically (exit codes).
+# --- relaxed parse acceptance (rust json.rs oracle) ------------------
+# The parser is byte-lenient like rust: bare-word lines parse as strings,
+# \q keeps a literal q, lone surrogates degrade to U+FFFD, [1,] parses,
+# garbage lines never fail a count (rust counts without parsing).
 PDIR=$(mktemp -d)
 trap 'rm -rf "$PDIR"' EXIT
 mkdir -p "$PDIR"
@@ -173,8 +188,7 @@ while IFS= read -r bad; do
   f="$PDIR/p$i.ndjson"
   printf '%s\n{"ok":1}\n' "$bad" > "$f"
   "$BIN" "$f" count '{}' >/dev/null 2>&1; a=$?
-  "$BIN" "$f" count '{"zz":1}' >/dev/null 2>&1; b=$?
-  check "parity[$i] accept same" "$b" "$a"
+  check "relaxed[$i] count accepts" "0" "$a"
 done <<'CASES'
 {"a":1} x
 {"a":"\q"}
@@ -189,13 +203,14 @@ nul
 {"a":}
 [1,]
 CASES
-# depth cap: 130 nested arrays must be rejected by BOTH paths
+# scans accept the lenient cases too (rust parses, never errors on \q)
+f="$PDIR/p2.ndjson"   # {"a":"\q"} — unknown escape keeps a literal q
+check "relaxed escape scan" '[{"a":"q"},{"ok":1}]' "$("$BIN" "$f" find '{}')"
+# no depth cap anywhere in rust: 130 nested arrays parse in both paths
 python3 -c "print('['*130 + ']'*130)" > "$PDIR/deep.ndjson"
 printf '{"ok":1}\n' >> "$PDIR/deep.ndjson"
-"$BIN" "$PDIR/deep.ndjson" count '{}' >/dev/null 2>&1; a=$?
-"$BIN" "$PDIR/deep.ndjson" count '{"zz":1}' >/dev/null 2>&1; b=$?
-check "parity[deep] accept same" "$b" "$a"
-check "parity[deep] rejected" "1" "$a"
+"$BIN" "$PDIR/deep.ndjson" count '{}' >/dev/null 2>&1; check "deep count accepts" "0" "$?"
+"$BIN" "$PDIR/deep.ndjson" find '{}' >/dev/null 2>&1; check "deep find accepts" "0" "$?"
 
 
 # --- M2 formats: csv/tsv/txt/json ------------------------------------

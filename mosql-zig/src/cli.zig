@@ -360,7 +360,7 @@ pub fn run(args: []const []const u8) u8 {
         // query / update / select / sort as JSON values (file grammar)
         var qv: json.Val = .{ .obj = &.{} };
         if (cmdargs.len >= 1 and (eql(cmd, "find") or eql(cmd, "find-one") or eql(cmd, "count") or eql(cmd, "delete") or eql(cmd, "delete-one"))) {
-            qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+            qv = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
         } else if (cmdargs.len >= 1 and (eql(cmd, "distinct"))) {
             qv = .{ .obj = &.{} };
         }
@@ -368,8 +368,8 @@ pub fn run(args: []const []const u8) u8 {
         if (eql(cmd, "update") or eql(cmd, "update-one")) {
             if (cmdargs.len < 2) return fail("update requires <query> <update>", 2);
             if (cmdargs.len > 2) return fail("unexpected extra argument for 'update'", 2);
-            qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
-            uv = json.parse(&arena, cmdargs[1]) catch return fail("invalid update JSON", 2);
+            qv = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
+            uv = json.parse(&arena, cmdargs[1]) catch return fail(json.perrText(&arena), 2);
         }
         if (eql(cmd, "insert") or eql(cmd, "insert-one") or eql(cmd, "insert-many")) {
             if (cmdargs.len < 1) return fail("insert requires a document or an array of documents", 2);
@@ -383,7 +383,7 @@ pub fn run(args: []const []const u8) u8 {
         }
         var sort_v: ?json.Val = null;
         if (sort_flag) |sf| {
-            sort_v = json.parse(&arena, sf) catch return fail("invalid sort JSON", 2);
+            sort_v = json.parse(&arena, sf) catch return fail(json.perrText(&arena), 2);
         }
         var returning_v: ?json.Val = null;
         if (returning) {
@@ -407,8 +407,8 @@ pub fn run(args: []const []const u8) u8 {
             .no_id = no_id,
             .dry_run = dry_run,
             .returning = returning_v,
-            .doc = if (cmdargs.len >= 1) json.parse(&arena, cmdargs[0]) catch return fail("invalid document JSON", 2) else null,
-            .docs = if (cmdargs.len >= 2) json.parse(&arena, cmdargs[1]) catch return fail("invalid document JSON", 2) else null,
+            .doc = if (cmdargs.len >= 1) json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2) else null,
+            .docs = if (cmdargs.len >= 2) json.parse(&arena, cmdargs[1]) catch return fail(json.perrText(&arena), 2) else null,
         };
         const data = remote.execute(&arena, &line_arena, req, tname) catch |e| switch (e) {
             error.Msg => return fail(stdio_mod.err_msg, 1),
@@ -421,15 +421,15 @@ pub fn run(args: []const []const u8) u8 {
     if (eql(cmd, "insert") or eql(cmd, "insert-one") or eql(cmd, "insert-many")) {
         if (cmdargs.len < 1) return fail("insert requires a document or an array of documents", 2);
         if (cmdargs.len > 1) return fail("unexpected extra argument for 'insert'", 2);
-        const dv = json.parse(&arena, cmdargs[0]) catch return fail("invalid document JSON", 2);
+        const dv = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
         const env = store.insertOp(&arena, &line_arena, tgt, sopts, dv, ret_sel) catch |e| return mapStore(e);
         return finish(&arena, env, out_fmt, write_to, pretty, dry_run);
     }
     if (eql(cmd, "update") or eql(cmd, "update-one")) {
         if (cmdargs.len < 2) return fail("update requires <query> <update>", 2);
         if (cmdargs.len > 2) return fail("unexpected extra argument for 'update'", 2);
-        const qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
-        const uv = json.parse(&arena, cmdargs[1]) catch return fail("invalid update JSON", 2);
+        const qv = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
+        const uv = json.parse(&arena, cmdargs[1]) catch return fail(json.perrText(&arena), 2);
         const res = store.updateOp(&arena, &line_arena, tgt, sopts, qv, uv, eql(cmd, "update-one"), ret_sel) catch |e| return mapStore(e);
         var env = MemberList2{};
         tryPut(&env, &arena, "matchedCount", .{ .int = @intCast(res.matched) });
@@ -442,7 +442,7 @@ pub fn run(args: []const []const u8) u8 {
     if (eql(cmd, "delete") or eql(cmd, "delete-one")) {
         if (cmdargs.len > 1) return fail("unexpected extra argument for 'delete'", 2);
         var qv: json.Val = .{ .obj = &.{} };
-        if (cmdargs.len == 1) qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+        if (cmdargs.len == 1) qv = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
         const res = store.deleteOp(&arena, &line_arena, tgt, sopts, qv, eql(cmd, "delete-one"), ret_sel) catch |e| return mapStore(e);
         var env = MemberList2{};
         tryPut(&env, &arena, "deletedCount", .{ .int = @intCast(res.deleted) });
@@ -476,7 +476,7 @@ pub fn run(args: []const []const u8) u8 {
     if (eql(cmd, "aggregate")) {
         if (cmdargs.len < 1) return fail("aggregate requires a pipeline array", 2);
         if (cmdargs.len > 1) return fail("unexpected extra argument for 'aggregate'", 2);
-        const pipeline = json.parse(&arena, cmdargs[0]) catch return fail("invalid pipeline JSON", 2);
+        const pipeline = json.parse(&arena, cmdargs[0]) catch return fail(json.perrText(&arena), 2);
         const loaded = store.load(&arena, &line_arena, tgt, sopts) catch |e| return mapStore(e);
         const dir: ?[]const u8 = switch (tgt) {
             .db => |d| d.dir,
@@ -574,7 +574,7 @@ pub fn run(args: []const []const u8) u8 {
     }
     const query_pos: usize = if (op == .distinct) 1 else 0;
     if (cmdargs.len > query_pos) {
-        q = json.parse(&arena, cmdargs[query_pos]) catch return fail("invalid query JSON", 2);
+        q = json.parse(&arena, cmdargs[query_pos]) catch return fail(json.perrText(&arena), 2);
     }
 
     // select: positional after query, else --select flag
@@ -623,7 +623,7 @@ pub fn run(args: []const []const u8) u8 {
     };
     const outcome = exec.run(&arena, &line_arena, r.path orelse "-", op, q, opts, scan) catch |e| switch (e) {
         error.Io => return fail("cannot open file", 1),
-        error.Corrupt => return fail("invalid JSON record (not the final line)", 1),
+        error.Corrupt => return fail(exec.corrupt_msg, 1),
         error.BadQuery => {
             if (query.err_msg.len > 0) return fail(query.err_msg, 1);
             var buf: [256]u8 = undefined;
@@ -726,7 +726,7 @@ fn parseSelect(arena: *Arena, src: []const u8) error{ BadSelect, OutOfMemory }!e
     if (t.len == 0) return error.BadSelect;
     if (t[0] == '{') {
         const v = json.parse(arena, t) catch {
-            select_err = "invalid select JSON";
+            select_err = json.perrText(arena);
             return error.BadSelect;
         };
         switch (v) {
@@ -929,6 +929,14 @@ fn emitOld(arena: *Arena, data: json.Val, order: []const []const u8, ndjson: boo
 
 /// serialize_in_order: top-level keys follow `order` (first-seen union),
 /// everything else falls back to insertion order (json.rs write_value).
+fn strLess(a: []const u8, b: []const u8) bool {
+    const m = @min(a.len, b.len);
+    for (0..m) |i| {
+        if (a[i] != b[i]) return a[i] < b[i];
+    }
+    return a.len < b.len;
+}
+
 fn writeInOrder(out: *Arena.Buf, arena: *Arena, v: json.Val, order: []const []const u8) !void {
     switch (v) {
         .arr => |items| {
@@ -953,9 +961,31 @@ fn writeInOrder(out: *Arena.Buf, arena: *Arena, v: json.Val, order: []const []co
                     }
                 }
             }
-            // any keys the union missed (defensive)
+            // keys the preferred order missed: rust ordered_keys() emits
+            // them sorted (rest.sort_unstable()), not in insertion order.
+            var rest_n: usize = 0;
             for (members) |m| {
-                if (!inList(order, m.key)) {
+                if (!inList(order, m.key)) rest_n += 1;
+            }
+            if (rest_n > 0) {
+                const bytes = arena.alloc(@sizeOf(json.Member) * rest_n) catch return error.OutOfMemory;
+                const restarr: []json.Member = @ptrCast(@alignCast(bytes));
+                var ri: usize = 0;
+                for (members) |m| {
+                    if (!inList(order, m.key)) {
+                        restarr[ri] = m;
+                        ri += 1;
+                    }
+                }
+                var rsort: []json.Member = restarr;
+                var i: usize = 1;
+                while (i < rsort.len) : (i += 1) {
+                    const item = rsort[i];
+                    var j = i;
+                    while (j > 0 and strLess(item.key, rsort[j - 1].key)) : (j -= 1) rsort[j] = rsort[j - 1];
+                    rsort[j] = item;
+                }
+                for (restarr) |m| {
                     if (!first) try out.appendByte(arena, ',');
                     first = false;
                     try json.writeString(out, arena, m.key);
@@ -1007,8 +1037,28 @@ fn writePretty(out: *Arena.Buf, arena: *Arena, v: json.Val, order: []const []con
                     }
                 }
             }
+            var prest_n: usize = 0;
             for (members) |m| {
-                if (!inList(order, m.key)) {
+                if (!inList(order, m.key)) prest_n += 1;
+            }
+            if (prest_n > 0) {
+                const pbytes = arena.alloc(@sizeOf(json.Member) * prest_n) catch return error.OutOfMemory;
+                var prest: []json.Member = @ptrCast(@alignCast(pbytes));
+                var pri: usize = 0;
+                for (members) |m| {
+                    if (!inList(order, m.key)) {
+                        prest[pri] = m;
+                        pri += 1;
+                    }
+                }
+                var pi: usize = 1;
+                while (pi < prest.len) : (pi += 1) {
+                    const item = prest[pi];
+                    var pj = pi;
+                    while (pj > 0 and strLess(item.key, prest[pj - 1].key)) : (pj -= 1) prest[pj] = prest[pj - 1];
+                    prest[pj] = item;
+                }
+                for (prest) |m| {
                     try indent(out, arena, depth + 1);
                     try json.writeString(out, arena, m.key);
                     try out.append(arena, ": ");

@@ -55,6 +55,14 @@ earlier revision of this file wrongly labelled it as such.)
   coercion and --paginate page objects; 199/199 smoke
 - **M5** — remote `--target` + **native HTTPS** (tiny-net's per-OS TLS)
 - **Battle** — harness runs all three, annotates size/memory/rows-per-sec
+- **Drop-in rust policy parity** — **DONE**: byte-identical JSON error
+  strings (`invalid JSON at byte N: msg`; `line {n}: {err}` from
+  `exec.corrupt_msg`), rust's peek-next-line corrupt rule (mid-file →
+  exit 1 with the line message; EOF = torn final record, dropped
+  silently), `count {}` counts without parsing, lenient escapes
+  (`\q`→`q`, lone surrogate→U+FFFD), no depth cap, renderer ordering
+  (top-level `payload_order`, every nested object sorted); smoke
+  204/204, conformance 76/76 (CI)
 
 ## Parity checkpoints
 
@@ -63,7 +71,7 @@ earlier revision of this file wrongly labelled it as such.)
 | 1 | `$gt`/`$lt` cross-type: bracket by type or sort rank? | **resolved** — `engine.rs` brackets by type (num/num, str/str, bool/bool), missing/null → false. Ported exactly. |
 | 2 | `distinct` output shape | **resolved** — Rust emits a JSON array (one line), same as `find`. Ported. |
 | 3 | `find` output formatting | **resolved** — compact JSON, `\n` terminated, `--pretty` opt-in; float spelling kept via raw spans; `write_number` integer-izes `3.0`→`3`. Ported. |
-| 4 | Corrupt-line policy mid-file | **Rust CI oracle** — zig implements: torn final record dropped with warning `mosql-zig: dropping torn final record at line N`, mid-file corrupt → exit 1 `mosql-zig: invalid JSON record (not the final line)`; smoke asserts both, byte-compat to be confirmed against Rust in CI. |
+| 4 | Corrupt-line policy mid-file | **Rust oracle (`codec.rs`), now matched exactly** — `count {}` (no dedupe) counts non-blank lines WITHOUT parsing (garbage/torn counted, count never fails); a scan's corrupt line exits 1 with rust's `line {n}: invalid JSON at byte {i}: {msg}`, and only once a following line exists — at EOF the failure is the torn final record, dropped silently (rust peeks the next line before erroring). The parser is byte-lenient like rust `json.rs`: bare words parse as strings, unknown escapes keep the literal byte, lone surrogates degrade to U+FFFD, `[1,]` parses, no depth cap. Pinned by the relaxed-parse + corrupt/torn sections of `smoke.sh`. |
 | 5 | String collation | **resolved** — byte-wise (`std::cmp::Ord` on str). Ported. |
 | 6 | `count --distinct` memory strategy | **resolved** — Rust dedupes via `BTreeSet` of serialized docs (streaming set, O(unique)); zig mirrors with the same serialize-into-key set. |
 | 7 | Arena lifetime for collected docs | **resolved** — matched docs are deep-copied out of the per-line scratch arena with exact sizing (rust moves the doc and drops the line buffer; an arena can't free, so the copy is the equivalent move). |

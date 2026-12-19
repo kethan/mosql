@@ -303,7 +303,10 @@ pub fn matches(doc: Val, query: Val) QError!bool {
     switch (query) {
         .null => return true,
         .obj => {},
-        else => return error.BadQuery, // "query must be a JSON object"
+        else => {
+            err_msg = "query must be a JSON object";
+            return error.BadQuery;
+        },
     }
     const map = query.obj;
     if (map.len == 0) return true;

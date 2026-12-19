@@ -59,6 +59,9 @@ pub fn run(
     opts: Options,
     scan: ScanOpts,
 ) RunError!Outcome {
+    corrupt_pending = false;
+    corrupt_msg = "";
+    query.err_msg = "";
     switch (scan.fmt) {
         .ndjson => return runNdjson(arena, line_arena, path, op, q, opts, scan),
         .json => return runJson(arena, line_arena, path, op, q, opts, scan),
@@ -79,7 +82,15 @@ fn runJson(
     _ = line_arena;
     _ = scan;
     const text = codec.readFile(arena, path) catch return error.Io;
-    const v = json.parse(arena, text) catch return error.Corrupt;
+    const v = json.parse(arena, text) catch {
+        var ln: usize = 1;
+        const upto = @min(json.perr_i, text.len);
+        for (text[0..upto]) |c| {
+            if (c == '\n') ln += 1;
+        }
+        setCorrupt(ln);
+        return error.Corrupt;
+    };
     var docs = ValVec.init(arena);
     var values = ValVec.init(arena);
     var unique: ?*UniqSet = null;
@@ -143,7 +154,7 @@ fn runNdjson(
             // EOF: a leftover partial line is the torn final record.
             if (line.len > 0) {
                 line_no += 1;
-                _ = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, true, match_all, count_only);
+                _ = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
                 line_arena.reset();
                 line.len = 0;
             }
@@ -159,7 +170,7 @@ fn runNdjson(
             }
             try line.append(arena, read_buf[chunk..i]);
             line_no += 1;
-            const stop = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, false, match_all, count_only);
+            const stop = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
             line_arena.reset(); // scratch, matched data already copied out
             if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
             line.len = 0;
@@ -167,6 +178,9 @@ fn runNdjson(
         }
     }
 
+    // EOF with a remembered failure and nothing after it: rust treats the
+    // failure as the torn final record and drops it silently.
+    corrupt_pending = false;
     // Both scan exits return early via finish(); this is EOF fallthrough.
     return finish(arena, op, q, opts, docs, values, unique, total);
 }
@@ -501,17 +515,32 @@ fn normalizeDoc(a: *Arena, v: Val) Val {
     }
 }
 
-/// One corrupt-policy decision for both the tree parse and the
-/// validation-only fast path: a torn final record is dropped with a
-/// warning, anything else aborts (checkpoint #4).
-fn parseFail(is_tail: bool, line_no: *usize) RunError!bool {
-    if (is_tail) {
-        var msg: [128]u8 = undefined;
-        const p = warnTorn(&msg, line_no.*);
-        _ = sys.write(sys.STDERR, p);
-        return false;
-    }
-    return error.Corrupt;
+// Rust's corrupt policy: a parse failure only becomes an error once a
+// FOLLOWING line exists (rust peeks the next line; EOF means the failure
+// was the torn final record, dropped silently). The failure message is
+// `line {n}: {json::parse err}` — built the moment parsing fails, while
+// json.perr_* still points at this parse.
+pub var corrupt_msg: []const u8 = "";
+var corrupt_buf: [320]u8 = undefined;
+var corrupt_pending: bool = false;
+
+fn setCorrupt(line_no: usize) void {
+    var i: usize = 0;
+    const put = struct {
+        fn f(dst: []u8, at: *usize, bytes: []const u8) void {
+            @memcpy(dst[at.*..][0..bytes.len], bytes);
+            at.* += bytes.len;
+        }
+    };
+    put.f(&corrupt_buf, &i, "line ");
+    var tmp: [24]u8 = undefined;
+    put.f(&corrupt_buf, &i, mem.itoa(usize, line_no, &tmp));
+    put.f(&corrupt_buf, &i, ": ");
+    put.f(&corrupt_buf, &i, "invalid JSON at byte ");
+    put.f(&corrupt_buf, &i, mem.itoa(usize, json.perr_i, &tmp));
+    put.f(&corrupt_buf, &i, ": ");
+    put.f(&corrupt_buf, &i, json.perr_msg);
+    corrupt_msg = corrupt_buf[0..i];
 }
 
 /// Copy a line-arena document into the persistent arena with exact
@@ -585,26 +614,28 @@ fn handleLine(
     q: Val,
     opts: Options,
     line_no: *usize,
-    is_tail: bool,
     match_all: bool,
     count_only: bool,
 ) RunError!bool {
+    // A remembered failure flushes as soon as ANY following line exists —
+    // rust peeks the next line; EOF with nothing after means torn tail.
+    if (corrupt_pending) return error.Corrupt;
     // Every record parses into the scratch arena (the caller resets it
     // after the line); matched data is deep-copied into the persistent one.
     const text = trimLine(line.slice());
     if (text.len == 0) return false; // blank lines: skipped (checkpoint)
 
-    // `count {}` with no dedupe: validation only — no tree, no allocs.
-    // Acceptance is byte-identical to parse (same grammar, depth cap and
-    // trailing-junk rule); the smoke suite pins the two against each other.
+    // `count {}` with no dedupe: rust's count_records counts non-blank
+    // lines without parsing them at all — garbage lines are counted too.
     if (count_only and match_all and !opts.dedupe) {
-        if (!json.validate(text)) return parseFail(is_tail, line_no);
         total.* += 1;
         return false;
     }
 
     const raw_doc = json.parseScratch(line_arena, text) catch {
-        return parseFail(is_tail, line_no);
+        setCorrupt(line_no.*);
+        corrupt_pending = true;
+        return false;
     };
     const doc = normalizeDoc(line_arena, raw_doc);
 
@@ -753,18 +784,6 @@ fn _arena(a: *Arena) *Arena {
     return a;
 }
 
-fn warnTorn(buf: *[128]u8, line_no: usize) []const u8 {
-    // "mosql-zig: dropping torn final record at line N\n"
-    const prefix = "mosql-file: dropping torn final record at line ";
-    @memcpy(buf[0..prefix.len], prefix);
-    var i = prefix.len;
-    var tmp: [20]u8 = undefined;
-    const num = mem.itoa(usize, line_no, &tmp);
-    @memcpy(buf[i..][0..num.len], num);
-    i += num.len;
-    buf[i] = '\n';
-    return buf[0 .. i + 1];
-}
 
 fn trimLine(s: []const u8) []const u8 {
     var a: usize = 0;

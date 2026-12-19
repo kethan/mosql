@@ -431,7 +431,7 @@ pub fn ofFile(a: *Arena, la: *Arena, path: []const u8, fmt: codec.Format, ropts:
     const scan = exec.ScanOpts{ .fmt = fmt, .ropts = ropts };
     const outcome = exec.run(a, la, path, .find, @as(Val, .{ .null = {} }), opts, scan) catch |e| switch (e) {
         error.Io => return fail("cannot open file"),
-        error.Corrupt => return fail("invalid JSON record (not the final line)"),
+        error.Corrupt => return fail(exec.corrupt_msg),
         error.BadQuery => return fail("bad query"),
         error.OutOfMemory => return error.OutOfMemory,
     };
