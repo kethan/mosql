@@ -480,8 +480,8 @@ jobs:
             grep '^FAIL' /tmp/conformance.log | sed 's/;.*//' \
               | paste -sd', ' - > /tmp/conf-fail.txt
             echo "::error title=conformance ($(grep -c '^FAIL' /tmp/conformance.log) fail): $(cat /tmp/conf-fail.txt)"
-            grep -E '^FAIL' /tmp/conformance.log | head -6 \
-              | paste -sd';' - | cut -c1-1200 > /tmp/conf-det.txt
+            { grep -A2 '^FAIL' /tmp/conformance.log || true; } | head -30 \
+              | tr '\n' ' ' | cut -c1-2400 > /tmp/conf-det.txt
             echo "::notice title=conformance details::$(cat /tmp/conf-det.txt)"
             echo "::notice title=conformance::$(tail -1 /tmp/conformance.log)"
             exit 1
