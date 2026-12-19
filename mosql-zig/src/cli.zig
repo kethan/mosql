@@ -8,6 +8,8 @@
 const sys = @import("sys.zig");
 const mem = @import("mem.zig");
 const json = @import("json.zig");
+const toon = @import("toon.zig");
+const yamlop = @import("yaml.zig");
 const query = @import("query.zig");
 const exec = @import("exec.zig");
 const codec = @import("codec.zig");
@@ -807,6 +809,8 @@ fn parseFormat(v: []const u8) ?codec.Format {
     if (eql(v, "csv")) return .csv;
     if (eql(v, "tsv")) return .tsv;
     if (eql(v, "txt")) return .txt;
+    if (eql(v, "toon")) return .toon;
+    if (eql(v, "yaml")) return .yaml;
     return null;
 }
 
@@ -879,6 +883,20 @@ fn renderFmt(arena: *Arena, data: json.Val, order: []const []const u8, fmt: code
             }
             const cp = arena.dupe(out.slice()) catch return "";
             return cp;
+        },
+        .toon => {
+            const t = toon.stringify(arena, data) catch return "";
+            var out = Arena.Buf{};
+            out.append(arena, t) catch return "";
+            out.appendByte(arena, '\n') catch return "";
+            return out.slice();
+        },
+        .yaml => {
+            const t = yamlop.stringify(arena, data) catch return "";
+            var out = Arena.Buf{};
+            out.append(arena, t) catch return "";
+            out.appendByte(arena, '\n') catch return "";
+            return out.slice();
         },
         .csv, .tsv, .txt => {
             // Flat output: only an array of documents makes rows; anything

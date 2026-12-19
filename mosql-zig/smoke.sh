@@ -393,6 +393,41 @@ else
     echo "note: curl not found — serve checks skipped"
 fi
 
+# --- TOON + YAML (extension formats; BATTLE.md checkpoint #8) ---
+TD="$(mktemp -d)"
+printf '[2]{name,age}:\n  Ada, 36\n  Bob, 41\n' > "$TD/p.toon"
+check "toon tabular count" "2" "$("$BIN" "$TD/p.toon" count '{}')"
+check "toon tabular find" '[{"name":"Ada","age":36},{"name":"Bob","age":41}]' "$("$BIN" "$TD/p.toon" find '{}')"
+printf 'k[2]: x, y\n' > "$TD/i.toon"
+check "toon inline list" '[{"k":["x","y"]}]' "$("$BIN" "$TD/i.toon" find '{}')"
+printf 'm[2:]{v}:\n  a: 1\n  b: 2\n' > "$TD/m.toon"
+check "toon keyed table" '[{"m":{"a":{"v":1},"b":{"v":2}}}]' "$("$BIN" "$TD/m.toon" find '{}')"
+printf '[1]:\n  - a: 1\n    b[2]: x, y\n' > "$TD/n.toon"
+check "toon nested in list" '[{"a":1,"b":["x","y"]}]' "$("$BIN" "$TD/n.toon" find '{}')"
+printf '# comment\na: 1 # trailing kept\n' > "$TD/c.toon"
+check "toon comments" '[{"a":"1 # trailing kept"}]' "$("$BIN" "$TD/c.toon" find '{}')"
+printf 'people[2]{name}:\n  Ada\n' > "$TD/bad.toon"
+check "toon corrupt exit" "1" "$("$BIN" "$TD/bad.toon" find '{}' >/dev/null 2>&1; echo $?)"
+check "toon corrupt msg" "mosql-file: line 1: row count does not match declared length" "$("$BIN" "$TD/bad.toon" find '{}' 2>&1)"
+printf 'name: Ada\nage: 36\ntags:\n  - a\n  - b\nnest:\n  x: [1, 2]\n' > "$TD/y.yaml"
+check "yaml read" '[{"name":"Ada","age":36,"tags":["a","b"],"nest":{"x":[1,2]}}]' "$("$BIN" "$TD/y.yaml" find '{}')"
+check "yaml count" "1" "$("$BIN" "$TD/y.yaml" count '{}')"
+printf 'a: {b: 1, c: two}\nd: "q # not comment"\n' > "$TD/f.yaml"
+check "yaml flow+quoted" '[{"a":{"b":1,"c":"two"},"d":"q # not comment"}]' "$("$BIN" "$TD/f.yaml" find '{}')"
+J="$("$BIN" "$FIX" find '{}')"
+"$BIN" "$FIX" find '{}' --out toon > "$TD/r.toon" 2>/dev/null
+check "toon roundtrip" "$J" "$("$BIN" "$TD/r.toon" find '{}')"
+"$BIN" "$FIX" find '{}' --out yaml > "$TD/r.yaml" 2>/dev/null
+check "yaml roundtrip" "$J" "$("$BIN" "$TD/r.yaml" find '{}')"
+: > "$TD/e.toon"
+check "toon empty file" "[]" "$("$BIN" "$TD/e.toon" find '{}')"
+: > "$TD/e.yaml"
+check "yaml empty file" "[]" "$("$BIN" "$TD/e.yaml" find '{}')"
+check "write ext toon" "0" "$("$BIN" "$FIX" count '{}' --write "$TD/w.toon" >/dev/null 2>&1; echo $?)"
+check "write ext yaml" "0" "$("$BIN" "$FIX" count '{}' --write "$TD/w.yaml" >/dev/null 2>&1; echo $?)"
+check "out bad-format msg" "mosql-file: --out supports json|ndjson|csv|tsv|txt" "$("$BIN" "$FIX" find --out bogon 2>&1 | head -1)"
+rm -rf "$TD"
+
 echo
 echo "smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

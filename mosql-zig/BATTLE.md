@@ -312,3 +312,48 @@ backend), zero `@import("std")` in mosql-zig/src.
   on grow so handed-out slices stay valid, mirroring brk's monotonic heap.
 
 Binary: 245,872 B (gate 350K, rust 298,048).
+
+## Checkpoint #8 — TOON + YAML (extension formats, absent from rust)
+
+rust `mosql-file` supports json/ndjson/csv/tsv/txt only (`codec.rs:18`,
+`Format` enum). At the user's request the zig build adds two extra
+formats — **TOON v4.4** (`.toon`) and a **YAML 1.2 core subset**
+(`.yaml`/`.yml`) — as *documented extension checkpoints*. Conformance
+stays 76/76 against rust: these cases are zig-only smoke checks, never
+silent divergences.
+
+- **Read:** extension dispatch (`codec.fromPath`) → strict
+  whole-document decode → the shared op pipeline. Corrupt input uses
+  the rust-style wrapper: `mosql-file: line {n}: {msg}` (rc1).
+- **Write:** `--out toon|yaml`, `--write x.toon|x.yaml`, plus the
+  serve/render output path (`renderFmt`). The `--out` fail string stays
+  rust-verbatim (`--out supports json|ndjson|csv|tsv|txt`) per the
+  drop-in rule; HELP/`--version` untouched.
+- **TOON:** encoder emits inline lists `key[N]: a,b`, tabular
+  `key[N]{f}:` + rows, keyed `key[N:]{f}:` tables, and list-of-inline
+  nested arrays (`- [2]: 1,2`). Byte-interops with the reference
+  `@toon-format/cli` (each implementation decodes the other's output).
+  Decoder implements strict counts (§13), quote rules (§7.2), JSON
+  number grammar for unquoted numerics, full-line comments, all three
+  delimiters, `[]`/`[0]` empty forms, escaped quotes/`\n`/`\u` keys.
+  Rejected with clear messages: anchors/aliases/tags/merge keys,
+  complex keys, multi-doc. Multi-dimensional headers `key[N][M]:` are
+  neither parsed nor emitted — the reference CLI emits the same
+  list-of-inline form, so interop holds.
+- **YAML subset:** block mappings/sequences (any consistent indent),
+  single-line flow `[..] {..}`, plain/single/double-quoted scalars,
+  `|`/`>` block scalars (clip/strip), comments, one `---`, core-schema
+  types (`.inf`/`.nan` → `null`: the JSON data model has no
+  infinities), compact `- key: v` sequence items. Rejected with clear
+  messages: anchors/aliases/tags, merge keys (`<<`), complex keys,
+  multiple documents, tab indentation.
+- **Semantics:** empty file → `[]` (no records); scalar roots go
+  through mosql's normal `$0` wrap (rust normalize parity); top-level
+  payload key order preserved, nested objects sorted (the 5-DIFFS
+  rule) for every format.
+- **Checks:** smoke 204 → **222/222** (18 toon/yaml cases incl.
+  byte-identical roundtrips of the 5-doc fixture through both formats);
+  cross-validated against `@toon-format/cli` v4.1.1 (encode+decode in
+  both directions) during development.
+
+Binary: 286,224 B (gate 350K, rust 298,048; +~38 KB for both formats).

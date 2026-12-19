@@ -307,6 +307,7 @@ fn autoIdEnabled(fmt: codec.Format, header: ?[]const []const u8, o: Opts) bool {
             return false;
         },
         .txt => return false,
+        .toon, .yaml => return true,
     }
 }
 

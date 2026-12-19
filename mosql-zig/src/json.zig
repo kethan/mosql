@@ -60,6 +60,42 @@ pub const Arr = struct {
 pub var perr_i: usize = 0;
 pub var perr_msg: []const u8 = "";
 
+/// JSON number grammar (RFC 8259 §6): -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+/// — the TOON/YAML readers use it for "decode as number iff it matches"
+/// (§4): anything else, like `05` or `.5`, decodes as a string.
+pub fn isNumToken(tok: []const u8) bool {
+    var i: usize = 0;
+    if (i < tok.len and tok[i] == '-') i += 1;
+    if (i >= tok.len) return false;
+    if (tok[i] == '0') {
+        i += 1;
+    } else if (tok[i] >= '1' and tok[i] <= '9') {
+        while (i < tok.len and tok[i] >= '0' and tok[i] <= '9') : (i += 1) {}
+    } else return false;
+    if (i < tok.len and tok[i] == '.') {
+        i += 1;
+        const d0 = i;
+        while (i < tok.len and tok[i] >= '0' and tok[i] <= '9') : (i += 1) {}
+        if (i == d0) return false;
+    }
+    if (i < tok.len and (tok[i] == 'e' or tok[i] == 'E')) {
+        i += 1;
+        if (i < tok.len and (tok[i] == '+' or tok[i] == '-')) i += 1;
+        const d0 = i;
+        while (i < tok.len and tok[i] >= '0' and tok[i] <= '9') : (i += 1) {}
+        if (i == d0) return false;
+    }
+    return i == tok.len;
+}
+
+/// Parse one complete number token (callers pre-check `isNumToken`).
+pub fn numToken(arena: *Arena, tok: []const u8) ParseError!Val {
+    var p = P{ .arena = arena, .s = tok, .i = 0 };
+    const v = try p.number();
+    if (p.i != tok.len) return error.InvalidNumber;
+    return v;
+}
+
 pub fn perrText(a: *Arena) []const u8 {
     var b = Arena.Buf{};
     b.append(a, "invalid JSON at byte ") catch return "invalid JSON";

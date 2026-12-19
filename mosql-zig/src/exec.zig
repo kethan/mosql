@@ -10,6 +10,8 @@
 const sys = @import("sys.zig");
 const mem = @import("mem.zig");
 const json = @import("json.zig");
+const toon = @import("toon.zig");
+const yaml = @import("yaml.zig");
 const query = @import("query.zig");
 const codec = @import("codec.zig");
 const Arena = mem.Arena;
@@ -65,6 +67,8 @@ pub fn run(
     switch (scan.fmt) {
         .ndjson => return runNdjson(arena, line_arena, path, op, q, opts, scan),
         .json => return runJson(arena, line_arena, path, op, q, opts, scan),
+        .toon => return runToon(arena, line_arena, path, op, q, opts, scan),
+        .yaml => return runYaml(arena, line_arena, path, op, q, opts, scan),
         .csv, .tsv, .txt => return runDelimited(arena, line_arena, path, op, q, opts, scan),
     }
 }
@@ -91,6 +95,18 @@ fn runJson(
         setCorrupt(ln);
         return error.Corrupt;
     };
+    return runWholeDoc(arena, v, op, q, opts);
+}
+
+/// Whole-document formats (json/toon/yaml) share the op pipeline once the
+/// file has decoded to one value: an array of docs, or a single doc.
+fn runWholeDoc(
+    arena: *Arena,
+    v: Val,
+    op: Op,
+    q: Val,
+    opts: Options,
+) RunError!Outcome {
     var docs = ValVec.init(arena);
     var values = ValVec.init(arena);
     var unique: ?*UniqSet = null;
@@ -113,6 +129,52 @@ fn runJson(
         if (stop) break;
     }
     return finish(arena, op, q, opts, docs, values, unique, total);
+}
+
+/// `.toon` whole-document decode (extension format, checkpoint #8).
+fn runToon(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+    scan: ScanOpts,
+) RunError!Outcome {
+    _ = line_arena;
+    _ = scan;
+    const text = codec.readFile(arena, path) catch return error.Io;
+    const v = toon.parse(arena, text) catch |e| switch (e) {
+        error.BadToon => {
+            setCorruptText(toon.derr_line, toon.derr_msg);
+            return error.Corrupt;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return runWholeDoc(arena, v, op, q, opts);
+}
+
+/// `.yaml` whole-document decode (extension format, checkpoint #8).
+fn runYaml(
+    arena: *Arena,
+    line_arena: *Arena,
+    path: []const u8,
+    op: Op,
+    q: Val,
+    opts: Options,
+    scan: ScanOpts,
+) RunError!Outcome {
+    _ = line_arena;
+    _ = scan;
+    const text = codec.readFile(arena, path) catch return error.Io;
+    const v = yaml.parse(arena, text) catch |e| switch (e) {
+        error.BadYaml => {
+            setCorruptText(yaml.derr_line, yaml.derr_msg);
+            return error.Corrupt;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return runWholeDoc(arena, v, op, q, opts);
 }
 
 fn runNdjson(
@@ -541,6 +603,25 @@ fn setCorrupt(line_no: usize) void {
     put.f(&corrupt_buf, &i, ": ");
     put.f(&corrupt_buf, &i, json.perr_msg);
     corrupt_msg = corrupt_buf[0..i];
+}
+
+/// `line {n}: {msg}` for the extension formats (toon/yaml).
+pub fn setCorruptText(line_no: usize, msg: []const u8) void {
+    var pos: usize = 0;
+    const put = struct {
+        fn f(dst: []u8, at: *usize, bytes: []const u8) void {
+            if (at.* + bytes.len <= dst.len) {
+                @memcpy(dst[at.*..][0..bytes.len], bytes);
+                at.* += bytes.len;
+            }
+        }
+    };
+    put.f(&corrupt_buf, &pos, "line ");
+    var tmp: [24]u8 = undefined;
+    put.f(&corrupt_buf, &pos, mem.itoa(usize, line_no, &tmp));
+    put.f(&corrupt_buf, &pos, ": ");
+    put.f(&corrupt_buf, &pos, msg);
+    corrupt_msg = corrupt_buf[0..pos];
 }
 
 /// Copy a line-arena document into the persistent arena with exact

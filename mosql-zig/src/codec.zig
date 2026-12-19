@@ -3,10 +3,12 @@
 // ported from mosql-file's codec.rs — the readers/writers must agree
 // row for row and byte for byte.
 const json = @import("json.zig");
+const toon = @import("toon.zig");
+const yamlz = @import("yaml.zig");
 const Arena = @import("mem.zig").Arena;
 const sys = @import("sys.zig");
 
-pub const Format = enum { ndjson, json, csv, tsv, txt };
+pub const Format = enum { ndjson, json, csv, tsv, txt, toon, yaml };
 
 pub fn eql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
@@ -22,6 +24,8 @@ pub fn fromExtension(ext: []const u8) ?Format {
     if (eql(ext, "csv")) return .csv;
     if (eql(ext, "tsv")) return .tsv;
     if (eql(ext, "txt")) return .txt;
+    if (eql(ext, "toon")) return .toon;
+    if (eql(ext, "yaml") or eql(ext, "yml")) return .yaml;
     return null;
 }
 
@@ -49,6 +53,8 @@ pub fn extension(f: Format) []const u8 {
         .csv => "csv",
         .tsv => "tsv",
         .txt => "txt",
+        .toon => "toon",
+        .yaml => "yaml",
     };
 }
 
@@ -468,6 +474,18 @@ pub fn encode(a: *Arena, docs: []const json.Val, fmt: Format, header: []const []
         .csv => encodeDelimited(&out, a, docs, header, ',', opts),
         .tsv => encodeDelimited(&out, a, docs, header, '\t', opts),
         .txt => encodeTxt(&out, a, docs, opts),
+        .toon => {
+            const val: json.Val = .{ .arr = @constCast(docs) };
+            const t = toon.stringify(a, val) catch return "";
+            out.append(a, t) catch {};
+            out.appendByte(a, '\n') catch {};
+        },
+        .yaml => {
+            const val: json.Val = .{ .arr = @constCast(docs) };
+            const t = yamlz.stringify(a, val) catch return "";
+            out.append(a, t) catch {};
+            out.appendByte(a, '\n') catch {};
+        },
     }
     const cp = a.dupe(out.slice()) catch return "";
     return cp;
