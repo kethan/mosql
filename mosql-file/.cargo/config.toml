@@ -16,6 +16,14 @@ t = "test --features std-panic"
 # `--gc-sections` drops unreachable sections, and pinning the page size to the
 # real 4 KB stops the linker padding segments for a 2 MB page assumption.
 # Together they pay for the flat-object/arena parser without growing the binary.
+#
+# `.eh_frame`/`.eh_frame_hdr` (≈50 KB — 14% of the binary) exist for
+# unwinding, and this crate never unwinds: `panic = "abort"`, no std
+# backtrace, no C++ exceptions crossing Rust frames, single-threaded
+# server, nothing calls glibc `backtrace()`. They cannot be dropped here:
+# `-C force-unwind-tables=no` is a no-op on this target and rust-lld
+# rejects `--remove-section`. CI strips them post-link instead — see
+# `scripts/strip-eh.sh`.
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
   "-C", "link-arg=-Wl,--gc-sections",

@@ -1,0 +1,12 @@
+.{
+    .name = .tinymongo,
+    .version = "0.0.1",
+    .fingerprint = 0xc459_657c_b377_6f58,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+    },
+}

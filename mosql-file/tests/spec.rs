@@ -175,6 +175,85 @@ fn limit_and_skip_return_the_same_rows_with_early_stop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The window pipeline is one order on every engine: sort → dedupe
+/// (`--distinct`) → skip → limit. Dedupe-first is what SQL SELECT DISTINCT
+/// and the remote `--target` path do, and it is the only order where
+/// `--limit n` returns n unique docs; `count` walks the same window, so
+/// `count --skip` skips matches (README: count respects --skip/--limit).
+#[test]
+fn distinct_and_count_share_one_window_order() {
+    let dir = temp_dir("windoworder");
+    let path = dir.join("rows.ndjson");
+    // Two exact-duplicate pairs (whole documents), then unique rows.
+    let body = concat!(
+        r#"{"g":"a","n":1}"#,
+        "\n",
+        r#"{"g":"a","n":1}"#,
+        "\n",
+        r#"{"g":"a","n":2}"#,
+        "\n",
+        r#"{"g":"b","n":3}"#,
+        "\n",
+        r#"{"g":"b","n":3}"#,
+        "\n",
+        r#"{"g":"c","n":4}"#,
+        "\n",
+        r#"{"g":"d","n":5}"#,
+        "\n",
+    );
+    std::fs::write(&path, body).unwrap();
+    let target = Target::File {
+        path: path.to_string_lossy().into_owned(),
+    };
+
+    let run = |op: &str, query: &str, distinct: bool, skip: Option<i64>, limit: Option<i64>| {
+        let mut req = Request::new(target.clone(), op);
+        req.query = parse(query);
+        req.opts.distinct = distinct;
+        req.opts.skip = skip;
+        req.opts.limit = limit;
+        store::execute(&req).unwrap()
+    };
+    let ns = |v: Val| -> Vec<i64> {
+        v.as_arr()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_obj().unwrap()["n"].as_i64().unwrap())
+            .collect()
+    };
+
+    // Dedupe-first: 7 rows → 5 unique docs [1, 2, 3, 4, 5].
+    assert_eq!(ns(run("find", "{}", true, None, None)), vec![1, 2, 3, 4, 5]);
+    // --limit 3 returns THREE unique docs (window-first would return two:
+    // the first three rows are 1,1,2 → deduped to 1,2).
+    assert_eq!(ns(run("find", "{}", true, None, Some(3))), vec![1, 2, 3]);
+    // skip runs after the dedupe: drop the first unique doc.
+    assert_eq!(ns(run("find", "{}", true, Some(1), Some(2))), vec![2, 3]);
+    // find-one walks the deduped stream too (second *unique* doc, not the
+    // second raw row — which is a duplicate of the first).
+    let one = run("find-one", "{}", true, Some(1), None);
+    assert_eq!(one.as_obj().unwrap()["n"].as_i64(), Some(2));
+    // find-one --skip alone keeps raw order (no dedupe requested).
+    let one_raw = run("find-one", "{}", false, Some(1), None);
+    assert_eq!(one_raw.as_obj().unwrap()["n"].as_i64(), Some(1));
+
+    // count shares the window: unique docs, then skip/limit.
+    assert_eq!(run("count", "{}", true, None, None).as_i64(), Some(5));
+    assert_eq!(run("count", "{}", true, Some(1), None).as_i64(), Some(4));
+    assert_eq!(run("count", "{}", true, None, Some(3)).as_i64(), Some(3));
+    // Plain count: the fast path (match-all) applies skip-then-limit —
+    // README: count respects --skip/--limit.
+    assert_eq!(run("count", "{}", false, Some(4), None).as_i64(), Some(3));
+    assert_eq!(run("count", "{}", false, Some(5), Some(10)).as_i64(), Some(2));
+    // …and so does the streaming path behind a real predicate.
+    assert_eq!(
+        run("count", r#"{"g":{"$exists":true}}"#, false, Some(4), None).as_i64(),
+        Some(3),
+        "streaming count applies skip too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn no_header_queries_use_dollar_fields() {
     let dir = temp_dir("noheader");

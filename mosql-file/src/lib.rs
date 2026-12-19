@@ -19,6 +19,9 @@
 //! * [`store`]   — database-directory / single-file resolution + executor
 //! * [`stdio`]   — persistent `--stdio` JSON-RPC loop
 //! * [`serve`]   — HTTP front door: `POST /query` + optional static files
+//!   (feature `serve`, default-on)
+//! * [`rest`]    — `/api/v1/{collection}` Feathers/uflite-compatible REST
+//!   (feature `serve`, default-on)
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -38,10 +41,23 @@ pub mod json;
 pub mod pattern;
 pub mod prefilter;
 pub mod schema;
-pub mod serve;
 pub mod stdio;
 pub mod store;
 pub mod sys;
+
+/// HTTP server + Feathers REST dialect (`serve`, `/api/v1`, the embedded
+/// dashboard). Default-on feature; `--no-default-features` compiles the
+/// minimal CLI + stdio binary without this surface.
+#[cfg(feature = "serve")]
+pub mod rest;
+#[cfg(feature = "serve")]
+pub mod serve;
+
+/// `--target <name>` remote serverless-DB backends (native transport +
+/// Turso). Compiled only with `--features remote`; the default build is
+/// unchanged.
+#[cfg(feature = "remote")]
+pub mod remote;
 
 #[cfg(test)]
 #[path = "columns_tests.rs"]
