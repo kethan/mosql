@@ -108,6 +108,27 @@ named cause: rust's scanner does bounded top-K for `--limit`
 (`81d2be8`), while zig sorts the full match set and windows after —
 an M3 perf checkpoint, not a mystery.
 
+## Round 3 results (2026-12-19, drop-in build, dispatch run 50458109327)
+
+Full M0–M5 binary (248,576 B), same corpus and shared argv, min-of-3:
+
+| op | rust | mosql-zig | winner |
+| --- | ---: | ---: | --- |
+| `count {}` | 181 ms | **111 ms** | **zig 1.6x** (count now counts without parsing) |
+| `count {"city":"Pune"}` | **347 ms** | 447 ms | rust 1.3x |
+| `find {}` (all 2M) | 3819 ms | **2380 ms** | **zig 1.6x** |
+| `find {"age":{"$gt":60}}` | 2277 ms | **1063 ms** | **zig 2.1x** |
+| `find-one {"name":"user999999"}` | **118 ms** | 225 ms | rust 1.9x |
+| `distinct city` | 1599 ms | **760 ms** | **zig 2.1x** |
+| `find --sort {"age":-1} --limit 100` | **1933 ms** | 5748 ms | rust 3.0x (rust bounded top-K, `81d2be8`; zig full-sorts — same named M3 checkpoint) |
+
+**zig wins 4 of 7**, including every collect-and-serialize op and the
+`count {}` fast path; rust wins the pure-parse pair and sort (known
+cause above). Between rounds, two memory bugs that killed every 2M-row
+scan were fixed (streamed stdout, geometric arena growth — a 100k-row
+`find` used to die at 3.8 GB RSS) and the sort comparator stopped
+re-splitting field paths per comparison.
+
 ## Round 2 results (2026-12-18, after the first speed pass)
 
 Same corpus on all contenders: `bench/gen.py /tmp/bench 2000000`
