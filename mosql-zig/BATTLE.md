@@ -357,3 +357,9 @@ silent divergences.
   both directions) during development.
 
 Binary: 286,224 B (gate 350K, rust 298,048; +~38 KB for both formats).
+
+Post-change battle run `50530146167` (dispatch, sha `97df937`): success —
+conformance **76/76**, size gate green, and the Round-3 profile is unchanged
+(zig wins 4/7 time ops: count 204/164, find all 5680/3086, age>60
+3422/1482, distinct 2339/1093; small-op peak RSS ~8.7 MB vs rust's
+170 MB floor). The new formats touch no ndjson/csv hot paths.
