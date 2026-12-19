@@ -533,6 +533,29 @@ jobs:
           pair "find-one"        "$C" find-one '{"name":"user999999"}'
           pair "distinct city"   "$C" distinct city
           pair "find sort limit" "$C" find '{}' --sort '{"age":-1}' --limit 100
+          # Peak RSS, one extra run per binary per op: python's
+          # getrusage(RUSAGE_CHILDREN) of a fresh interpreter = that one
+          # child's max RSS (KB on Linux). Separate from pair() so the
+          # timing loop stays a tight shell loop with no interpreter tax.
+          rss() {
+            python3 -c 'import resource, subprocess, sys
+subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)' "$@"
+          }
+          mempair() {
+            local label="$1"; shift
+            local rz zz
+            rz=$(rss "$R" "$@")
+            zz=$(rss "$Z" "$@")
+            echo "$label rust=${rz}kB zig=${zz}kB" >> "$res"
+          }
+          mempair "count {}"        "$C" count '{}'
+          mempair "count city"      "$C" count '{"city":"Pune"}'
+          mempair "find all"        "$C" find '{}'
+          mempair "find age>60"     "$C" find '{"age":{"$gt":60}}'
+          mempair "find-one"        "$C" find-one '{"name":"user999999"}'
+          mempair "distinct city"   "$C" distinct city
+          mempair "find sort limit" "$C" find '{}' --sort '{"age":-1}' --limit 100
           echo "::notice title=battle::$(tr '\n' ';' < "$res")"
 
       # Hand the artifact out of CI: the runner images are the only place this
