@@ -715,17 +715,16 @@ fn finish(
         return .{ .data = .{ .int = n } };
     }
     if (op == .distinct) {
-        if (opts.sort.len > 0) {
-            const scratch = try allocVals(_arena(arena), values.len);
-            query.sortDocs(values, opts.sort, scratch);
-        }
         var seen = try UniqSet.init(arena);
         var out = ValVec.init(arena);
         for (values) |v| {
             if (try seen.insertVal(arena, v)) try out.push(v);
         }
-        const w = window(arena, out.slice(), opts);
-        return .{ .data = .{ .arr = w } };
+        // rust parity: the distinct command emits its set ordered by each
+        // value's JSON serialization (rust collects into BTreeSet<to_json>),
+        // and --sort/--skip/--limit do not apply to it.
+        sortValsByJson(arena, out.slice());
+        return .{ .data = .{ .arr = out.slice() } };
     }
     if (opts.sort.len > 0) {
         const scratch = try allocVals(arena, docs.len);
@@ -824,6 +823,65 @@ fn contains(keys: []const []const u8, k: []const u8) bool {
 
 /// Exact dedupe on serialized form (find/count --distinct) or on values
 /// (the distinct op): open-addressed FNV-1a, full byte compare on hit.
+
+/// Order distinct values exactly like rust's BTreeSet<to_json>: by each
+/// value's JSON serialization bytes. Single-threaded CLI; allocation is
+/// arena-backed and released with the arena.
+const JsonPair = struct { key: []const u8, val: json.Val };
+
+fn sortValsByJson(arena: *Arena, vals: []json.Val) void {
+    if (vals.len < 2) return;
+    const n = vals.len;
+    var pairs: []JsonPair = undefined;
+    pairs = allocPairs(arena, n) catch return;
+    for (vals, 0..) |v, idx| {
+        var b = Arena.Buf{};
+        json.writeVal(&b, arena, v) catch {
+            pairs[idx] = .{ .key = "", .val = v };
+            continue;
+        };
+        pairs[idx] = .{ .key = b.slice(), .val = v };
+    }
+    // merge sort on key bytes
+    var tmp: []JsonPair = allocPairs(arena, n) catch return;
+    var w: usize = 1;
+    while (w < n) : (w *%= 2) {
+        var i: usize = 0;
+        while (i < n) : (i += 2 * w) {
+            const mid = @min(i + w, n);
+            const end = @min(i + 2 * w, n);
+            var a = i;
+            var b = mid;
+            var k = i;
+            while (k < end) : (k += 1) {
+                if (a < mid and (b >= end or bytesLe(pairs[a].key, pairs[b].key))) {
+                    tmp[k] = pairs[a];
+                    a += 1;
+                } else {
+                    tmp[k] = pairs[b];
+                    b += 1;
+                }
+            }
+        }
+        @memcpy(pairs[0..n], tmp[0..n]);
+    }
+    for (pairs, 0..) |p, idx| vals[idx] = p.val;
+}
+
+fn bytesLe(a: []const u8, b: []const u8) bool {
+    const m = @min(a.len, b.len);
+    for (0..m) |i| {
+        if (a[i] != b[i]) return a[i] < b[i];
+    }
+    return a.len <= b.len;
+}
+
+fn allocPairs(arena: *Arena, n: usize) ![]JsonPair {
+    var l = try mem.List(JsonPair).initCapacity(arena, n);
+    for (0..n) |_| try l.append(.{ .key = "", .val = .{ .null = {} } });
+    return l.toOwned();
+}
+
 pub const UniqSet = struct {
     hashes: []u64 = &.{},
     keys: [][]const u8 = &.{},

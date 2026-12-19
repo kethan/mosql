@@ -112,11 +112,11 @@ check "find-one --limit 0" "null" "$("$BIN" "$FIX" find-one '{}' --limit 0)"
 
 # --- distinct ---
 d=$("$BIN" "$FIX" distinct active)
-check "distinct active" '[true,false]' "$d"
+check "distinct active" '[false,true]' "$d"
 d=$("$BIN" "$FIX" distinct age)
-check "distinct age (null included)" '[30,25,35,null]' "$d"
+check "distinct age (null included)" '[25,30,35,null]' "$d"
 d=$("$BIN" "$FIX" distinct addr.city '{"age":{"$gt":20}}')
-check "distinct with query" '["Paris","Lyon","Nice","Berlin"]' "$d"
+check "distinct with query" '["Berlin","Lyon","Nice","Paris"]' "$d"
 
 # --- --distinct dedupe on find/count ---
 check "no array-contains (values_equal)" "0" "$("$BIN" "$FIX" count '{"tags":"a"}')"
@@ -213,7 +213,7 @@ check "csv quoted cell" 'bob, jr' "$("$BIN" "$F2/t.csv" find-one '{"name":"bob, 
 check "csv count age>26" "2" "$("$BIN" "$F2/t.csv" count '{"age":{"$gt":26}}')"
 check "csv coerced int" "1" "$("$BIN" "$F2/t.csv" count '{"age":30}')"
 check "csv sort desc" "carol" "$("$BIN" "$F2/t.csv" find '{}' --sort '{"age":-1}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["name"])')"
-check "csv distinct" '["Paris","Lyon","Nice"]' "$("$BIN" "$F2/t.csv" distinct city)"
+check "csv distinct" '["Lyon","Nice","Paris"]' "$("$BIN" "$F2/t.csv" distinct city)"
 check "csv raw str match" "1" "$("$BIN" "$F2/t.csv" count '{"age":"30"}' --raw)"
 check "csv no-header keys" '$1' "$("$BIN" "$F2/nh.csv" find '{}' --no-header | python3 -c 'import json,sys; print(list(json.load(sys.stdin)[0])[0])')"
 check "tsv find" "2" "$("$BIN" "$F2/t.tsv" find '{}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"

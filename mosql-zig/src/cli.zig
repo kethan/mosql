@@ -28,45 +28,61 @@ pub const HELP =
     \\USAGE
     \\  mosql-file <file | -> <command> [args...] [flags...]
     \\  mosql-file --db <dir> <collection> <command> [args...] [flags...]
-  \\  mosql-file serve [--addr ip:port] [--static dir] [--paginate n]
+    \\  mosql-file --db <dir> collections
+    \\  mosql-file --db <dir> drop <collection>
+    \\  mosql-file --stdio
+    \\  mosql-file serve [--addr ip:port] [--static dir] [--paginate n]
     \\
     \\COMMANDS
-    \\  find [query] [select]        find documents (JSON array on stdout)
+    \\  find [query] [select]        find documents
     \\  find-one [query] [select]    first matching document (null when none)
     \\  count [query]                number of matching documents
     \\  distinct <field> [query]     distinct values of a field
-    \\  insert <doc|docs>            insert one document or an array of documents
-    \\  update <query> <update>      update matching documents (see --upsert)
-    \\  delete [query]               delete matching documents (see --allow-delete-all)
+    \\  insert <doc_or_array>        insert one or many documents
+    \\  update <query> <update>      update matching documents
+    \\  update-one <query> <update>  update the first match
+    \\  delete <query>               delete matching documents
+    \\  delete-one <query>           delete the first match
     \\  aggregate <pipeline>         run an aggregation pipeline
-    \\  schema                       describe the file: fields, types, ranges
-    \\  collections                  list collections in --db <dir>
-    \\  drop <collection>            delete a collection file
+    \\  schema                       describe the file: fields, types, ranges, nulls
+    \\                               (one streaming pass; --sample <n> sets its depth)
+    \\  serve                        HTTP server in-process: POST /query (one JSON
+    \\                               body -> engine), GET/HEAD static files from
+    \\                               --static; loopback by default
     \\
     \\FLAGS
-    \\  --select <json|a,b>          projection
-    \\  --sort <json>                sort spec, e.g. {"age":-1}
-    \\  --skip <n> --limit <n>       windowing
-    \\  --distinct                   dedupe results (find / count)
-    \\  --out <json|ndjson|csv|tsv>  output encoding (default json)
-    \\  --write <path>               write output to a file (format from extension)
-    \\  --in/--format <fmt>          input / create format
-    \\  -d, --delim <c>              delimiter for csv/tsv/txt
-    \\  --no-header --raw            flat-file read options
-    \\  --auto-id --no-id            _id generation control
-    \\  --dry-run                    compute, do not persist
-    \\  --upsert                     update or insert (update)
-    \\  --allow-delete-all           confirm delete with an empty query
-    \\  --returning [sel]            include affected documents in the result
-    \\  --sample <n>                 rows schema reads before it stops (default 20000)
-    \\  --db <dir> --collection <c>  collection target
-    \\  --pretty                     indented output
-    \\  --help --version
+    \\  --db <dir>                database directory (collections are <name>.<ext>)
+    \\  --select <json|a,b>       projection
+    \\  --sort <json>             sort spec, e.g. {"age":-1}
+    \\  --skip <n> --limit <n>    windowing
+    \\  --distinct                dedupe results (find / count)
+    \\  --upsert                  create the document when update matches nothing
+    \\  --allow-delete-all        required to delete with an empty {} query
+    \\  --returning [*|f1,f2]     return affected documents (bare = all fields)
+    \\  --in <csv|tsv|txt|json|ndjson>   input format override
+    \\  --out <json|ndjson|csv|tsv>      output format for results
+    \\  --write <path>            write results to <path> (format from its extension)
+    \\  -d <char>                 TXT split delimiter
+    \\  --no-header               CSV/TSV rows have no header (fields $1,$2,…)
+    \\                            TXT is always headerless: fields are $1,$2,…
+    \\  --raw                     keep CSV/TSV/TXT cells as strings
+    \\  --auto-id                 always inject a generated 24-hex _id
+    \\  --no-id                   never inject an _id
+    \\  --format <ext>            format for newly created collections
+    \\  --dry-run                 compute the mutation without writing to disk
+    \\  --sample <n>              rows schema reads before it stops (default 20000)
+    \\  --pretty                  pretty-print JSON output
+    \\  --stdio                   persistent newline-delimited JSON-RPC on stdin
+    \\  --addr <ip:port>          serve listen address (default 127.0.0.1:8787)
+    \\  --static <dir>            serve files from <dir> (GET / -> index.html)
+    \\  --paginate <n>            REST find returns Feathers pages {total,limit,skip,data}
+    \\                            of n rows (default page size = paginate.default)
+    \\  --paginate-max <n>        cap the effective $limit (paginate.max; needs --paginate)
     \\
-    \\EXIT
-    \\  0 ok · 1 runtime error · 2 usage error
+    \\JSON arguments accept relaxed syntax (unquoted keys, single quotes, trailing
+    \\commas) and `@file.json` to read the payload from a file.
     \\
-;
+    ;
 
 pub fn run(args: []const []const u8) u8 {
     var arena = Arena.init();
