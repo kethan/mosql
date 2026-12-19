@@ -26,7 +26,15 @@ pub const Arena = struct {
     pub fn alloc(self: *Arena, n: usize) ![]u8 {
         if (alignUp(self.pos, 8) + n > self.cap) {
             const used = self.pos - self.base;
-            const size = alignUp(used + n + MIN_GROW, 4096);
+            // Grow geometrically, not by a fixed +MIN_GROW: every grow
+            // copies `used` bytes into a fresh mapping and ABANDONS the old
+            // one (its touched pages stay resident). Linear +64 KB refills
+            // made peak RSS ~ A^2/128 KB — a 100 k-row `find` died at
+            // 3.8 GB. Doubling keeps abandoned pages at ~2x live data.
+            // cap/base are absolute addresses — double the MAPPING SIZE.
+            const map_size = if (self.cap > self.base) self.cap - self.base else 0;
+            const dbl = map_size * 2;
+            const size = alignUp(@max(used + n + MIN_GROW, dbl), 4096);
             const nbase = sys.mmap(size);
             if (nbase == 0) return error.OutOfMemory;
             if (used > 0) {

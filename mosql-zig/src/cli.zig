@@ -896,7 +896,45 @@ fn renderFmt(arena: *Arena, data: json.Val, order: []const []const u8, fmt: code
 }
 
 fn renderStdout(arena: *Arena, data: json.Val, order: []const []const u8, out_fmt: ?codec.Format, pretty: bool) u8 {
-    const text = renderFmt(arena, data, order, out_fmt orelse .json, pretty);
+    const fmt = out_fmt orelse .json;
+    // Compact json/ndjson to stdout streams in ~1 MB chunks. Buffering the
+    // whole payload (renderFmt's Buf growth + arena.dupe) costs ~4x the
+    // output bytes: a 2M-row `find` peaked past 3.8 GB and got OOM-killed
+    // on the battle corpus. --write and --pretty still buffer — rust does
+    // too (serde_json renders the whole payload before it writes).
+    if (!pretty and (fmt == .json or fmt == .ndjson)) {
+        var chunk = Arena.Buf{};
+        const flush = struct {
+            fn f(b: *Arena.Buf) void {
+                if (b.len > 0) {
+                    _ = sys.write(sys.STDOUT, b.slice());
+                    b.len = 0;
+                }
+            }
+        };
+        if (data == .arr and fmt == .json) {
+            chunk.appendByte(arena, '[') catch return oom();
+            for (data.arr, 0..) |item, idx| {
+                if (idx != 0) chunk.appendByte(arena, ',') catch return oom();
+                writeInOrder(&chunk, arena, item, order) catch return oom();
+                if (chunk.len >= 1 << 20) flush.f(&chunk);
+            }
+            chunk.appendByte(arena, ']') catch return oom();
+            chunk.appendByte(arena, '\n') catch return oom();
+        } else if (data == .arr and fmt == .ndjson) {
+            for (data.arr) |item| {
+                writeInOrder(&chunk, arena, item, order) catch return oom();
+                chunk.appendByte(arena, '\n') catch return oom();
+                if (chunk.len >= 1 << 20) flush.f(&chunk);
+            }
+        } else {
+            writeInOrder(&chunk, arena, data, order) catch return oom();
+            chunk.appendByte(arena, '\n') catch return oom();
+        }
+        flush.f(&chunk);
+        return 0;
+    }
+    const text = renderFmt(arena, data, order, fmt, pretty);
     _ = sys.write(sys.STDOUT, text);
     return 0;
 }
