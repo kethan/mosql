@@ -225,7 +225,8 @@ check "json array find" "3" "$("$BIN" "$F2/t.json" find '{}' | python3 -c 'impor
 check "json scalar wrap" '{"$0":5}' "$("$BIN" "$F2/t.json" find-one '{"$0":5}')"
 check "ndjson scalar wrap" '{"$0":5}' "$(printf '5\n{"a":1}\n' | "$BIN" - find-one '{"$0":5}')"
 check "out csv header" "name,age,city" "$("$BIN" "$F2/t.csv" find '{}' --out csv | head -1)"
-check "write csv lands" "4" "$(wc -l < "$F2/out.csv" 2>/dev/null || $BIN "$F2/t.csv" find '{}' --write "$F2/out.csv" >/dev/null && wc -l < "$F2/out.csv" | tr -d ' ')"
+if [ ! -f "$F2/out.csv" ]; then "$BIN" "$F2/t.csv" find '{}' --write "$F2/out.csv" >/dev/null; fi
+check "write csv lands" "4" "$(wc -l < "$F2/out.csv" | tr -d ' ')"
 check "write no ext exit" "2" "$("$BIN" "$F2/t.csv" find '{}' --write "$F2/noext" 2>/dev/null; echo $?)"
 
 

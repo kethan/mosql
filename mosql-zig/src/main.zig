@@ -1,40 +1,27 @@
-// mosql-zig entry — pure no-std: the kernel hands us the stack, we
-// split argv in place, dispatch, exit_group. (Pattern proven by
-// tinymongo/src/cli_linux.zig; no std.start, no libc, no TLS data.)
+// mosql-zig entry — no std: crt1 hands us argc/argv, we split them in
+// place, dispatch, return the exit code. (libc arrives only for
+// tiny-net's HTTPS client — the runtime code stays @import("std")-free.)
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 
 var g_args: [64][]const u8 = undefined;
 
-pub fn _start() callconv(.naked) noreturn {
-    if (builtin.cpu.arch != .x86_64)
-        @compileError("mosql-zig: custom _start is x86_64-only in M1");
-    asm volatile (
-        \\xorl %%ebp, %%ebp
-        \\movq %%rsp, %%rdi // argc at (%rsp), argv at 8(%rsp)
-        \\andq $-16, %%rsp
-        \\callq *%[m]
-        \\movl %%eax, %%edi
-        \\movl $231, %%eax // exit_group
-        \\syscall
-        :
-        : [m] "r" (&run),
-    );
-}
-
-fn run(raw_rsp: usize) callconv(.c) u8 {
-    const argc = @as(*const usize, @ptrFromInt(raw_rsp)).*;
-    const argv: [*][*:0]const u8 = @ptrFromInt(raw_rsp + @sizeOf(usize));
+/// libc entry (crt1 → main). tiny-net's HTTPS client pulls in libc, so
+/// the freestanding naked _start gives way to the normal C ABI entry —
+/// same argv split, same cli.run dispatch (and unlocks non-x86_64).
+pub fn main(argc: i32, argv: [*][*:0]const u8, envp: [*][*:0]const u8) callconv(.c) i32 {
+    _ = envp;
+    const n: usize = @max(@as(usize, @intCast(argc)), 0);
     var i: usize = 0;
-    while (i < argc and i < g_args.len) : (i += 1) {
+    while (i < n and i < g_args.len) : (i += 1) {
         const p = argv[i];
         var len: usize = 0;
         while (p[len] != 0) len += 1;
         g_args[i] = p[0..len];
     }
-    return cli.run(g_args[0..@min(argc, g_args.len)]);
+    return cli.run(g_args[0..@min(n, g_args.len)]);
 }
 
 comptime {
-    @export(&_start, .{ .name = "_start" });
+    @export(&main, .{ .name = "main" });
 }

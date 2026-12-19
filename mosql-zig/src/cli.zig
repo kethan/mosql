@@ -12,6 +12,8 @@ const query = @import("query.zig");
 const exec = @import("exec.zig");
 const codec = @import("codec.zig");
 const store = @import("store.zig");
+const remote = @import("remote.zig");
+const stdio_mod = @import("stdio.zig");
 const agg = @import("agg.zig");
 const schema = @import("schema.zig");
 const rest = @import("rest.zig");
@@ -76,6 +78,7 @@ pub fn run(args: []const []const u8) u8 {
     var skip: i64 = 0;
     var limit: ?i64 = null;
     var dedupe = false;
+    var target_name: ?[]const u8 = null;
     var out_fmt: ?codec.Format = null; // --out (null = json)
     var pretty = false;
     var raw = false;
@@ -190,6 +193,7 @@ pub fn run(args: []const []const u8) u8 {
             i += 1;
             if (i >= args.len) return usage(a);
             if (args[i].len == 0) return fail("--target requires a name", 2);
+            target_name = args[i];
         } else if (eql(a, "--paginate") or eql(a, "--paginate-max")) {
             i += 1;
             if (i >= args.len) return usage(a);
@@ -277,7 +281,7 @@ pub fn run(args: []const []const u8) u8 {
                 .{ .default = d, .max = paginate_max_flag }
             else
                 null;
-            serve_mod.run(addr, static_flag, pg);
+            serve_mod.run(addr, static_flag, pg, target_name);
         }
     }
 
@@ -321,6 +325,80 @@ pub fn run(args: []const []const u8) u8 {
             error.BadSelect => return fail(select_err, 2),
             error.OutOfMemory => return oom(),
         };
+    }
+
+    // ---------------------------------------------------------- remote --target
+    if (target_name) |tname| {
+        if (tgt == .db) {
+            return fail("--target does not combine with --db; pass a table name instead", 2);
+        }
+        const table = tgt.file;
+        if (eql(cmd, "aggregate") or eql(cmd, "schema") or eql(cmd, "collections") or eql(cmd, "drop")) {
+            var buf: [200]u8 = undefined;
+            var fb = Fb{ .buf = &buf, .len = 0 };
+            fb.append("command '") catch return oom();
+            fb.append(cmd) catch return oom();
+            fb.append("' is not supported with --target yet") catch return oom();
+            return fail(buf[0..fb.len], 1);
+        }
+        // query / update / select / sort as JSON values (file grammar)
+        var qv: json.Val = .{ .obj = &.{} };
+        if (cmdargs.len >= 1 and (eql(cmd, "find") or eql(cmd, "find-one") or eql(cmd, "count") or eql(cmd, "delete") or eql(cmd, "delete-one"))) {
+            qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+        } else if (cmdargs.len >= 1 and (eql(cmd, "distinct"))) {
+            qv = .{ .obj = &.{} };
+        }
+        var uv: ?json.Val = null;
+        if (eql(cmd, "update") or eql(cmd, "update-one")) {
+            if (cmdargs.len < 2) return fail("update requires <query> <update>", 2);
+            if (cmdargs.len > 2) return fail("unexpected extra argument for 'update'", 2);
+            qv = json.parse(&arena, cmdargs[0]) catch return fail("invalid query JSON", 2);
+            uv = json.parse(&arena, cmdargs[1]) catch return fail("invalid update JSON", 2);
+        }
+        if (eql(cmd, "insert") or eql(cmd, "insert-one") or eql(cmd, "insert-many")) {
+            if (cmdargs.len < 1) return fail("insert requires a document or an array of documents", 2);
+            if (cmdargs.len > 1) return fail("unexpected extra argument for 'insert'", 2);
+        }
+        if (eql(cmd, "count") and cmdargs.len > 1) return fail("unexpected extra argument for 'count'", 2);
+        if (eql(cmd, "distinct") and cmdargs.len > 1) return fail("unexpected extra argument for 'distinct'", 2);
+        var select_v: ?json.Val = null;
+        if (select_flag) |sf| {
+            select_v = parseSelectVal(&arena, sf) catch return fail("invalid select JSON", 2);
+        }
+        var sort_v: ?json.Val = null;
+        if (sort_flag) |sf| {
+            sort_v = json.parse(&arena, sf) catch return fail("invalid sort JSON", 2);
+        }
+        var returning_v: ?json.Val = null;
+        if (returning) {
+            returning_v = parseSelectVal(&arena, returning_raw) catch return fail("invalid returning JSON", 2);
+        }
+        const is_distinct = dedupe or eql(cmd, "distinct");
+        const req = stdio_mod.Request{
+            .op = cmd,
+            .file = table,
+            .query = qv,
+            .select = select_v,
+            .update = uv,
+            .sort = sort_v,
+            .skip = skip,
+            .limit = limit,
+            .distinct = is_distinct,
+            .field = if (eql(cmd, "distinct") and cmdargs.len >= 1) cmdargs[0] else "",
+            .upsert = upsert,
+            .allow_delete_all = allow_delete_all,
+            .auto_id = auto_id,
+            .no_id = no_id,
+            .dry_run = dry_run,
+            .returning = returning_v,
+            .doc = if (cmdargs.len >= 1) json.parse(&arena, cmdargs[0]) catch return fail("invalid document JSON", 2) else null,
+            .docs = if (cmdargs.len >= 2) json.parse(&arena, cmdargs[1]) catch return fail("invalid document JSON", 2) else null,
+        };
+        const data = remote.execute(&arena, &line_arena, req, tname) catch |e| switch (e) {
+            error.Msg => return fail(stdio_mod.err_msg, 1),
+            error.OutOfMemory => return oom(),
+        };
+        return finish(&arena, data, out_fmt, write_to, pretty, dry_run);
     }
 
     // ---------------------------------------------------------- writes
@@ -614,6 +692,18 @@ fn shift(list: *ArrayList) void {
 // ---------------------------------------------------------- select
 
 var select_err: []const u8 = "";
+
+
+/// --select / --returning flag → Val form (json when it looks like JSON,
+/// otherwise the raw csv/star string — selectOf understands both).
+fn parseSelectVal(arena: *Arena, src: []const u8) error{ OutOfMemory }!json.Val {
+    const t = trim(src);
+    if (t.len == 0) return .{ .str = "*" };
+    if (t[0] == '[' or t[0] == '{') {
+        return json.parse(arena, t) catch .{ .str = t };
+    }
+    return .{ .str = t };
+}
 
 fn parseSelect(arena: *Arena, src: []const u8) error{ BadSelect, OutOfMemory }!exec.Select {
     const t = trim(src);

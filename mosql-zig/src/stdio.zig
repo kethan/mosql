@@ -8,6 +8,7 @@ const json = @import("json.zig");
 const Val = json.Val;
 const codec = @import("codec.zig");
 const exec = @import("exec.zig");
+const remote = @import("remote.zig");
 const query = @import("query.zig");
 const store = @import("store.zig");
 const agg = @import("agg.zig");
@@ -220,7 +221,7 @@ fn errorResp(a: *Arena, id: Val, message: []const u8) []const u8 {
 
 /// Handle one protocol line (rust stdio::handle_line_target).
 pub fn handleLine(a: *Arena, la: *Arena, line: []const u8, target: ?[]const u8) []const u8 {
-    _ = target; // remote targets land in M5
+    // target threads into execute (remote --target).
     const trimmed = trim(line);
     if (trimmed.len == 0) return "";
     const parsed = json.parse(a, trimmed) catch |e| {
@@ -244,7 +245,7 @@ pub fn handleLine(a: *Arena, la: *Arena, line: []const u8, target: ?[]const u8) 
         error.Msg => return errorResp(a, id, err_msg),
         error.OutOfMemory => return errorResp(a, id, "out of memory"),
     };
-    const data = execute(a, la, req) catch |e| switch (e) {
+    const data = execute(a, la, req, target) catch |e| switch (e) {
         error.Msg => return errorResp(a, id, err_msg),
         error.OutOfMemory => return errorResp(a, id, "out of memory"),
     };
@@ -286,8 +287,14 @@ fn optsOf(req: Request) store.Opts {
 
 /// Select conversion: rust passes the raw Val through; we mirror
 /// parseSelect's rules (array/object/comma-list, "*" = none).
-fn selectOf(a: *Arena, req: Request) error{ Msg, OutOfMemory }! ?exec.Select {
+pub fn selectOf(a: *Arena, req: Request) error{ Msg, OutOfMemory }! ?exec.Select {
     const sv = req.select orelse return null;
+    return selectOfVal(a, sv);
+}
+
+/// The shared Val→Select parser (remote mode projects with the same
+/// include/exclude semantics as file mode).
+pub fn selectOfVal(a: *Arena, sv: Val) error{ Msg, OutOfMemory }! ?exec.Select {
     switch (sv) {
         .str => |s| {
             const t = trim(s);
@@ -412,7 +419,15 @@ fn appendKey(a: *Arena, keys: []const []const u8, k: []const u8) error{OutOfMemo
     return out[0 .. keys.len + 1];
 }
 
-pub fn execute(a: *Arena, la: *Arena, req: Request) ExecErr!Val {
+pub fn execute(a: *Arena, la: *Arena, req: Request, target: ?[]const u8) ExecErr!Val {
+    if (target) |tname| {
+        // remote providers answer through the same Request (rust
+        // remote::execute_target via handle_line_target).
+        return remote.execute(a, la, req, tname) catch |e| switch (e) {
+            error.Msg => error.Msg,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
     const op = req.op;
     const t = reqTarget(req);
     const so = optsOf(req);

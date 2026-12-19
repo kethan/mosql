@@ -355,3 +355,38 @@ pub fn waitReadable(fd: i32, timeout_ms: i32) bool {
 pub fn readlink(path: []const u8, buf: []u8) isize {
     return sys3(NR_READLINK, @intFromPtr(path.ptr), @intFromPtr(buf.ptr), buf.len);
 }
+
+// ---------------------------------------------------------------------
+// mmap — anonymous arena backing (coexists with libc malloc, unlike brk)
+// ---------------------------------------------------------------------
+pub const PROT_READ: usize = 0x1;
+pub const PROT_WRITE: usize = 0x2;
+pub const MAP_PRIVATE: usize = 0x02;
+pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_NORESERVE: usize = 0x4000;
+
+pub fn mmap(len: usize) usize {
+    const rc = asm volatile ("syscall"
+        : [ret] "={rax}" (-> isize),
+        : [n] "{rax}" (@as(usize, 9)),
+          [a1] "{rdi}" (@as(usize, 0)),
+          [a2] "{rsi}" (len),
+          [a3] "{rdx}" (PROT_READ | PROT_WRITE),
+          [a4] "{r10}" (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE),
+          [a5] "{r8}" (@as(isize, -1)),
+          [a6] "{r9}" (@as(usize, 0)),
+        : .{ .rcx = true, .r11 = true, .memory = true }
+    );
+    if (rc < 0) return 0;
+    return @intCast(rc);
+}
+
+pub fn munmap(addr: usize, len: usize) void {
+    _ = asm volatile ("syscall"
+        : [ret] "={rax}" (-> isize),
+        : [n] "{rax}" (@as(usize, 11)),
+          [a1] "{rdi}" (addr),
+          [a2] "{rsi}" (len),
+        : .{ .rcx = true, .r11 = true, .memory = true }
+    );
+}

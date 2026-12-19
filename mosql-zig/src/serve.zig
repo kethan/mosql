@@ -20,7 +20,7 @@ const READ_CHUNK: usize = 4096;
 /// with a unit test — kept identical here).
 const DASHBOARD = @embedFile("dashboard.html");
 
-pub fn run(addr: []const u8, static_dir: ?[]const u8, paginate: ?rest.Pagination) void {
+pub fn run(addr: []const u8, static_dir: ?[]const u8, paginate: ?rest.Pagination, remote_target: ?[]const u8) void {
     const ap = parseAddr(addr) catch {
         writeErr(lastErr());
         sys.exit(1);
@@ -68,7 +68,7 @@ pub fn run(addr: []const u8, static_dir: ?[]const u8, paginate: ?rest.Pagination
     while (true) {
         const cfd = sys.accept(lfd);
         if (cfd < 0) continue;
-        serveConn(cfd, root, paginate);
+        serveConn(cfd, root, paginate, remote_target);
     }
 }
 
@@ -686,7 +686,7 @@ fn restReply(fd: i32, a: *Arena, la: *Arena, method: Method, http_target: []cons
 // One connection buffer at a time (sequential accept) — 1 MB off-stack.
 var conn_buf: [HEADER_CAP + BODY_CAP]u8 = undefined;
 
-fn serveConn(cfd: i32, root: ?[]const u8, paginate: ?rest.Pagination) void {
+fn serveConn(cfd: i32, root: ?[]const u8, paginate: ?rest.Pagination, remote_target: ?[]const u8) void {
     defer _ = sys.close(cfd);
     _ = sys.setRcvTimeout(cfd, FIRST_HEADER_TIMEOUT_MS);
     const rbuf: []u8 = conn_buf[0..];
@@ -767,7 +767,7 @@ fn serveConn(cfd: i32, root: ?[]const u8, paginate: ?rest.Pagination) void {
         // --- route ---
         const path = targetPath(target_s);
         const head_only = method == .head;
-        const outcome = route(cfd, &conn_arena, &line_arena, method, target_s, path, body, keep, head_only, root, paginate);
+        const outcome = route(cfd, &conn_arena, &line_arena, method, target_s, path, body, keep, head_only, root, paginate, remote_target);
         if (!outcome) return; // peer gone mid-write
         if (!keep) return;
         requests += 1;
@@ -792,6 +792,7 @@ fn route(
     head_only: bool,
     root: ?[]const u8,
     paginate: ?rest.Pagination,
+    remote_target: ?[]const u8,
 ) bool {
     switch (method) {
         .options => return respond(fd, "204 No Content", null, &CORS, "", keep, false),
@@ -814,7 +815,7 @@ fn route(
             if (startsWith(path, "/api/v1")) return restReply(fd, a, la, method, target_s, body, keep, head_only, paginate);
             if (method == .post and eqlS(path, "/query")) {
                 // The whole point: the stdio engine, in-process.
-                const response = stdio.handleLine(a, la, body, null);
+                const response = stdio.handleLine(a, la, body, remote_target);
                 if (response.len == 0) {
                     return respondJson(fd, "200 OK", "", keep, false, true);
                 }

@@ -223,3 +223,35 @@ Headlines:
   [<coll>] <cmd>`, collections/drop, returning/dry-run/upsert flags),
   stdin reads, dirent64 reclen fix, computed-float write_number;
   **140/140 smoke, binary 79,824 B** (rust 298,048 — 3.7x smaller).
+
+## M5 — remote --target + native TLS (DONE)
+
+Implemented against `mosql-file/src/remote/*.rs` as the string/protocol oracle.
+All of it pure Zig (tiny-net's libcurl bridge + system TLS via libcurl's native
+backend), zero `@import("std")` in mosql-zig/src.
+
+- **Wire-up:** `--target <name>` loads `./mosql-targets.json`
+  (d1 | turso | neon | planetscale | layerbase), `parseUrl`, bearer/Basic auth,
+  dialects sqlite/postgres/mysql, schema cache (64) with smells-bust + retry,
+  `httpPost` (256 KB start, retry-safe reads ×2, grow pow2 ≤8 MB,
+  `<why> (http code N)`).
+- **Commands:** find / find-one / count / distinct / insert* / update* / delete*
+  with the rust operator surface ($and/$or/$eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/
+  $exists, null→IS NULL, $set/$unset/$inc/$push/$pull/$addToSet/…),
+  fetch_docs LIMIT/OFFSET emulators (sqlite -1 / postgres ALL / mysql u64max),
+  local distinct+skip+limit, select applied last, envelopes byte-identical.
+- **Error strings** pinned to rust: table-missing, column-missing, `_id`
+  required for update, delete-all guard, unsupported command/op, load_conn
+  targets-file errors, `d1 error: <msgs>` / provider messages, dialect guard.
+- **E2E:** mock D1 (`mock_d1.py`) + `mosql-targets.json` — full battery green:
+  counts, queries, sort/limit/skip, distinct, insert single+array, update
+  one/all/upsert-shapes, delete (+ --allow-delete-all), serve --target chain,
+  all error paths. `$inc` on a brand-new column returns rust's
+  `document key 'x' is not a column of table 'users'` (build-before-create,
+  rust parity).
+- **Arena fix:** `mem.Arena` moved from raw brk to mmap(MAP_NORESERVE) —
+  with libc linked (curl), glibc malloc's top chunk ran straight through the
+  brk arena and clobbered live pages; mappings are abandoned (never unmapped)
+  on grow so handed-out slices stay valid, mirroring brk's monotonic heap.
+
+Binary: 245,872 B (gate 350K, rust 298,048).

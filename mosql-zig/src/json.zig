@@ -37,6 +37,25 @@ pub const ParseError = error{
 
 const MAX_DEPTH = 128;
 
+/// Public array builder — push reallocates in the arena (argument
+/// lists are tiny; O(n^2) copies never matter).
+pub const Arr = struct {
+    a: *Arena,
+    items: []Val = &.{},
+
+    pub fn init(a: *Arena) Arr {
+        return .{ .a = a };
+    }
+
+    pub fn push(self: *Arr, v: Val) error{OutOfMemory}!void {
+        const bytes = try self.a.alloc((self.items.len + 1) * @sizeOf(Val));
+        const out: []Val = @ptrCast(@alignCast(bytes));
+        if (self.items.len > 0) @memcpy(out[0..self.items.len], self.items);
+        out[self.items.len] = v;
+        self.items = out;
+    }
+};
+
 pub fn parse(arena: *Arena, text: []const u8) ParseError!Val {
     var p = P{ .arena = arena, .s = text, .i = 0, .alias = false };
     p.skipWs();

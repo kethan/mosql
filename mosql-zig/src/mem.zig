@@ -1,24 +1,22 @@
-// Arena over the kernel heap (brk) — the only allocator mosql-zig
-// gets. Bump allocation, whole-arena reset per document keeps peak
-// memory at O(one doc + sort window), which is the memory battle's
-// entire point.
+// Arena over anonymous mmap — the only allocator mosql-zig gets.
+// Bump allocation, whole-arena reset per document keeps peak memory at
+// O(one doc + sort window), which is the memory battle's entire point.
+//
+// mmap (MAP_NORESERVE) rather than brk: M4's TLS path pulls in libc
+// malloc (curl), and a raw brk heap hands glibc's top chunk straight
+// through our live pages — malloc then overwrites arena contents.
 
 const sys = @import("sys.zig");
 
 pub const Arena = struct {
-    base: usize = 0, // first break we claimed
-    cap: usize = 0, // break address (end of committed heap)
+    base: usize = 0, // start of the current mapping
+    cap: usize = 0, // end of the current mapping
     pos: usize = 0, // bump cursor
 
-    const MIN_GROW: usize = 64 * 1024; // was 256K: thousands of grows x headroom = GBs
+    const MIN_GROW: usize = 64 * 1024;
 
     pub fn init() Arena {
-        var a: Arena = .{};
-        const cur = sys.brk(0);
-        a.base = cur;
-        a.cap = cur;
-        a.pos = cur;
-        return a;
+        return .{};
     }
 
     pub fn reset(self: *Arena) void {
@@ -27,19 +25,20 @@ pub const Arena = struct {
 
     pub fn alloc(self: *Arena, n: usize) ![]u8 {
         if (alignUp(self.pos, 8) + n > self.cap) {
-            // Monotonic growth: two arenas share ONE brk heap, so a grow
-            // must never move the break backwards (that unmaps the other
-            // arena's live pages) and must never hand out a region another
-            // arena already owns. Rebase forward to the current break and
-            // claim fresh pages beyond it.
-            const cur = sys.brk(0);
-            const from = @max(alignUp(self.pos, 8), cur);
-            const size = alignUp(n + MIN_GROW, 4096);
-            const got = sys.brk(from + size);
-            if (got < from + n) return error.OutOfMemory;
-            self.base = from; // reset() lands in the newest region
-            self.pos = from;
-            self.cap = got;
+            const used = self.pos - self.base;
+            const size = alignUp(used + n + MIN_GROW, 4096);
+            const nbase = sys.mmap(size);
+            if (nbase == 0) return error.OutOfMemory;
+            if (used > 0) {
+                @memcpy(@as([*]u8, @ptrFromInt(nbase))[0..used],
+                    @as([*]u8, @ptrFromInt(self.base))[0..used]);
+            }
+            // Abandon (never unmap) the old mapping: slices handed out
+            // earlier — parsed URLs, host dupes — must stay readable for
+            // the whole request, exactly like the brk heap we replaced.
+            self.base = nbase; // reset() lands in the current mapping
+            self.pos = nbase + used;
+            self.cap = nbase + size;
         }
         const start = alignUp(self.pos, 8);
         self.pos = start + n;
@@ -158,4 +157,39 @@ pub fn itoa(comptime T: type, v: T, buf: []u8) []const u8 {
         }
         return buf[i..];
     }
+}
+
+/// Arena-backed growable slice — the no-std replacement for
+/// std.ArrayList (which would drag the allocator interface back in).
+pub fn List(comptime T: type) type {
+    return struct {
+        a: *Arena,
+        buf: []T,
+        len: usize = 0,
+
+        pub fn initCapacity(a: *Arena, cap: usize) error{OutOfMemory}!@This() {
+            const bytes = try a.alloc(@max(cap, 4) * @sizeOf(T));
+            const items: []T = @ptrCast(@alignCast(bytes));
+            return .{ .a = a, .buf = items, .len = 0 };
+        }
+
+        pub fn append(self: *@This(), v: T) error{OutOfMemory}!void {
+            if (self.len >= self.buf.len) {
+                const nb = try self.a.alloc(self.buf.len * 2 * @sizeOf(T));
+                const items: []T = @ptrCast(@alignCast(nb));
+                @memcpy(items[0..self.len], self.buf[0..self.len]);
+                self.buf = items;
+            }
+            self.buf[self.len] = v;
+            self.len += 1;
+        }
+
+        pub fn appendSlice(self: *@This(), s: []const T) error{OutOfMemory}!void {
+            for (s) |v| try self.append(v);
+        }
+
+        pub fn toOwned(self: *@This()) []T {
+            return self.buf[0..self.len];
+        }
+    };
 }

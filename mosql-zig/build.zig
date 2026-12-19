@@ -17,7 +17,38 @@ pub fn build(b: *std.Build) void {
         // release builds (the Rust .eh_frame fight, solved at the source).
         .unwind_tables = if (optimize == .debug) null else .none,
     });
+    // tiny-net: the HTTPS transport for --target (per-OS TLS — system
+    // libcurl on Linux, CFNetwork on macOS, WinHTTP on Windows).
+    const tn_mod = b.createModule(.{
+        .root_source_file = b.path("../tiny-net/src/tiny_net.zig"),
+        .target = target,
+        .optimize = optimize,
+        // tiny-net declares libc syscalls (open/read/socket/…) and curl
+        // with extern "c" — zig requires the module to opt into libc.
+        .link_libc = true,
+    });
+    const tiny_net = b.addLibrary(.{
+        .name = "tiny_net",
+        .root_module = tn_mod,
+    });
+
     const exe = b.addExecutable(.{ .name = "mosql-zig", .root_module = root_mod });
+    exe.root_module.linkLibrary(tiny_net);
+    switch (target.result.os.tag) {
+        .linux => {
+            // .libcurl holds an untracked libcurl.so → runtime .so.N symlink
+            // for machines without the -dev package; CI has the real one.
+            exe.root_module.addLibraryPath(b.path(".libcurl"));
+            exe.root_module.linkSystemLibrary("curl", .{});
+        },
+        .macos => {
+            exe.root_module.linkSystemLibrary("curl", .{});
+            exe.root_module.linkFramework("CFNetwork", .{});
+            exe.root_module.linkFramework("CoreFoundation", .{});
+        },
+        .windows => exe.root_module.linkSystemLibrary("winhttp", .{}),
+        else => {},
+    }
     // LTO is a size lever on the linux gate target; ld64/MSVC reject
     // -flto=full (same call mosql-file's build makes).
     if (optimize != .debug and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)

@@ -399,7 +399,7 @@ const RunResult = union(enum) { val: Val, resp: Response };
 /// Execute a request through the stdio executor; engine errors become
 /// Feathers-shaped HTTP responses.
 fn runOpRaw(a: *Arena, la: *Arena, req: stdio.Request) RunResult {
-    const data = stdio.execute(a, la, req) catch {
+    const data = stdio.execute(a, la, req, null) catch {
         return .{ .resp = engineErr(a, stdio.err_msg) };
     };
     return .{ .val = data };
