@@ -63,6 +63,14 @@ earlier revision of this file wrongly labelled it as such.)
   (`\q`→`q`, lone surrogate→U+FFFD), no depth cap, renderer ordering
   (top-level `payload_order`, every nested object sorted); smoke
   204/204, conformance 76/76 (CI)
+- **2M-row battle memory** — **DONE**: stdout rendering streams in 1 MB
+  chunks (the buffered renderer cost ~4x the output bytes) and the arena
+  grows geometrically instead of +64 KB linear (linear refills re-copied
+  the world on every grow — RSS went as A^2/128 KB and a 100 k-row
+  `find` died at 3.8 GB, taking the CI runner down with it). Now:
+  2M-row `find` = 1.8 GB peak / 3.6 s, `count {}` = 6 MB / 165 ms,
+  byte-identical output vs the previous binary (find/pretty/ndjson/
+  distinct all `cmp`-clean)
 
 ## Parity checkpoints
 
