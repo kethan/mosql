@@ -12,6 +12,10 @@ set -u
 
 R=${R:?set R= path to the rust mosql-file binary}
 Z=${Z:?set Z= path to the zig mosql-zig binary}
+# run_one cds into per-case dirs — relative binary paths must resolve
+# against the invocation directory, not the temp dir.
+case "$R" in /*) ;; *) R="$PWD/$R" ;; esac
+case "$Z" in /*) ;; *) Z="$PWD/$Z" ;; esac
 [ -x "$R" ] || { echo "R not executable: $R"; exit 2; }
 [ -x "$Z" ] || { echo "Z not executable: $Z"; exit 2; }
 
