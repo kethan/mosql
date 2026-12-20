@@ -109,9 +109,8 @@ jobs:
           # matching the target, so feed it `zig libc`'s darwin paths explicitly.
           L=""
           if [ "${{ runner.os }}" = "macOS" ] && [ -n "${{ matrix.target }}" ]; then
-            "$ZP" -m ziglang libc > /tmp/libc.txt 2>&1 || true
-            python3 -c "import json; kv=dict(l.strip().split('=',1) for l in open('/tmp/libc.txt') if l.strip() and not l.startswith('#') and '=' in l); json.dump(kv, open('/tmp/libc.json','w')); print(json.dumps(kv))"
-            L="--libc /tmp/libc.json"
+            "$ZP" -m ziglang libc > /tmp/libc.txt
+            L="--libc /tmp/libc.txt"
           fi
           if [ -n "${{ matrix.target }}" ]; then
             T="-Dtarget=${{ matrix.target }}"
@@ -120,7 +119,7 @@ jobs:
           fi
           "$ZP" -m ziglang build -Doptimize=small $T $L 2>&1 | tee /tmp/build.log || {
             EXTRA=""
-            [ -f /tmp/libc.json ] && EXTRA=" libc=$(head -c 500 /tmp/libc.json)"
+            [ -f /tmp/libc.txt ] && EXTRA=" libc=$(head -c 500 /tmp/libc.txt | tr '\n' ' ')"
             echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 2500)$EXTRA"
             exit 1
           }

@@ -249,7 +249,7 @@ const w = if (win) struct {
     extern "ws2_32" fn recv(s: usize, buf: [*]u8, len: c_int, flags: c_int) c_int;
     extern "ws2_32" fn setsockopt(s: usize, level: c_int, name: c_int, val: [*]const u8, len: c_int) c_int;
     extern "ws2_32" fn getsockopt(s: usize, level: c_int, name: c_int, val: [*]u8, len: *c_int) c_int;
-    extern "ws2_32" fn WSAPoll(fds: *PollFd, nfds: u32, timeout: c_int) c_int;
+    extern "ws2_32" fn WSAPoll(fds: *WinPollFd, nfds: u32, timeout: c_int) c_int;
     extern "ws2_32" fn WSAGetLastError() c_int;
 
     const WsaData = extern struct { _pad: [512]u8 = undefined };
@@ -775,6 +775,7 @@ pub fn setRcvTimeout(fd: i32, ms: i64) bool {
 }
 
 const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
+const WinPollFd = extern struct { fd: usize, events: i16, revents: i16 };
 
 /// Wait until fd is readable or the timeout elapses. true = readable.
 pub fn waitReadable(fd: i32, timeout_ms: i32) bool {
@@ -789,12 +790,13 @@ pub fn waitReadable(fd: i32, timeout_ms: i32) bool {
             return rc > 0 and (p.revents & POLLIN) != 0;
         } else if (comptime win) {
             w.wsa();
-            const rc = w.WSAPoll(&p, 1, timeout_ms);
+            var wp = WinPollFd{ .fd = @intCast(fd), .events = 0x0300, .revents = 0 };
+            const rc = w.WSAPoll(&wp, 1, timeout_ms);
             if (rc < 0) {
                 if (w.WSAGetLastError() == 10004) continue; // WSAEINTR
                 return false;
             }
-            return rc > 0 and (p.revents & POLLIN) != 0;
+            return rc > 0 and (wp.revents & 0x0300) != 0;
         } else {
             const rc = c.poll(&p, 1, timeout_ms);
             if (rc < 0) {
