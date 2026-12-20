@@ -50,8 +50,8 @@ jobs:
             target: ""
             asset: mo-macos-arm64
             maxkb: 350
-          - os: macos-latest
-            target: x86_64-macos
+          - os: macos-15-intel
+            target: ""
             asset: mo-macos-x86_64
             maxkb: 350
           - os: windows-latest
@@ -105,22 +105,13 @@ jobs:
       - name: Build (ReleaseSmall, strip)
         working-directory: mosql-file/zig
         run: |
-          # cross-arch mac: zig's native-libc/SDK detection keys off the host
-          # matching the target, so feed it `zig libc`'s darwin paths explicitly.
-          L=""
-          if [ "${{ runner.os }}" = "macOS" ] && [ -n "${{ matrix.target }}" ]; then
-            "$ZP" -m ziglang libc > /tmp/libc.txt
-            L="--libc /tmp/libc.txt"
-          fi
           if [ -n "${{ matrix.target }}" ]; then
             T="-Dtarget=${{ matrix.target }}"
           else
             T=""
           fi
-          "$ZP" -m ziglang build -Doptimize=small $T $L 2>&1 | tee /tmp/build.log || {
-            EXTRA=""
-            [ -f /tmp/libc.txt ] && EXTRA=" libc=$(head -c 500 /tmp/libc.txt | tr '\n' ' ')"
-            echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 2500)$EXTRA"
+          "$ZP" -m ziglang build -Doptimize=small $T 2>&1 | tee /tmp/build.log || {
+            echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 3000)"
             exit 1
           }
 

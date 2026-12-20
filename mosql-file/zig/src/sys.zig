@@ -271,14 +271,15 @@ const w = if (win) struct {
 
     const FindDataA = extern struct {
         attrs: u32,
-        ctime: i64,
-        atime: i64,
-        wtime: i64,
+        ctime: [2]u32,
+        atime: [2]u32,
+        wtime: [2]u32,
         size_hi: u32,
         size_lo: u32,
         res0: u32,
         res1: u32,
         name: [260]u8,
+        alternate_name: [14]u8,
     };
 
     var wsa_started = false;
