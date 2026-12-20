@@ -99,6 +99,12 @@ jobs:
       - name: Build (ReleaseSmall, strip)
         working-directory: mosql-file/zig
         run: |
+          # cross-arch mac targets need the system SDK explicitly;
+          # native finds it on its own, cross says "searched paths: none"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export SDKROOT="$(xcrun --show-sdk-path)"
+            echo "SDKROOT=$SDKROOT"
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             T="-Dtarget=${{ matrix.target }}"
           else

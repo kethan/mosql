@@ -117,7 +117,7 @@ fn fdArg(fd: i32) usize {
 // Only compiled for linux-aarch64 + macOS. Symbol names, flags and
 // struct layouts are per-platform; nothing here imports std.
 const c = if (posix) struct {
-    extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int;
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int; // C variadic
     extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
     extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
     extern "c" fn close(fd: c_int) c_int;
@@ -142,6 +142,7 @@ const c = if (posix) struct {
     extern "c" fn connect(fd: c_int, addr: *const [16]u8, len: u32) c_int;
     extern "c" fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *const anyopaque, len: u32) c_int;
     extern "c" fn realpath(path: [*:0]const u8, out: *[4096]u8) ?[*:0]u8;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
     const Timespec = extern struct { sec: i64, nsec: i64 };
 
@@ -209,12 +210,12 @@ const w = if (win) struct {
     extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int; // mingw/ucrt: no underscore
     extern "c" fn _unlink(path: [*:0]const u8) c_int;
     extern "c" fn _mkdir(path: [*:0]const u8, mode: c_int) c_int;
-    extern "c" fn timespec_get(ts: *Timespec, base: c_int) c_int;
     extern "c" fn _setmode(fd: c_int, mode: c_int) c_int;
     extern "c" fn _get_osfhandle(fd: c_int) isize;
     extern "c" fn _errno() *c_int;
 
     extern "kernel32" fn GetFileAttributesA(path: [*:0]const u8) u32;
+    extern "kernel32" fn GetSystemTimePreciseAsFileTime(ft: *FileTime) void;
     extern "kernel32" fn CreateFileA(
         path: [*:0]const u8,
         access: u32,
@@ -252,7 +253,7 @@ const w = if (win) struct {
     extern "ws2_32" fn WSAGetLastError() c_int;
 
     const WsaData = extern struct { _pad: [512]u8 = undefined };
-    const Timespec = extern struct { sec: i64, nsec: i64 };
+    const FileTime = extern struct { lo: u32, hi: u32 };
 
     const Stat64 = extern struct {
         dev: u32,
@@ -342,7 +343,7 @@ pub fn open(path: []const u8, flags: usize, mode: usize) isize {
         // \n -> \r\n and corrupt NDJSON/CSV bytes on read AND write.
         return w._open(z, @intCast(flags | O_BINARY), @intCast(mode));
     } else {
-        return c.open(z, @intCast(flags), @intCast(mode));
+        return c.open(z, @intCast(flags), @as(c_uint, @intCast(mode)));
     }
 }
 
@@ -602,9 +603,12 @@ pub fn now_ns() i64 {
         if (rc < 0) return 0;
         return ts[0] * 1_000_000_000 + ts[1];
     } else if (comptime win) {
-        var ts: w.Timespec = undefined;
-        if (w.timespec_get(&ts, 1) == 0) return 0; // TIME_UTC
-        return ts.sec * 1_000_000_000 + ts.nsec;
+        var ft: w.FileTime = undefined;
+        w.GetSystemTimePreciseAsFileTime(&ft);
+        const t100: u64 = (@as(u64, ft.hi) << 32) | ft.lo;
+        const epoch = @as(u64, 116444736000000000); // 1601 -> 1970, 100ns
+        if (t100 < epoch) return 0;
+        return @intCast((t100 - epoch) * 100);
     } else {
         var ts: c.Timespec = undefined;
         if (c.clock_gettime(0, &ts) != 0) return 0;
@@ -824,8 +828,16 @@ pub fn readFdPath(fd: i32, buf: []u8) isize {
         const n = w.GetFinalPathNameByHandleA(@ptrFromInt(@as(usize, @bitCast(h))), &tmp, tmp.len - 1, 0);
         if (n == 0 or n >= tmp.len) return -1;
         return normalizeDosPath(tmp[0..n], buf);
+    } else if (comptime builtin.os.tag == .macos) {
+        var tmp: [1024]u8 = undefined; // PATH_MAX on darwin
+        if (c.fcntl(fd, 50, &tmp) < 0) return -1; // F_GETPATH
+        var len: usize = 0;
+        while (len < tmp.len and tmp[len] != 0) len += 1;
+        if (len > buf.len) return -1;
+        @memcpy(buf[0..len], tmp[0..len]);
+        return @intCast(len);
     } else {
-        const prefix: []const u8 = if (builtin.os.tag == .macos) "/dev/fd/" else "/proc/self/fd/";
+        const prefix: []const u8 = "/proc/self/fd/";
         var pf: [80]u8 = undefined;
         @memcpy(pf[0..prefix.len], prefix);
         var i: usize = 0;
