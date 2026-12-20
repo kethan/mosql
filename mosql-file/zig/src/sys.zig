@@ -125,6 +125,7 @@ const c = if (posix) struct {
     extern "c" fn unlink(path: [*:0]const u8) c_int;
     extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
     extern "c" fn stat(path: [*:0]const u8, buf: *StatBuf) c_int;
+    extern "c" fn @"stat$INODE64"(path: [*:0]const u8, buf: *StatBuf) c_int;
     extern "c" fn lseek(fd: c_int, off: i64, whence: c_int) i64;
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn getpid() c_int;
@@ -133,6 +134,7 @@ const c = if (posix) struct {
     extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
     extern "c" fn opendir(path: [*:0]const u8) ?*anyopaque;
     extern "c" fn readdir(dir: ?*anyopaque) ?*const Dirent;
+    extern "c" fn @"readdir$INODE64"(dir: ?*anyopaque) ?*const Dirent;
     extern "c" fn closedir(dir: ?*anyopaque) c_int;
     extern "c" fn poll(fds: *PollFd, nfds: usize, timeout: c_int) c_int;
     extern "c" fn socket(domain: c_int, stype: c_int, proto: c_int) c_int;
@@ -433,7 +435,8 @@ pub fn stat(path: []const u8) ?Stat {
         return .{ .mode = buf.mode, .size = buf.size };
     } else {
         var buf: c.StatBuf = undefined;
-        if (c.stat(z, &buf) != 0) return null;
+        const rc = if (comptime builtin.os.tag == .macos and builtin.cpu.arch == .x86_64) c.@"stat$INODE64"(z, &buf) else c.stat(z, &buf);
+        if (rc != 0) return null;
         const mode: u32 = if (builtin.os.tag == .macos) buf.mode else buf.mode;
         return .{ .mode = mode, .size = buf.size };
     }
@@ -528,7 +531,7 @@ pub fn list_dir(path: []const u8, cb: *const fn (name: []const u8) bool) bool {
         const dir = c.opendir(z) orelse return false;
         defer _ = c.closedir(dir);
         while (true) {
-            const de = c.readdir(dir) orelse return true;
+            const de = (if (comptime builtin.os.tag == .macos and builtin.cpu.arch == .x86_64) c.@"readdir$INODE64"(dir) else c.readdir(dir)) orelse return true;
             const name_ptr: [*]const u8 = @ptrCast(&de.name);
             var len: usize = 0;
             const cap: usize = if (builtin.os.tag == .macos) 1023 else 255;
