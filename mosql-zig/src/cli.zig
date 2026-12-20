@@ -619,9 +619,14 @@ pub fn run(args: []const []const u8) u8 {
         return finish(&arena, empty, out_fmt, write_to, pretty, dry_run);
     }
 
+    // Fast scanner eligibility: direct file command, compact json/ndjson
+    // on stdout (the battle shape). Everything else keeps Outcome.data.
+    const fast_ok = r.path != null and !dry_run and write_to == null and !pretty and
+        (out_fmt == null or out_fmt.? == .json or out_fmt.? == .ndjson);
     const scan = exec.ScanOpts{
         .fmt = r.fmt,
         .ropts = .{ .raw = raw, .no_header = no_header, .delimiter = delimiter },
+        .allow_fast = fast_ok,
     };
     const outcome = exec.run(&arena, &line_arena, r.path orelse "-", op, q, opts, scan) catch |e| switch (e) {
         error.Io => return fail("cannot open file", 1),
@@ -635,7 +640,50 @@ pub fn run(args: []const []const u8) u8 {
         error.OutOfMemory => return oom(),
     };
 
+    if (outcome.fast) |fo| return emitFast(&arena, fo, out_fmt);
     return finish(&arena, outcome.data, out_fmt, write_to, pretty, dry_run);
+}
+
+/// Stream a FastOut to stdout — byte-identical to renderStdout's compact
+/// json/ndjson branches (that gate is what made the path eligible).
+fn emitFast(arena: *Arena, fo: *exec.FastOut, out_fmt: ?codec.Format) u8 {
+    const fmt = out_fmt orelse .json;
+    var chunk = Arena.Buf{};
+    const flush = struct {
+        fn f(b: *Arena.Buf) void {
+            if (b.len > 0) {
+                _ = sys.write(sys.STDOUT, b.slice());
+                b.len = 0;
+            }
+        }
+    };
+    const item = struct {
+        fn f(b: *Arena.Buf, a: *Arena, it: exec.FastItem, order: []const []const u8) void {
+            if (it.raw.len > 0) {
+                b.append(a, it.raw) catch return;
+            } else if (it.doc) |d| {
+                writeInOrder(b, a, d, order) catch return;
+            }
+        }
+    };
+    if (fmt == .ndjson) {
+        for (fo.items) |it| {
+            item.f(&chunk, arena, it, fo.order);
+            chunk.appendByte(arena, '\n') catch return oom();
+            if (chunk.len >= 1 << 20) flush.f(&chunk);
+        }
+    } else {
+        chunk.appendByte(arena, '[') catch return oom();
+        for (fo.items, 0..) |it, idx| {
+            if (idx != 0) chunk.appendByte(arena, ',') catch return oom();
+            item.f(&chunk, arena, it, fo.order);
+            if (chunk.len >= 1 << 20) flush.f(&chunk);
+        }
+        chunk.appendByte(arena, ']') catch return oom();
+        chunk.appendByte(arena, '\n') catch return oom();
+    }
+    flush.f(&chunk);
+    return 0;
 }
 
 // ---------------------------------------------------------- write glue

@@ -11,6 +11,7 @@ const sys = @import("sys.zig");
 const mem = @import("mem.zig");
 const json = @import("json.zig");
 const toon = @import("toon.zig");
+const fastmod = @import("fast.zig");
 const yaml = @import("yaml.zig");
 const query = @import("query.zig");
 const codec = @import("codec.zig");
@@ -36,6 +37,20 @@ pub const Options = struct {
 pub const Outcome = struct {
     data: Val,
     order: []const []const u8 = &.{}, // payload key order for output
+    fast: ?*FastOut = null, // pre-scanned find output (see fast.zig)
+};
+
+/// One find result: a raw passthrough line (byte-identical to source)
+/// or a slow-parsed document. `order` is the payload-order union built
+/// during the scan — exactly what cli.buildOrder would have computed.
+pub const FastItem = struct {
+    raw: []const u8 = "",
+    doc: ?Val = null,
+};
+
+pub const FastOut = struct {
+    items: []FastItem,
+    order: [][]const u8,
 };
 
 pub const RunError = error{
@@ -45,11 +60,15 @@ pub const RunError = error{
     OutOfMemory,
 };
 
-var read_buf: [64 * 1024]u8 = undefined;
+var read_buf: [1024 * 1024]u8 = undefined;
 
 pub const ScanOpts = struct {
     fmt: codec.Format = .ndjson,
     ropts: codec.ReadOpts = .{},
+    // Set only by the CLI for direct file commands whose output is the
+    // compact-json/ndjson stdout stream (see cli.zig) — serve/rest/schema
+    // keep the slow engine so Outcome.data stays authoritative.
+    allow_fast: bool = false,
 };
 
 pub fn run(
@@ -177,6 +196,454 @@ fn runYaml(
     return runWholeDoc(arena, v, op, q, opts);
 }
 
+// ---------------------------------------------------------------------------
+// Fast path (fast.zig): validating scan + targeted extraction instead of a
+// full parse per line. Byte-identical outputs — every uncertain line falls
+// back to the existing engine, and corrupt ordering is preserved because
+// every line is still validated (or parsed) in stream order.
+// ---------------------------------------------------------------------------
+
+const FastMode = enum { off, filter, distinct, sortk };
+
+const FastState = struct {
+    mode: FastMode = .off,
+    pred: fastmod.Pred = .{},
+    sort_field: []const u8 = "",
+    sort_desc: bool = false,
+    heap: []fastmod.Cand = &.{},
+    hn: usize = 0,
+    match_idx: usize = 0,
+    items: []FastItem = &.{},
+    items_len: usize = 0,
+    items_cap: usize = 0,
+    order: [256][]const u8 = undefined,
+    norder: usize = 0,
+    need_restart: bool = false,
+
+    fn want(self: *const FastState) ?[]const u8 {
+        return switch (self.mode) {
+            .off => null,
+            .filter => if (self.pred.kind == .cmp) self.pred.field else null,
+            .distinct => self.pred.field,
+            .sortk => self.sort_field,
+        };
+    }
+
+    fn active(self: *const FastState) bool {
+        return self.mode != .off;
+    }
+
+    fn pushItem(self: *FastState, arena: *Arena, it: FastItem) !void {
+        if (self.items_len == self.items_cap) {
+            const ncap = if (self.items_cap == 0) 1024 else self.items_cap * 2;
+            const grown = try allocSlice(arena, FastItem, ncap);
+            if (self.items_len > 0) @memcpy(grown[0..self.items_len], self.items);
+            self.items = grown[0..self.items_len];
+            self.items_cap = ncap;
+        }
+        self.items[self.items_len] = it;
+        self.items_len += 1;
+    }
+
+    /// First-seen key union, capped at 256 with silent drop — byte-for-byte
+    /// what cli.OrderList.push does (it drops beyond 256 too).
+    fn orderAdd(self: *FastState, arena: *Arena, key: []const u8) !void {
+        for (self.order[0..self.norder]) |k| {
+            if (codec.eql(k, key)) return;
+        }
+        if (self.norder >= self.order.len) return;
+        self.order[self.norder] = try arena.dupe(key);
+        self.norder += 1;
+    }
+};
+
+fn fastInit(arena: *Arena, op: Op, q: Val, opts: Options, match_all: bool, sc: ScanOpts) FastState {
+    var st = FastState{};
+    if (!sc.allow_fast) return st;
+    if (opts.dedupe or opts.select != null) return st;
+    switch (op) {
+        // match-all count already skips parsing entirely in handleLine;
+        // only filtered counts gain from the scanner.
+        .count => {
+            if (match_all) return st;
+            const p = fastmod.plan(q) orelse return st;
+            if (p.kind != .cmp) return st;
+            st.pred = p;
+            st.mode = .filter;
+        },
+        .distinct => {
+            if (!match_all) return st;
+            if (opts.distinct_field.len == 0) return st;
+            for (opts.distinct_field) |c| {
+                if (c == '.') return st; // dotted path → slow
+            }
+            st.pred = .{ .kind = .always };
+            st.pred.field = opts.distinct_field;
+            st.mode = .distinct;
+        },
+        .find => {
+            const p = if (match_all) fastmod.Pred{ .kind = .always } else fastmod.plan(q) orelse return st;
+            st.pred = p;
+            if (opts.sort.len > 0) {
+                if (opts.sort.len != 1) return st;
+                const sk = opts.sort[0];
+                for (sk.field) |c| {
+                    if (c == '.') return st;
+                }
+                const lim = opts.limit orelse return st; // sort needs a bounded window
+                if (lim < 0) return st;
+                const skip: usize = if (opts.skip > 0) @intCast(opts.skip) else 0;
+                const k = skip + @as(usize, @intCast(lim));
+                if (k == 0 or k > 100_000) return st;
+                if (p.kind == .cmp and !codec.eql(p.field, sk.field)) return st; // two fields → slow
+                st.mode = .sortk;
+                st.sort_field = sk.field;
+                st.sort_desc = sk.desc;
+                st.heap = allocSlice(arena, fastmod.Cand, k) catch return FastState{};
+                st.hn = 0;
+            } else {
+                st.mode = .filter;
+            }
+        },
+        .find_one => {
+            if (opts.sort.len > 0 or opts.skip > 0) return st;
+            const p = if (match_all) fastmod.Pred{ .kind = .always } else fastmod.plan(q) orelse return st;
+            st.pred = p;
+            st.mode = .filter;
+        },
+        .all => return st,
+    }
+    return st;
+}
+
+/// Passthrough eligibility: a flat, canonical, duplicate-free object line
+/// renders byte-identically to its source (top-level order = file order,
+/// no nested objects to re-sort, no escapes/whitespace/float forms for the
+/// renderer to canonicalize).
+fn passthroughOk(sc: *const fastmod.Scan) bool {
+    return sc.obj_root and !sc.nested and !sc.dup and !sc.has_bs and !sc.ws and !sc.badnum and sc.nkeys < sc.keys.len;
+}
+
+/// Passthrough is also only safe when this doc's source key order equals
+/// its rendering under the union order: old keys must appear in union
+/// order, and once a not-yet-seen key shows up everything after it must
+/// be new too (the union appends new keys at the end — future docs can
+/// never interleave them). Otherwise the slow renderer must re-sort.
+fn orderOk(st: *FastState, keys: []const []const u8) bool {
+    var seen_new = false;
+    var last_old: i64 = -1;
+    for (keys) |k| {
+        var pos: i64 = -1;
+        for (st.order[0..st.norder], 0..) |u, i| {
+            if (codec.eql(u, k)) {
+                pos = @intCast(i);
+                break;
+            }
+        }
+        if (pos >= 0) {
+            if (seen_new) return false;
+            if (pos < last_old) return false;
+            last_old = pos;
+        } else {
+            seen_new = true;
+        }
+    }
+    return true;
+}
+
+/// orderOk + orderAdd in one pass: check compatibility while queueing
+/// not-yet-seen keys, then append them (append-only — safe because the
+/// caller only invokes this after the check can still pass).
+fn orderOkAdd(st: *FastState, arena: *Arena, keys: []const []const u8) !bool {
+    var seen_new = false;
+    var last_old: i64 = -1;
+    var newk: [48][]const u8 = undefined;
+    var nn: usize = 0;
+    for (keys) |k| {
+        var pos: i64 = -1;
+        for (st.order[0..st.norder], 0..) |u, i| {
+            if (codec.eql(u, k)) {
+                pos = @intCast(i);
+                break;
+            }
+        }
+        if (pos >= 0) {
+            if (seen_new or pos < last_old) return false;
+            last_old = pos;
+        } else {
+            seen_new = true;
+            if (nn < newk.len) {
+                newk[nn] = k;
+                nn += 1;
+            } // beyond 48 new keys: dropped (256-cap parity covers output)
+        }
+    }
+    for (newk[0..nn]) |k| {
+        if (st.norder >= st.order.len) break;
+        st.order[st.norder] = try arena.dupe(k);
+        st.norder += 1;
+    }
+    return true;
+}
+
+/// span → json.Val for the distinct path (arena-owned copies). Null when
+/// the value needs the slow engine (containers, oversized numbers).
+fn spanToVal(arena: *Arena, text: []const u8, sc: *const fastmod.Scan) !?Val {
+    if (!sc.got) return .{ .null = {} };
+    const tok = text[sc.vs..sc.ve];
+    switch (sc.vtype) {
+        .nul => return .{ .null = {} },
+        .boolean => return .{ .boolean = tok[0] == 't' },
+        .string => return .{ .str = try arena.dupe(tok[1 .. tok.len - 1]) },
+        .number => {
+            const n = fastmod.spanNum(text, tok) orelse return null;
+            _ = n;
+            var is_int = true;
+            for (tok) |c| {
+                if (c == '.' or c == 'e' or c == 'E') {
+                    is_int = false;
+                    break;
+                }
+            }
+            if (is_int) {
+                // ≤15 digits guaranteed by spanNum above
+                var v: i64 = 0;
+                var i: usize = 0;
+                var neg = false;
+                if (tok[0] == '-') {
+                    neg = true;
+                    i = 1;
+                }
+                while (i < tok.len) : (i += 1) v = v * 10 + (tok[i] - '0');
+                return .{ .int = if (neg) -v else v };
+            }
+            return .{ .float = .{ .v = fastmod.spanNum(text, tok).?, .raw = try arena.dupe(tok) } };
+        },
+        .object, .array => return null, // containers → slow engine
+    }
+}
+
+/// Valid line that the fast judge called `.unsure` (or match-all count on
+/// the filtered path): parse for real and collect exactly like the slow
+/// engine, but into the find item list instead of the docs vec.
+fn slowFindItem(
+    arena: *Arena,
+    line_arena: *Arena,
+    text: []const u8,
+    line_no: usize,
+    q: Val,
+    opts: Options,
+    match_all: bool,
+    op: Op,
+    st: *FastState,
+    docs: *ValVec,
+) RunError!bool {
+    const raw_doc = json.parseScratch(line_arena, text) catch {
+        setCorrupt(line_no);
+        corrupt_pending = true;
+        return false;
+    };
+    const doc = normalizeDoc(line_arena, raw_doc);
+    if (!match_all) {
+        const ok = query.matches(doc, q) catch return error.BadQuery;
+        if (!ok) return false;
+    }
+    switch (op) {
+        .find_one => {
+            try docs.push(try deepCopy(arena, doc));
+            const want: usize = if (opts.limit) |l| (if (l >= 0) @min(@as(usize, @intCast(l)), @as(usize, 1)) else 1) else 1;
+            return want > 0; // docs.len >= want (exactly 1 pushed, skip==0)
+        },
+        else => { // .find
+            try st.pushItem(arena, .{ .doc = try deepCopy(arena, doc) });
+            for (doc.obj) |m| try st.orderAdd(arena, m.key);
+            if (opts.limit) |l| {
+                if (l >= 0) {
+                    const sk: usize = if (opts.skip > 0) @intCast(opts.skip) else 0;
+                    if (st.items_len >= sk + @as(usize, @intCast(l))) return true;
+                }
+            }
+            return false;
+        },
+    }
+}
+
+/// Per-line fast dispatcher. Mirrors handleLine's prologue exactly
+/// (pending flush → trim → blank skip) so corrupt/torn semantics match.
+fn fastLine(
+    arena: *Arena,
+    line_arena: *Arena,
+    text: []const u8, // already trimmed by the caller
+    docs: *ValVec,
+    values: *ValVec,
+    unique: *?*UniqSet,
+    total: *i64,
+    op: Op,
+    q: Val,
+    opts: Options,
+    line_no: *usize,
+    match_all: bool,
+    count_only: bool,
+    st: *FastState,
+) RunError!bool {
+    if (corrupt_pending) return error.Corrupt;
+    if (text.len == 0) return false;
+
+    if (!st.active()) {
+        return handleLine(arena, line_arena, text, docs, values, unique, total, op, q, opts, line_no, match_all, count_only);
+    }
+
+
+    var sc: fastmod.Scan = .{};
+    // Only the find-filter path needs the key union (order of its output).
+    // Fused compaction pays off for match-all find (every line matches →
+    // every line needs the compact form); filtered find compacts only its
+    // matches in a second pass, sort/find-one parse docs and need neither.
+    const passthrough = (op == .find and st.mode == .filter);
+    const rec_keys = passthrough;
+    const fuse_emit = passthrough and match_all;
+    var emit_buf: ?[]u8 = null;
+    if (fuse_emit) {
+        emit_buf = arena.alloc(text.len) catch null;
+    }
+    fastmod.scanInto(&sc, text, st.want(), rec_keys, emit_buf);
+    if (!sc.valid) {
+        if (st.mode == .sortk) {
+            st.need_restart = true; // corrupt/odd line: replay as slow (same error)
+            return false;
+        }
+        if (op == .find) {
+            // lenient-escape / non-strict lines: parse + collect into the
+            // items list (docs would be dropped by finishFast); a parse
+            // failure records the corrupt error exactly like handleLine.
+            return slowFindItem(arena, line_arena, text, line_no.*, q, opts, match_all, op, st, docs);
+        }
+        return handleLine(arena, line_arena, text, docs, values, unique, total, op, q, opts, line_no, match_all, count_only);
+    }
+
+    switch (st.mode) {
+        .off => unreachable,
+        .filter => {
+            const v = fastmod.judge(&sc, text, &st.pred);
+            if (v == .unsure) {
+                if (op == .find or op == .find_one) {
+                    return slowFindItem(arena, line_arena, text, line_no.*, q, opts, match_all, op, st, docs);
+                }
+                return handleLine(arena, line_arena, text, docs, values, unique, total, op, q, opts, line_no, match_all, count_only);
+            }
+            if (v == .no) return false; // validated, no match — nothing to collect
+            // yes
+            switch (op) {
+                .count => {
+                    total.* += 1;
+                    return false;
+                },
+                .find_one => {
+                    return slowFindItem(arena, line_arena, text, line_no.*, q, opts, match_all, op, st, docs);
+                },
+                .find => {
+                    const shape_ok = sc.obj_root and !sc.nested and !sc.dup and !sc.has_bs and !sc.badnum and sc.nkeys < sc.keys.len;
+                    if (shape_ok and try orderOkAdd(st, arena, sc.keys[0..sc.nkeys])) {
+                        // compact form (== rust's render): fused during the
+                        // walk for match-all, second pass for filtered finds
+                        const base: []const u8 = if (emit_buf) |b|
+                            (if (sc.eo < b.len) b[0..sc.eo] else b)
+                        else if (!sc.ws)
+                            try arena.dupe(text)
+                        else blk: {
+                            const buf = try arena.alloc(text.len);
+                            const n = fastmod.compactInto(text, buf);
+                            break :blk buf[0..n];
+                        };
+                        try st.pushItem(arena, .{ .raw = base });
+                    } else {
+                        // parse + real match (certain, but cheap to re-verify)
+                        const raw_doc = json.parseScratch(line_arena, text) catch {
+                            setCorrupt(line_no.*);
+                            corrupt_pending = true;
+                            return false;
+                        };
+                        const doc = normalizeDoc(line_arena, raw_doc);
+                        if (!match_all) {
+                            const ok = query.matches(doc, q) catch return error.BadQuery;
+                            if (!ok) return false;
+                        }
+                        try st.pushItem(arena, .{ .doc = try deepCopy(arena, doc) });
+                        for (doc.obj) |m| try st.orderAdd(arena, m.key);
+                    }
+                    if (opts.limit) |l| {
+                        if (l >= 0) {
+                            const sk: usize = if (opts.skip > 0) @intCast(opts.skip) else 0;
+                            if (st.items_len >= sk + @as(usize, @intCast(l))) return true;
+                        }
+                    }
+                    return false;
+                },
+                else => unreachable,
+            }
+        },
+        .distinct => {
+            const uncertain = sc.dup or sc.nkeys >= sc.keys.len or
+                (sc.has_bs and (!sc.got or sc.vtype == .string)) or
+                (sc.got and (sc.vtype == .object or sc.vtype == .array));
+            if (uncertain) {
+                return handleLine(arena, line_arena, text, docs, values, unique, total, op, q, opts, line_no, match_all, count_only);
+            }
+            const v = try spanToVal(arena, text, &sc) orelse {
+                return handleLine(arena, line_arena, text, docs, values, unique, total, op, q, opts, line_no, match_all, count_only);
+            };
+            // spanToVal returns arena-owned copies — push as-is
+            try values.push(v);
+            return false;
+        },
+        .sortk => {
+            // match gate (always-pred for match-all sort)
+            const v = fastmod.judge(&sc, text, &st.pred);
+            if (v == .unsure) {
+                st.need_restart = true;
+                return false;
+            }
+            if (v == .no) return false;
+            // sort key extraction: the first scan already captured the
+            // sort field (st.want() returns it for sortk mode)
+            const sc2 = &sc;
+            if (!sc2.valid or !sc2.got or sc2.vtype != .number) {
+                st.need_restart = true;
+                return false;
+            }
+            const n = fastmod.spanNum(text, text[sc2.vs..sc2.ve]) orelse {
+                st.need_restart = true;
+                return false;
+            };
+            const eff: f64 = if (st.sort_desc) n else -n;
+            // line_no doubles as the stability index (file order) and the
+            // error line if a winner ever fails to re-parse.
+            try fastmod.heapPush(arena, st.heap, &st.hn, eff, line_no.*, text);
+            return false;
+        },
+    }
+}
+
+/// Assemble the fast find outcome (window + order union).
+fn finishFast(arena: *Arena, st: *FastState, opts: Options) RunError!Outcome {
+    var items = st.items[0..st.items_len];
+    if (opts.skip > 0) {
+        const sk: usize = @intCast(@min(opts.skip, @as(i64, @intCast(items.len))));
+        items = items[sk..];
+    }
+    if (opts.limit) |l| {
+        if (l >= 0) {
+            const lim: usize = @intCast(@min(l, @as(i64, @intCast(items.len))));
+            items = items[0..lim];
+        }
+    }
+    const fo = try arena.create(FastOut);
+    const order = try allocSlice(arena, []const u8, st.norder);
+    @memcpy(order, st.order[0..st.norder]);
+    fo.* = .{ .items = items, .order = order };
+    return .{ .data = .{ .arr = &.{} }, .fast = fo };
+}
+
 fn runNdjson(
     arena: *Arena,
     line_arena: *Arena,
@@ -186,10 +653,9 @@ fn runNdjson(
     opts: Options,
     scan: ScanOpts,
 ) RunError!Outcome {
-    _ = scan;
     const fd_raw = if (codec.eql(path, "-")) @as(isize, 0) else sys.open(path, sys.O_RDONLY, 0);
     if (fd_raw < 0) return error.Io;
-    const fd: i32 = @intCast(fd_raw);
+    var fd: i32 = @intCast(fd_raw);
     defer _ = sys.close(fd);
 
     const match_all = query.isMatchAll(q);
@@ -207,6 +673,7 @@ fn runNdjson(
     }
 
     var line = Arena.Buf{};
+    var fs = fastInit(arena, op, q, opts, match_all, scan);
 
     while (true) {
         const n_raw = sys.read(fd, &read_buf);
@@ -216,9 +683,18 @@ fn runNdjson(
             // EOF: a leftover partial line is the torn final record.
             if (line.len > 0) {
                 line_no += 1;
-                _ = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
+                const tail_text = trimLine(line.slice());
+                if (fs.active()) {
+                    _ = try fastLine(arena, line_arena, tail_text, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only, &fs);
+                } else {
+                    _ = try handleLine(arena, line_arena, tail_text, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
+                }
                 line_arena.reset();
                 line.len = 0;
+            }
+            if (fs.need_restart) {
+                try fastRestart(path, &fd, &fs, &line_no, &line);
+                continue;
             }
             break;
         }
@@ -230,21 +706,79 @@ fn runNdjson(
                 try line.append(arena, read_buf[chunk..n]);
                 break;
             }
-            try line.append(arena, read_buf[chunk..i]);
+            // Complete line: scan it straight out of the read buffer — the
+            // arena Buf is only needed when a record spans two reads.
             line_no += 1;
-            const stop = try handleLine(arena, line_arena, &line, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
-            line_arena.reset(); // scratch, matched data already copied out
-            if (stop) return finish(arena, op, q, opts, docs, values, unique, total);
+            const text = trimLine(blk: {
+                if (line.len == 0) break :blk read_buf[chunk..i];
+                try line.append(arena, read_buf[chunk..i]);
+                break :blk line.slice();
+            });
+            var stop = false;
+            if (fs.active()) {
+                stop = try fastLine(arena, line_arena, text, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only, &fs);
+                line_arena.reset();
+                if (fs.need_restart) {
+                    line.len = 0;
+                    break;
+                }
+            } else {
+                stop = try handleLine(arena, line_arena, text, &docs, &values, &unique, &total, op, q, opts, &line_no, match_all, count_only);
+                line_arena.reset(); // scratch, matched data already copied out
+            }
+            if (stop) {
+                if (fs.mode == .filter and op == .find) return finishFast(arena, &fs, opts);
+                return finish(arena, op, q, opts, docs, values, unique, total);
+            }
             line.len = 0;
             chunk = i + 1;
+        }
+        if (fs.need_restart) {
+            try fastRestart(path, &fd, &fs, &line_no, &line);
+            continue;
         }
     }
 
     // EOF with a remembered failure and nothing after it: rust treats the
     // failure as the torn final record and drops it silently.
     corrupt_pending = false;
-    // Both scan exits return early via finish(); this is EOF fallthrough.
+    if (fs.mode == .sortk and op == .find) {
+        try sortkCollect(arena, line_arena, &fs, &docs);
+        return finish(arena, op, q, opts, docs, values, unique, total);
+    }
+    if (fs.mode == .filter and op == .find) return finishFast(arena, &fs, opts);
     return finish(arena, op, q, opts, docs, values, unique, total);
+}
+
+/// Parse the top-K winners (validated lines only) in file order and hand
+/// them to the shared finish() — its stable sort + window then produce
+/// byte-identical output to a full slow scan.
+fn sortkCollect(arena: *Arena, line_arena: *Arena, st: *FastState, docs: *ValVec) RunError!void {
+    const h = st.heap[0..st.hn];
+    try fastmod.sortCandsByIdx(arena, h);
+    for (h) |c| {
+        const raw = json.parseScratch(line_arena, c.line) catch {
+            setCorrupt(c.idx);
+            return error.Corrupt;
+        };
+        const doc = normalizeDoc(line_arena, raw);
+        try docs.push(try deepCopy(arena, doc));
+        line_arena.reset();
+    }
+}
+
+/// Replay the file from the start with the fast path disabled (used when
+/// the sort-key scanner meets something it cannot prove — the slow engine
+/// then produces exactly what it would have from byte zero).
+fn fastRestart(path: []const u8, fd: *i32, fs: *FastState, line_no: *usize, line: *Arena.Buf) RunError!void {
+    _ = sys.close(fd.*);
+    const r = sys.open(path, sys.O_RDONLY, 0);
+    if (r < 0) return error.Io;
+    fd.* = @intCast(r);
+    fs.* = FastState{};
+    line_no.* = 0;
+    line.*.len = 0;
+    corrupt_pending = false;
 }
 
 /// CSV/TSV/TXT: physical lines frame records (a quoted cell may span
@@ -562,6 +1096,12 @@ fn allocVals(arena: *Arena, n: usize) ![]Val {
     return @alignCast(@ptrCast(bytes));
 }
 
+fn allocSlice(arena: *Arena, comptime T: type, n: usize) ![]T {
+    if (n == 0) return &.{};
+    const bytes = try arena.alloc(n * @sizeOf(T));
+    return @alignCast(@ptrCast(bytes));
+}
+
 /// Non-objects become `{"$0": v}` — rust's normalize_doc, so a bare
 /// scalar line is never silently dropped from output or queries.
 fn normalizeDoc(a: *Arena, v: Val) Val {
@@ -686,7 +1226,7 @@ const ValVec = struct {
 fn handleLine(
     arena: *Arena,
     line_arena: *Arena,
-    line: *Arena.Buf,
+    text: []const u8, // already trimmed by the caller
     docs: *ValVec,
     values: *ValVec,
     unique: *?*UniqSet,
@@ -701,9 +1241,6 @@ fn handleLine(
     // A remembered failure flushes as soon as ANY following line exists —
     // rust peeks the next line; EOF with nothing after means torn tail.
     if (corrupt_pending) return error.Corrupt;
-    // Every record parses into the scratch arena (the caller resets it
-    // after the line); matched data is deep-copied into the persistent one.
-    const text = trimLine(line.slice());
     if (text.len == 0) return false; // blank lines: skipped (checkpoint)
 
     // `count {}` with no dedupe: rust's count_records counts non-blank

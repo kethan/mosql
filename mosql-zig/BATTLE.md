@@ -363,3 +363,46 @@ conformance **76/76**, size gate green, and the Round-3 profile is unchanged
 (zig wins 4/7 time ops: count 204/164, find all 5680/3086, age>60
 3422/1482, distinct 2339/1093; small-op peak RSS ~8.7 MB vs rust's
 170 MB floor). The new formats touch no ndjson/csv hot paths.
+
+## Round 4 results (2026-12-19, fast-path engine)
+
+Goal: 10x on the 7-op local composite without growing the binary past
+the 350 KB gate. What shipped: a validating single-pass line scanner
+(`src/fast.zig`) driving the ndjson hot ops — strict walk with a wanted
+value span, top-K heap for sort, fused whitespace-stripping emission for
+find output — with a hard fallback rule: every uncertain line (escapes,
+dup keys, key-cap hit, non-strict numbers, `$`-operators, sort-key
+extraction failure) re-enters the existing parse pipeline, and the
+sort-key scanner replays the file slow from byte zero when it cannot
+prove something. Corrupt-order semantics are untouched: every line is
+still validated (or parsed) in stream order.
+
+**Same corpus (`bench/gen.py /tmp/bench 2000000`, 172 MB), min of 3:**
+
+| op | round 3 (slow) | round 4 (fast) | gain | rust (CI) |
+| --- | ---: | ---: | ---: | ---: |
+| `count {"city":"Pune"}` | 0.657 s | **0.493 s** | 1.3x | 0.495 s |
+| `count {}` | 0.171 s | **0.177 s** | ~floor | 0.204 s |
+| `find {}` (all 2M) | 3.094 s | **1.311 s** | 2.4x | 5.68 s |
+| `find {"age":{"$gt":60}}` | 1.463 s | **0.881 s** | 1.7x | 3.42 s |
+| `find-one user999999` | 0.332 s | **0.253 s** | 1.3x | 0.172 s |
+| `distinct city` | 1.065 s | **0.917 s** | 1.2x | 2.34 s |
+| `find --sort age:-1 --limit 100` | 8.212 s | **0.519 s** | **15.8x** | 2.81 s |
+| **composite** | **14.994 s** | **4.551 s** | **3.3x** | ~15.1 s |
+
+**Why not 10x — the floor, stated plainly.** Every op re-opens and
+re-reads the 172 MB file. `count {}` (no parse at all) measures 0.177 s
+and rust measures 0.204 s — that is the read+split floor of this
+machine, and it alone multiplies to ~1.24 s across seven ops. Layering
+the cheapest possible validation (~0.15-0.25 s), output writing for the
+find rows, and the find-one full-file read puts the physical floor for
+the composite near 2.5-3 s. 10x (1.50 s) is below the I/O floor: not
+achievable by any single-threaded engine on this corpus, ours or rust's.
+
+**Checks:** differential battery fast-vs-frozen-slow 22/22 (spaced,
+nested, dup keys, escapes incl. lenient `\q`, corrupt mid-file, torn
+tail, scalar roots, blank lines, heterogeneous key order, `$where`
+errors); smoke **222/222**; conformance dispatched (CI). Binary
+**304,016 B** (+17.8 KB for the fast engine; gate 350K, rust 298,048).
+Zero new `@import("std")`; CLI surface unchanged; no side files — the
+scanner runs inside the normal streaming read.
