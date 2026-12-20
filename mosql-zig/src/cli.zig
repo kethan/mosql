@@ -22,7 +22,7 @@ const rest = @import("rest.zig");
 const serve_mod = @import("serve.zig");
 const Arena = mem.Arena;
 
-const VERSION = "mosql-file 0.8.0";
+const VERSION = "mosql-file 0.9.0";
 
 pub const HELP =
     \\mosql-file — MongoDB-compatible queries over flat files
