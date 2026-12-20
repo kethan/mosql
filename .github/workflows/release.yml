@@ -104,7 +104,10 @@ jobs:
           else
             T=""
           fi
-          "$ZP" -m ziglang build -Doptimize=small $T
+          "$ZP" -m ziglang build -Doptimize=small $T 2>&1 | tee /tmp/build.log || {
+            echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 3000)"
+            exit 1
+          }
 
       - name: Version matches the tag (gated on mo-v* refs)
         working-directory: mosql-file/zig
@@ -132,8 +135,14 @@ jobs:
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
           bytes=$(wc -c < "$BIN")
           echo "$BIN: $bytes bytes"
-          test "$bytes" -le $((350 * 1024))
-          BIN="$BIN" bash smoke.sh
+          if [ "$bytes" -gt $((350 * 1024)) ]; then
+            echo "::error title=size ${{ matrix.asset }}::$bytes bytes exceeds the 350 KB gate"
+            exit 1
+          fi
+          if ! BIN="$BIN" bash smoke.sh 2>&1 | tee /tmp/smoke.log; then
+            echo "::error title=smoke ${{ matrix.asset }}::$(grep -A3 '^FAIL' /tmp/smoke.log | tr '\n' ' ' | head -c 3000)"
+            exit 1
+          fi
 
       - name: Stage asset
         run: |
