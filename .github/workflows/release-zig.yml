@@ -33,7 +33,9 @@ jobs:
       # zig build). Without it the pristine checkout has no .libcurl/ dir
       # (untracked, local-only) and no system linker name to fall back to.
       - name: libcurl (linker name for tiny-net)
-        run: sudo apt-get install -y -qq libcurl4-openssl-dev
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev
 
       - name: Set up Python (ziglang wheel)
         run: |
