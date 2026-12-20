@@ -105,19 +105,22 @@ jobs:
       - name: Build (ReleaseSmall, strip)
         working-directory: mosql-file/zig
         run: |
-          # cross-arch mac targets need the system SDK explicitly;
-          # native finds it on its own, cross says "searched paths: none"
-          SR=""
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            SR="--sysroot $(xcrun --show-sdk-path)"
-            echo "sysroot: $SR"
+          # cross-arch mac: zig's native-libc/SDK detection keys off the host
+          # matching the target, so feed it `zig libc`'s darwin paths explicitly.
+          L=""
+          if [ "${{ runner.os }}" = "macOS" ] && [ -n "${{ matrix.target }}" ]; then
+            "$ZP" -m ziglang libc > /tmp/libc.txt
+            printf '{%s}\n' "$(grep -v '^#' /tmp/libc.txt | grep '=' | \
+              awk -F= 'BEGIN{o=""} {printf "%s\"%s\":\"%s\"", o, $1, $2; o=","}')" > /tmp/libc.json
+            echo "libc file: $(cat /tmp/libc.json)"
+            L="--libc /tmp/libc.json"
           fi
           if [ -n "${{ matrix.target }}" ]; then
             T="-Dtarget=${{ matrix.target }}"
           else
             T=""
           fi
-          "$ZP" -m ziglang build -Doptimize=small $T $SR 2>&1 | tee /tmp/build.log || {
+          "$ZP" -m ziglang build -Doptimize=small $T $L 2>&1 | tee /tmp/build.log || {
             echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 3000)"
             exit 1
           }
@@ -156,6 +159,23 @@ jobs:
             echo "::error title=smoke ${{ matrix.asset }}::$(grep -A3 '^FAIL' /tmp/smoke.log | tr '\n' ' ' | head -c 3000)"
             exit 1
           fi
+
+      - name: windows db repro (debug)
+        if: failure() && runner.os == 'Windows'
+        working-directory: mosql-file/zig
+        run: |
+          {
+            d=$(mktemp -d)
+            echo "cwd=$(pwd) d=$d"
+            echo "--- bash arg:"; ./zig-out/bin/mo --db "$d" users insert '{"name":"a"}'; echo "rc=$?"
+            echo "--- cygpath -m:"; ./zig-out/bin/mo --db "$(cygpath -m "$d")" users insert '{"name":"a"}'; echo "rc=$?"
+            echo "--- cygpath -w:"; ./zig-out/bin/mo --db "$(cygpath -w "$d")" users insert '{"name":"a"}'; echo "rc=$?"
+            echo "--- dir:"; ls -la "$d"
+            echo "--- plain file:"; printf '{"_id":"x"}\n' > "$d/t.ndjson"
+            ./zig-out/bin/mo "$d/t.ndjson" count '{}'; echo "rc=$?"
+            echo "--- count on dir:"; ./zig-out/bin/mo "$d" count '{}'; echo "rc=$?"
+          } 2>&1 | tee /tmp/dbg.log
+          echo "::error title=windows-db-debug::$(tr '\n' '|' < /tmp/dbg.log | head -c 3000)"
 
       - name: Stage asset
         run: |

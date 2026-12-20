@@ -247,6 +247,10 @@ check "write no ext exit" "2" "$("$BIN" "$F2/t.csv" find '{}' --write "$F2/noext
 
 # --- M2 writes: db target, insert/update/delete, collections/drop ------
 F3=$(mktemp -d)
+# git-bash rewrites POSIX-looking args for native Windows binaries; mo then
+# prints the converted path in messages, so expectations must match it.
+F3e="$F3"
+if command -v cygpath >/dev/null 2>&1; then F3e="$(cygpath -m "$F3")"; fi
 trap 'rm -rf "$F2" "$F3"' EXIT
 
 check "db insert envelope" "insertedCount" "$("$BIN" --db "$F3" users insert '{"name":"alice","age":30}' | python3 -c 'import json,sys; print("insertedCount" in json.load(sys.stdin))' | sed 's/True/insertedCount/')"
@@ -265,9 +269,9 @@ check "dry-run no persist" "2" "$("$BIN" --db "$F3" users insert '{"name":"ghost
 check "dry-run flag in envelope" "dryRun" "$("$BIN" --db "$F3" users insert '{"name":"g2"}' --dry-run | grep -o dryRun)"
 check "returning documents" "1" "$("$BIN" --db "$F3" users insert '{"name":"ann"}' --returning | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["documents"]))')"
 check "collections lists" '["users"]' "$("$BIN" --db "$F3" collections)"
-check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mo: //')"
+check "collections missing dir" "database directory '$F3e/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mo: //')"
 check "drop removes" '{"dropped":true}' "$("$BIN" --db "$F3" drop users)"
-check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mo: //')"
+check "drop not found" "collection 'users' not found in '$F3e'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mo: //')"
 check "file-target collections guard" "2" "$("$BIN" "$F2/t.csv" collections 2>/dev/null; echo $?)"
 # csv collection: no auto _id without header, append, coerced update
 mkdir -p "$F3/csvdb"
