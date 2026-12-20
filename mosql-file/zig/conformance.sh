@@ -55,7 +55,8 @@ TXT
 norm() { # stdin → normalised stderr
     sed -e 's/^mosql-file: /PREFIX: /' -e 's/^mo: /PREFIX: /' \
         -e 's/^mosql-serve: /PREFIX-serve: /' -e 's/^mo-serve: /PREFIX-serve: /' \
-        -e 's/^mosql-zig: /PREFIX: /'
+        -e 's/^mosql-zig: /PREFIX: /' \
+        -e 's/mosql-file/BRAND/g' -e 's/\bmo\b/BRAND/g'
 }
 
 run_one() { # $1=bin $2=dir $3=out_file — argv follows; sets rc
@@ -66,7 +67,7 @@ run_one() { # $1=bin $2=dir $3=out_file — argv follows; sets rc
     # stdout: mask per-process ids (24 hex) — insert ids are time|pid|counter
     sed -e 's/\b[0-9a-f]\{24\}\b/ID/g' \
         -e 's/mosql-file/BRAND/g' -e 's/mosql-serve/BRAND-serve/g' \
-        -e 's/\bmo\b/BRAND/g' \
+        -e 's/\bmo\b/BRAND/g' -e 's/0\.9\.[0-9][0-9]*/VER/g' \
         "$out.raw" > "$out"
 }
 
