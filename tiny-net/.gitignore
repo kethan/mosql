@@ -1,0 +1,4 @@
+dist/
+lib/libcurl.so
+.scriptc/
+*.o

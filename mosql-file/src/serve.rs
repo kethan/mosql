@@ -3,11 +3,23 @@
 //! * `POST /query` — one JSON request body, answered by [`stdio::handle_line`]
 //!   **in-process**: no child process, no second copy of the protocol.
 //! * `GET|HEAD /health` — liveness probe.
+//! * `GET|HEAD /dashboard` — the embedded dashboard (one inlined HTML page,
+//!   compiled in via `include_str!`, no CDN and no `--static` needed). `/`
+//!   serves it too when no `--static` dir is configured.
 //! * `GET|HEAD /…` — static files when `--static <dir>` is set: percent-decoded,
 //!   `..`-rejected, `realpath`-jailed (symlink escapes land outside the root
 //!   and are refused), `index.html` for directory paths.
+//! * `GET|POST|PUT|PATCH|DELETE /api/v1/{collection}[/{id}]` — Feathers /
+//!   uflite-compatible REST (find · get · create · update · patch · remove)
+//!   over the same engine; `--paginate` opts find into Feathers
+//!   `{total,limit,skip,data}` page objects. See [`rest`].
 //! * CORS (`access-control-allow-origin: *`) on `/query` and preflights, so a
 //!   browser frontend on any origin can talk to it.
+//!
+//! * `serve --target <name>` (feature `remote`) — every `/api/v1` route and
+//!   `POST /query` executes against the serverless DB named in
+//!   `./mosql-targets.json` instead of local files. The bytes on the wire do
+//!   not change: one API, two backends.
 //!
 //! Deliberate scope, documented rather than hidden:
 //!
@@ -21,6 +33,7 @@
 //! * **IPv4 literal addresses** — `--addr 127.0.0.1:8787` (the default binds
 //!   loopback; anything non-local is an explicit act by the operator).
 
+use crate::rest;
 use crate::stdio;
 use crate::sys;
 use alloc::format;
@@ -40,9 +53,21 @@ const IDLE_TIMEOUT_MS: i32 = 300;
 const MAX_REQUESTS_PER_CONN: usize = 100;
 const READ_CHUNK: usize = 4096;
 
+/// The dashboard page, compiled into the binary (`static/dashboard.html` —
+/// shipped minified: terser for the inline script, collapsed markup/styles;
+/// re-minify after any large hand-edit to keep the embed small).
+/// Kept under 16 KB — the unit test below pins it.
+const DASHBOARD: &str = include_str!("../static/dashboard.html");
+
 /// Run the server until the process is killed. Setup failures return `Err`;
-/// the accept loop itself never exits.
-pub fn run(addr: &str, static_dir: Option<&str>) -> Result<(), String> {
+/// the accept loop itself never exits. `paginate` is the Feathers pagination
+/// config for `/api/v1` finds (`--paginate` / `--paginate-max`).
+pub fn run(
+    addr: &str,
+    static_dir: Option<&str>,
+    paginate: Option<rest::Pagination>,
+    target: Option<&str>,
+) -> Result<(), String> {
     let (ip, port) = parse_addr(addr)?;
     let root = match static_dir {
         Some(dir) => Some(sys::realpath(dir)?),
@@ -51,6 +76,10 @@ pub fn run(addr: &str, static_dir: Option<&str>) -> Result<(), String> {
     sys::net_startup()?;
     let listener = sys::tcp_listen(ip, port)?;
     let mut banner = format!("mosql-serve: http://{}/query", addr);
+    if let Some(t) = target {
+        banner.push_str(" -> target ");
+        banner.push_str(t);
+    }
     if let Some(r) = &root {
         banner.push_str(" + static ");
         banner.push_str(r);
@@ -62,7 +91,7 @@ pub fn run(addr: &str, static_dir: Option<&str>) -> Result<(), String> {
         // anything else (EMFILE, aborted connection) drops and continues, the
         // same shape every production accept loop uses.
         if let Ok(stream) = listener.accept() {
-            let _ = serve_conn(stream, root.as_deref());
+            let _ = serve_conn(stream, root.as_deref(), paginate, target);
         }
     }
 }
@@ -111,6 +140,9 @@ enum Method {
     Get,
     Head,
     Post,
+    Put,
+    Patch,
+    Delete,
     Options,
     Other,
 }
@@ -160,6 +192,9 @@ fn parse_head(head: &[u8]) -> Result<Head<'_>, String> {
         "GET" => Method::Get,
         "HEAD" => Method::Head,
         "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
         "OPTIONS" => Method::Options,
         _ => Method::Other,
     };
@@ -380,7 +415,16 @@ fn under_root(root: &str, path: &str) -> bool {
     {
         return false;
     }
-    p.len() == r.len() || p[r.len()] == b'/' || (r.len() == 1 && r[0] == b'/')
+    if p.len() == r.len() {
+        return true;
+    }
+    // The separator that must follow the root prefix. Canonical Windows
+    // paths use `\`, POSIX paths `/`; the path itself says which: a POSIX
+    // path always contains `/`, so a backslash (legal in a POSIX file
+    // name) can never be read as a separator, while a Windows path with
+    // no `/` takes `\`.
+    let sep = if p.contains(&b'/') { b'/' } else { b'\\' };
+    p[r.len()] == sep || (r.len() == 1 && r[0] == b'/')
 }
 
 fn mime_of(path: &str) -> &'static str {
@@ -526,11 +570,55 @@ fn serve_static(
     )
 }
 
+/// Translate an `/api/v1/...` request into the REST layer and write the reply.
+fn rest_reply(
+    stream: &mut sys::TcpStream,
+    method: Method,
+    http_target: &str,
+    body: &[u8],
+    keep: bool,
+    head_only: bool,
+    paginate: Option<rest::Pagination>,
+    db_target: Option<&str>,
+) -> Result<(), String> {
+    let (path, query) = match http_target.find('?') {
+        Some(i) => (&http_target[..i], &http_target[i + 1..]),
+        None => (http_target, ""),
+    };
+    let verb = match method {
+        Method::Get | Method::Head => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Patch => "PATCH",
+        Method::Delete => "DELETE",
+        _ => "GET",
+    };
+    let resp = rest::handle_with_target(verb, path, query, body, paginate, db_target);
+    let mut extra: Vec<(&str, &str)> = CORS.to_vec();
+    if let Some(a) = resp.allow {
+        extra.push(("allow", a));
+    }
+    respond(
+        stream,
+        resp.status,
+        Some("application/json; charset=utf-8"),
+        &extra,
+        resp.body.as_bytes(),
+        keep,
+        head_only,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Connection loop
 // ---------------------------------------------------------------------------
 
-fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), String> {
+fn serve_conn(
+    mut stream: sys::TcpStream,
+    root: Option<&str>,
+    paginate: Option<rest::Pagination>,
+    db_target: Option<&str>,
+) -> Result<(), String> {
     let mut rbuf: Vec<u8> = Vec::with_capacity(HEADER_CAP + READ_CHUNK);
     let mut pos: usize = 0;
     let mut requests = 0usize;
@@ -629,7 +717,9 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                 false,
             ),
             Method::Get | Method::Head => {
-                if path == "/health" {
+                if path.starts_with("/api/v1") {
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate, db_target)
+                } else if path == "/health" {
                     respond_json(
                         &mut stream,
                         "200 OK",
@@ -638,8 +728,29 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         head_only,
                         false,
                     )
+                } else if path == "/dashboard" {
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        Some("text/html; charset=utf-8"),
+                        CORS,
+                        DASHBOARD.as_bytes(),
+                        keep,
+                        head_only,
+                    )
                 } else if let Some(r) = root {
                     serve_static(&mut stream, r, &target, head_only, keep)
+                } else if path == "/" {
+                    // No `--static`: the embedded dashboard is the landing page.
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        Some("text/html; charset=utf-8"),
+                        CORS,
+                        DASHBOARD.as_bytes(),
+                        keep,
+                        head_only,
+                    )
                 } else {
                     respond_json(
                         &mut stream,
@@ -651,8 +762,10 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                     )
                 }
             }
-            Method::Post => {
-                if path == "/query" {
+            Method::Post | Method::Put | Method::Patch | Method::Delete => {
+                if path.starts_with("/api/v1") {
+                    rest_reply(&mut stream, method, &target, &body, keep, head_only, paginate, db_target)
+                } else if method == Method::Post && path == "/query" {
                     let text = match core::str::from_utf8(&body) {
                         Ok(t) => t,
                         Err(_) => {
@@ -668,7 +781,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         }
                     };
                     // The whole point: the stdio engine, in-process.
-                    let response = stdio::handle_line(text);
+                    let response = stdio::handle_line_target(text, db_target);
                     respond_json(
                         &mut stream,
                         "200 OK",
@@ -677,7 +790,7 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         false,
                         true,
                     )
-                } else {
+                } else if method == Method::Post {
                     respond_json(
                         &mut stream,
                         "404 Not Found",
@@ -686,13 +799,25 @@ fn serve_conn(mut stream: sys::TcpStream, root: Option<&str>) -> Result<(), Stri
                         false,
                         false,
                     )
+                } else {
+                    // PUT/PATCH/DELETE outside /api/v1: recognized verbs with
+                    // nowhere to go, so say which paths would accept them.
+                    respond(
+                        &mut stream,
+                        "405 Method Not Allowed",
+                        Some("application/json; charset=utf-8"),
+                        &[("allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")],
+                        b"{\"name\":\"MethodNotAllowed\",\"message\":\"method not allowed\",\"code\":405}",
+                        keep,
+                        false,
+                    )
                 }
             }
             Method::Other => respond(
                 &mut stream,
                 "405 Method Not Allowed",
                 Some("application/json"),
-                &[("allow", "GET, HEAD, POST, OPTIONS")],
+                &[("allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")],
                 b"{\"ok\":false,\"error\":\"method not allowed\"}",
                 keep,
                 false,
@@ -783,6 +908,12 @@ mod tests {
         assert!(!under_root("/srv/app", "/srv/app2/x")); // sibling prefix
         assert!(!under_root("/srv/app", "/etc/passwd"));
         assert!(under_root("/", "/anything"));
+        // A backslash is a legal POSIX file-name byte, never a separator:
+        assert!(!under_root("/srv/app", "/srv/app\\evil"));
+        // Windows-style canonical paths (no `/` anywhere) take `\`:
+        assert!(under_root(r"C:\srv\app", r"C:\srv\app\index.html"));
+        assert!(!under_root(r"C:\srv\app", r"C:\srv\app2\x"));
+        assert!(!under_root(r"C:\srv\app", r"C:\other\x"));
     }
 
     #[test]
@@ -804,9 +935,32 @@ mod tests {
         let head3 = parse_head(&raw3[..find_sub(raw3, b"\r\n\r\n").unwrap() + 4]).unwrap();
         assert!(keep_alive(&head3));
 
+        let raw4 = b"PATCH /api/v1/notes/x HTTP/1.1\r\ncontent-length: 2\r\n\r\n";
+        let head4 = parse_head(&raw4[..find_sub(raw4, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head4.method, Method::Patch);
+        let raw5 = b"DELETE /api/v1/notes/x HTTP/1.1\r\n\r\n";
+        let head5 = parse_head(&raw5[..find_sub(raw5, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head5.method, Method::Delete);
+        let raw6 = b"PUT /api/v1/notes/x HTTP/1.1\r\ncontent-length: 4\r\n\r\n";
+        let head6 = parse_head(&raw6[..find_sub(raw6, b"\r\n\r\n").unwrap() + 4]).unwrap();
+        assert_eq!(head6.method, Method::Put);
+
         assert!(parse_head(b"GET / HTTP/2.0\r\n\r\n").is_err());
         assert!(parse_head(b"NOT A REQUEST LINE AT ALL\r\n\r\n").is_err());
         assert!(parse_head(b"GET / HTTP/1.1\r\ncontent-length: x\r\n\r\n").is_err());
+    }
+
+    /// The dashboard is compiled into the binary — pin the size promise.
+    #[test]
+    fn embedded_dashboard_under_16kb() {
+        assert!(
+            DASHBOARD.len() < 16_000,
+            "dashboard.html is {} bytes (budget 16 KB)",
+            DASHBOARD.len()
+        );
+        assert!(DASHBOARD.starts_with("<!doctype html>"));
+        assert!(DASHBOARD.contains("fetch(\"/query\""));
+        assert!(DASHBOARD.contains("/health"));
     }
 
     #[test]

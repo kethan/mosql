@@ -659,6 +659,20 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Flush the directory entry for `path` (unix best-effort).
+///
+/// `write_file` already fsyncs the file's bytes; after a rename the parent
+/// directory must also be flushed or the new name itself may not survive
+/// power loss. Filesystems that cannot sync directories return EINVAL, which
+/// is ignored — the data is on disk either way. Windows metadata is journaled
+/// and has no directory-flush equivalent, so this is a no-op there.
+pub fn fsync_dir(path: &str) {
+    #[cfg(unix)]
+    unix::fsync_dir(path);
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Append `data` to `path`, creating it when absent.
 pub fn append_file(path: &str, data: &[u8]) -> Result<(), String> {
     #[cfg(test)]
@@ -1320,6 +1334,10 @@ mod unix {
         fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
         #[link_name = "write"]
         fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
+        // The durability step: flush a file's bytes to stable storage before
+        // a write reports success (called as `c_fsync` below).
+        #[link_name = "fsync"]
+        fn c_fsync(fd: i32) -> i32;
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
         fn rename(from: *const u8, to: *const u8) -> i32;
         fn unlink(path: *const u8) -> i32;
@@ -1501,7 +1519,16 @@ mod unix {
         if fd < 0 {
             return Err(format_no_std("cannot create file"));
         }
-        let res = write_fd(fd, data);
+        let res = write_fd(fd, data).and_then(|()| {
+            // Durability: the bytes must be on the disk before the caller
+            // renames this file into place (save_atomic) or reports success —
+            // otherwise a power cut can leave an empty or truncated target.
+            if unsafe { c_fsync(fd) } != 0 {
+                Err(format_no_std("fsync failed"))
+            } else {
+                Ok(())
+            }
+        });
         unsafe {
             c_close(fd);
         }
@@ -1543,11 +1570,40 @@ mod unix {
             }
             return Err(format_no_std("cannot seek to end of file"));
         }
-        let res = write_fd(fd, data);
+        let res = write_fd(fd, data).and_then(|()| {
+            // Same durability rule as write_file: an insert that reports
+            // success must survive power loss, not just a clean exit.
+            if unsafe { c_fsync(fd) } != 0 {
+                Err(format_no_std("fsync failed"))
+            } else {
+                Ok(())
+            }
+        });
         unsafe {
             c_close(fd);
         }
         res
+    }
+
+    /// Flush the parent directory of `path` — see the public `fsync_dir`.
+    pub fn fsync_dir(path: &str) {
+        let dir = match path.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &path[..i],
+            None => ".",
+        };
+        let Ok(c) = cstr(dir) else { return; };
+        // O_RDONLY on a directory is POSIX-legal; no O_CREAT, so the
+        // fixed-arity `open` declaration is used exactly as the read path
+        // uses it (the arm64 Darwin variadic hazard does not apply).
+        let fd = unsafe { c_open(c.as_ptr(), 0, 0) };
+        if fd < 0 {
+            return;
+        }
+        unsafe {
+            let _ = c_fsync(fd);
+            c_close(fd);
+        }
     }
 
     /// The final byte, or `None` when empty/unreadable.
@@ -1734,7 +1790,16 @@ mod unix {
 
     #[repr(C)]
     struct SockAddrIn {
+        // Linux opens with sin_family (u16); BSD/Darwin open with sin_len
+        // (u8) followed by an 8-bit sin_family. A u16 family written at
+        // offset 0 reads as sin_family = 0 (AF_UNSPEC) on macOS, and bind()
+        // refuses the address.
+        #[cfg(target_os = "linux")]
         family: u16,
+        #[cfg(not(target_os = "linux"))]
+        sin_len: u8,
+        #[cfg(not(target_os = "linux"))]
+        sin_family: u8,
         port: u16,
         addr: [u8; 4],
         _pad: [u8; 8],
@@ -1772,16 +1837,23 @@ mod unix {
 
     const AF_INET: i32 = 2;
     const SOCK_STREAM: i32 = 1;
+    // Linux: SOL_SOCKET = 1; BSD/Darwin/Solaris: 0xffff. A wrong level makes
+    // every setsockopt fail with EINVAL — on macOS that is `serve` dying at
+    // startup with `setsockopt: errno 22` before it can bind.
+    #[cfg(target_os = "linux")]
     const SOL_SOCKET: i32 = 1;
+    #[cfg(not(target_os = "linux"))]
+    const SOL_SOCKET: i32 = 0xffff;
     #[cfg(target_os = "linux")]
     const SO_REUSEADDR: i32 = 2;
     #[cfg(not(target_os = "linux"))]
     const SO_REUSEADDR: i32 = 4;
     const IPPROTO_TCP: i32 = 6;
-    #[cfg(target_os = "linux")]
+    // TCP_NODELAY is 1 on Linux and on BSD/Darwin alike (Apple's
+    // netinet/tcp.h defines it 0x01); the old cfg handed Darwin 0x101,
+    // which the kernel rejects — and macOS serve died right after the
+    // SOL_SOCKET fix would have let it past the first setsockopt.
     const TCP_NODELAY: i32 = 1;
-    #[cfg(not(target_os = "linux"))]
-    const TCP_NODELAY: i32 = 0x101; // Darwin
     const POLLIN: i16 = 1;
     const SIGPIPE: i32 = 13;
     const SIG_IGN: usize = 1;
@@ -1835,8 +1907,17 @@ mod unix {
             unsafe { c_close(fd) };
             return Err(e);
         }
+        #[cfg(target_os = "linux")]
         let addr = SockAddrIn {
             family: AF_INET as u16,
+            port: port.to_be(),
+            addr: ip,
+            _pad: [0; 8],
+        };
+        #[cfg(not(target_os = "linux"))]
+        let addr = SockAddrIn {
+            sin_len: 16, // sizeof(struct sockaddr_in)
+            sin_family: AF_INET as u8,
             port: port.to_be(),
             addr: ip,
             _pad: [0; 8],
@@ -1926,6 +2007,7 @@ mod windows {
         fn ReadFile(handle: isize, buf: *mut u8, to_read: u32, read: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
         fn WriteFile(handle: isize, buf: *const u8, to_write: u32, written: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn FlushFileBuffers(handle: isize) -> i32;
         fn DeleteFileW(name: *const u16) -> i32;
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
         fn CreateDirectoryW(name: *const u16, security: *const core::ffi::c_void) -> i32;
@@ -2092,6 +2174,13 @@ mod windows {
             }
             pos += wrote as usize;
         }
+        if ok {
+            // Durability before close: a power cut must not lose the write.
+            let synced = unsafe { FlushFileBuffers(h) };
+            if synced == 0 {
+                ok = false;
+            }
+        }
         unsafe {
             CloseHandle(h);
         }
@@ -2120,6 +2209,14 @@ mod windows {
                 break;
             }
             pos += wrote as usize;
+        }
+        if ok {
+            // Durability before close: an insert that reports success must
+            // survive power loss, not just a clean exit.
+            let synced = unsafe { FlushFileBuffers(h) };
+            if synced == 0 {
+                ok = false;
+            }
         }
         unsafe {
             CloseHandle(h);
