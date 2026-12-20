@@ -110,17 +110,7 @@ jobs:
           L=""
           if [ "${{ runner.os }}" = "macOS" ] && [ -n "${{ matrix.target }}" ]; then
             "$ZP" -m ziglang libc > /tmp/libc.txt 2>&1 || true
-            python3 -c "
-            import json
-            kv = {}
-            for line in open('/tmp/libc.txt'):
-                line = line.strip()
-                if line and not line.startswith('#') and '=' in line:
-                    k, v = line.split('=', 1)
-                    kv[k] = v
-            json.dump(kv, open('/tmp/libc.json', 'w'))
-            print(json.dumps(kv))
-            "
+            python3 -c "import json; kv=dict(l.strip().split('=',1) for l in open('/tmp/libc.txt') if l.strip() and not l.startswith('#') and '=' in l); json.dump(kv, open('/tmp/libc.json','w')); print(json.dumps(kv))"
             L="--libc /tmp/libc.json"
           fi
           if [ -n "${{ matrix.target }}" ]; then
