@@ -1,7 +1,7 @@
 name: mo build & release
 
 # Build mo for every supported platform; publish on a mo-v* tag.
-#   git tag mo-v0.9.1 && git push origin mo-v0.9.1
+#   git tag mo-v0.9.2 && git push origin mo-v0.9.2
 # On pull requests touching mosql-file/zig/** the same matrix runs as a
 # gate (version check skipped, nothing published).
 # The tag version is checked against the zig VERSION string; a release
@@ -25,7 +25,7 @@ on:
       tag:
         description: "Existing tag to (re)build and publish"
         required: true
-        default: "mo-v0.9.1"
+        default: "mo-v0.9.2"
 
 permissions:
   contents: write
