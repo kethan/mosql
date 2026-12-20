@@ -1,4 +1,4 @@
-// Build for mosql-zig — pure no-std executable.
+// Build for mo — pure no-std executable.
 // The root (src/main.zig) exports `_start`, so no std entry is linked;
 // `std` here is build-time only (the zig compiler's own build API).
 const std = @import("std");
@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     // tiny-net: the HTTPS transport for --target (per-OS TLS — system
     // libcurl on Linux, CFNetwork on macOS, WinHTTP on Windows).
     const tn_mod = b.createModule(.{
-        .root_source_file = b.path("../tiny-net/src/tiny_net.zig"),
+        .root_source_file = b.path("../../tiny-net/src/tiny_net.zig"),
         .target = target,
         .optimize = optimize,
         // tiny-net declares libc syscalls (open/read/socket/…) and curl
@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .root_module = tn_mod,
     });
 
-    const exe = b.addExecutable(.{ .name = "mosql-zig", .root_module = root_mod });
+    const exe = b.addExecutable(.{ .name = "mo", .root_module = root_mod });
     exe.root_module.linkLibrary(tiny_net);
     switch (target.result.os.tag) {
         .linux => {
@@ -57,6 +57,6 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    const run_step = b.step("run", "Run mosql-zig");
+    const run_step = b.step("run", "Run mo");
     run_step.dependOn(&run_cmd.step);
 }

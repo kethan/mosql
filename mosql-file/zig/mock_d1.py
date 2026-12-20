@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mock Cloudflare D1 endpoint backed by sqlite3 — parity harness for
-mosql-zig --target remote mode (protocol shape mirrors d1.rs)."""
+mo --target remote mode (protocol shape mirrors d1.rs)."""
 import json
 import sqlite3
 import sys

@@ -1,4 +1,4 @@
-// Arena over anonymous mmap — the only allocator mosql-zig gets.
+// Arena over anonymous mmap — the only allocator mo gets.
 // Bump allocation, whole-arena reset per document keeps peak memory at
 // O(one doc + sort window), which is the memory battle's entire point.
 //

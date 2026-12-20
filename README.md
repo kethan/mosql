@@ -27,12 +27,20 @@ Every entry point ships in that one package — import the ones you need:
 | **Memory**     | `import { collection } from "umosql/memory"`                  | In-memory MongoDB-style engine (no SQL, no driver)                                         |
 | **Client**     | `import { createSchemalessClient } from "umosql/client"`      | One factory for `memory` / `sqlite` / `pg` / `mysql` / `duckdb` / `mongodb` / any executor |
 | **CouchDB**    | `import { couch } from "umosql/couch"`                        | CouchDB / PouchDB over Mango `_find`; paged reads, checked writes                          |
-| **Rust CLI**   | `mosql-file` (separate binary)                                | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime — plus `serve`: a static site + JSON API in one binary |
+| **CLI**        | `mo` (separate binary)                                        | Same query language over CSV/TSV/NDJSON/JSON files on disk, no runtime — plus `serve`: a static site + JSON API in one binary. Pure Zig engine; releases are zig-only (`mo-v*`) |
 
 > **umosql has zero runtime dependencies.** No driver is bundled, and none is declared as a
 > dependency or peer dependency — so nothing gets auto-installed into your project. You install
 > the driver you want, and it is loaded lazily only when you request that backend.
 > `dotenv` is optional in the same way: `.env` is read when it is installed, silently skipped when it is not.
+
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `src/`, `lite/`, `tiny/`, `client.d.ts` … | the original JavaScript package (`umosql` on npm) — untouched |
+| [`mosql-file/rust/`](mosql-file/rust) | the original Rust CLI, frozen at 0.9.0 — its releases (`mosql-file-v*`) ended at `v0.9.0` |
+| [`mosql-file/zig/`](mosql-file/zig) | the Zig port, shipped as the **`mo`** binary — releases are zig-only under `mo-v*` |
 
 ## 📊 Feature Comparison
 
@@ -50,7 +58,7 @@ Every entry point ships in that one package — import the ones you need:
 | **Extend/Add**           | ✅                 | ✅                 | ✅                 |
 | **Multi-DB**             | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB | ✅ PG/MySQL/SQLite/DuckDB |
 | **Execution backends**   | ✅ memory/sqlite/pg/mysql/duckdb/mongodb/couch | ✅ same, via `umosql/schemaless` | ✅ same |
-| **Flat-file querying**   | ✅ via `mosql-file` | ✅ via `mosql-file` | ✅ via `mosql-file` |
+| **Flat-file querying**   | ✅ via `mo` | ✅ via `mo` | ✅ via `mo` |
 
 
 ## 🎯 When to Use Which Version?
@@ -111,17 +119,18 @@ Transform MongoDB queries into SQL (PostgreSQL, MySQL, SQLite) with a universal 
 
 ---
 
-## 🦀 mosql-file — the zero-dependency Rust CLI
+## ⚡ mo — the zero-dependency CLI
 
-`mosql-file` is a standalone, single-binary companion: it runs the same MongoDB
+`mo` is a standalone, single-binary companion: it runs the same MongoDB
 query language **directly against flat files**, with no Node, no server and no
-Rust toolchain at runtime.
+toolchain at runtime. The engine is pure Zig (`mosql-file/zig/`); the original
+Rust build (`mosql-file/rust/`) is frozen at 0.9.0.
 
 ```bash
-# macOS / Linux — static build, no libc dependency
-curl -fsSL -o mosql-file \
-  https://github.com/kethan/mosql/releases/latest/download/mosql-file-linux-x86_64-static
-chmod +x mosql-file
+# Linux x86-64 — pure Zig, zero dependencies, no runtime
+curl -fsSL -o mo \
+  https://github.com/kethan/mosql/releases/download/mo-v0.9.1/mo
+chmod +x mo
 ```
 
 **Three modes.** Point it at a *file* and it queries the file; point it at a
@@ -131,35 +140,35 @@ for an offline, single-user app.
 
 ```bash
 # 1. Query a flat file directly — no import step, no server, no Node
-$ mosql-file sales.csv count '{"city":"Pune"}'
-$ mosql-file sales.csv find '{"amount":{"$gt":899}}' 'id,city' --limit 5
-$ mosql-file logs.ndjson aggregate '[{"$group":{"_id":"$level","n":{"$sum":1}}}]'
+$ mo sales.csv count '{"city":"Pune"}'
+$ mo sales.csv find '{"amount":{"$gt":899}}' 'id,city' --limit 5
+$ mo logs.ndjson aggregate '[{"$group":{"_id":"$level","n":{"$sum":1}}}]'
 
 # 2. Headerless files: pass --no-header, then $1, $2, … are positional columns
-$ mosql-file access.log find '{"$2":"ERROR"}' --no-header --select '{"$1":1,"$3":1}'
+$ mo access.log find '{"$2":"ERROR"}' --no-header --select '{"$1":1,"$3":1}'
 
 # 3. Append, don't rewrite: inserting into a large NDJSON/CSV/TSV file is one
 #    write at end-of-file, not a read + re-encode of the whole file
-$ mosql-file big.ndjson insert '{"name":"Ann","age":30}'
+$ mo big.ndjson insert '{"name":"Ann","age":30}'
 
 # 4. Convert atomically — the extension picks the format
-$ mosql-file sales.csv find '{"city":"Pune"}' --write pune.ndjson
+$ mo sales.csv find '{"city":"Pune"}' --write pune.ndjson
 
 # 5. Database mode over a directory of collections
-$ mosql-file --db ./shop users insert '{"name":"Ann","age":30}'
+$ mo --db ./shop users insert '{"name":"Ann","age":30}'
 {"insertedCount":1,"insertedIds":["6b1257d4255600018ceaea29"]}
 
-$ mosql-file --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
+$ mo --db ./shop users find '{"age":{"$gte":18}}' 'name,age' --sort '{"age":-1}'
 [{"name":"Ann","age":30}]
 
 # 6. Serve a UI + this API from one binary (offline single-user apps)
-$ mosql-file serve --static ./public
+$ mo serve --static ./public
 # → http://127.0.0.1:8787/        the site (index.html, assets)
 #   http://127.0.0.1:8787/query   POST the same JSON as --stdio, all ops
-#   http://127.0.0.1:8787/health  {"ok":true,"service":"mosql-file"}
+#   http://127.0.0.1:8787/health  {"ok":true,"service":"mo"}
 #   http://127.0.0.1:8787/dashboard  built-in dashboard: browse/sort/add/delete (works without --static too)
 #   http://127.0.0.1:8787/api/v1/…    Feathers-style REST: GET/POST/PUT/PATCH/DELETE (--paginate → {total,limit,skip,data})
-#   mosql-file serve --target <name>  same API from a serverless DB (Turso/Neon/D1/…; connection in ./mosql-targets.json)
+#   mo serve --target <name>  same API from a serverless DB (Turso/Neon/D1/…; connection in ./mosql-targets.json)
 ```
 
 **Formats:** `.ndjson`, `.jsonl`, `.json`, `.csv`, `.tsv`, `.txt` — all six, in
@@ -169,16 +178,16 @@ both modes, auto-detected from the extension.
 
 | You want to query… | Use |
 | --- | --- |
-| A CSV/TSV/NDJSON/JSON file on disk | `mosql-file <file> <op>` |
-| A directory of collections, no server | `mosql-file --db <dir> …` |
-| A static site + JSON API for an offline app | `mosql-file serve --static <dir>` |
-| A REST API over a serverless DB (Turso/Neon/D1/…) | `mosql-file serve --target <name>` |
+| A CSV/TSV/NDJSON/JSON file on disk | `mo <file> <op>` |
+| A directory of collections, no server | `mo --db <dir> …` |
+| A static site + JSON API for an offline app | `mo serve --static <dir>` |
+| A REST API over a serverless DB (Turso/Neon/D1/…) | `mo serve --target <name>` |
 | PostgreSQL / MySQL / SQLite / DuckDB | `umosql` + `umosql/client` |
 | MongoDB, in memory or a server | `umosql/memory`, or the `mongodb` backend |
 | CouchDB / PouchDB | `umosql/couch` |
 | A browser, no backend | `umosql` (it returns SQL strings; nothing executes) |
 
-**What it covers.** `mosql-file` implements the *subset* of the query language a
+**What it covers.** `mo` implements the *subset* of the query language a
 flat file can support, and it has its own operator vocabulary — read the four
 lists below rather than assuming `umosql` parity. Two differences bite:
 `$type`/`$size`/`$elemMatch`/`$all` work as filters, but `$between`, `$like`,
@@ -224,11 +233,14 @@ Absent: `$sample`, `$bucket`, `$sortByCount`.
 `aggregate`, `collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields
 for headerless `.txt` and CSV/TSV files.
 
-**Size:** the whole thing is `280 KB` (287,208 bytes on linux-x86_64) —
-`#![no_std]` + `alloc`, **zero crates**, no runtime. Prebuilt binaries for Linux (x86-64 glibc/static, arm64),
-macOS (arm64, x86-64) and Windows are on the
-[releases page](https://github.com/kethan/mosql/releases); source lives in
-[`mosql-file/`](mosql-file) with its own README.
+**Size:** the shipped `mo` binary is `303 KB` (303,216 bytes on linux-x86_64) —
+pure Zig, **zero dependencies**, no runtime. Prebuilt binaries are on the
+[releases page](https://github.com/kethan/mosql/releases) (zig-only, `mo-v*`
+tags); source lives in [`mosql-file/zig/`](mosql-file/zig).
+
+> The figures below were measured with the original Rust engine (frozen at
+> `mosql-file` 0.9.0); the Zig `mo` port's head-to-head numbers live in
+> [`mosql-file/zig/BATTLE.md`](mosql-file/zig/BATTLE.md).
 
 **Is it actually faster than doing it in my language?** On a cold query over a
 file your program has not parsed: yes, by 2–9× against Node and Python (200 k
@@ -241,12 +253,12 @@ built for size (`opt-level="z"`), and the same source at `opt-level=3` recovers
 a third of the gap (45 → 30 ms). On data already in
 memory, or files under ~1,000 rows, it loses — a spawn and a re-read cannot beat
 `rows.filter(...)`. Every figure is measured by
-[`bench/vs-native.mjs`](mosql-file/bench/vs-native.mjs) and
-[`bench/vs-compiled.mjs`](mosql-file/bench/vs-compiled.mjs) in CI; the tables are
-in the [mosql-file internals](mosql-file/docs/internals.md#is-the-cli-faster-than-doing-it-in-your-language).
+[`bench/vs-native.mjs`](mosql-file/rust/bench/vs-native.mjs) and
+[`bench/vs-compiled.mjs`](mosql-file/rust/bench/vs-compiled.mjs) in CI; the tables are
+in the [mosql-file internals](mosql-file/rust/docs/internals.md#is-the-cli-faster-than-doing-it-in-your-language).
 
 > Prefer a server or in-process engine? Use `umosql` from npm (below). Prefer a
-> CLI over files on disk? That's `mosql-file`.
+> CLI over files on disk? That's `mo`.
 
 ---
 
@@ -455,7 +467,7 @@ This approach lets you tailor the library to your use case and keep bundles extr
 ## 📖 Table of Contents
 
 - [Installation](#installation)
-- [mosql-file (Rust CLI)](#-mosql-file--the-zero-dependency-rust-cli)
+- [mo (zero-dependency CLI)](#-mo--the-zero-dependency-cli)
 - [Query Examples](#query-examples)
   - [Basic Queries](#basic-queries)
   - [Array Operators ($in, $nin)](#array-operators-in-nin)
@@ -2319,9 +2331,9 @@ Passing `idGenerator` without `idStrategy` implies `custom` — under `auto` ada
 - Updates can optionally introduce new columns via `$set`; toggle with `migrateOnUpdate` in `collection(name, { migrateOnUpdate: false })`.
 ## MongoDB-Compatible Methods Support Matrix
 
-Each cell describes the *adapter* API. `mosql-file` is a separate process with a
+Each cell describes the *adapter* API. `mo` is a separate process with a
 CLI, not a JavaScript adapter, so it gets no column here — its command surface is
-in [mosql-file commands](#-mosql-file--the-zero-dependency-rust-cli).
+in [mo commands](#-mo--the-zero-dependency-cli).
 
 | Method | Memory | SQLite | MySQL | PostgreSQL | DuckDB |
 | --- | --- | --- | --- | --- | --- |

@@ -1,4 +1,4 @@
-// `mosql-file serve` — HTTP/1.1 front door (rust serve.rs): sequential
+// `mo serve` — HTTP/1.1 front door (rust serve.rs): sequential
 // accept, POST /query in-process, /health, embedded dashboard, static dir
 // jail, /api/v1 REST, CORS. No TLS here (M5).
 
@@ -40,10 +40,10 @@ pub fn run(addr: []const u8, static_dir: ?[]const u8, paginate: ?rest.Pagination
         writeErr("cannot listen");
         sys.exit(1);
     }
-    // banner: mosql-serve: http://ADDR/query [+ static root]
+    // banner: mo-serve: http://ADDR/query [+ static root]
     var banner_buf: [512]u8 = undefined;
     var bl: usize = 0;
-    const p1 = "mosql-serve: http://";
+    const p1 = "mo-serve: http://";
     @memcpy(banner_buf[0..p1.len], p1);
     bl = p1.len;
     @memcpy(banner_buf[bl..][0..addr.len], addr[0..@min(addr.len, banner_buf.len - bl - 8)]);
@@ -75,7 +75,7 @@ pub fn run(addr: []const u8, static_dir: ?[]const u8, paginate: ?rest.Pagination
 fn writeErr(msg: []const u8) void {
     var buf: [256]u8 = undefined;
     var len: usize = 0;
-    const p = "mosql-serve: ";
+    const p = "mo-serve: ";
     @memcpy(buf[0..p.len], p);
     len = p.len;
     const n = @min(msg.len, buf.len - len - 1);
@@ -799,7 +799,7 @@ fn route(
         .get, .head => {
             if (startsWith(path, "/api/v1")) return restReply(fd, a, la, method, target_s, body, keep, head_only, paginate);
             if (eqlS(path, "/health")) {
-                return respondJson(fd, "200 OK", "{\"ok\":true,\"service\":\"mosql-file\"}", keep, head_only, false);
+                return respondJson(fd, "200 OK", "{\"ok\":true,\"service\":\"mo\"}", keep, head_only, false);
             }
             if (eqlS(path, "/dashboard")) {
                 return respond(fd, "200 OK", "text/html; charset=utf-8", &CORS, DASHBOARD, keep, head_only);

@@ -12,7 +12,7 @@ on:
     paths:
       - bench/**
       - .github/workflows/bench-lang.yml
-      - mosql-file/**
+      - mosql-file/rust/**
       - mosql-node-file/**
 
 permissions:
@@ -32,11 +32,11 @@ jobs:
           node --version
 
       - name: Build Rust mosql-file (release profile, symtab kept for autopsy)
-        run: CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --manifest-path mosql-file/Cargo.toml
+        run: CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --manifest-path mosql-file/rust/Cargo.toml
 
       - name: Rust binary autopsy (what is the 348 KB made of?)
         run: |
-          BIN=mosql-file/target/release/mosql-file
+          BIN=mosql-file/rust/target/release/mosql-file
           {
             echo "file bytes: $(stat -c%s "$BIN")"
             size "$BIN"
@@ -91,13 +91,13 @@ jobs:
 
       - name: Sanity — both binaries answer --version
         run: |
-          ./mosql-file/target/release/mosql-file --version
+          ./mosql-file/rust/target/release/mosql-file --version
           ./mosql-node-file/mosql-file --version
 
       - name: Run benchmark
         run: |
           python3 bench/bench.py \
-            mosql-file/target/release/mosql-file \
+            mosql-file/rust/target/release/mosql-file \
             mosql-node-file/mosql-file | tee "$RUNNER_TEMP/bench-out.txt"
           {
             echo "### mosql-file: Rust vs scriptc (same runner)"

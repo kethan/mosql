@@ -13,9 +13,9 @@ on:
   push:
     branches: ["main"]
     paths:
-      - "mosql-file/scripts/bench.sh"
-      - "mosql-file/src/serve.rs"
-      - "mosql-file/src/sys.rs"
+      - "mosql-file/rust/scripts/bench.sh"
+      - "mosql-file/rust/src/serve.rs"
+      - "mosql-file/rust/src/sys.rs"
       - ".github/workflows/bench.yml"
 
 jobs:
@@ -37,4 +37,4 @@ jobs:
         run: cargo build --release
 
       - name: Market benchmark
-        run: bash mosql-file/scripts/bench.sh mosql-file/target/release/mosql-file
+        run: bash mosql-file/rust/scripts/bench.sh mosql-file/rust/target/release/mosql-file

@@ -1,336 +1,91 @@
-name: mosql-file release
+name: mo release
 
-# Tag a commit to cut a release:
-#   git tag mosql-file-v0.1.0 && git push origin mosql-file-v0.1.0
-#
-# The tag prefix matters: `mosql-file-v*` keeps this workflow from firing on
-# unrelated repo tags. The version in the tag is checked against Cargo.toml, so
-# a release can never be published under a version the crate does not declare.
+# Tag a commit to cut a zig-only release:
+#   git tag mo-v0.9.1 && git push origin mo-v0.9.1
+# The tag version is checked against the zig VERSION string, and the
+# release ships exactly one asset: `mo` (the pure-Zig engine).
+# Rust-asset releases (mosql-file-v*) ended at v0.9.0.
 
 on:
   push:
-    tags: ["mosql-file-v*"]
+    tags: ["mo-v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build (must already exist, or be created by this run)"
+        description: "Existing tag to (re)build and publish"
         required: true
-        default: "mosql-file-v0.1.0"
-      prerelease:
-        description: "Mark as prerelease (smoke-test build; not offered as latest)"
-        type: boolean
-        required: false
-        default: false
+        default: "mo-v0.9.1"
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # glibc Linux: works on any distro with a recent-enough glibc.
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset: mosql-file-linux-x86_64
-            remote: true
-          # static Linux: no libc at all, so it runs anywhere x86-64 runs.
-          # The whole sys layer is 10 POSIX core calls, so musl is a good fit.
-          # remote on: links the static OpenSSL+libcurl prefix built above.
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset: mosql-file-linux-x86_64-static
-            remote: true
-          # arm64 Linux builds on the arm64 host: cross-linking a no_std binary
-          # needs a cross libc, while the native arm host has one already.
-          # NOTE: `-arm` labels only exist for PUBLIC repositories. If this repo
-          # ever goes private, replace this row with a cross build
-          # (gcc-aarch64-linux-gnu) or drop the aarch64 asset.
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset: mosql-file-linux-aarch64
-            remote: true
-          # macos-latest is arm64 since 2025.
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: mosql-file-macos-arm64
-            remote: true
-          # Intel macOS has no current hosted runner; build x86_64 on arm64.
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: mosql-file-macos-x86_64
-            remote: true
-          # remote on: the native WinHTTP transport (src/remote/native.rs)
-          # links under MSVC with no extra tooling.
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: mosql-file-windows-x86_64.exe
-            remote: true
-
-    defaults:
-      run:
-        working-directory: mosql-file
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      # The size budget is enforced per-target: the promise is a small binary,
-      # and a release is the only place it reaches users.
-      # .cargo/config.toml pins the page-size link flags for
-      # x86_64-unknown-linux-gnu only, and those flags are load-bearing for the
-      # 350 KB budget (they stop the linker padding segments for a 2 MB page
-      # assumption). Every other target would build without them, so carry the
-      # equivalents per target here. `RUSTFLAGS` replaces the config's per-target
-      # entry, so the x86_64-gnu flags are restated rather than lost.
-      - name: Link flags
-        shell: bash
-        run: |
-          case "${{ matrix.target }}" in
-            *linux-gnu|*linux-musl)
-              echo 'RUSTFLAGS=-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,noexecstack -C link-arg=-Wl,-z,max-page-size=4096 -C link-arg=-Wl,-z,common-page-size=4096' >> "$GITHUB_ENV" ;;
-            *apple-darwin)
-              # ld64 has no page-size knob; dead-strip is the available win.
-              # (macOS unwind info is compact — the ~50 KB .eh_frame prize
-              # is the ELF targets' — and ld64's flag name is not worth a
-              # broken link over.)
-              echo 'RUSTFLAGS=-C link-arg=-Wl,-dead_strip' >> "$GITHUB_ENV" ;;
-          esac
-
-      # remote builds link the system libcurl; the runner image carries only
-      # the runtime, so the dev package (linker name) may need installing.
-      # Probe first — install is the slow path. macOS ships the SDK's curl.
-      - name: libcurl (remote builds)
-        if: matrix.remote && runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
-        shell: bash
-        run: |
-          if ! printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe >/dev/null 2>&1; then
-            sudo apt-get update -qq >/dev/null 2>&1
-            sudo apt-get install -y -qq libcurl4-openssl-dev >/dev/null 2>&1
-          fi
-          printf 'int main(void){return 0;}' | cc -x c - -lcurl -o /tmp/curlprobe
-
-      - uses: actions/cache@v4
-        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.remote
-        with:
-          path: ~/musl-curl
-          key: mosql-musl-curl-${{ hashFiles('mosql-file/scripts/build-musl-curl.sh') }}
-
-      # musl + remote links its own static OpenSSL+libcurl (the apt package
-      # above is glibc-built and unusable here). zig (pinned wheel) is the
-      # cross compiler; build.rs reads MOSQL_CURL_MUSL.
-      - name: musl libcurl (remote builds)
-        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.remote
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Every unannotated failure would surface as a bare exit 1 (the
-          # job log is not fetchable from every client) — name the command.
-          trap 'echo "::error title=musl libcurl step failed::$BASH_COMMAND"' ERR
-          # venv, not pip --user: Ubuntu >= 24.04 is PEP 668
-          # externally-managed and rejects user installs.
-          python3 -m venv /tmp/zigenv
-          /tmp/zigenv/bin/pip install -q ziglang==0.17.1
-          ZIGBIN=$(/tmp/zigenv/bin/python -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
-          mkdir -p "$HOME/.local/bin"
-          ln -sf "$ZIGBIN" "$HOME/.local/bin/zig"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "MOSQL_CURL_MUSL=$HOME/musl-curl" >> "$GITHUB_ENV"
-          scripts/build-musl-curl.sh
-
-      - name: Build release
-        shell: bash
-        env:
-          FEATURES: ${{ matrix.remote && '--features remote' || '' }}
-        run: |
-          set +e
-          set -o pipefail
-          cargo build --release --target "${{ matrix.target }}" $FEATURES 2>&1 | tee /tmp/build.log
-          rc=$?
-          if [ "$rc" -ne 0 ]; then
-            sed -E 's/\x1b\[[0-9;]*m//g' /tmp/build.log > /tmp/bplain.log
-            tail -20 /tmp/bplain.log
-            # The cause of a link failure is the `undefined reference` line,
-            # which sits past any reasonable annotation length. Pull just those
-            # out so the real symbols are visible.
-            syms=$(grep -oE 'undefined reference to `[^'"'"']*'"'"'' /tmp/bplain.log | sort -u | head -8 | tr '\n' ' ')
-            if [ -n "$syms" ]; then echo "::error title=undefined symbols (${{ matrix.target }})::$syms"; fi
-            echo "::error title=cargo build failed (${{ matrix.target }})::$(grep -E '^error' -A4 /tmp/bplain.log | head -6 | tr '\n' ' ')"
-          fi
-          # ~50 KB of dead unwind data (panic=abort never unwinds — see
-          # scripts/strip-eh.sh). Applies to every asset, remote included:
-          # rust.yml's remote steps execution-test the stripped
-          # --features remote binary (--version with eager curl binding).
-          if [ "$rc" -eq 0 ]; then
-            bash scripts/strip-eh.sh "target/${{ matrix.target }}/release/mosql-file"
-          fi
-          exit "$rc"
-
-      # scripts/check-size.sh cannot be reused here: it looks for
-      # target/release/mosql-file, but --target puts the artifact under
-      # target/<triple>/release/. Same budget, same reasoning, per target.
-      - name: Check size budget (< 350 KB)
-        shell: bash
-        run: |
-          base="target/${{ matrix.target }}/release/mosql-file"
-          [ -f "$base" ] || base="$base.exe"
-          [ -f "$base" ] || { echo "::error title=binary missing::no binary at $base"; exit 1; }
-          size=$(wc -c < "$base")
-          echo "$base: $size bytes ($((size / 1024)) KB)"
-          # 350000 is the canonical gate — rust.yml enforces it on the gnu
-          # build every push. Static musl carries the libc inside the same
-          # budget and measured 358224 (v0.4.0), ~13 KB over gnu, so that
-          # one target gets its own ceiling; every other target keeps the
-          # strict limit.
-          limit=350000
-          # remote-feature builds carry the tiny-net object + libcurl binding
-          # (~456 KB measured on glibc x86-64). The 350 KB gate stays on the
-          # default build, which rust.yml enforces on every push.
-          if [ "${{ matrix.remote }}" = "true" ]; then
-            limit=500000
-          fi
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            if [ "${{ matrix.remote }}" = "true" ]; then
-              # static musl remote carries its own OpenSSL+libcurl
-              # (6,577,536 bytes measured v0.7.2 — same order as any
-              # statically-linked TLS client; headroom for dep bumps).
-              limit=7000000
-            else
-              limit=375000
-            fi
-          fi
-          if [ "$size" -ge "$limit" ]; then
-            echo "::error title=size budget::binary exceeds $limit bytes ($size bytes)"; exit 1
-          fi
-
-      # Rename to a platform-labelled asset so downloaders never have to guess.
-      - name: Stage asset
-        shell: bash
-        run: |
-          base="target/${{ matrix.target }}/release/mosql-file"
-          [ -f "$base" ] || base="$base.exe"
-          out="$GITHUB_WORKSPACE/_asset"
-          mkdir -p "$out"
-          cp "$base" "$out/${{ matrix.asset }}"
-          ls -l "$out/${{ matrix.asset }}"
-          echo "ASSET=$out/${{ matrix.asset }}" >> "$GITHUB_ENV"
-
-      # Prove the artifact runs before it is published, on the host that can
-      # execute it. (Skipped for the two targets this job's OS cannot run:
-      # the arm64 Linux and the x86_64 macOS binaries.)
-      - name: Smoke test (runnable targets only)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
-        shell: bash
-        run: |
-          bin="$ASSET"
-          "$bin" --version
-          tmp=$(mktemp -d)
-          printf '2026-12-05 ERROR 503 /api/checkout\n2026-12-05 INFO  200 /api/health\n' > "$tmp/access.txt"
-          # A real query, not just --version: this is the positional-field path.
-          out=$("$bin" "$tmp/access.txt" find '{"$2":"ERROR"}' --select '{"$1":1,"$3":1}')
-          echo "$out"
-          case "$out" in
-            *503*) ;;
-            *) echo "::error title=smoke test::expected 503 in output, got: $out"; exit 1 ;;
-          esac
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: _asset/${{ matrix.asset }}
-          if-no-files-found: error
-
-  publish:
-    name: publish release
-    needs: build
+  release:
+    name: build + publish mo
     runs-on: ubuntu-latest
     steps:
-      # All six builds must already be green: a partial release is worse than
-      # no release, because people download what is there.
-      - uses: actions/download-artifact@v4
-        with:
-          path: /tmp/assets
-          merge-multiple: true
-
-      # Checkout first: the version check reads Cargo.toml from the tree.
       - uses: actions/checkout@v4
-
-      - name: Verify the tag matches Cargo.toml
-        shell: bash
-        run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          version="${tag#mosql-file-v}"
-          declared=$(grep -m1 '^version' mosql-file/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
-          echo "tag:        $tag"
-          echo "version:    $version"
-          echo "Cargo.toml: $declared"
-          if [ "$version" != "$declared" ]; then
-            echo "::error title=version mismatch::tag says $version but Cargo.toml says $declared"
-            exit 1
-          fi
-
-      - name: List assets
-        run: ls -l /tmp/assets
-
-      - name: Publish
-        uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: mosql-file ${{ github.event.inputs.tag || github.ref_name }}
-          # Without this the action tags the repo's DEFAULT branch, so a
-          # dispatched release would point its tag at main while the assets
-          # were built from the dispatched ref. Tag it at the run's commit.
-          # (The input is named target_commitish — `target` is ignored.)
-          target_commitish: ${{ github.sha }}
-          draft: false
-          # A dispatched prerelease is how a build gets smoke-tested before it
-          # is offered as `latest`; tag pushes still publish a full release.
-          prerelease: ${{ inputs.prerelease || false }}
-          generate_release_notes: true
-          body: |
-            Standalone `mosql-file` binaries — no Rust toolchain, no libc
-            runtime, nothing to install.
+          ref: ${{ inputs.tag || github.ref }}
 
-            | platform | asset | `serve --target` |
-            | --- | --- | --- |
-            | Linux x86-64 (glibc) | `mosql-file-linux-x86_64` | ✅ |
-            | Linux x86-64 (static) | `mosql-file-linux-x86_64-static` | ✅ |
-            | Linux arm64 | `mosql-file-linux-aarch64` | ✅ |
-            | macOS Apple Silicon | `mosql-file-macos-arm64` | ✅ |
-            | macOS Intel | `mosql-file-macos-x86_64` | ✅ |
-            | Windows x86-64 | `mosql-file-windows-x86_64.exe` | ✅ |
+      # tiny-net's Linux bridge links -lcurl; the unversioned linker name
+      # (libcurl.so) ships in the -dev package (same as rust.yml's zig
+      # build; without it a pristine checkout has no .libcurl/ dir).
+      - name: libcurl (linker name for tiny-net)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev
 
-            ```sh
-            curl -fsSL -o mosql-file \
-              https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}/mosql-file-linux-x86_64-static
-            chmod +x mosql-file
-            ./mosql-file --version
-            ```
+      - name: Set up Python (ziglang wheel)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install --quiet ziglang==0.17.1
 
-            Every binary is size-gated in CI (350 KB default builds; the
-            static musl build has its own slightly higher ceiling; remote
-            feature builds at 500 KB, or 7 MB for the static musl build
-            that carries its own TLS stack). macOS builds are
-            unsigned, so Gatekeeper needs `xattr -d com.apple.quarantine`.
+      - name: Build (ReleaseSmall, strip)
+        working-directory: mosql-file/zig
+        run: |
+          "$RUNNER_TEMP/zigenv/bin/python" -m ziglang build -Doptimize=small
 
-            **`--features remote`** — the `serve --target` serverless-DB
-            client (Turso · Neon · D1 · PlanetScale · Layerbase) — ships in
-            every asset. The static musl build links its own OpenSSL and
-            libcurl (≈6.6 MB) and reads the system CA bundle
-            (`/etc/ssl/certs/ca-certificates.crt` — install
-            `ca-certificates` on minimal images).
-          files: |
-            /tmp/assets/mosql-file-linux-x86_64
-            /tmp/assets/mosql-file-linux-x86_64-static
-            /tmp/assets/mosql-file-linux-aarch64
-            /tmp/assets/mosql-file-macos-arm64
-            /tmp/assets/mosql-file-macos-x86_64
-            /tmp/assets/mosql-file-windows-x86_64.exe
+      - name: Version matches the tag
+        working-directory: mosql-file/zig
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          want="mo ${tag#mo-v}"
+          got="$(./zig-out/bin/mo --version)"
+          echo "want: $want / got: $got"
+          test "$got" = "$want"
+
+      - name: Size gate (350 KB) + smoke
+        working-directory: mosql-file/zig
+        run: |
+          bytes=$(stat -c %s zig-out/bin/mo)
+          echo "mo: $bytes bytes"
+          test "$bytes" -le $((350 * 1024))
+          bash smoke.sh
+
+      - name: Publish release with asset `mo`
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          cp mosql-file/zig/zig-out/bin/mo /tmp/mo
+          chmod +x /tmp/mo
+          if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            printf '%s\n' \
+              'Standalone **mo** binary — pure Zig, zero dependencies, no runtime.' \
+              '' \
+              '```sh' \
+              'curl -fsSL -o mo https://github.com/kethan/mosql/releases/download/'"$tag"'/mo' \
+              'chmod +x mo && ./mo --version' \
+              '```' \
+              '' \
+              'MongoDB-compatible CLI over flat files (NDJSON, JSON, CSV, TSV,' \
+              'TXT, TOON, YAML) plus `serve`: static site + JSON API in one' \
+              'binary. Source: `mosql-file/zig/`.' \
+              '' \
+              'Rust-asset releases (`mosql-file-v*`) ended at v0.9.0; releases' \
+              'are zig-only from here.' > /tmp/notes.md
+            gh release create "$tag" --repo "${{ github.repository }}" \
+              --title "mo $tag" --notes-file /tmp/notes.md
+          fi
+          gh release upload "$tag" /tmp/mo --repo "${{ github.repository }}" --clobber

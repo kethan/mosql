@@ -1,4 +1,4 @@
-// mosql-zig entry — no std: crt1 hands us argc/argv, we split them in
+// mo entry — no std: crt1 hands us argc/argv, we split them in
 // place, dispatch, return the exit code. (libc arrives only for
 // tiny-net's HTTPS client — the runtime code stays @import("std")-free.)
 const builtin = @import("builtin");

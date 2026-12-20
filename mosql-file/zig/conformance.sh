@@ -4,14 +4,14 @@
 # byte-for-byte (stderr after normalising the binary-name prefix, and hex
 # ids which are per-process by design).
 #
-#   R=/path/mosql-file Z=/path/mosql-zig ./conformance.sh
+#   R=/path/mosql-file Z=/path/to/mo ./conformance.sh
 #
 # Exit 0 only when every case matches. Used by the CI battle workflow and
 # runnable anywhere both binaries exist.
 set -u
 
 R=${R:?set R= path to the rust mosql-file binary}
-Z=${Z:?set Z= path to the zig mosql-zig binary}
+Z=${Z:?set Z= path to the mo binary}
 # run_one cds into per-case dirs — relative binary paths must resolve
 # against the invocation directory, not the temp dir.
 case "$R" in /*) ;; *) R="$PWD/$R" ;; esac
@@ -53,7 +53,9 @@ TXT
 
 # ---------------------------------------------------------------- runner
 norm() { # stdin → normalised stderr
-    sed -e 's/^mosql-file: /PREFIX: /' -e 's/^mosql-zig: /PREFIX: /'
+    sed -e 's/^mosql-file: /PREFIX: /' -e 's/^mo: /PREFIX: /' \
+        -e 's/^mosql-serve: /PREFIX-serve: /' -e 's/^mo-serve: /PREFIX-serve: /' \
+        -e 's/^mosql-zig: /PREFIX: /'
 }
 
 run_one() { # $1=bin $2=dir $3=out_file — argv follows; sets rc
@@ -62,7 +64,10 @@ run_one() { # $1=bin $2=dir $3=out_file — argv follows; sets rc
     (cd "$dir" && "$bin" "$@" >"$out.raw" 2>"$out.err")
     rc=$?
     # stdout: mask per-process ids (24 hex) — insert ids are time|pid|counter
-    sed 's/\b[0-9a-f]\{24\}\b/ID/g' "$out.raw" > "$out"
+    sed -e 's/\b[0-9a-f]\{24\}\b/ID/g' \
+        -e 's/mosql-file/BRAND/g' -e 's/mosql-serve/BRAND-serve/g' \
+        -e 's/\bmo\b/BRAND/g' \
+        "$out.raw" > "$out"
 }
 
 check() { # $1 = label, rest = argv

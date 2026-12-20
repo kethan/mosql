@@ -1,7 +1,7 @@
-// Command-line grammar and dispatch — mirrors mosql-file's cli.rs:
+// Command-line grammar and dispatch — mirrors mo's cli.rs:
 //
-//   mosql-file <file | -> <command> [args...] [flags...]
-//   mosql-zig --help | --version
+//   mo <file | -> <command> [args...] [flags...]
+//   mo --help | --version
 //
 // exit codes: 0 ok · 1 runtime (engine/IO) · 2 usage (flags, JSON parse)
 
@@ -22,18 +22,18 @@ const rest = @import("rest.zig");
 const serve_mod = @import("serve.zig");
 const Arena = mem.Arena;
 
-const VERSION = "mosql-file 0.9.0";
+const VERSION = "mo 0.9.1";
 
 pub const HELP =
-    \\mosql-file — MongoDB-compatible queries over flat files
+    \\mo — MongoDB-compatible queries over flat files
     \\
     \\USAGE
-    \\  mosql-file <file | -> <command> [args...] [flags...]
-    \\  mosql-file --db <dir> <collection> <command> [args...] [flags...]
-    \\  mosql-file --db <dir> collections
-    \\  mosql-file --db <dir> drop <collection>
-    \\  mosql-file --stdio
-    \\  mosql-file serve [--addr ip:port] [--static dir] [--paginate n]
+    \\  mo <file | -> <command> [args...] [flags...]
+    \\  mo --db <dir> <collection> <command> [args...] [flags...]
+    \\  mo --db <dir> collections
+    \\  mo --db <dir> drop <collection>
+    \\  mo --stdio
+    \\  mo serve [--addr ip:port] [--static dir] [--paginate n]
     \\
     \\COMMANDS
     \\  find [query] [select]        find documents
@@ -271,7 +271,7 @@ pub fn run(args: []const []const u8) u8 {
             if (eql(c, "collections")) {
                 target = .{ .db = .{ .dir = dir, .coll = "" } };
             } else if (eql(c, "drop")) {
-                if (pos.len == 0) return fail("drop requires a collection name: mosql-file --db <dir> drop <collection>", 2);
+                if (pos.len == 0) return fail("drop requires a collection name: mo --db <dir> drop <collection>", 2);
                 const name = pos.storage[0];
                 shift(&pos);
                 target = .{ .db = .{ .dir = dir, .coll = name } };
@@ -1316,7 +1316,7 @@ fn usage(what: []const u8) u8 {
 
 fn fail(message: []const u8, code: u8) u8 {
     var buf: [320]u8 = undefined;
-    const prefix = "mosql-file: ";
+    const prefix = "mo: ";
     var i: usize = 0;
     @memcpy(buf[0..prefix.len], prefix);
     i = prefix.len;

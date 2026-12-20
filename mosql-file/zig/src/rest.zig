@@ -27,7 +27,7 @@ pub const Pagination = struct {
     max: ?i64 = null,
 };
 
-const HEALTH = "{\"ok\":true,\"service\":\"mosql-file\"}";
+const HEALTH = "{\"ok\":true,\"service\":\"mo\"}";
 
 fn out(status: []const u8, body: []const u8, allow: ?[]const u8) Response {
     return .{ .status = status, .body = body, .allow = allow };
