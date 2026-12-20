@@ -176,7 +176,8 @@ jobs:
             ./zig-out/bin/mo "$d/t.ndjson" count '{}'; echo "rc=$?"
             echo "--- count on dir:"; ./zig-out/bin/mo "$d" count '{}'; echo "rc=$?"
             echo "--- serve probe:"
-            ./zig-out/bin/mo serve --port 39271 --data "$d/t.ndjson" > /tmp/serve.out 2>&1 &
+            ABIN="$(pwd)/zig-out/bin/mo"
+            (cd "$d" && "$ABIN" serve --addr 127.0.0.1:39271) > /tmp/serve.out 2>&1 &
             SP=$!
             sleep 2
             curl -s -m 3 http://127.0.0.1:39271/health; echo " curl_rc=$?"

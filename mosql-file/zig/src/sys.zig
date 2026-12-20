@@ -302,7 +302,13 @@ const w = if (win) struct {
 
 fn toZ(path: []const u8, tmp: *[4096]u8) ?[*:0]const u8 {
     if (path.len >= tmp.len) return null;
-    @memcpy(tmp[0..path.len], path);
+    if (comptime win) {
+        // CI probe: forward-slash db paths fail inserts where the
+        // backslash equivalent succeeds; normalize at the C boundary.
+        for (path, 0..) |ch, i| tmp[i] = if (ch == '/') '\\' else ch;
+    } else {
+        @memcpy(tmp[0..path.len], path);
+    }
     tmp[path.len] = 0;
     return @ptrCast(tmp);
 }
@@ -496,7 +502,7 @@ pub fn list_dir(path: []const u8, cb: *const fn (name: []const u8) bool) bool {
         if (n >= pat.len - 2) return false;
         @memcpy(pat[0..n], path);
         if (n > 0 and path[n - 1] != '/' and path[n - 1] != '\\') {
-            pat[n] = '/';
+            pat[n] = '\\';
             n += 1;
         }
         pat[n] = '*';
