@@ -22,7 +22,7 @@ const rest = @import("rest.zig");
 const serve_mod = @import("serve.zig");
 const Arena = mem.Arena;
 
-const VERSION = "mo 0.9.1";
+const VERSION = "mo 0.9.2";
 
 pub const HELP =
     \\mo — MongoDB-compatible queries over flat files

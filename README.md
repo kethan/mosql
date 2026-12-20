@@ -129,7 +129,7 @@ Rust build (`mosql-file/rust/`) is frozen at 0.9.0.
 ```bash
 # Linux x86-64 — pure Zig, zero dependencies, no runtime
 curl -fsSL -o mo \
-  https://github.com/kethan/mosql/releases/download/mo-v0.9.1/mo
+  https://github.com/kethan/mosql/releases/download/mo-v0.9.2/mo
 chmod +x mo
 ```
 
