@@ -41,20 +41,26 @@ jobs:
           - os: ubuntu-latest
             target: ""
             asset: mo
+            maxkb: 350
           - os: ubuntu-24.04-arm
             target: ""
             asset: mo-linux-aarch64
+            maxkb: 350
           - os: macos-latest
             target: ""
             asset: mo-macos-arm64
+            maxkb: 350
           - os: macos-latest
             target: x86_64-macos
             asset: mo-macos-x86_64
+            maxkb: 350
           - os: windows-latest
             # msvc/UCRT: the mingw CRT fails to compile at -ORelease*
             # on zig 0.17.1 (.seh_handler); windows runners ship VS.
+            # 512 KB: ld64/MSVC reject -flto, so no LTO on this target.
             target: x86_64-windows-msvc
             asset: mo-windows-x86_64.exe
+            maxkb: 512
     defaults:
       run:
         shell: bash
@@ -101,16 +107,17 @@ jobs:
         run: |
           # cross-arch mac targets need the system SDK explicitly;
           # native finds it on its own, cross says "searched paths: none"
+          SR=""
           if [ "${{ runner.os }}" = "macOS" ]; then
-            export SDKROOT="$(xcrun --show-sdk-path)"
-            echo "SDKROOT=$SDKROOT"
+            SR="--sysroot $(xcrun --show-sdk-path)"
+            echo "sysroot: $SR"
           fi
           if [ -n "${{ matrix.target }}" ]; then
             T="-Dtarget=${{ matrix.target }}"
           else
             T=""
           fi
-          "$ZP" -m ziglang build -Doptimize=small $T 2>&1 | tee /tmp/build.log || {
+          "$ZP" -m ziglang build -Doptimize=small $T $SR 2>&1 | tee /tmp/build.log || {
             echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 3000)"
             exit 1
           }
@@ -141,8 +148,8 @@ jobs:
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
           bytes=$(wc -c < "$BIN")
           echo "$BIN: $bytes bytes"
-          if [ "$bytes" -gt $((350 * 1024)) ]; then
-            echo "::error title=size ${{ matrix.asset }}::$bytes bytes exceeds the 350 KB gate"
+          if [ "$bytes" -gt $(( ${{ matrix.maxkb }} * 1024 )) ]; then
+            echo "::error title=size ${{ matrix.asset }}::$bytes bytes exceeds the ${{ matrix.maxkb }} KB gate"
             exit 1
           fi
           if ! BIN="$BIN" bash smoke.sh 2>&1 | tee /tmp/smoke.log; then
