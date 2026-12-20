@@ -1,14 +1,25 @@
-name: mo release
+name: mo build & release
 
-# Tag a commit to cut a zig-only release:
+# Build mo for every supported platform; publish on a mo-v* tag.
 #   git tag mo-v0.9.1 && git push origin mo-v0.9.1
-# The tag version is checked against the zig VERSION string, and the
-# release ships exactly one asset: `mo` (the pure-Zig engine).
+# On pull requests touching mosql-file/zig/** the same matrix runs as a
+# gate (version check skipped, nothing published).
+# The tag version is checked against the zig VERSION string; a release
+# ships one asset per platform:
+#   mo                     linux x86_64 (canonical, README curl one-liner)
+#   mo-linux-aarch64       linux arm64
+#   mo-macos-arm64         macOS Apple silicon
+#   mo-macos-x86_64        macOS Intel
+#   mo-windows-x86_64.exe  windows x86_64
 # Rust-asset releases (mosql-file-v*) ended at v0.9.0.
 
 on:
   push:
     tags: ["mo-v*"]
+  pull_request:
+    paths:
+      - "mosql-file/zig/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       tag:
@@ -20,64 +31,153 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: build + publish mo
-    runs-on: ubuntu-latest
+  build:
+    name: build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: ""
+            asset: mo
+          - os: ubuntu-24.04-arm
+            target: ""
+            asset: mo-linux-aarch64
+          - os: macos-latest
+            target: ""
+            asset: mo-macos-arm64
+          - os: macos-latest
+            target: x86_64-macos
+            asset: mo-macos-x86_64
+          - os: windows-latest
+            # msvc/UCRT: the mingw CRT fails to compile at -ORelease*
+            # on zig 0.17.1 (.seh_handler); windows runners ship VS.
+            target: x86_64-windows-msvc
+            asset: mo-windows-x86_64.exe
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
 
       # tiny-net's Linux bridge links -lcurl; the unversioned linker name
-      # (libcurl.so) ships in the -dev package (same as rust.yml's zig
-      # build; without it a pristine checkout has no .libcurl/ dir).
+      # (libcurl.so) ships in the -dev package (same as rust.yml).
       - name: libcurl (linker name for tiny-net)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libcurl4-openssl-dev
 
+      # windows runners have `python` but not always a `python3` alias;
+      # smoke.sh (and nothing else) shells out to python3.
+      - name: python3 shim (windows)
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/shim"
+            printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"
+            chmod +x "$RUNNER_TEMP/shim/python3"
+            echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+          fi
+
       - name: Set up Python (ziglang wheel)
         run: |
-          python3 -m venv "$RUNNER_TEMP/zigenv"
-          "$RUNNER_TEMP/zigenv/bin/pip" install --quiet ziglang==0.17.1
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" -m venv "$RUNNER_TEMP/zigenv"
+          # venv layout differs: bin/ on posix, Scripts/ on windows
+          if [ -x "$RUNNER_TEMP/zigenv/bin/python" ]; then
+            ZP="$RUNNER_TEMP/zigenv/bin/python"
+          else
+            ZP="$RUNNER_TEMP/zigenv/Scripts/python"
+          fi
+          "$ZP" -m pip install --quiet ziglang==0.17.1
+          echo "ZP=$ZP" >> "$GITHUB_ENV"
 
       - name: Build (ReleaseSmall, strip)
         working-directory: mosql-file/zig
         run: |
-          "$RUNNER_TEMP/zigenv/bin/python" -m ziglang build -Doptimize=small
+          if [ -n "${{ matrix.target }}" ]; then
+            T="-Dtarget=${{ matrix.target }}"
+          else
+            T=""
+          fi
+          "$ZP" -m ziglang build -Doptimize=small $T
 
-      - name: Version matches the tag
+      - name: Version matches the tag (gated on mo-v* refs)
         working-directory: mosql-file/zig
         run: |
+          BIN=zig-out/bin/mo
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
           tag="${{ inputs.tag || github.ref_name }}"
-          want="mo ${tag#mo-v}"
-          got="$(./zig-out/bin/mo --version)"
-          echo "want: $want / got: $got"
-          test "$got" = "$want"
+          case "$tag" in
+            mo-v*)
+              want="mo ${tag#mo-v}"
+              got="$("$BIN" --version)"
+              echo "want: $want / got: $got"
+              test "$got" = "$want"
+              ;;
+            *)
+              echo "not a mo-v* ref ($tag) — showing version only:"
+              "$BIN" --version
+              ;;
+          esac
 
       - name: Size gate (350 KB) + smoke
         working-directory: mosql-file/zig
         run: |
-          bytes=$(stat -c %s zig-out/bin/mo)
-          echo "mo: $bytes bytes"
+          BIN=zig-out/bin/mo
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          bytes=$(wc -c < "$BIN")
+          echo "$BIN: $bytes bytes"
           test "$bytes" -le $((350 * 1024))
-          bash smoke.sh
+          BIN="$BIN" bash smoke.sh
 
-      - name: Publish release with asset `mo`
+      - name: Stage asset
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          src="mosql-file/zig/zig-out/bin/mo"
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" "$RUNNER_TEMP/stage/${{ matrix.asset }}"
+          ls -la "$RUNNER_TEMP/stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/stage/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mo*
+          merge-multiple: true
+          path: assets
+
+      - name: Publish (create release if needed, upload all assets)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
-          cp mosql-file/zig/zig-out/bin/mo /tmp/mo
-          chmod +x /tmp/mo
+          ls -la assets
           if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             printf '%s\n' \
-              'Standalone **mo** binary — pure Zig, zero dependencies, no runtime.' \
+              'Standalone **mo** binaries — pure Zig, zero dependencies, no runtime.' \
               '' \
               '```sh' \
               'curl -fsSL -o mo https://github.com/kethan/mosql/releases/download/'"$tag"'/mo' \
-              'chmod +x mo && ./mo --version' \
+              'chmod +x mo && ./mo --version   # linux x86_64' \
               '```' \
+              '' \
+              'Assets: `mo` (linux x86_64), `mo-linux-aarch64`, `mo-macos-arm64`,' \
+              '`mo-macos-x86_64`, `mo-windows-x86_64.exe`.' \
               '' \
               'MongoDB-compatible CLI over flat files (NDJSON, JSON, CSV, TSV,' \
               'TXT, TOON, YAML) plus `serve`: static site + JSON API in one' \
@@ -88,4 +188,4 @@ jobs:
             gh release create "$tag" --repo "${{ github.repository }}" \
               --title "mo $tag" --notes-file /tmp/notes.md
           fi
-          gh release upload "$tag" /tmp/mo --repo "${{ github.repository }}" --clobber
+          gh release upload "$tag" assets/* --repo "${{ github.repository }}" --clobber

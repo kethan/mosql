@@ -3,7 +3,7 @@
 # Rust semantics read in engine.rs / store.rs (see BATTLE.md checkpoints).
 set -u
 cd "$(dirname "$0")"
-BIN=zig-out/bin/mo
+BIN=${BIN:-zig-out/bin/mo}
 FIX=tests/people.ndjson
 pass=0; fail=0
 

@@ -16,6 +16,10 @@ pub fn build(b: *std.Build) void {
         // tinymongo's lesson: .none drops the unwind tables outright on
         // release builds (the Rust .eh_frame fight, solved at the source).
         .unwind_tables = if (optimize == .debug) null else .none,
+        // sys.zig's non-x86_64 paths (and tiny-net) call libc directly;
+        // on linux curl already pulled it in, so this changes nothing
+        // there — it just makes the dependency explicit for windows/mac.
+        .link_libc = true,
     });
     // tiny-net: the HTTPS transport for --target (per-OS TLS — system
     // libcurl on Linux, CFNetwork on macOS, WinHTTP on Windows).
@@ -36,9 +40,11 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkLibrary(tiny_net);
     switch (target.result.os.tag) {
         .linux => {
-            // .libcurl holds an untracked libcurl.so → runtime .so.N symlink
-            // for machines without the -dev package; CI has the real one.
-            exe.root_module.addLibraryPath(b.path(".libcurl"));
+            // .libcurl holds an untracked x86_64 libcurl.so → runtime
+            // .so.N symlink for machines without the -dev package; CI has
+            // the real one (and other arches must not pick this up).
+            if (target.result.cpu.arch == .x86_64)
+                exe.root_module.addLibraryPath(b.path(".libcurl"));
             exe.root_module.linkSystemLibrary("curl", .{});
         },
         .macos => {
@@ -46,7 +52,11 @@ pub fn build(b: *std.Build) void {
             exe.root_module.linkFramework("CFNetwork", .{});
             exe.root_module.linkFramework("CoreFoundation", .{});
         },
-        .windows => exe.root_module.linkSystemLibrary("winhttp", .{}),
+        .windows => {
+            exe.root_module.linkSystemLibrary("winhttp", .{});
+            // serve's sockets: ws2_32 (winsock) alongside WinHTTP.
+            exe.root_module.linkSystemLibrary("ws2_32", .{});
+        },
         else => {},
     }
     // LTO is a size lever on the linux gate target; ld64/MSVC reject

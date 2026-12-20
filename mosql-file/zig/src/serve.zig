@@ -609,24 +609,16 @@ fn serveStatic(fd: i32, a: *Arena, root: []const u8, target: []const u8, head_on
     jl += 1;
     @memcpy(joined_buf[jl..][0..rel.len], rel);
     jl += rel.len;
-    // open + realpath via /proc/self/fd: missing → 404; symlink outside the
-    // root → resolved path fails the prefix check → 404.
+    // open + fd→canonical path (per-OS: /proc/self/fd, /dev/fd, windows
+    // handle): missing → 404; symlink outside the root → resolved path
+    // fails the prefix check → 404.
     const ofd = sys.open(joined_buf[0..jl], sys.O_RDONLY, 0);
     if (ofd < 0) {
         return respondJson(fd, "404 Not Found", NOT_FOUND, keep, head_only, false);
     }
     defer _ = sys.close(@intCast(ofd));
     var link_buf: [4096]u8 = undefined;
-    var nbuf: [64]u8 = undefined;
-    const nstr = text.bufPrintInt(&nbuf, ofd) orelse {
-        return respondJson(fd, "404 Not Found", NOT_FOUND, keep, head_only, false);
-    };
-    var pf: [80]u8 = undefined;
-    const p1 = "/proc/self/fd/";
-    @memcpy(pf[0..p1.len], p1);
-    @memcpy(pf[p1.len .. p1.len + nstr.len], nstr);
-    const pfd = pf[0 .. p1.len + nstr.len];
-    const rl = sys.readlink(pfd, &link_buf);
+    const rl = sys.readFdPath(@intCast(ofd), &link_buf);
     if (rl < 0) {
         return respondJson(fd, "404 Not Found", NOT_FOUND, keep, head_only, false);
     }
@@ -859,8 +851,9 @@ fn startsWith(s: []const u8, p: []const u8) bool {
 var root_path_buf: [4096]u8 = undefined;
 
 fn realpathAlloc(path: []const u8) error{Msg}![]const u8 {
-    const fd = sys.open(path, sys.O_RDONLY | sys.O_DIRECTORY, 0);
-    if (fd < 0) {
+    // canonical path per OS (libc realpath posix, handle dance on
+    // windows) — same jail semantics as the old /proc/self/fd readlink.
+    const resolved = sys.realpath(path, &root_path_buf) orelse {
         var buf: [320]u8 = undefined;
         const p1 = "--static '";
         const p2 = path;
@@ -874,21 +867,6 @@ fn realpathAlloc(path: []const u8) error{Msg}![]const u8 {
             failBuf(&.{"--static dir cannot be opened"});
         }
         return error.Msg;
-    }
-    defer _ = sys.close(@intCast(fd));
-    var nbuf: [64]u8 = undefined;
-    const nstr = text.bufPrintInt(&nbuf, fd) orelse return error.Msg;
-    var pf: [80]u8 = undefined;
-    const p1 = "/proc/self/fd/";
-    @memcpy(pf[0..p1.len], p1);
-    @memcpy(pf[p1.len .. p1.len + nstr.len], nstr);
-    var link_buf: [4096]u8 = undefined;
-    const rl = sys.readlink(pf[0 .. p1.len + nstr.len], &link_buf);
-    if (rl < 0) {
-        failBuf(&.{"--static dir realpath failed"});
-        return error.Msg;
-    }
-    const n = @min(@as(usize, @intCast(rl)), root_path_buf.len);
-    text.copyForwards(root_path_buf[0..n], link_buf[0..n]);
-    return root_path_buf[0..n];
+    };
+    return resolved;
 }
