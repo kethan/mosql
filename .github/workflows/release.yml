@@ -109,10 +109,18 @@ jobs:
           # matching the target, so feed it `zig libc`'s darwin paths explicitly.
           L=""
           if [ "${{ runner.os }}" = "macOS" ] && [ -n "${{ matrix.target }}" ]; then
-            "$ZP" -m ziglang libc > /tmp/libc.txt
-            printf '{%s}\n' "$(grep -v '^#' /tmp/libc.txt | grep '=' | \
-              awk -F= 'BEGIN{o=""} {printf "%s\"%s\":\"%s\"", o, $1, $2; o=","}')" > /tmp/libc.json
-            echo "libc file: $(cat /tmp/libc.json)"
+            "$ZP" -m ziglang libc > /tmp/libc.txt 2>&1 || true
+            python3 -c "
+            import json
+            kv = {}
+            for line in open('/tmp/libc.txt'):
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    k, v = line.split('=', 1)
+                    kv[k] = v
+            json.dump(kv, open('/tmp/libc.json', 'w'))
+            print(json.dumps(kv))
+            "
             L="--libc /tmp/libc.json"
           fi
           if [ -n "${{ matrix.target }}" ]; then
@@ -121,7 +129,9 @@ jobs:
             T=""
           fi
           "$ZP" -m ziglang build -Doptimize=small $T $L 2>&1 | tee /tmp/build.log || {
-            echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 3000)"
+            EXTRA=""
+            [ -f /tmp/libc.json ] && EXTRA=" libc=$(head -c 500 /tmp/libc.json)"
+            echo "::error title=build ${{ matrix.asset }}::$(tail -n 40 /tmp/build.log | tr '\n' ' ' | head -c 2500)$EXTRA"
             exit 1
           }
 
@@ -164,6 +174,7 @@ jobs:
         if: failure() && runner.os == 'Windows'
         working-directory: mosql-file/zig
         run: |
+          set +e
           {
             d=$(mktemp -d)
             echo "cwd=$(pwd) d=$d"
@@ -174,8 +185,16 @@ jobs:
             echo "--- plain file:"; printf '{"_id":"x"}\n' > "$d/t.ndjson"
             ./zig-out/bin/mo "$d/t.ndjson" count '{}'; echo "rc=$?"
             echo "--- count on dir:"; ./zig-out/bin/mo "$d" count '{}'; echo "rc=$?"
-          } 2>&1 | tee /tmp/dbg.log
-          echo "::error title=windows-db-debug::$(tr '\n' '|' < /tmp/dbg.log | head -c 3000)"
+            echo "--- serve probe:"
+            ./zig-out/bin/mo serve --port 39271 --data "$d/t.ndjson" > /tmp/serve.out 2>&1 &
+            SP=$!
+            sleep 2
+            curl -s -m 3 http://127.0.0.1:39271/health; echo " curl_rc=$?"
+            cat /tmp/serve.out
+            kill $SP 2>/dev/null
+          } > /tmp/dbg.log 2>&1
+          cat /tmp/dbg.log
+          echo "::error title=windows-debug::$(tr '\n' '|' < /tmp/dbg.log | head -c 3500)"
 
       - name: Stage asset
         run: |

@@ -300,6 +300,8 @@ check "db grammar collection+cmd" "2" "$("$BIN" --db "$F3" users count '{' 2>/de
 
 # --- M3: aggregate + schema --------------------------------------------
 F4=$(mktemp -d)
+F4e="$F4"
+if command -v cygpath >/dev/null 2>&1; then F4e="$(cygpath -m "$F4")"; fi
 trap 'rm -rf "$F2" "$F3" "$F4"' EXIT
 printf '{"name":"alice","city":"Pune","salary":100,"year":2024,"role":"eng","tags":["a","b"]}\n{"name":"bob","city":"Pune","salary":200,"year":2024,"role":"pm","tags":["b"]}\n{"name":"carol","city":"Delhi","salary":150,"year":2023,"role":"eng","tags":[]}\n' > "$F4/emp.ndjson"
 printf '{"id":1,"city":"Pune"}\n{"id":2,"city":"Delhi"}\n' > "$F4/loc.ndjson"
@@ -335,7 +337,7 @@ check "schema sample cap" "1 row (sampled)" "$("$BIN" "$F4/emp.ndjson" schema --
 check "schema sample 0 exit" "1" "$("$BIN" "$F4/emp.ndjson" schema --sample 0 2>/dev/null; echo $?)"
 check "schema missing exit" "1" "$("$BIN" "$F4/nope.ndjson" schema 2>/dev/null; echo $?)"
 check "schema stdin exit" "1" "$(printf '{}' | "$BIN" - schema 2>/dev/null; echo $?)"
-check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mo: //')"
+check "schema no such msg" "no such file: '$F4e/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mo: //')"
 # dry-run tags object payloads (rust cli behavior)
 check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
 
