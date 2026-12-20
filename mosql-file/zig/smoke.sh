@@ -3,7 +3,7 @@
 # Rust semantics read in engine.rs / store.rs (see BATTLE.md checkpoints).
 set -u
 cd "$(dirname "$0")"
-BIN=zig-out/bin/mo
+BIN=${BIN:-zig-out/bin/mo}
 FIX=tests/people.ndjson
 pass=0; fail=0
 
@@ -247,6 +247,10 @@ check "write no ext exit" "2" "$("$BIN" "$F2/t.csv" find '{}' --write "$F2/noext
 
 # --- M2 writes: db target, insert/update/delete, collections/drop ------
 F3=$(mktemp -d)
+# git-bash rewrites POSIX-looking args for native Windows binaries; mo then
+# prints the converted path in messages, so expectations must match it.
+F3e="$F3"
+if command -v cygpath >/dev/null 2>&1; then F3e="$(cygpath -m "$F3")"; fi
 trap 'rm -rf "$F2" "$F3"' EXIT
 
 check "db insert envelope" "insertedCount" "$("$BIN" --db "$F3" users insert '{"name":"alice","age":30}' | python3 -c 'import json,sys; print("insertedCount" in json.load(sys.stdin))' | sed 's/True/insertedCount/')"
@@ -265,9 +269,9 @@ check "dry-run no persist" "2" "$("$BIN" --db "$F3" users insert '{"name":"ghost
 check "dry-run flag in envelope" "dryRun" "$("$BIN" --db "$F3" users insert '{"name":"g2"}' --dry-run | grep -o dryRun)"
 check "returning documents" "1" "$("$BIN" --db "$F3" users insert '{"name":"ann"}' --returning | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["documents"]))')"
 check "collections lists" '["users"]' "$("$BIN" --db "$F3" collections)"
-check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mo: //')"
+check "collections missing dir" "database directory '$F3e/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mo: //')"
 check "drop removes" '{"dropped":true}' "$("$BIN" --db "$F3" drop users)"
-check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mo: //')"
+check "drop not found" "collection 'users' not found in '$F3e'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mo: //')"
 check "file-target collections guard" "2" "$("$BIN" "$F2/t.csv" collections 2>/dev/null; echo $?)"
 # csv collection: no auto _id without header, append, coerced update
 mkdir -p "$F3/csvdb"
@@ -296,6 +300,8 @@ check "db grammar collection+cmd" "2" "$("$BIN" --db "$F3" users count '{' 2>/de
 
 # --- M3: aggregate + schema --------------------------------------------
 F4=$(mktemp -d)
+F4e="$F4"
+if command -v cygpath >/dev/null 2>&1; then F4e="$(cygpath -m "$F4")"; fi
 trap 'rm -rf "$F2" "$F3" "$F4"' EXIT
 printf '{"name":"alice","city":"Pune","salary":100,"year":2024,"role":"eng","tags":["a","b"]}\n{"name":"bob","city":"Pune","salary":200,"year":2024,"role":"pm","tags":["b"]}\n{"name":"carol","city":"Delhi","salary":150,"year":2023,"role":"eng","tags":[]}\n' > "$F4/emp.ndjson"
 printf '{"id":1,"city":"Pune"}\n{"id":2,"city":"Delhi"}\n' > "$F4/loc.ndjson"
@@ -331,7 +337,7 @@ check "schema sample cap" "1 row (sampled)" "$("$BIN" "$F4/emp.ndjson" schema --
 check "schema sample 0 exit" "1" "$("$BIN" "$F4/emp.ndjson" schema --sample 0 2>/dev/null; echo $?)"
 check "schema missing exit" "1" "$("$BIN" "$F4/nope.ndjson" schema 2>/dev/null; echo $?)"
 check "schema stdin exit" "1" "$(printf '{}' | "$BIN" - schema 2>/dev/null; echo $?)"
-check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mo: //')"
+check "schema no such msg" "no such file: '$F4e/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mo: //')"
 # dry-run tags object payloads (rust cli behavior)
 check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
 

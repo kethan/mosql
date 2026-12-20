@@ -233,10 +233,12 @@ Absent: `$sample`, `$bucket`, `$sortByCount`.
 `aggregate`, `collections`, `drop` — plus positional `$0`/`$1`/`$2`… fields
 for headerless `.txt` and CSV/TSV files.
 
-**Size:** the shipped `mo` binary is `303 KB` (303,216 bytes on linux-x86_64) —
+**Size:** the shipped `mo` binary is ~300 KB (303,096 bytes on linux-x86_64) —
 pure Zig, **zero dependencies**, no runtime. Prebuilt binaries are on the
 [releases page](https://github.com/kethan/mosql/releases) (zig-only, `mo-v*`
-tags); source lives in [`mosql-file/zig/`](mosql-file/zig).
+tags): `mo` (linux x86_64), `mo-linux-aarch64`, `mo-macos-arm64`,
+`mo-macos-x86_64`, `mo-windows-x86_64.exe`; source lives in
+[`mosql-file/zig/`](mosql-file/zig).
 
 > The figures below were measured with the original Rust engine (frozen at
 > `mosql-file` 0.9.0); the Zig `mo` port's head-to-head numbers live in

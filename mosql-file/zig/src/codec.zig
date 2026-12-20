@@ -729,11 +729,11 @@ pub fn fsyncDir(path: []const u8) void {
 
 fn parentDir(buf: *[4096]u8, path: []const u8) ?[]const u8 {
     var slash: isize = @intCast(path.len);
-    while (slash >= 0) {
-        if (path[@intCast(slash)] == '/') break;
+    while (slash > 0) {
         slash -= 1;
+        if (path[@intCast(slash)] == '/') break;
     }
-    if (slash < 0) return null;
+    if (slash == 0 and (path.len == 0 or path[0] != '/')) return null;
     if (slash == 0) return "/";
     if (path.len > buf.len) return null;
     @memcpy(buf[0..@intCast(slash)], path[0..@intCast(slash)]);
@@ -744,7 +744,7 @@ fn parentDir(buf: *[4096]u8, path: []const u8) ?[]const u8 {
 pub fn createDirAll(dir: []const u8) IoError!void {
     var i: usize = 0;
     while (i < dir.len) : (i += 1) {
-        if (dir[i] == '/' and i > 0) {
+        if (dir[i] == '/' and i > 0 and !(@import("builtin").os.tag == .windows and i == 2 and dir[1] == ':')) {
             if (sys.mkdir(dir[0..i], 0o755) < 0) {
                 if (!sys.is_dir(dir[0..i])) return error.Io;
             }
