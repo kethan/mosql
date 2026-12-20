@@ -1,5 +1,5 @@
 // Raw x86_64 Linux syscalls — zero std, zero libc. The `syscall`
-// instruction wrapper is the entire OS surface mosql-zig is allowed
+// instruction wrapper is the entire OS surface mo is allowed
 // to touch (until M5 routes HTTPS through tiny-net's native TLS).
 
 pub const STDIN: i32 = 0;

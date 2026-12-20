@@ -3,13 +3,13 @@ name: mosql-file (rust)
 on:
   push:
     branches: ["main"]
-    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
+    paths: ["mosql-file/rust/**", ".github/workflows/rust.yml"]
   pull_request:
     branches: ["main"]
-    paths: ["mosql-file/**", ".github/workflows/rust.yml"]
+    paths: ["mosql-file/rust/**", ".github/workflows/rust.yml"]
   # Opt-in run on a working branch without opening a PR. Runner minutes are
   # finite and the crate only compiles here, so the loop is meant to be:
-  # `mosql-file/scripts/check.sh` locally, then one dispatch when it is clean.
+  # `mosql-file/rust/scripts/check.sh` locally, then one dispatch when it is clean.
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: mosql-file
+        working-directory: mosql-file/rust
 
     steps:
       - name: Checkout
@@ -320,7 +320,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/musl-curl
-          key: mosql-musl-curl-${{ hashFiles('mosql-file/scripts/build-musl-curl.sh') }}
+          key: mosql-musl-curl-${{ hashFiles('mosql-file/rust/scripts/build-musl-curl.sh') }}
 
       - name: Remote feature build (musl static)
         if: runner.os == 'Linux'
@@ -446,7 +446,7 @@ jobs:
           t "ndjson count {}"                "$BIN" /tmp/bench/users.ndjson count '{}'
           t "ndjson group by city"           "$BIN" /tmp/bench/users.ndjson aggregate '[{"$group":{"_id":"$city","n":{"$sum":1}}}]'
           # The battle's find/distinct/sort rows: same ops, same corpus as
-          # mosql-zig/bench/battle.py so the comparison table has no blanks.
+          # mosql-file/zig/bench/battle.py so the comparison table has no blanks.
           t "ndjson find {}"                 "$BIN" /tmp/bench/users.ndjson find '{}'
           t "ndjson find age>60"             "$BIN" /tmp/bench/users.ndjson find '{"age":{"$gt":60}}'
           t "ndjson find-one user999999"     "$BIN" /tmp/bench/users.ndjson find-one '{"name":"user999999"}'
@@ -458,7 +458,7 @@ jobs:
 
       # Differential conformance oracle: identical argv against both
       # binaries — stdout, exit code and (prefix-normalised) stderr must
-      # match byte-for-byte. mosql-zig/conformance.sh, also runnable by
+      # match byte-for-byte. mosql-file/zig/conformance.sh, also runnable by
       # hand anywhere both binaries exist.
       - name: Conformance (rust vs zig outputs)
         if: runner.os == 'Linux'
@@ -470,10 +470,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/confzig"
           "$RUNNER_TEMP/confzig/bin/pip" install --quiet ziglang==0.17.1
           "$RUNNER_TEMP/confzig/bin/python" -m ziglang build \
-            --build-file mosql-zig/build.zig -Doptimize=small \
+            --build-file mosql-file/zig/build.zig -Doptimize=small \
             --prefix "$RUNNER_TEMP/zigout"
-          if R=mosql-file/target/release/mosql-file Z="$RUNNER_TEMP/zigout/bin/mosql-zig" \
-             mosql-zig/conformance.sh > /tmp/conformance.log 2>&1; then
+          if R=mosql-file/rust/target/release/mosql-file Z="$RUNNER_TEMP/zigout/bin/mo" \
+             mosql-file/zig/conformance.sh > /tmp/conformance.log 2>&1; then
             echo "::notice title=conformance::$(tail -1 /tmp/conformance.log)"
           else
             # first failures, one grouped annotation (cap ~10 per step)
@@ -493,8 +493,8 @@ jobs:
       # under the 10-per-step annotation cap.
       - name: Battle (same machine, rust vs zig)
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
-        # The job defaults to mosql-file/; this step needs the repo root
-        # (mosql-zig/build.zig) and mosql-file/target for the rust binary.
+        # The job defaults to mosql-file/rust/; this step needs the repo root
+        # (mosql-file/zig/build.zig) and mosql-file/rust/target for the rust binary.
         working-directory: ${{ github.workspace }}
         shell: bash
         run: |
@@ -503,10 +503,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/battlezig"
           "$RUNNER_TEMP/battlezig/bin/pip" install --quiet ziglang==0.17.1
           "$RUNNER_TEMP/battlezig/bin/python" -m ziglang build \
-            --build-file mosql-zig/build.zig -Doptimize=small \
+            --build-file mosql-file/zig/build.zig -Doptimize=small \
             --prefix "$RUNNER_TEMP/zigout"
-          Z="$RUNNER_TEMP/zigout/bin/mosql-zig"
-          R=mosql-file/target/release/mosql-file
+          Z="$RUNNER_TEMP/zigout/bin/mo"
+          R=mosql-file/rust/target/release/mosql-file
           C=/tmp/bench/users.ndjson
           "$Z" --version
           res=/tmp/battle-results.txt
@@ -538,7 +538,7 @@ jobs:
           # child's max RSS (KB on Linux). Separate from pair() so the
           # timing loop stays a tight shell loop with no interpreter tax.
           rss() {
-            python3 mosql-zig/bench/rss.py "$@"
+            python3 mosql-file/zig/bench/rss.py "$@"
           }
           mempair() {
             local label="$1"; shift
@@ -564,7 +564,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mosql-file-linux-x64
-          path: mosql-file/target/release/mosql-file
+          path: mosql-file/rust/target/release/mosql-file
           if-no-files-found: error
 
       # Exercise the features that no unit test can prove: they need a real

@@ -11,7 +11,7 @@ import sys
 import time
 
 CORPUS = "/tmp/bench/users.ndjson"
-ZIG = "zig-out/bin/mosql-zig"
+ZIG = "zig-out/bin/mo"
 TM = "../tinymongo/zig-out/bin/tinymongo"
 RUNS = 3
 
@@ -19,7 +19,7 @@ OPS = [
     # rust-comparable (mirrors rust.yml Benchmark (2M rows), ndjson pair)
     ("ndjson count {city:Pure}", [ZIG, CORPUS, "count", '{"city":"Pune"}']),
     ("ndjson count {}", [ZIG, CORPUS, "count", "{}"]),
-    # mosql-zig extras
+    # mo extras
     ("ndjson find {}", [ZIG, CORPUS, "find", "{}"]),
     ("ndjson find age>60", [ZIG, CORPUS, "find", '{"age":{"$gt":60}}']),
     ("ndjson find-one user999999", [ZIG, CORPUS, "find-one", '{"name":"user999999"}']),

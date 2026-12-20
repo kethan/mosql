@@ -23,7 +23,7 @@ fn memError() type {
 }
 
 // tiny-net's C ABI — compiled in by build.zig (tiny-net is its own
-// package; the no-std ban applies to mosql-zig's src/ only).
+// package; the no-std ban applies to mo's src/ only).
 extern fn tn_http_request(
     method_ptr: [*]const u8,
     method_len: usize,
@@ -1828,11 +1828,11 @@ pub fn execute(
     target_name: []const u8,
 ) error{Msg, OutOfMemory}!json.Val {
     const table = req.file orelse {
-        stdio.fail("remote targets need a table name: mosql-file <table> --target <name> <command>");
+        stdio.fail("remote targets need a table name: mo <table> --target <name> <command>");
         return error.Msg;
     };
     if (table.len == 0) {
-        stdio.fail("remote targets need a table name: mosql-file <table> --target <name> <command>");
+        stdio.fail("remote targets need a table name: mo <table> --target <name> <command>");
         return error.Msg;
     }
     const conn = try loadConn(a, la, target_name);

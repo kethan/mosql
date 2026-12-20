@@ -186,7 +186,7 @@ find/find-one/distinct/sort rows the table previously lacked — the checks
 API keeps only ~10 annotations per step, so the bench now emits two
 grouped notices). mosql-zig source: `bench/battle.py` (re-runnable:
 corpus via `bench/gen.py`, then `python3 bench/battle.py` from
-`mosql-zig/`). Runner noise is real: rust's `count {}` measured 170 ms on
+`mosql-file/zig/`). Runner noise is real: rust's `count {}` measured 170 ms on
 one dispatch and 217 ms on the next (±28%) — treat cross-machine ratios
 as indicative, not definitive.
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Smoke suite for mosql-zig M1 — every expectation hand-derived from the
+# Smoke suite for mo M1 — every expectation hand-derived from the
 # Rust semantics read in engine.rs / store.rs (see BATTLE.md checkpoints).
 set -u
 cd "$(dirname "$0")"
-BIN=zig-out/bin/mosql-zig
+BIN=zig-out/bin/mo
 FIX=tests/people.ndjson
 pass=0; fail=0
 
@@ -70,11 +70,11 @@ check "count \$not field" "2" "$("$BIN" "$FIX" count '{"active":{"$not":{"$eq":t
 # \$where: rust's exact message, exit 1 (engine Err -> execute Err -> fail 1)
 wmsg=$("$BIN" "$FIX" count '{"$where":"x"}' 2>&1 >/dev/null); wexit=$?
 check "where exit" "1" "$wexit"
-check "where msg" "mosql-file: \$where is not supported by mosql-file" "$wmsg"
+check "where msg" "mo: \$where is not supported by mo" "$wmsg"
 # unknown top-level op message
 umsg=$("$BIN" "$FIX" count '{"name":{"$bogus":1}}' 2>&1 >/dev/null); uexit=$?
 check "unknown-op exit" "1" "$uexit"
-check "unknown-op msg" "mosql-file: unknown query operator \$bogus" "$umsg"
+check "unknown-op msg" "mo: unknown query operator \$bogus" "$umsg"
 
 # --- dotted paths + array index (get_path) ---
 check "count addr.city=Paris" "1" "$("$BIN" "$FIX" count '{"addr.city":"Paris"}')"
@@ -157,7 +157,7 @@ check "torn tail find silent" "" "$ferr"
 printf '{"a":1}\n{"x"\n{"a":2}\n' > /tmp/mz-bad.ndjson
 c=$("$BIN" /tmp/mz-bad.ndjson find '{}' 2>&1 >/dev/null); cexit=$?
 check "mid corrupt exit" "1" "$cexit"
-check "mid corrupt msg" "mosql-file: line 2: invalid JSON at byte 4: expected ':' after object key" "$c"
+check "mid corrupt msg" "mo: line 2: invalid JSON at byte 4: expected ':' after object key" "$c"
 # ...while count match-all still counts the garbage lines (no parse).
 check "mid corrupt count" "3" "$("$BIN" /tmp/mz-bad.ndjson count)"
 # bare-word lines are valid rust JSON (relaxed parser): counted and scanned.
@@ -259,15 +259,15 @@ check "db update-one single" '{"matchedCount":1,"modifiedCount":1,"upsertedCount
 check "db upsert miss" '{"matchedCount":0,"modifiedCount":0,"upsertedCount":1}' "$("$BIN" --db "$F3" users update '{"name":"zed"}' '{"$set":{"age":99}}' --upsert)"
 check "db upsert doc" "zed" "$("$BIN" --db "$F3" users find-one '{"name":"zed"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 check "delete guard exit" "1" "$("$BIN" --db "$F3" users delete '{}' 2>/dev/null; echo $?)"
-check "delete guarded msg" "refusing to delete with an empty query — pass --allow-delete-all to confirm" "$("$BIN" --db "$F3" users delete '{}' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "delete guarded msg" "refusing to delete with an empty query — pass --allow-delete-all to confirm" "$("$BIN" --db "$F3" users delete '{}' 2>&1 >/dev/null | sed 's/^mo: //')"
 check "delete-one" '{"deletedCount":1}' "$("$BIN" --db "$F3" users delete-one '{"name":"zed"}')"
 check "dry-run no persist" "2" "$("$BIN" --db "$F3" users insert '{"name":"ghost","age":1}' --dry-run >/dev/null; "$BIN" --db "$F3" users count '{}')"
 check "dry-run flag in envelope" "dryRun" "$("$BIN" --db "$F3" users insert '{"name":"g2"}' --dry-run | grep -o dryRun)"
 check "returning documents" "1" "$("$BIN" --db "$F3" users insert '{"name":"ann"}' --returning | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["documents"]))')"
 check "collections lists" '["users"]' "$("$BIN" --db "$F3" collections)"
-check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "collections missing dir" "database directory '$F3/nope' does not exist" "$("$BIN" --db "$F3/nope" collections 2>&1 >/dev/null | sed 's/^mo: //')"
 check "drop removes" '{"dropped":true}' "$("$BIN" --db "$F3" drop users)"
-check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "drop not found" "collection 'users' not found in '$F3'" "$("$BIN" --db "$F3" drop users 2>&1 >/dev/null | sed 's/^mo: //')"
 check "file-target collections guard" "2" "$("$BIN" "$F2/t.csv" collections 2>/dev/null; echo $?)"
 # csv collection: no auto _id without header, append, coerced update
 mkdir -p "$F3/csvdb"
@@ -283,10 +283,10 @@ check "txt update syncs \$0" "alpha 30" "$("$BIN" --db "$F3/txtdb" t update '{"$
 check "txt update find" "30" "$("$BIN" --db "$F3/txtdb" t find-one '{"$1":"alpha"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["$2"])')"
 # stdin read + write guard
 check "stdin read" "1" "$(printf '{"a":1}\n' | "$BIN" - count '{}')"
-check "stdin write guard" "cannot write to stdin" "$(printf '{"a":1}\n' | "$BIN" - insert '{"b":2}' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "stdin write guard" "cannot write to stdin" "$(printf '{"a":1}\n' | "$BIN" - insert '{"b":2}' 2>&1 >/dev/null | sed 's/^mo: //')"
 # insert guards
 check "insert needs doc" "2" "$("$BIN" "$F2/t.csv" insert 2>/dev/null; echo $?)"
-check "insert non-object" "insert documents must be JSON objects" "$("$BIN" "$F2/t.csv" insert '[1,2]' 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "insert non-object" "insert documents must be JSON objects" "$("$BIN" "$F2/t.csv" insert '[1,2]' 2>&1 >/dev/null | sed 's/^mo: //')"
 check "update needs two args" "2" "$("$BIN" "$F2/t.csv" update '{}' 2>/dev/null; echo $?)"
 check "extra arg exit" "2" "$("$BIN" "$F2/t.csv" count '{}' extra 2>/dev/null; echo $?)"
 check "missing target exit" "2" "$("$BIN" insert '{"a":1}' 2>/dev/null; echo $?)"
@@ -331,7 +331,7 @@ check "schema sample cap" "1 row (sampled)" "$("$BIN" "$F4/emp.ndjson" schema --
 check "schema sample 0 exit" "1" "$("$BIN" "$F4/emp.ndjson" schema --sample 0 2>/dev/null; echo $?)"
 check "schema missing exit" "1" "$("$BIN" "$F4/nope.ndjson" schema 2>/dev/null; echo $?)"
 check "schema stdin exit" "1" "$(printf '{}' | "$BIN" - schema 2>/dev/null; echo $?)"
-check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mosql-file: //')"
+check "schema no such msg" "no such file: '$F4/nope.ndjson'" "$(printf '{}' | "$BIN" "$F4/nope.ndjson" schema 2>&1 >/dev/null | sed 's/^mo: //')"
 # dry-run tags object payloads (rust cli behavior)
 check "find-one dry-run tag" "true" "$("$BIN" "$F4/emp.ndjson" find-one '{}' --dry-run | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("dryRun")).lower())')"
 
@@ -348,7 +348,7 @@ if command -v curl >/dev/null 2>&1; then
     (cd "$SD" && exec "$ABIN" serve --addr "127.0.0.1:$PORT") > "$SD/srv.log" 2>&1 &
     SRVPID=$!
     sleep 0.5
-    check "serve health" '{"ok":true,"service":"mosql-file"}' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/health")"
+    check "serve health" '{"ok":true,"service":"mo"}' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/health")"
     check "serve query" '2' "$(curl -gs --max-time 2 -X POST "http://127.0.0.1:$PORT/query" -d '{"op":"count","file":"users.ndjson","query":{}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"])')"
     check "serve query bad op" 'false' "$(curl -gs --max-time 2 -X POST "http://127.0.0.1:$PORT/query" -d '{"id":7,"op":"find"}' | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["ok"]).lower())')"
     check "serve rest find" '2' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT/api/v1/users" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
@@ -377,7 +377,7 @@ if command -v curl >/dev/null 2>&1; then
     kill "$SRV2" 2>/dev/null || true
     # addr errors (exit 1, rust wording)
     check "serve bad host" "1" "$("$BIN" serve --addr localhost:80 2>/dev/null; echo $?)"
-    check "serve bad host msg" "mosql-serve: --addr 'localhost' is not an IPv4 literal like 127.0.0.1" "$("$BIN" serve --addr localhost:80 2>&1 | head -1)"
+    check "serve bad host msg" "mo-serve: --addr 'localhost' is not an IPv4 literal like 127.0.0.1" "$("$BIN" serve --addr localhost:80 2>&1 | head -1)"
     check "serve zero port" "1" "$("$BIN" serve --addr 127.0.0.1:0 2>/dev/null; echo $?)"
     # Feathers pagination mode
     PORT3=$((PORT + 2))
@@ -388,7 +388,7 @@ if command -v curl >/dev/null 2>&1; then
     check "serve paginate max cap" '2' "$(curl -gs --max-time 2 "http://127.0.0.1:$PORT3/api/v1/users?\$limit=99" | python3 -c 'import json,sys; print(json.load(sys.stdin)["limit"])')"
     kill "$SRV3" 2>/dev/null || true
     check "serve paginate-max needs paginate" "2" "$("$BIN" serve --paginate-max 5 >/dev/null 2>&1; echo $?)"
-    check "serve paginate err msg" "mosql-file: --paginate-max requires --paginate <n>" "$("$BIN" serve --paginate-max 5 2>&1 | head -1)"
+    check "serve paginate err msg" "mo: --paginate-max requires --paginate <n>" "$("$BIN" serve --paginate-max 5 2>&1 | head -1)"
 else
     echo "note: curl not found — serve checks skipped"
 fi
@@ -408,7 +408,7 @@ printf '# comment\na: 1 # trailing kept\n' > "$TD/c.toon"
 check "toon comments" '[{"a":"1 # trailing kept"}]' "$("$BIN" "$TD/c.toon" find '{}')"
 printf 'people[2]{name}:\n  Ada\n' > "$TD/bad.toon"
 check "toon corrupt exit" "1" "$("$BIN" "$TD/bad.toon" find '{}' >/dev/null 2>&1; echo $?)"
-check "toon corrupt msg" "mosql-file: line 1: row count does not match declared length" "$("$BIN" "$TD/bad.toon" find '{}' 2>&1)"
+check "toon corrupt msg" "mo: line 1: row count does not match declared length" "$("$BIN" "$TD/bad.toon" find '{}' 2>&1)"
 printf 'name: Ada\nage: 36\ntags:\n  - a\n  - b\nnest:\n  x: [1, 2]\n' > "$TD/y.yaml"
 check "yaml read" '[{"name":"Ada","age":36,"tags":["a","b"],"nest":{"x":[1,2]}}]' "$("$BIN" "$TD/y.yaml" find '{}')"
 check "yaml count" "1" "$("$BIN" "$TD/y.yaml" count '{}')"
@@ -425,7 +425,7 @@ check "toon empty file" "[]" "$("$BIN" "$TD/e.toon" find '{}')"
 check "yaml empty file" "[]" "$("$BIN" "$TD/e.yaml" find '{}')"
 check "write ext toon" "0" "$("$BIN" "$FIX" count '{}' --write "$TD/w.toon" >/dev/null 2>&1; echo $?)"
 check "write ext yaml" "0" "$("$BIN" "$FIX" count '{}' --write "$TD/w.yaml" >/dev/null 2>&1; echo $?)"
-check "out bad-format msg" "mosql-file: --out supports json|ndjson|csv|tsv|txt" "$("$BIN" "$FIX" find --out bogon 2>&1 | head -1)"
+check "out bad-format msg" "mo: --out supports json|ndjson|csv|tsv|txt" "$("$BIN" "$FIX" find --out bogon 2>&1 | head -1)"
 rm -rf "$TD"
 
 echo

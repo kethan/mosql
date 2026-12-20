@@ -353,7 +353,7 @@ pub fn matches(doc: Val, query: Val) QError!bool {
                     error.Msg => return failMsg(agg.err_msg),
                 };
             } else if (eqlBytes(key, "$where")) {
-                return failMsg("$where is not supported by mosql-file");
+                return failMsg("$where is not supported by mo");
             } else {
                 // $comment lands here in rust too: unknown query operator
                 return failWith(key);
