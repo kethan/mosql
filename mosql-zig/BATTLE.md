@@ -406,3 +406,12 @@ errors); smoke **222/222**; conformance dispatched (CI). Binary
 **304,016 B** (+17.8 KB for the fast engine; gate 350K, rust 298,048).
 Zero new `@import("std")`; CLI surface unchanged; no side files — the
 scanner runs inside the normal streaming read.
+
+Dispatch run `50563958111` (same machine, rust vs zig, min-of-3):
+**zig composite 4.118 s vs rust 12.816 s (3.1x), zig wins 5/7** —
+count{} 206/158 ms, find all 4683/**1094**, age>60 2840/**813**,
+distinct 2049/**840**, sort+limit 2449/**496**; rust ahead on
+count-city 439/474 and find-one 150/243. Peak RSS: zig ~9.7 MB on
+small ops vs rust's 170 MB floor; find-all 817 MB vs 1428 MB.
+Conformance **76/76** on both the PR run (`50563954482`) and this
+dispatch; smoke 222/222 locally.
