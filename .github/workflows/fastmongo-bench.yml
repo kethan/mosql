@@ -1,0 +1,101 @@
+name: fastmongo bench
+
+# Head-to-head benchmark: fastmongo vs mosql-file vs sqlite.
+# Manual dispatch so it never slows the correctness gate, plus a weekly run
+# so regressions show up without anyone having to remember.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: corpus size in documents
+        required: false
+        default: "1000000"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  bench:
+    name: bench (${{ matrix.rows }} rows)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rows: ["200000", "1000000"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build fastmongo
+        working-directory: fastmongo
+        run: cargo build --release
+
+      - name: Build mosql-file
+        working-directory: mosql-file
+        run: cargo build --release
+
+      # DuckDB is a reference point, not a dependency of the product. Pinned
+      # so a new release cannot silently change the comparison numbers.
+      - name: Install duckdb (reference contender)
+        run: pip install --quiet "duckdb==2.0.1"
+
+      - name: Benchmark
+        run: |
+          python3 fastmongo/bench/compare.py --rows "${{ matrix.rows }}" 2>&1 | tee /tmp/bench.txt
+          {
+            echo '### fastmongo bench'
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The sandbox that reviews this cannot read Actions logs, so publish the
+      # numbers as an artifact AND as a committed file on the bench-results
+      # branch. Nothing lands on the working branch.
+      - name: Publish results
+        run: |
+          mkdir -p out
+          {
+            echo "# fastmongo bench, ${{ matrix.rows }} rows"
+            echo
+            echo "runner: $(nproc) cpus, $(free -m | awk '/^Mem:/{print $2}') MB"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo '```'
+            cat /tmp/bench.txt
+            echo '```'
+          } > "out/BENCH-${{ matrix.rows }}.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.rows }}
+          path: out/BENCH-${{ matrix.rows }}.md
+
+      # Both matrix jobs used to write out/BENCH.md and force-push, so the
+      # job that finished last silently deleted the other's numbers (the 200k
+      # result was lost this way). Each rows size now has its own file, and
+      # the commit is built on top of the existing bench-results tip rather
+      # than resetting it -- with a retry in case both jobs push at once.
+      - name: Commit to bench-results
+        run: |
+          git config user.name "bench bot"
+          git config user.email "bench@users.noreply.github.com"
+          file="out/BENCH-${{ matrix.rows }}.md"
+          for attempt in 1 2 3 4 5; do
+            git fetch -q origin bench-results || true
+            git checkout -q -B bench-results origin/bench-results 2>/dev/null || git checkout -q -B bench-results
+            git add -f "$file"
+            git commit -q -m "bench: ${{ matrix.rows }} rows" || { echo "nothing to commit"; exit 0; }
+            if git push -q origin bench-results; then
+              echo "pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "push raced (attempt $attempt), retrying on the new tip"
+            sleep 2
+          done
+          echo "::error title=bench::could not push bench-results after 5 attempts"
+          exit 1

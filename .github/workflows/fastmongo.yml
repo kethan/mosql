@@ -1,0 +1,96 @@
+name: fastmongo (rust)
+
+on:
+  push:
+    paths: ["fastmongo/**", ".github/workflows/fastmongo.yml"]
+  pull_request:
+    paths: ["fastmongo/**", ".github/workflows/fastmongo.yml"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: fastmongo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Dependency gate
+        shell: bash
+        run: |
+          deps=$(awk '/^\[(dev-|build-)?dependencies\]/ {d=1; next} /^\[/ {d=0} d && NF && $0 !~ /^[[:space:]]*#/' Cargo.toml)
+          echo "$deps"
+          [ "$deps" = 'libc = "0.2"' ] || { echo "::error title=deps::only libc is allowed"; exit 1; }
+
+      - name: Build + test
+        shell: bash
+        run: |
+          set +e
+          cargo test --release > /tmp/test.log 2>&1
+          rc=$?
+          sed -E 's/\x1b\[[0-9;]*m//g' /tmp/test.log > /tmp/plain.log
+          cat /tmp/plain.log | head -80
+          if [ "$rc" -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error title=rust::$line"
+            done < <(grep -E '^(error|warning)' -A6 /tmp/plain.log | head -80)
+            while IFS= read -r line; do
+              echo "::error title=test::$line"
+            done < <(awk '/---- .* stdout ----/{f=1} f{print} /^failures:$/{f=0}' /tmp/plain.log | head -80)
+            exit 1
+          fi
+          grep -E '^test result' /tmp/plain.log
+
+      - name: Warnings are errors
+        run: |
+          cargo clippy --release --all-targets -- -D warnings 2>&1 | tail -40
+
+      # Diagnostic only, Linux only. Answers "what is the smallest std binary
+      # this profile can produce?" so the size target is grounded in a
+      # measurement rather than an aspiration.
+      - name: Size floor (diagnostic)
+        if: runner.os == 'Linux'
+        working-directory: fastmongo
+        run: |
+          echo "=== std floor ladder (strip + opt-level=z + lto + panic=abort) ==="
+          for ex in floor floor_alloc; do
+            cargo build --release --example "$ex" >/dev/null 2>&1
+            if [ -f "target/release/examples/$ex" ]; then
+              n=$(stat -c%s "target/release/examples/$ex")
+              printf '  %-16s %8d bytes\n' "$ex" "$n"
+              echo "::notice::size $ex = $n bytes"
+            fi
+          done
+          n=$(stat -c%s target/release/fastmongo)
+          printf '  %-16s %8d bytes\n' "fastmongo" "$n"
+          echo "::notice::size fastmongo = $n bytes"
+
+      - name: Size gate (750 KB hard, 550 KB target)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          cargo build --release > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
+          size=$(wc -c < target/release/fastmongo)
+          echo "fastmongo: $size bytes ($((size/1024)) KB)  [target 550 KB, gate 750 KB]"
+          if [ "$size" -ge 563200 ]; then echo "::warning title=size::over the 550 KB target (still inside the 750 KB gate)"; fi
+          echo "::notice title=binary size::$size bytes ($((size/1024)) KB)"
+          if [ "$size" -ge 768000 ]; then echo "::error title=size::exceeds the 750 KB budget"; exit 1; fi
+
+      # A built binary, so measurements can be made against the exact artifact
+      # CI gated rather than recompiled locally (or guessed at).
+      - name: Upload binary
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastmongo-linux
+          path: fastmongo/target/release/fastmongo
+          retention-days: 7
