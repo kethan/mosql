@@ -1,0 +1,18 @@
+[package]
+name = "fm-probe"
+version = "0.0.0"
+edition = "2021"
+description = "Feasibility probe for fastmongo (throwaway measurement crate)"
+
+# Deliberately mirrors the fastmongo constraint: libc is the ONLY dependency.
+# `src/lock.rs` declares the flock symbol itself, so the crate does not *need*
+# libc; it is linked anyway to price what the spec actually mandates.
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,49 @@
+name: fastmongo feasibility probe
+
+on:
+  push:
+    paths: ["_fastmongo_probe/**", ".github/workflows/probe.yml"]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: _fastmongo_probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Toolchain
+        run: rustc -vV && cargo -V
+      - name: Test (fault injection)
+        run: cargo test --release 2>&1 | tail -40
+      - name: Size ladder (opt-level=z, lto, strip, panic=abort)
+        run: |
+          cargo build --release 2>&1 | tail -5
+          mkdir -p ../size-out
+          for shape in null cli json columns wal full; do
+            cp target/release/size ../size-out/size-$shape
+            printf '%-8s %8d bytes\n' "$shape" "$(wc -c < ../size-out/size-$shape)"
+          done
+          cp target/release/bench ../size-out/bench
+          {
+            echo "### size ladder (x86_64-linux, release)"
+            echo "| shape | bytes | KB |"
+            echo "| --- | ---: | ---: |"
+            for shape in null cli json columns wal full; do
+              bb=$(wc -c < "../size-out/size-$shape")
+              echo "| size-$shape | $bb | $((bb/1024)) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Benchmark (5M docs)
+        run: |
+          set -o pipefail
+          /usr/bin/time -v ./target/release/bench 5000000 2>&1 | grep -vE '^\s+(Page|Socket|Signal|Swap|File|Average|Exit|Voluntary|Involuntary|Major|Minor|Percent|System|User)' | tail -45
+      - name: Upload probe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm-probe
+          path: |
+            _fastmongo_probe/size-out/*
+            /tmp/bench.log
